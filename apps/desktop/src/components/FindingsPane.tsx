@@ -1,8 +1,8 @@
-import { Copy, Download } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { FindingItem } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { CopySheetIcon, ExportDownIcon } from "./PentaIcons";
 
 interface Props {
   findings: FindingItem[];
@@ -119,7 +119,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             disabled={findings.length === 0}
             onClick={() => void handleExport("md")}
           >
-            <Download size={12} />
+            <ExportDownIcon size={13} strokeWidth={1.6} />
             Markdown
           </button>
           <button
@@ -128,7 +128,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             disabled={findings.length === 0}
             onClick={() => void handleExport("sarif")}
           >
-            <Copy size={12} />
+            <CopySheetIcon size={13} strokeWidth={1.6} />
             SARIF
           </button>
         </div>

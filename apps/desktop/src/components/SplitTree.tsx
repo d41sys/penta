@@ -1,23 +1,8 @@
-import {
-  Activity,
-  Bot,
-  Columns2,
-  FileText,
-  GitBranch,
-  PauseCircle,
-  Radio,
-  Repeat,
-  Rows2,
-  Settings,
-  ShieldCheck,
-  Terminal,
-  Trash2,
-  Wrench,
-  X,
-} from "lucide-react";
+import { Trash2, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { clearTerminal, sendLineToTerminal } from "../lib/terminalPool";
 import type { LeafPane, PaneKind, SplitNode } from "../lib/types";
+import { PANE_ICONS, ProxyPulseIcon, SplitDownIcon, SplitRightIcon } from "./PentaIcons";
 
 interface Props {
   node: SplitNode;
@@ -32,29 +17,11 @@ interface Props {
 }
 
 function renderBlockIcon(kind: PaneKind): ReactNode {
-  const props = { size: 14, strokeWidth: 1.6, className: "tern-pane-icon" };
-  switch (kind) {
-    case "terminal":
-      return <Terminal {...props} />;
-    case "history":
-      return <Activity {...props} />;
-    case "intercept":
-      return <PauseCircle {...props} />;
-    case "repeater":
-      return <Repeat {...props} />;
-    case "findings":
-      return <ShieldCheck {...props} />;
-    case "graph":
-      return <GitBranch {...props} />;
-    case "agent":
-      return <Bot {...props} />;
-    case "tools":
-      return <Wrench {...props} />;
-    case "notes":
-      return <FileText {...props} />;
-    case "settings":
-      return <Settings {...props} />;
+  const Icon = PANE_ICONS[kind];
+  if (!Icon) {
+    return null;
   }
+  return <Icon size={15} strokeWidth={1.6} className="tern-pane-icon" />;
 }
 
 export function SplitTree({
@@ -130,7 +97,7 @@ export function SplitTree({
                   );
                 }}
               >
-                <Radio size={11} strokeWidth={1.5} />
+                <ProxyPulseIcon size={12} strokeWidth={1.6} />
                 <span>Proxy</span>
               </button>
             )}
@@ -156,7 +123,7 @@ export function SplitTree({
                 onSplitPane(pane.id, "horizontal");
               }}
             >
-              <Columns2 size={12} strokeWidth={1.5} />
+              <SplitRightIcon size={13} strokeWidth={1.6} />
             </button>
             <button
               type="button"
@@ -168,7 +135,7 @@ export function SplitTree({
                 onSplitPane(pane.id, "vertical");
               }}
             >
-              <Rows2 size={12} strokeWidth={1.5} />
+              <SplitDownIcon size={13} strokeWidth={1.6} />
             </button>
             {leafCount > 1 && (
               <button

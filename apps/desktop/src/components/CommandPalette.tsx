@@ -1,5 +1,5 @@
-import { Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { SearchLensIcon } from "./PentaIcons";
 
 export interface PaletteAction {
   id: string;
@@ -61,7 +61,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
     >
       <div className="wb-palette">
         <div className="wb-palette-input-row">
-          <Search size={14} style={{ color: "var(--ink-muted)" }} />
+          <SearchLensIcon size={15} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
           <input
             ref={inputRef}
             aria-label="Command palette search"

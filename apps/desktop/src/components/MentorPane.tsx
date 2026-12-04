@@ -1,8 +1,8 @@
-import { Play, Send } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { PlaySendIcon, SendPaperIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 
 interface Props {
@@ -305,7 +305,11 @@ export function MentorPane({
               disabled={busy || !objective.trim()}
               onClick={() => void handleRunAgent()}
             >
-              {busy ? <Play size={12} /> : <Send size={12} />}
+              {busy ? (
+                <PlaySendIcon size={12} strokeWidth={1.6} />
+              ) : (
+                <SendPaperIcon size={13} strokeWidth={1.6} />
+              )}
               {busy ? "Running…" : "Send"}
             </button>
           </div>

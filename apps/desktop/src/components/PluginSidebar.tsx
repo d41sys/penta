@@ -1,7 +1,7 @@
-import { Search, Terminal } from "lucide-react";
 import { useState } from "react";
 import { MarkdownView } from "../lib/markdown";
 import type { PluginItem } from "../lib/types";
+import { SearchLensIcon, ShellBlockIcon } from "./PentaIcons";
 
 interface Props {
   plugins: PluginItem[];
@@ -48,7 +48,11 @@ export function PluginSidebar({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 200 }}>
-          <Search size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <SearchLensIcon
+            size={14}
+            strokeWidth={1.6}
+            style={{ color: "var(--ink-muted)", flexShrink: 0 }}
+          />
           <input
             aria-label="Filter plugins"
             className="wb-input"
@@ -131,7 +135,7 @@ export function PluginSidebar({
                             onRequestInstall(p);
                           }}
                         >
-                          <Terminal size={11} />
+                          <ShellBlockIcon size={12} strokeWidth={1.6} />
                           Install cmd
                         </button>
                       </td>

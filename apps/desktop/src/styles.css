@@ -354,6 +354,28 @@
   color: var(--accent);
 }
 
+/* d41sys/ours two-tone icon system: subtle 16% washed body + crisp solid focal accents */
+.penta-duo {
+  fill: currentColor;
+  fill-opacity: 0.16;
+}
+
+.penta-duo-solid {
+  fill: currentColor;
+}
+
+.penta-shelf-fill {
+  fill: transparent;
+  transition: fill var(--dur-short) var(--ease-out);
+}
+
+.tern-session-badge:hover .penta-shelf-fill,
+.tern-session-badge:active .penta-shelf-fill,
+.tern-tab.active .penta-shelf-fill {
+  fill: currentColor;
+  fill-opacity: 0.16;
+}
+
 /* Hover-only floating corner controls for headerless terminal tiles */
 .tern-term-hover-bar {
   position: absolute;

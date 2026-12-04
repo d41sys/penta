@@ -1,16 +1,4 @@
-import {
-  Columns2,
-  FlaskConical,
-  Home,
-  Moon,
-  Play,
-  Plus,
-  Radio,
-  Rows2,
-  Search,
-  Sun,
-  X,
-} from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
@@ -18,6 +6,18 @@ import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
 import { MentorPane } from "./components/MentorPane";
+import {
+  PANE_ICONS,
+  PlaySendIcon,
+  PracticeLabIcon,
+  ProxyPulseIcon,
+  SearchLensIcon,
+  SplitDownIcon,
+  SplitRightIcon,
+  ThemeMoonIcon,
+  ThemeSunIcon,
+  WorkspaceHomeIcon,
+} from "./components/PentaIcons";
 import { PluginSidebar } from "./components/PluginSidebar";
 import { SettingsPane } from "./components/SettingsPane";
 import { SplitTree } from "./components/SplitTree";
@@ -1003,7 +1003,11 @@ export function App() {
             }
             onClick={() => openBlockInNewTab("settings")}
           >
-            <Home size={14} strokeWidth={1.5} style={{ color: "var(--ink-secondary)" }} />
+            <WorkspaceHomeIcon
+              size={15}
+              strokeWidth={1.6}
+              style={{ color: "var(--ink-secondary)" }}
+            />
             <span>{scopeHosts[0] ?? "Default"}</span>
           </button>
 
@@ -1067,36 +1071,42 @@ export function App() {
                   <span>Open tab or split</span>
                   <span>⌘K</span>
                 </div>
-                {PANE_CATALOG.map((item) => (
-                  <div key={item.kind} className="tern-popover-row">
-                    <button
-                      type="button"
-                      className="tern-popover-main"
-                      onClick={() => openBlockInNewTab(item.kind)}
-                    >
-                      <span>{item.title}</span>
-                      {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
-                    </button>
-                    <button
-                      type="button"
-                      className="wb-term-icon-btn"
-                      aria-label={`Split ${item.title} right`}
-                      title={`Split ${item.title} right`}
-                      onClick={() => splitFocusedWith(item.kind, "horizontal")}
-                    >
-                      <Columns2 size={12} strokeWidth={1.5} />
-                    </button>
-                    <button
-                      type="button"
-                      className="wb-term-icon-btn"
-                      aria-label={`Split ${item.title} down`}
-                      title={`Split ${item.title} down`}
-                      onClick={() => splitFocusedWith(item.kind, "vertical")}
-                    >
-                      <Rows2 size={12} strokeWidth={1.5} />
-                    </button>
-                  </div>
-                ))}
+                {PANE_CATALOG.map((item) => {
+                  const Icon = PANE_ICONS[item.kind];
+                  return (
+                    <div key={item.kind} className="tern-popover-row">
+                      <button
+                        type="button"
+                        className="tern-popover-main"
+                        onClick={() => openBlockInNewTab(item.kind)}
+                      >
+                        <span className="wb-toolbar-group">
+                          {Icon && <Icon size={14} strokeWidth={1.6} className="tern-pane-icon" />}
+                          <span>{item.title}</span>
+                        </span>
+                        {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Split ${item.title} right`}
+                        title={`Split ${item.title} right`}
+                        onClick={() => splitFocusedWith(item.kind, "horizontal")}
+                      >
+                        <SplitRightIcon size={13} strokeWidth={1.6} />
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Split ${item.title} down`}
+                        title={`Split ${item.title} down`}
+                        onClick={() => splitFocusedWith(item.kind, "vertical")}
+                      >
+                        <SplitDownIcon size={13} strokeWidth={1.6} />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1111,7 +1121,7 @@ export function App() {
             title="Split right (⌘D)"
             onClick={() => splitFocusedWith("terminal", "horizontal")}
           >
-            <Columns2 size={15} strokeWidth={1.4} />
+            <SplitRightIcon size={15} strokeWidth={1.55} />
           </button>
 
           <button
@@ -1121,7 +1131,7 @@ export function App() {
             title="Split down (⌘⇧D)"
             onClick={() => splitFocusedWith("terminal", "vertical")}
           >
-            <Rows2 size={15} strokeWidth={1.4} />
+            <SplitDownIcon size={15} strokeWidth={1.55} />
           </button>
 
           <button
@@ -1131,7 +1141,7 @@ export function App() {
             title="Command palette (⌘K)"
             onClick={() => setPaletteOpen(true)}
           >
-            <Search size={15} strokeWidth={1.4} />
+            <SearchLensIcon size={15} strokeWidth={1.55} />
           </button>
 
           <button
@@ -1141,7 +1151,7 @@ export function App() {
             title={proxyAddr ? `Stop MITM Proxy (${proxyAddr})` : "Start MITM Proxy (:8788)"}
             onClick={() => void handleToggleProxy()}
           >
-            <Radio size={15} strokeWidth={1.4} />
+            <ProxyPulseIcon size={15} strokeWidth={1.55} />
             {proxyAddr && <span>:{proxyAddr.split(":")[1] ?? proxyAddr}</span>}
           </button>
 
@@ -1154,7 +1164,7 @@ export function App() {
               title={`Run assessment on Practice Lab (${labBaseUrl})`}
               onClick={() => void handleRunAssessment()}
             >
-              <Play size={14} strokeWidth={1.5} />
+              <PlaySendIcon size={14} strokeWidth={1.6} />
               <span>{assessmentBusy ? "Scanning…" : "Assess"}</span>
             </button>
           ) : (
@@ -1165,7 +1175,7 @@ export function App() {
               title="Start Practice Lab"
               onClick={() => void handleStartLab()}
             >
-              <FlaskConical size={15} strokeWidth={1.4} />
+              <PracticeLabIcon size={15} strokeWidth={1.55} />
             </button>
           )}
 
@@ -1177,9 +1187,9 @@ export function App() {
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
             {theme === "dark" ? (
-              <Sun size={15} strokeWidth={1.4} />
+              <ThemeSunIcon size={15} strokeWidth={1.55} />
             ) : (
-              <Moon size={15} strokeWidth={1.4} />
+              <ThemeMoonIcon size={15} strokeWidth={1.55} />
             )}
           </button>
         </div>

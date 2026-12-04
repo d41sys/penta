@@ -1,17 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  ArrowUpRight,
-  Check,
-  Copy,
-  Download,
-  GitCompare,
-  Play,
-  Plus,
-  Radar,
-  Search,
-  Trash2,
-  XCircle,
-} from "lucide-react";
+import { ArrowUpRight, Check, Plus, Trash2, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
@@ -23,6 +11,14 @@ import type {
   WsFrameItem,
 } from "../lib/types";
 import { CodeViewer, parseRawHttp } from "./CodeViewer";
+import {
+  CopySheetIcon,
+  ExportDownIcon,
+  PlaySendIcon,
+  ProbeRadarIcon,
+  RoleDiffIcon,
+  SearchLensIcon,
+} from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 
 interface Props {
@@ -476,7 +472,11 @@ export function TrafficPane({
       <div className="wb-pane" style={{ flex: 1 }}>
         <div className="wb-toolbar">
           <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 220 }}>
-            <Search size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+            <SearchLensIcon
+              size={14}
+              strokeWidth={1.6}
+              style={{ color: "var(--ink-muted)", flexShrink: 0 }}
+            />
             <input
               aria-label="Search traffic FTS5"
               value={searchQuery}
@@ -500,7 +500,7 @@ export function TrafficPane({
           </div>
           <div className="wb-toolbar-group">
             <button type="button" className="wb-btn" disabled={!selected} onClick={handleCopyCurl}>
-              {copiedCurl ? <Check size={12} /> : <Copy size={12} />}
+              {copiedCurl ? <Check size={12} /> : <CopySheetIcon size={13} strokeWidth={1.6} />}
               {copiedCurl ? "Copied" : "cURL"}
             </button>
             <button
@@ -522,7 +522,7 @@ export function TrafficPane({
               disabled={exchanges.length === 0}
               onClick={() => void handleExportHar()}
             >
-              <Download size={12} />
+              <ExportDownIcon size={13} strokeWidth={1.6} />
               HAR
             </button>
           </div>
@@ -773,7 +773,7 @@ export function TrafficPane({
                             })
                           }
                         >
-                          <Play size={11} />
+                          <PlaySendIcon size={12} strokeWidth={1.6} />
                           Modify &amp; forward
                         </button>
                         <button
@@ -1003,7 +1003,7 @@ export function TrafficPane({
             title="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
             onClick={() => void handleSendRepeater()}
           >
-            <Play size={11} />
+            <PlaySendIcon size={12} strokeWidth={1.6} />
             {repBusy ? "Sending…" : "Send"}
           </button>
           <button
@@ -1013,7 +1013,7 @@ export function TrafficPane({
             title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
             onClick={() => void handleQuickProbe()}
           >
-            <Radar size={12} />
+            <ProbeRadarIcon size={13} strokeWidth={1.6} />
             Probe
           </button>
           <button
@@ -1023,7 +1023,7 @@ export function TrafficPane({
             title="Compare UserB vs UserA Vault credentials for authorization bypass"
             onClick={() => void handleRoleDiff()}
           >
-            <GitCompare size={12} />
+            <RoleDiffIcon size={13} strokeWidth={1.6} />
             Role Diff
           </button>
         </div>

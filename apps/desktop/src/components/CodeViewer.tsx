@@ -1,5 +1,6 @@
-import { Check, Copy, Terminal } from "lucide-react";
+import { Check } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
+import { CopySheetIcon, ShellBlockIcon } from "./PentaIcons";
 
 interface CodeViewerProps {
   code: string;
@@ -274,7 +275,7 @@ export function CodeViewer({
           <span className="pro-code-lang">{label ?? language}</span>
           <div className="wb-toolbar-group">
             <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={handleCopy}>
-              {copied ? <Check size={11} /> : <Copy size={11} />}
+              {copied ? <Check size={11} /> : <CopySheetIcon size={12} strokeWidth={1.6} />}
               {copied ? "Copied" : "Copy"}
             </button>
             {onPasteToTerminal && (
@@ -283,7 +284,7 @@ export function CodeViewer({
                 className="wb-btn wb-btn-xs"
                 onClick={() => onPasteToTerminal(code)}
               >
-                <Terminal size={11} />
+                <ShellBlockIcon size={12} strokeWidth={1.6} />
                 Paste to terminal
               </button>
             )}

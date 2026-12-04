@@ -1,7 +1,7 @@
-import { CheckCircle2, Lock, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
+import { FindingsBlockIcon, VaultLockIcon, VerifySealIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 
 interface Props {
@@ -172,8 +172,9 @@ export function SettingsPane({
 
             <div className="pro-row-footer">
               <span className="pro-row-hint mono">
-                <ShieldCheck
-                  size={12}
+                <FindingsBlockIcon
+                  size={13}
+                  strokeWidth={1.6}
                   style={{ display: "inline", verticalAlign: "-2px", marginRight: 6 }}
                 />
                 {scopeHosts.length} allowed, {denyHosts.length} denied
@@ -253,7 +254,7 @@ export function SettingsPane({
                   disabled={!vaultSecret.trim()}
                   onClick={handleSealCredential}
                 >
-                  <Lock size={11} />
+                  <VaultLockIcon size={12} strokeWidth={1.6} />
                   Seal role
                 </button>
               </div>
@@ -392,7 +393,7 @@ export function SettingsPane({
                 </span>
               </div>
               <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
-                <CheckCircle2 size={12} />
+                <VerifySealIcon size={13} strokeWidth={1.6} />
                 Verify integrity
               </button>
             </div>

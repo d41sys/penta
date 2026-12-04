@@ -1,6 +1,6 @@
-import { ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { AlertShieldIcon } from "./PentaIcons";
 
 interface Props {
   approval: PendingApproval | null;
@@ -22,7 +22,7 @@ export function ApprovalModal({ approval, onApprove, onDeny }: Props) {
     >
       <div className="wb-modal">
         <div className="wb-toolbar-group">
-          <ShieldAlert size={16} style={{ color: "var(--accent)" }} />
+          <AlertShieldIcon size={17} strokeWidth={1.6} style={{ color: "var(--accent)" }} />
           <h2 id="approval-title" style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>
             Operator approval required
           </h2>
