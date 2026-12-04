@@ -1,14 +1,16 @@
-:root {
-  /* Native desktop spacing scale */
+/* Cohesive Dark (default) and Light workbench tokens inspired by Caido, Zed, and ARTEX */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
   --space-3xs: 2px;
   --space-2xs: 4px;
   --space-xs: 8px;
   --space-sm: 12px;
   --space-md: 16px;
-  --space-lg: 24px;
-  --space-xl: 32px;
+  --space-lg: 20px;
+  --space-xl: 28px;
 
-  /* Fixed rem desktop typography scale */
   --text-2xs: 0.6875rem;
   --text-xs: 0.75rem;
   --text-sm: 0.8125rem;
@@ -16,69 +18,110 @@
   --text-lg: 1rem;
   --text-xl: 1.1875rem;
 
-  /* Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-micro: 120ms;
   --dur-short: 180ms;
 
-  /* Minimalist Blue, Gray, and White native workbench surfaces */
-  --bg-sidebar: #f3f5f8;
-  --bg-canvas: #ffffff;
-  --bg-subtle: #f7f9fc;
-  --bg-hover: #eaeff6;
-  --bg-active: #e4ecfc;
-  --bg-statusbar: #f3f5f8;
+  /* Neutral obsidian charcoal surfaces (zero blue-tint AI cast) */
+  --bg-app: #111215;
+  --bg-sidebar: #16181d;
+  --bg-surface: #1b1e24;
+  --bg-elevated: #22262e;
+  --bg-hover: #262b35;
+  --bg-active: #2a3140;
 
-  /* Borders */
-  --border-subtle: #e5e9f0;
-  --border-strong: #cdd5e1;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
 
-  /* Text hierarchy (>= 4.5:1 contrast) */
-  --ink-primary: #111827;
-  --ink-secondary: #374151;
-  --ink-muted: #5c6778;
+  --ink-primary: #eceef2;
+  --ink-secondary: #a8b0be;
+  --ink-muted: #70798a;
 
-  /* Primary Cobalt accent */
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-tint: #eff5ff;
-  --accent-border: #bfd4fb;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-tint: rgba(59, 130, 246, 0.14);
+  --accent-border: rgba(59, 130, 246, 0.38);
   --accent-ink: #ffffff;
 
-  /* Restrained semantic data colors (HTTP status, severity, live status dots) */
-  --sem-ok: #15803d;
-  --sem-ok-bg: #ecfdf3;
-  --sem-warn: #b45309;
-  --sem-warn-bg: #fffbeb;
-  --sem-high: #c2410c;
-  --sem-err: #b91c1c;
-  --sem-err-bg: #fef2f2;
+  /* Restrained semantic status/security tokens */
+  --sem-ok: #34d399;
+  --sem-ok-bg: rgba(52, 211, 153, 0.12);
+  --sem-ok-border: rgba(52, 211, 153, 0.28);
+  --sem-warn: #fbbf24;
+  --sem-warn-bg: rgba(251, 191, 36, 0.12);
+  --sem-warn-border: rgba(251, 191, 36, 0.3);
+  --sem-high: #fb923c;
+  --sem-high-bg: rgba(251, 146, 60, 0.12);
+  --sem-err: #f87171;
+  --sem-err-bg: rgba(248, 113, 113, 0.13);
+  --sem-err-border: rgba(248, 113, 113, 0.32);
 
-  /* Native dark terminal surface (for ANSI-accurate CLI tools) */
-  --term-bg: #0d1117;
-  --term-chrome: #151b23;
-  --term-chrome-active: #0d1117;
-  --term-border: #252d3a;
-  --term-ink: #e6edf3;
-  --term-muted: #8b949e;
+  /* Terminal matches app canvas seamlessly */
+  --term-bg: #111215;
+  --term-chrome: #16181d;
+  --term-scroll-thumb: #2f3542;
 
-  --scrim: rgba(15, 23, 42, 0.38);
+  --scrim: rgba(0, 0, 0, 0.56);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.45);
 
-  /* System-native desktop typography */
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* Geometry */
   --radius-xs: 4px;
-  --radius-sm: 5px;
-  --radius-md: 7px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
   --radius-pill: 999px;
-  --sidebar-width: 214px;
-  --toolbar-height: 38px;
+  --sidebar-width: 216px;
+  --sidebar-collapsed: 48px;
+  --topbar-height: 40px;
   --statusbar-height: 24px;
 
   --z-base: 1;
   --z-sticky: 20;
   --z-modal: 400;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #ffffff;
+  --bg-sidebar: #f7f7f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f3f4f6;
+  --bg-hover: #eceef2;
+  --bg-active: #e7eefb;
+
+  --border-subtle: #e5e7eb;
+  --border-strong: #d1d5db;
+
+  --ink-primary: #111827;
+  --ink-secondary: #4b5563;
+  --ink-muted: #6b7280;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-tint: rgba(37, 99, 235, 0.08);
+  --accent-border: rgba(37, 99, 235, 0.28);
+  --accent-ink: #ffffff;
+
+  --sem-ok: #15803d;
+  --sem-ok-bg: #ecfdf3;
+  --sem-ok-border: #bbf7d0;
+  --sem-warn: #b45309;
+  --sem-warn-bg: #fffbeb;
+  --sem-warn-border: #fde68a;
+  --sem-high: #c2410c;
+  --sem-high-bg: #fff7ed;
+  --sem-err: #b91c1c;
+  --sem-err-bg: #fef2f2;
+  --sem-err-border: #fecaca;
+
+  /* Cohesive light terminal canvas — zero harsh black clash */
+  --term-bg: #fafafa;
+  --term-chrome: #f3f4f6;
+  --term-scroll-thumb: #cbd5e1;
+
+  --scrim: rgba(15, 23, 42, 0.34);
+  --shadow-float: 0 16px 36px rgba(15, 23, 42, 0.16);
 }

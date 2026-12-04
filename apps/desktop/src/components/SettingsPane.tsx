@@ -81,7 +81,7 @@ export function SettingsPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <span className="wb-toolbar-title">Settings</span>
+        <span className="wb-page-title">Settings</span>
         <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
           <CheckCircle2 size={12} />
           Verify BLAKE3 integrity

@@ -1,14 +1,15 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
+export type ThemeMode = "dark" | "light";
+export type TerminalDockState = "open" | "maximized" | "collapsed";
 export type WorkbenchView =
-  | "terminal"
   | "history"
   | "intercept"
   | "repeater"
-  | "graph"
   | "findings"
-  | "notes"
-  | "tools"
+  | "graph"
   | "agent"
+  | "tools"
+  | "notes"
   | "settings";
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 export type ActionRisk = "passive" | "active" | "intrusive";

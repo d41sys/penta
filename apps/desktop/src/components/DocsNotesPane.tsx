@@ -23,7 +23,7 @@ export function DocsNotesPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <span className="wb-toolbar-title">Engagement notes</span>
+          <span className="wb-page-title">Engagement notes</span>
           <div className="wb-seg">
             {(["edit", "split", "preview"] as const).map((m) => (
               <button

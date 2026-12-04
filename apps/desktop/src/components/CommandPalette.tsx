@@ -1,0 +1,122 @@
+import { Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+export interface PaletteAction {
+  id: string;
+  label: string;
+  group: string;
+  shortcut?: string;
+  run: () => void;
+}
+
+interface Props {
+  open: boolean;
+  actions: PaletteAction[];
+  onClose: () => void;
+}
+
+export function CommandPalette({ open, actions, onClose }: Props) {
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setCursor(0);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [open]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      return actions;
+    }
+    return actions.filter(
+      (a) => a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q),
+    );
+  }, [actions, query]);
+
+  if (!open) {
+    return null;
+  }
+
+  const clampedCursor = Math.min(cursor, Math.max(0, filtered.length - 1));
+
+  const execute = (action: PaletteAction | undefined) => {
+    if (!action) {
+      return;
+    }
+    onClose();
+    action.run();
+  };
+
+  return (
+    <div
+      className="wb-modal-backdrop top"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+    >
+      <div className="wb-palette">
+        <div className="wb-palette-input-row">
+          <Search size={14} style={{ color: "var(--ink-muted)" }} />
+          <input
+            ref={inputRef}
+            aria-label="Command palette search"
+            className="wb-palette-input"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setCursor(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                onClose();
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setCursor((c) => Math.min(filtered.length - 1, c + 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setCursor((c) => Math.max(0, c - 1));
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                execute(filtered[clampedCursor]);
+              }
+            }}
+            placeholder="Jump to view, toggle proxy, start lab, switch theme..."
+          />
+          <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onClose}>
+            Esc
+          </button>
+        </div>
+
+        <div className="wb-palette-list">
+          {filtered.length === 0 ? (
+            <div style={{ padding: "16px", textAlign: "center", color: "var(--ink-muted)" }}>
+              No matching commands
+            </div>
+          ) : (
+            filtered.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`wb-palette-item ${idx === clampedCursor ? "selected" : ""}`}
+                onMouseEnter={() => setCursor(idx)}
+                onClick={() => execute(item)}
+              >
+                <span>
+                  <span style={{ color: "var(--ink-muted)", marginRight: 8 }}>{item.group}</span>
+                  <span>{item.label}</span>
+                </span>
+                {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

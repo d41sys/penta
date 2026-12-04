@@ -11,7 +11,7 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background: var(--bg-canvas);
+  background: var(--bg-app);
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -21,7 +21,7 @@ body,
 }
 
 ::selection {
-  background: rgba(37, 99, 235, 0.18);
+  background: var(--accent-tint);
   color: var(--ink-primary);
 }
 
@@ -58,6 +58,21 @@ svg {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+/* Unified subtle scrollbars for both dark and light modes */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--term-scroll-thumb);
+  border-radius: 4px;
 }
 
 @media (prefers-reduced-motion: reduce) {

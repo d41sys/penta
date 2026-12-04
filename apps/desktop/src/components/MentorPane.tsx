@@ -30,9 +30,7 @@ export function MentorPane({
   onSendToTerminal,
   onRefreshWorkspace,
 }: Props) {
-  const [objective, setObjective] = useState(
-    "Inspect scoped endpoints for authorization flaws and verify with verify_poc.",
-  );
+  const [objective, setObjective] = useState("");
   const [busy, setBusy] = useState(false);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
 
@@ -42,6 +40,7 @@ export function MentorPane({
       return;
     }
     setBusy(true);
+    setObjective("");
     setLogs((prev) => [...prev, { id: Date.now(), role: "user", text: prompt }]);
     try {
       const res = await invokeNative<{
@@ -62,7 +61,7 @@ export function MentorPane({
           {
             id: Date.now() + 1,
             role: "agent",
-            text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings.\n\n${res.final_answer}`,
+            text: `Completed ${res.turns_executed} turns · ${res.tool_calls_executed} tool calls · ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
           },
         ]);
         onRefreshWorkspace();
@@ -94,7 +93,7 @@ export function MentorPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <span className="wb-toolbar-title">Agent</span>
+          <span className="wb-page-title">Agent</span>
           <div className="wb-seg">
             <button
               type="button"
@@ -131,8 +130,8 @@ export function MentorPane({
             <div className="wb-empty">
               <strong>No mentor context yet</strong>
               <span>
-                As you capture HTTP traffic, trigger SQL errors, or verify findings, Penta attaches
-                OWASP ASVS explanations and terminal next steps here.
+                Capture HTTP traffic or run an assessment to get OWASP ASVS explanations and live
+                terminal commands here.
               </span>
             </div>
           ) : (
@@ -178,98 +177,118 @@ export function MentorPane({
       )}
 
       {(mode === "autonomous" || mode === "acp_agent") && (
-        <div className="wb-split-master">
-          <div
-            className="wb-pane wb-pane-right-border"
-            style={{ padding: "var(--space-md)", gap: 12 }}
-          >
-            {mode === "acp_agent" && (
-              <label className="wb-field">
-                <span>External ACP adapter</span>
-                <select
-                  aria-label="ACP Provider"
-                  className="wb-select"
-                  value={acpProvider}
-                  onChange={(e) => onChangeAcpProvider(e.target.value as AcpProvider)}
-                >
-                  <option value="claude_code">Claude Code (claude-agent-acp)</option>
-                  <option value="codex">Codex (codex-acp)</option>
-                  <option value="github_copilot">GitHub Copilot (github-copilot-cli)</option>
-                </select>
-              </label>
-            )}
-
-            <label className="wb-field" style={{ flex: 1 }}>
-              <span>Scoped objective</span>
-              <textarea
-                aria-label="Autonomous agent objective"
-                className="wb-textarea"
-                style={{ flex: 1 }}
-                value={objective}
-                onChange={(e) => setObjective(e.target.value)}
-              />
-            </label>
-
-            <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
-              <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
-                All tool calls are enforced by penta-policy.
+        <div className="wb-pane" style={{ flex: 1 }}>
+          {mode === "acp_agent" && (
+            <div
+              style={{
+                padding: "8px var(--space-md)",
+                borderBottom: "1px solid var(--border-subtle)",
+                background: "var(--bg-sidebar)",
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+              }}
+            >
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                ACP adapter
               </span>
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
-                disabled={busy}
-                onClick={() => void handleRunAgent()}
+              <select
+                aria-label="ACP Provider"
+                className="wb-select"
+                value={acpProvider}
+                onChange={(e) => onChangeAcpProvider(e.target.value as AcpProvider)}
               >
-                {busy ? <Play size={11} /> : <Send size={11} />}
-                {busy ? "Running..." : "Run agent"}
-              </button>
-            </div>
-          </div>
-
-          <div className="wb-pane">
-            <div className="wb-pane-header">
-              <span>Session transcript</span>
-              <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                {logs.length} events
+                <option value="claude_code">Claude Code (claude-agent-acp)</option>
+                <option value="codex">Codex (codex-acp)</option>
+                <option value="github_copilot">GitHub Copilot (github-copilot-cli)</option>
+              </select>
+              <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
+                Tool calls are scope-gated and redacted by penta-policy.
               </span>
             </div>
+          )}
+
+          <div
+            className="wb-scroll"
+            style={{
+              padding: "var(--space-md) var(--space-lg)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
             {logs.length === 0 ? (
               <div className="wb-empty">
-                <span>Configure an LLM provider in Settings and run a scoped objective.</span>
+                <strong>Scoped autonomous agent</strong>
+                <span>
+                  Describe an objective below (for example: “Test /api/invoices/102 for cross-user
+                  IDOR and verify with verify_poc”). All requests stay within your scope allowlist.
+                </span>
               </div>
             ) : (
-              <div
-                className="wb-scroll"
-                style={{
-                  padding: "var(--space-md)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
-                {logs.map((entry) => (
+              logs.map((entry) => (
+                <div
+                  key={entry.id}
+                  style={{
+                    alignSelf: entry.role === "user" ? "flex-end" : "flex-start",
+                    maxWidth: "82%",
+                    padding: "8px 12px",
+                    borderRadius: "var(--radius-md)",
+                    background: entry.role === "user" ? "var(--accent-tint)" : "var(--bg-surface)",
+                    border:
+                      entry.role === "user"
+                        ? "1px solid var(--accent-border)"
+                        : "1px solid var(--border-subtle)",
+                    fontSize: "var(--text-xs)",
+                    whiteSpace: "pre-wrap",
+                    lineHeight: 1.55,
+                  }}
+                >
                   <div
-                    key={entry.id}
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: "var(--radius-sm)",
-                      background: entry.role === "user" ? "var(--accent-tint)" : "var(--bg-subtle)",
-                      border: "1px solid var(--border-subtle)",
-                      fontSize: "var(--text-xs)",
-                      whiteSpace: "pre-wrap",
-                    }}
+                    className="mono"
+                    style={{ fontWeight: 600, marginBottom: 4, color: "var(--ink-muted)" }}
                   >
-                    <div
-                      className="mono"
-                      style={{ fontWeight: 600, marginBottom: 4, color: "var(--ink-muted)" }}
-                    >
-                      {entry.role}
-                    </div>
-                    <div>{entry.text}</div>
+                    {entry.role}
                   </div>
-                ))}
-              </div>
+                  <div>{entry.text}</div>
+                </div>
+              ))
             )}
+          </div>
+
+          <div
+            style={{
+              padding: "10px var(--space-md)",
+              borderTop: "1px solid var(--border-subtle)",
+              background: "var(--bg-sidebar)",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <input
+              aria-label="Autonomous agent objective"
+              className="wb-input"
+              style={{ flex: 1, height: 32 }}
+              value={objective}
+              onChange={(e) => setObjective(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !busy) {
+                  void handleRunAgent();
+                }
+              }}
+              placeholder="Message the scoped agent (Enter to send)..."
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              style={{ height: 32 }}
+              disabled={busy || !objective.trim()}
+              onClick={() => void handleRunAgent()}
+            >
+              {busy ? <Play size={12} /> : <Send size={12} />}
+              {busy ? "Running" : "Send"}
+            </button>
           </div>
         </div>
       )}

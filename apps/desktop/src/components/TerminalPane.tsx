@@ -1,10 +1,10 @@
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "@xterm/xterm";
+import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Plus, Radio, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Plus, Radio, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
-import type { PtyEnsurePayload, PtyOutputEvent } from "../lib/types";
+import type { PtyEnsurePayload, PtyOutputEvent, TerminalDockState, ThemeMode } from "../lib/types";
 
 interface ShellTab {
   id: string;
@@ -12,56 +12,85 @@ interface ShellTab {
 }
 
 interface Props {
-  visible: boolean;
+  dockState: TerminalDockState;
+  heightPx: number;
+  theme: ThemeMode;
   pastedCommand: string | null;
   proxyAddr: string | null;
   labBaseUrl: string | null;
   onConsumePaste: () => void;
+  onToggleMaximize: () => void;
+  onCollapse: () => void;
 }
 
-const DARK_TERMINAL_THEME = {
-  background: "#0d1117",
+const DARK_XTERM_THEME: ITheme = {
+  background: "#111215",
   foreground: "#e6edf3",
-  cursor: "#58a6ff",
-  cursorAccent: "#0d1117",
-  selectionBackground: "rgba(88, 166, 255, 0.28)",
+  cursor: "#60a5fa",
+  cursorAccent: "#111215",
+  selectionBackground: "rgba(59, 130, 246, 0.28)",
   black: "#484f58",
-  red: "#ff7b72",
-  green: "#3fb950",
-  yellow: "#d29922",
-  blue: "#58a6ff",
-  magenta: "#bc8cff",
-  cyan: "#39c5cf",
-  white: "#b1bac4",
+  red: "#f87171",
+  green: "#34d399",
+  yellow: "#fbbf24",
+  blue: "#60a5fa",
+  magenta: "#c084fc",
+  cyan: "#38bdf8",
+  white: "#d1d5db",
   brightBlack: "#6e7681",
-  brightRed: "#ffa198",
-  brightGreen: "#56d364",
-  brightYellow: "#e3b341",
-  brightBlue: "#79c0ff",
-  brightMagenta: "#d2a8ff",
-  brightCyan: "#56d4dd",
-  brightWhite: "#f0f6fc",
+  brightRed: "#fca5a5",
+  brightGreen: "#6ee7b7",
+  brightYellow: "#fde68a",
+  brightBlue: "#93c5fd",
+  brightMagenta: "#d8b4fe",
+  brightCyan: "#7dd3fc",
+  brightWhite: "#f9fafb",
 };
+
+const LIGHT_XTERM_THEME: ITheme = {
+  background: "#fafafa",
+  foreground: "#111827",
+  cursor: "#2563eb",
+  cursorAccent: "#fafafa",
+  selectionBackground: "rgba(37, 99, 235, 0.18)",
+  black: "#111827",
+  red: "#b91c1c",
+  green: "#15803d",
+  yellow: "#b45309",
+  blue: "#1d4ed8",
+  magenta: "#7e22ce",
+  cyan: "#0e7490",
+  white: "#6b7280",
+  brightBlack: "#4b5563",
+  brightRed: "#dc2626",
+  brightGreen: "#16a34a",
+  brightYellow: "#d97706",
+  brightBlue: "#2563eb",
+  brightMagenta: "#9333ea",
+  brightCyan: "#0891b2",
+  brightWhite: "#111827",
+};
+
+interface TerminalHandle {
+  focus: () => void;
+  clear: () => void;
+  fit: () => void;
+  writeLocal: (s: string) => void;
+}
 
 interface TerminalSlotProps {
   sessionId: string;
   active: boolean;
+  theme: ThemeMode;
   proxyAddr: string | null;
   labBaseUrl: string | null;
-  registerHandle: (
-    sessionId: string,
-    handle: {
-      focus: () => void;
-      clear: () => void;
-      fit: () => void;
-      writeLocal: (s: string) => void;
-    } | null,
-  ) => void;
+  registerHandle: (sessionId: string, handle: TerminalHandle | null) => void;
 }
 
 function TerminalSlot({
   sessionId,
   active,
+  theme,
   proxyAddr,
   labBaseUrl,
   registerHandle,
@@ -72,6 +101,7 @@ function TerminalSlot({
   const previewLineRef = useRef<string>("");
   const proxyRef = useRef(proxyAddr);
   const labRef = useRef(labBaseUrl);
+  const initialThemeRef = useRef(theme);
   proxyRef.current = proxyAddr;
   labRef.current = labBaseUrl;
 
@@ -79,12 +109,12 @@ function TerminalSlot({
     const el = containerRef.current;
     const term = termRef.current;
     const fit = fitRef.current;
-    if (!el || !term || !fit || !el.isConnected || el.clientWidth < 40 || el.clientHeight < 40) {
+    if (!el || !term || !fit || !el.isConnected || el.clientWidth < 40 || el.clientHeight < 36) {
       return;
     }
     try {
       const dims = fit.proposeDimensions();
-      if (dims && dims.cols >= 20 && dims.rows >= 4) {
+      if (dims && dims.cols >= 20 && dims.rows >= 3) {
         if (term.cols !== dims.cols || term.rows !== dims.rows) {
           term.resize(dims.cols, dims.rows);
           if (isTauriRuntime()) {
@@ -97,7 +127,7 @@ function TerminalSlot({
         }
       }
     } catch {
-      // Ignore transient fit while hidden
+      // Ignore transient fit while collapsed
     }
   }, [sessionId]);
 
@@ -112,14 +142,14 @@ function TerminalSlot({
 
     const term = new Terminal({
       cols: 100,
-      rows: 26,
+      rows: 14,
       convertEol: !isTauriRuntime(),
       cursorBlink: true,
       fontFamily: monoFont,
-      fontSize: 13,
+      fontSize: 12.5,
       lineHeight: 1.4,
       scrollback: 5000,
-      theme: DARK_TERMINAL_THEME,
+      theme: initialThemeRef.current === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -153,7 +183,7 @@ function TerminalSlot({
       fit: scheduleFit,
       writeLocal: (s: string) => {
         if (!isTauriRuntime()) {
-          previewLineRef.current = s;
+          previewLineRef.current += s;
           term.write(s);
         }
       },
@@ -164,23 +194,20 @@ function TerminalSlot({
         void invokeNative("pty_write", { sessionId, data });
         return;
       }
-      // Interactive browser-preview fallback directly inside xterm (no fake form input)
       if (data === "\r") {
         const cmd = previewLineRef.current.trim();
         previewLineRef.current = "";
-        term.writeln("");
+        term.write("\r\n");
         if (cmd === "clear") {
           term.clear();
         } else if (cmd === "help") {
-          term.writeln(
-            "Commands: help, status, clear  (launch Penta.app for live OS zsh/bash PTY)",
-          );
+          term.write("Commands: help, status, clear (live OS shell runs in Penta.app)\r\n");
         } else if (cmd === "status") {
-          term.writeln(
-            `session=${sessionId} proxy=${proxyRef.current ?? "off"} lab=${labRef.current ?? "stopped"}`,
+          term.write(
+            `session=${sessionId} proxy=${proxyRef.current ?? "off"} lab=${labRef.current ?? "stopped"}\r\n`,
           );
         } else if (cmd.length > 0) {
-          term.writeln(`preview: '${cmd}' (interactive OS shell runs inside Penta.app)`);
+          term.write(`preview: '${cmd}' (native PTY runs inside Penta.app)\r\n`);
         }
         term.write("\x1b[34mpenta\x1b[0m $ ");
       } else if (data === "\u007f" || data === "\b") {
@@ -190,8 +217,7 @@ function TerminalSlot({
         }
       } else if (data === "\u0003") {
         previewLineRef.current = "";
-        term.writeln("^C");
-        term.write("\x1b[34mpenta\x1b[0m $ ");
+        term.write("^C\r\n\x1b[34mpenta\x1b[0m $ ");
       } else if (data >= " ") {
         previewLineRef.current += data;
         term.write(data);
@@ -216,11 +242,10 @@ function TerminalSlot({
         }
         if (!disposed) {
           scheduleFit();
-          term.focus();
         }
       })();
     } else {
-      term.writeln("\x1b[90mPenta shell preview — launch Penta.app for live native PTY.\x1b[0m");
+      term.write("\x1b[90mPenta shell preview — launch Penta.app for live native PTY.\x1b[0m\r\n");
       term.write("\x1b[34mpenta\x1b[0m $ ");
     }
 
@@ -239,12 +264,16 @@ function TerminalSlot({
     };
   }, [sessionId, registerHandle, safeFit]);
 
+  // Live theme switch without resetting or disposing the terminal
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
+    }
+  }, [theme]);
+
   useEffect(() => {
     if (active) {
-      const id = requestAnimationFrame(() => {
-        safeFit();
-        termRef.current?.focus();
-      });
+      const id = requestAnimationFrame(() => safeFit());
       return () => cancelAnimationFrame(id);
     }
     return undefined;
@@ -260,49 +289,36 @@ function TerminalSlot({
 }
 
 export function TerminalPane({
-  visible,
+  dockState,
+  heightPx,
+  theme,
   pastedCommand,
   proxyAddr,
   labBaseUrl,
   onConsumePaste,
+  onToggleMaximize,
+  onCollapse,
 }: Props) {
   const [tabs, setTabs] = useState<ShellTab[]>([{ id: "shell-1", title: "zsh 1" }]);
   const [activeId, setActiveId] = useState("shell-1");
   const nextNumRef = useRef(2);
-  const handlesRef = useRef<
-    Map<
-      string,
-      { focus: () => void; clear: () => void; fit: () => void; writeLocal: (s: string) => void }
-    >
-  >(new Map());
+  const handlesRef = useRef<Map<string, TerminalHandle>>(new Map());
+  const visible = dockState !== "collapsed";
 
-  const registerHandle = useCallback(
-    (
-      sid: string,
-      handle: {
-        focus: () => void;
-        clear: () => void;
-        fit: () => void;
-        writeLocal: (s: string) => void;
-      } | null,
-    ) => {
-      if (handle) {
-        handlesRef.current.set(sid, handle);
-      } else {
-        handlesRef.current.delete(sid);
-      }
-    },
-    [],
-  );
+  const registerHandle = useCallback((sid: string, handle: TerminalHandle | null) => {
+    if (handle) {
+      handlesRef.current.set(sid, handle);
+    } else {
+      handlesRef.current.delete(sid);
+    }
+  }, []);
 
   useEffect(() => {
     if (visible) {
-      const h = handlesRef.current.get(activeId);
-      if (h) {
-        h.fit();
-        h.focus();
-      }
+      const id = requestAnimationFrame(() => handlesRef.current.get(activeId)?.fit());
+      return () => cancelAnimationFrame(id);
     }
+    return undefined;
   }, [visible, activeId]);
 
   useEffect(() => {
@@ -356,8 +372,12 @@ export function TerminalPane({
   };
 
   return (
-    <div className="wb-term-wrap">
-      <div className="wb-term-tabs">
+    <section
+      aria-label="Integrated terminal"
+      className={`wb-term-dock ${dockState === "maximized" ? "maximized" : ""} ${dockState === "collapsed" ? "collapsed" : ""}`}
+      style={dockState === "open" ? { height: `${heightPx}px` } : undefined}
+    >
+      <div className="wb-term-header">
         <div className="wb-term-tab-list" role="tablist" aria-label="Shell sessions">
           {tabs.map((tab) => {
             const isActive = tab.id === activeId;
@@ -368,7 +388,10 @@ export function TerminalPane({
                 aria-selected={isActive}
                 tabIndex={isActive ? 0 : -1}
                 className={`wb-term-tab ${isActive ? "active" : ""}`}
-                onClick={() => setActiveId(tab.id)}
+                onClick={() => {
+                  setActiveId(tab.id);
+                  requestAnimationFrame(() => handlesRef.current.get(tab.id)?.focus());
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     setActiveId(tab.id);
@@ -379,7 +402,8 @@ export function TerminalPane({
                 {tabs.length > 1 && (
                   <button
                     type="button"
-                    className="wb-term-tab-close"
+                    className="wb-term-icon-btn"
+                    style={{ width: 16, height: 16 }}
                     aria-label={`Close ${tab.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -394,8 +418,7 @@ export function TerminalPane({
           })}
           <button
             type="button"
-            className="wb-term-tab-close"
-            style={{ width: 24, height: 24 }}
+            className="wb-term-icon-btn"
             aria-label="New shell tab"
             title="New shell tab"
             onClick={handleAddTab}
@@ -408,7 +431,7 @@ export function TerminalPane({
           {proxyAddr && (
             <button
               type="button"
-              className="wb-term-btn"
+              className="wb-btn wb-btn-xs wb-btn-ghost"
               title={`Export HTTP_PROXY=http://${proxyAddr} in active shell`}
               onClick={handleExportProxyToShell}
             >
@@ -418,12 +441,30 @@ export function TerminalPane({
           )}
           <button
             type="button"
-            className="wb-term-btn"
+            className="wb-term-icon-btn"
             aria-label="Clear terminal"
+            title="Clear terminal"
             onClick={() => handlesRef.current.get(activeId)?.clear()}
           >
-            <Trash2 size={11} />
-            Clear
+            <Trash2 size={12} />
+          </button>
+          <button
+            type="button"
+            className="wb-term-icon-btn"
+            aria-label={dockState === "maximized" ? "Restore terminal height" : "Maximize terminal"}
+            title={dockState === "maximized" ? "Restore terminal height" : "Maximize terminal"}
+            onClick={onToggleMaximize}
+          >
+            {dockState === "maximized" ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+          </button>
+          <button
+            type="button"
+            className="wb-term-icon-btn"
+            aria-label="Hide terminal (Cmd+J)"
+            title="Hide terminal (⌘J)"
+            onClick={onCollapse}
+          >
+            <X size={13} />
           </button>
         </div>
       </div>
@@ -434,12 +475,13 @@ export function TerminalPane({
             key={tab.id}
             sessionId={tab.id}
             active={visible && tab.id === activeId}
+            theme={theme}
             proxyAddr={proxyAddr}
             labBaseUrl={labBaseUrl}
             registerHandle={registerHandle}
           />
         ))}
       </div>
-    </div>
+    </section>
   );
 }

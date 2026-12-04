@@ -294,7 +294,10 @@ export function TrafficPane({
     return (
       <div className="wb-pane" style={{ flex: 1 }}>
         <div className="wb-toolbar">
-          <div className="wb-toolbar-group" style={{ flex: 1, maxWidth: 460 }}>
+          <div className="wb-toolbar-group" style={{ flex: 1, maxWidth: 520 }}>
+            <span className="wb-page-title" style={{ marginRight: 8 }}>
+              HTTP History
+            </span>
             <Search size={13} style={{ color: "var(--ink-muted)" }} />
             <input
               aria-label="Search traffic FTS5"
@@ -575,7 +578,7 @@ export function TrafficPane({
               style={{
                 padding: "var(--space-sm)",
                 borderBottom: "1px solid var(--border-subtle)",
-                background: "var(--bg-subtle)",
+                background: "var(--bg-sidebar)",
                 display: "grid",
                 gridTemplateColumns: "1fr 100px 1fr 140px 1fr 1fr auto",
                 gap: 6,

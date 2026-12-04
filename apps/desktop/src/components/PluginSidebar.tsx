@@ -36,7 +36,7 @@ export function PluginSidebar({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <span className="wb-toolbar-title">Tools & Guides</span>
+          <span className="wb-page-title">Tools & Guides</span>
           <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
             {detectedCount} detected on PATH
           </span>

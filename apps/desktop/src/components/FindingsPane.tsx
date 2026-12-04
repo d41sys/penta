@@ -23,9 +23,17 @@ function severityDotClass(sev: FindingItem["severity"]): string {
 }
 
 export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) {
-  const [sevFilter, setSevFilter] = useState<"all" | "critical" | "high" | "medium">("all");
+  const [sevFilter, setSevFilter] = useState<"all" | "critical" | "high" | "medium" | "low">("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  const counts = {
+    total: findings.length,
+    critical: findings.filter((f) => f.severity === "critical").length,
+    high: findings.filter((f) => f.severity === "high").length,
+    medium: findings.filter((f) => f.severity === "medium").length,
+    low: findings.filter((f) => f.severity === "low").length,
+  };
 
   const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
   const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
@@ -60,17 +68,20 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-seg">
-          {(["all", "critical", "high", "medium"] as const).map((level) => (
-            <button
-              key={level}
-              type="button"
-              className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
-              onClick={() => setSevFilter(level)}
-            >
-              {level === "all" ? `All (${findings.length})` : level}
-            </button>
-          ))}
+        <div className="wb-toolbar-group">
+          <span className="wb-page-title">Findings</span>
+          <div className="wb-seg">
+            {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
+              <button
+                key={level}
+                type="button"
+                className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
+                onClick={() => setSevFilter(level)}
+              >
+                {level === "all" ? "All" : level[0]?.toUpperCase() + level.slice(1)}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="wb-toolbar-group">
@@ -92,6 +103,68 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             <Copy size={12} />
             Export SARIF
           </button>
+        </div>
+      </div>
+
+      <div className="wb-stat-strip">
+        <div className="wb-stat-card">
+          <span className="wb-stat-label">Total</span>
+          <span className="wb-stat-value">{counts.total}</span>
+        </div>
+        <div className="wb-stat-card">
+          <span
+            className="wb-stat-label"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <span className="wb-dot err" />
+            Critical
+          </span>
+          <span
+            className="wb-stat-value"
+            style={{ color: counts.critical > 0 ? "var(--sem-err)" : undefined }}
+          >
+            {counts.critical}
+          </span>
+        </div>
+        <div className="wb-stat-card">
+          <span
+            className="wb-stat-label"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <span className="wb-dot high" />
+            High
+          </span>
+          <span
+            className="wb-stat-value"
+            style={{ color: counts.high > 0 ? "var(--sem-high)" : undefined }}
+          >
+            {counts.high}
+          </span>
+        </div>
+        <div className="wb-stat-card">
+          <span
+            className="wb-stat-label"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <span className="wb-dot warn" />
+            Medium
+          </span>
+          <span
+            className="wb-stat-value"
+            style={{ color: counts.medium > 0 ? "var(--sem-warn)" : undefined }}
+          >
+            {counts.medium}
+          </span>
+        </div>
+        <div className="wb-stat-card">
+          <span
+            className="wb-stat-label"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <span className="wb-dot accent" />
+            Low
+          </span>
+          <span className="wb-stat-value">{counts.low}</span>
         </div>
       </div>
 
