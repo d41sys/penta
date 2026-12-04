@@ -1,5 +1,5 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
-export type CenterTab = "split" | "graph" | "traffic" | "findings";
+export type CenterTab = "split" | "graph" | "traffic" | "findings" | "settings";
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 export type ActionRisk = "passive" | "active" | "intrusive";
 
@@ -24,6 +24,7 @@ export interface TrafficExchangeItem {
   statusCode: number;
   requestRaw: string;
   responseRaw: string;
+  headersJson?: string;
 }
 
 export interface FindingItem {
@@ -51,6 +52,7 @@ export interface GraphNodeData {
   label: string;
   kind: string;
   focal?: boolean;
+  metadata?: string;
 }
 
 export interface GraphEdgeData {
@@ -85,4 +87,66 @@ export interface ReplayResponseItem {
   headers: Record<string, string>;
   body_utf8: string;
   duration_ms: number;
+}
+
+export interface RoleDiffResponseItem {
+  baseline_role: string;
+  test_role: string;
+  baseline_status: number;
+  test_status: number;
+  status_match: boolean;
+  baseline_len: number;
+  test_len: number;
+  similarity_ratio: number;
+  potential_auth_bypass: boolean;
+  baseline_traffic_id: number;
+  test_traffic_id: number;
+}
+
+export interface RewriteRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  phase: "request" | "response" | "both";
+  matcher: {
+    host_regex?: string;
+    path_regex?: string;
+    method?: string;
+    status_code?: number;
+  };
+  actions: Array<
+    | { kind: "set_header"; name: string; value: string }
+    | { kind: "remove_header"; name: string }
+    | { kind: "replace_body_regex"; pattern: string; replacement: string }
+    | { kind: "replace_path_regex"; pattern: string; replacement: string }
+    | { kind: "set_status"; code: number }
+  >;
+}
+
+export interface WsFrameItem {
+  id: number;
+  traffic_id?: number | null;
+  timestamp_ms: number;
+  direction: string;
+  opcode: string;
+  payload_preview: string;
+}
+
+export interface VaultRoleItem {
+  id: string;
+  role: string;
+  header_name: string;
+}
+
+export interface LlmConfig {
+  provider: "openai" | "anthropic" | "ollama";
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+}
+
+export interface PolicyDecisionResult {
+  decision: "allow" | "require_approval" | "deny";
+  reason?: string;
 }

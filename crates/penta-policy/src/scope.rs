@@ -56,6 +56,16 @@ impl ScopePolicy {
         self.allow_loopback_lab
     }
 
+    #[must_use]
+    pub fn allow_hosts(&self) -> &[String] {
+        &self.allow_hosts
+    }
+
+    #[must_use]
+    pub fn deny_hosts(&self) -> &[String] {
+        &self.deny_hosts
+    }
+
     /// Evaluate whether an action targeting `host` at `risk` is permitted.
     /// Empty allowlist fails closed.
     #[must_use]

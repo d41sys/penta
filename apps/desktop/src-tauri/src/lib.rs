@@ -10,20 +10,29 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
-    AssessmentReport, AuthRole, CredentialVault, MentorCard, MentorLens, run_two_phase_assessment,
+    AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, CredentialVault,
+    HttpLlmBackend, LlmProviderKind, MentorCard, MentorLens, ModelProfile, run_autonomous_loop,
+    run_two_phase_assessment,
 };
 use penta_core::{
-    AssetNode, BlobStore, EventBus, ExplorationNode, FindingRecord, GraphSnapshot,
-    PersistedRewriteRule, TrafficRecord, TrafficSearchHit, WorkspaceStore, export_traffic_har,
+    Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
+    ExplorationStatus, FindingRecord, GraphSnapshot, IntegrityReport, PersistedRewriteRule,
+    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore, export_traffic_har,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
-use penta_policy::{PolicyDecision, ScopePolicy, evaluate_shell_command};
+use penta_plugins::{
+    PluginManifest, PluginRegistry, Tier0ProbeResult, run_tier0_http_probe,
+};
+use penta_policy::{
+    PolicyDecision, ScopePolicy, WorkspaceRoot, evaluate_shell_command,
+};
 use penta_proxy::{
     InterceptResolution, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
-    RunningProxy, replay_request, start_proxy,
+    RoleDiffResult, RunningProxy, diff_role_replay, replay_request, start_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::Serialize;
+use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
@@ -34,10 +43,31 @@ struct DesktopState {
     blobs: BlobStore,
     bus: EventBus,
     scope: Mutex<ScopePolicy>,
+    vault: Mutex<CredentialVault>,
+    vault_roles: Mutex<Vec<VaultRoleSummary>>,
     mentor: Mutex<MentorLens>,
     active_lab: Mutex<Option<RunningLab>>,
     active_proxy: Mutex<Option<RunningProxy>>,
     active_pty: Mutex<Option<PtySession>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultRoleSummary {
+    pub id: String,
+    pub role: String,
+    pub header_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceInfoPayload {
+    pub workspace_dir: String,
+    pub allow_hosts: Vec<String>,
+    pub deny_hosts: Vec<String>,
+    pub allow_loopback_lab: bool,
+    pub proxy_addr: Option<String>,
+    pub lab_base_url: Option<String>,
+    pub intercept_enabled: bool,
+    pub vault_roles: Vec<VaultRoleSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,9 +96,210 @@ pub struct TrafficDetailPayload {
     pub response_body: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RegistryPluginPayload {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub tier: u8,
+    pub risk: String,
+    pub capabilities: Vec<String>,
+    pub ephemeral_supported: bool,
+    pub guide_markdown: String,
+}
+
 #[tauri::command]
 fn list_starter_labs() -> Vec<LabScenario> {
     STARTER_LABS.to_vec()
+}
+
+#[tauri::command]
+async fn get_workspace_info(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<WorkspaceInfoPayload, String> {
+    let scope = state.scope.lock().await.clone();
+    let proxy_guard = state.active_proxy.lock().await;
+    let proxy_addr = proxy_guard.as_ref().map(|p| p.addr.to_string());
+    let intercept_enabled = proxy_guard
+        .as_ref()
+        .is_some_and(|p| p.intercept.is_enabled());
+    drop(proxy_guard);
+    let lab_base_url = state
+        .active_lab
+        .lock()
+        .await
+        .as_ref()
+        .map(RunningLab::base_url);
+    let vault_roles = state.vault_roles.lock().await.clone();
+
+    Ok(WorkspaceInfoPayload {
+        workspace_dir: state.workspace_dir.display().to_string(),
+        allow_hosts: scope.allow_hosts().to_vec(),
+        deny_hosts: scope.deny_hosts().to_vec(),
+        allow_loopback_lab: scope.allow_loopback_lab(),
+        proxy_addr,
+        lab_base_url,
+        intercept_enabled,
+        vault_roles,
+    })
+}
+
+#[tauri::command]
+async fn update_scope_config(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    allow_hosts: Vec<String>,
+    deny_hosts: Vec<String>,
+    allow_loopback_lab: bool,
+) -> Result<(), String> {
+    let clean_allow: Vec<String> = allow_hosts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let clean_deny: Vec<String> = deny_hosts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    *state.scope.lock().await = ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab);
+    state
+        .bus
+        .publish(Actor::Operator, EventKind::AssetUpdated, "Updated workspace scope policy");
+    Ok(())
+}
+
+#[tauri::command]
+fn load_notes(state: tauri::State<'_, Arc<DesktopState>>) -> Result<String, String> {
+    let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
+    match root.read_to_string("notes.md") {
+        Ok(text) => Ok(text),
+        Err(_) => Ok(
+            "# Penta Engagement Notes\n\n- Click **1-Click Practice Lab** to boot the local legal target (zero Docker).\n- Every terminal run, proxy exchange, and verified PoC is persisted in SQLite WAL + BLAKE3 blobs.\n"
+                .to_string(),
+        ),
+    }
+}
+
+#[tauri::command]
+fn save_notes(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    content: String,
+) -> Result<(), String> {
+    let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
+    root.write_bytes("notes.md", content.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_vault_roles(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<VaultRoleSummary>, String> {
+    Ok(state.vault_roles.lock().await.clone())
+}
+
+#[tauri::command]
+async fn store_vault_role_secret(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    role: String,
+    header_name: String,
+    secret_value: String,
+) -> Result<Vec<VaultRoleSummary>, String> {
+    let parsed_role = parse_auth_role(&role)?;
+    let id = format!("role-{role}");
+    state
+        .vault
+        .lock()
+        .await
+        .store_role_secret(&id, parsed_role, &header_name, &secret_value)
+        .map_err(|e| e.to_string())?;
+
+    let mut roles = state.vault_roles.lock().await;
+    roles.retain(|r| r.role != role);
+    roles.push(VaultRoleSummary {
+        id,
+        role,
+        header_name,
+    });
+    Ok(roles.clone())
+}
+
+#[tauri::command]
+fn list_registry_plugins() -> Result<Vec<RegistryPluginPayload>, String> {
+    let candidates = [
+        PathBuf::from("registry/registry.json"),
+        PathBuf::from("../../registry/registry.json"),
+        PathBuf::from("../../../registry/registry.json"),
+    ];
+    for reg_path in candidates {
+        if let Ok(reg) = PluginRegistry::load(&reg_path) {
+            let root = reg_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let mut out = Vec::with_capacity(reg.plugins.len());
+            for entry in reg.plugins {
+                let manifest_dir = root.join(&entry.manifest_path);
+                let guide_markdown = manifest_dir
+                    .parent()
+                    .and_then(|d| PluginManifest::load_from_dir(d).ok())
+                    .map(|(_, g)| g)
+                    .unwrap_or_else(|| format!("# {}\n\n{}", entry.name, entry.summary));
+                out.push(RegistryPluginPayload {
+                    id: entry.id,
+                    name: entry.name,
+                    version: entry.version,
+                    summary: entry.summary,
+                    tier: entry.tier,
+                    risk: format!("{:?}", entry.risk).to_ascii_lowercase(),
+                    capabilities: entry.capabilities,
+                    ephemeral_supported: entry.ephemeral_supported,
+                    guide_markdown,
+                });
+            }
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+async fn run_tier0_probe(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    url: String,
+) -> Result<Tier0ProbeResult, String> {
+    let policy = state.scope.lock().await.clone();
+    let proxy_url = state
+        .active_proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| format!("http://{}", p.addr));
+    let res = run_tier0_http_probe(&policy, &url, proxy_url.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let origin_id = format!("origin:{}", res.url);
+    let _ = state.store.upsert_asset(
+        &AssetNode {
+            id: origin_id.clone(),
+            kind: AssetKind::Origin,
+            label: res.url.clone(),
+            metadata: json!({
+                "status": res.status_code,
+                "title": res.title,
+                "tech": res.detected_tech,
+            }),
+        },
+        now_ms(),
+    );
+    state.bus.publish_with_payload(
+        Actor::Operator,
+        EventKind::AssetDiscovered,
+        format!("Tier-0 probe {} -> HTTP {}", res.url, res.status_code),
+        json!({ "asset_id": origin_id, "status": res.status_code }),
+    );
+    Ok(res)
 }
 
 #[tauri::command]
@@ -81,11 +312,49 @@ async fn start_lab_session(
 
     *state.scope.lock().await = ScopePolicy::new(vec![scope_host.clone()], vec![], true);
 
+    // Seed default lab credentials into AES-256-GCM vault
+    {
+        let mut vault = state.vault.lock().await;
+        let _ = vault.store_role_secret(
+            "role-user_a",
+            AuthRole::UserA,
+            "Authorization",
+            "Bearer demo-token-alice",
+        );
+        let _ = vault.store_role_secret(
+            "role-user_b",
+            AuthRole::UserB,
+            "Authorization",
+            "Bearer demo-token-bob",
+        );
+    }
+    {
+        let mut roles = state.vault_roles.lock().await;
+        roles.clear();
+        roles.push(VaultRoleSummary {
+            id: "role-user_a".to_string(),
+            role: "user_a".to_string(),
+            header_name: "Authorization".to_string(),
+        });
+        roles.push(VaultRoleSummary {
+            id: "role-user_b".to_string(),
+            role: "user_b".to_string(),
+            header_name: "Authorization".to_string(),
+        });
+    }
+
     let mut guard = state.active_lab.lock().await;
     if let Some(prev) = guard.take() {
         prev.shutdown();
     }
     *guard = Some(lab);
+
+    state.bus.publish_with_payload(
+        Actor::System,
+        EventKind::AssetDiscovered,
+        format!("Practice Lab started at {base_url} (127.0.0.1 loopback only)"),
+        json!({ "base_url": base_url, "scope_host": scope_host }),
+    );
 
     Ok(LabLaunchResult {
         base_url,
@@ -145,7 +414,7 @@ async fn set_intercept_enabled(
         proxy.intercept.set_enabled(enabled);
         Ok(proxy.intercept.is_enabled())
     } else {
-        Err("proxy is not running".to_string())
+        Err("Start the MITM proxy first before enabling intercept.".to_string())
     }
 }
 
@@ -226,15 +495,7 @@ async fn run_lab_assessment(
     scope_host: String,
 ) -> Result<AssessmentReport, String> {
     let policy = ScopePolicy::new(vec![scope_host], vec![], true);
-    let mut vault = CredentialVault::generate_ephemeral();
-    vault
-        .store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )
-        .map_err(|e| e.to_string())?;
+    let vault = state.vault.lock().await.clone();
 
     let proxy_url = state
         .active_proxy
@@ -243,7 +504,33 @@ async fn run_lab_assessment(
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
 
-    run_two_phase_assessment(
+    // Record Exploration Graph Goal + Intents
+    let ts = now_ms();
+    let _ = state.store.upsert_exploration_node(
+        &ExplorationNode {
+            id: "goal:assessment".to_string(),
+            kind: ExplorationKind::Goal,
+            title: format!("Assess {base_url}"),
+            status: ExplorationStatus::Running,
+            asset_anchor: Some(format!("origin:{base_url}")),
+        },
+        ts,
+    );
+    let _ = state.store.upsert_exploration_node(
+        &ExplorationNode {
+            id: "intent:tier0".to_string(),
+            kind: ExplorationKind::Intent,
+            title: "Phase 1 · Tier-0 HTTP Fingerprint".to_string(),
+            status: ExplorationStatus::Completed,
+            asset_anchor: Some(format!("origin:{base_url}")),
+        },
+        ts,
+    );
+    let _ = state
+        .store
+        .add_exploration_edge("goal:assessment", "intent:tier0", "decompose");
+
+    let report = run_two_phase_assessment(
         &base_url,
         &policy,
         &state.store,
@@ -252,7 +539,84 @@ async fn run_lab_assessment(
         None,
         proxy_url.as_deref(),
     )
+    .await?;
+
+    for f in &report.verified_findings {
+        let node_id = format!("finding:{}", f.id);
+        let _ = state.store.upsert_exploration_node(
+            &ExplorationNode {
+                id: node_id.clone(),
+                kind: ExplorationKind::Finding,
+                title: format!("{}: {}", f.id, f.title),
+                status: ExplorationStatus::Completed,
+            asset_anchor: f.asset_id.clone(),
+        },
+        now_ms(),
+    );
+    let _ = state
+        .store
+        .add_exploration_edge("intent:tier0", &node_id, "verified");
+    }
+    let _ = state.store.upsert_exploration_node(
+        &ExplorationNode {
+            id: "goal:assessment".to_string(),
+            kind: ExplorationKind::Goal,
+            title: format!("Assessed {base_url} ({} verified)", report.verified_findings.len()),
+            status: ExplorationStatus::Completed,
+            asset_anchor: Some(format!("origin:{base_url}")),
+        },
+        now_ms(),
+    );
+
+    Ok(report)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_autonomous_agent(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    objective: String,
+    provider: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> Result<AutonomousRunSummary, String> {
+    let policy = state.scope.lock().await.clone();
+    let vault = state.vault.lock().await.clone();
+    let proxy_url = state
+        .active_proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| format!("http://{}", p.addr));
+    let kind = match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => LlmProviderKind::Anthropic,
+        "ollama" => LlmProviderKind::Ollama,
+        _ => LlmProviderKind::OpenAiCompatible,
+    };
+    let backend = HttpLlmBackend::new(
+        ModelProfile {
+            id: "desktop-llm".to_string(),
+            provider: kind,
+            base_url,
+            model,
+        },
+        api_key.filter(|k| !k.trim().is_empty()),
+    );
+    let cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
+    run_autonomous_loop(
+        &backend,
+        &cfg,
+        &objective,
+        &policy,
+        &state.store,
+        Some(&state.blobs),
+        &state.bus,
+        &vault,
+        proxy_url.as_deref(),
+    )
     .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -272,6 +636,43 @@ async fn replay_http_request(
     };
     replay_request(
         &req,
+        &policy,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn diff_auth_roles_request(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    method: String,
+    url: String,
+    baseline_role: String,
+    test_role: String,
+) -> Result<RoleDiffResult, String> {
+    let policy = state.scope.lock().await.clone();
+    let vault = state.vault.lock().await.clone();
+    let base_hdr = parse_auth_role(&baseline_role)
+        .ok()
+        .and_then(|r| vault.header_for_role(r).ok());
+    let test_hdr = parse_auth_role(&test_role)
+        .ok()
+        .and_then(|r| vault.header_for_role(r).ok());
+    let req = ReplayRequest {
+        method,
+        url,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    diff_role_replay(
+        &req,
+        &baseline_role,
+        base_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+        &test_role,
+        test_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         &policy,
         &state.store,
         Some(&state.blobs),
@@ -419,6 +820,17 @@ fn search_traffic_fts(
 }
 
 #[tauri::command]
+fn list_ws_frames(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<WebSocketFrameRecord>, String> {
+    state
+        .store
+        .list_ws_frames(None, limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn export_traffic_har_json(
     state: tauri::State<'_, Arc<DesktopState>>,
     limit: usize,
@@ -426,6 +838,69 @@ fn export_traffic_har_json(
     let records = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
     let har = export_traffic_har(&records, Some(&state.blobs));
     serde_json::to_string_pretty(&har).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_findings_report(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    format: String,
+) -> Result<String, String> {
+    let findings = state.store.list_findings().map_err(|e| e.to_string())?;
+    if format.eq_ignore_ascii_case("sarif") {
+        let results: Vec<Value> = findings
+            .iter()
+            .map(|f| {
+                let level = match f.severity.to_ascii_lowercase().as_str() {
+                    "critical" | "high" => "error",
+                    "medium" => "warning",
+                    _ => "note",
+                };
+                json!({
+                    "ruleId": f.vuln_class,
+                    "level": level,
+                    "message": { "text": format!("{}: {}", f.title, f.summary) },
+                    "properties": { "id": f.id, "status": f.status, "poc": f.poc_script }
+                })
+            })
+            .collect();
+        let sarif = json!({
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "Penta", "version": env!("CARGO_PKG_VERSION") } },
+                "results": results
+            }]
+        });
+        return serde_json::to_string_pretty(&sarif).map_err(|e| e.to_string());
+    }
+
+    let mut md = String::from("# Penta Verified Findings Report\n\n");
+    for f in findings {
+        md.push_str(&format!(
+            "## {} — {} [{} · {}]\n\n- **Class:** {}\n- **Asset:** {}\n\n{}\n",
+            f.id,
+            f.title,
+            f.severity.to_uppercase(),
+            f.status,
+            f.vuln_class,
+            f.asset_id.as_deref().unwrap_or("unassigned"),
+            f.summary
+        ));
+        if let Some(poc) = f.poc_script {
+            md.push_str(&format!("\n```bash\n{poc}\n```\n\n"));
+        }
+    }
+    Ok(md)
+}
+
+#[tauri::command]
+fn verify_workspace_integrity(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<IntegrityReport, String> {
+    state
+        .store
+        .verify_workspace_integrity(&state.blobs)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -450,6 +925,16 @@ async fn latest_mentor_cards(
         }
     }
     Ok(cards)
+}
+
+fn parse_auth_role(raw: &str) -> Result<AuthRole, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "anon" => Ok(AuthRole::Anon),
+        "user_a" | "usera" => Ok(AuthRole::UserA),
+        "user_b" | "userb" => Ok(AuthRole::UserB),
+        "admin" => Ok(AuthRole::Admin),
+        other => Err(format!("unknown auth role '{other}'")),
+    }
 }
 
 fn now_ms() -> i64 {
@@ -479,6 +964,8 @@ pub fn run() {
         blobs,
         bus: bus.clone(),
         scope: Mutex::new(ScopePolicy::default()),
+        vault: Mutex::new(CredentialVault::generate_ephemeral()),
+        vault_roles: Mutex::new(Vec::new()),
         mentor: Mutex::new(MentorLens::new()),
         active_lab: Mutex::new(None),
         active_proxy: Mutex::new(None),
@@ -499,6 +986,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_starter_labs,
+            get_workspace_info,
+            update_scope_config,
+            load_notes,
+            save_notes,
+            list_vault_roles,
+            store_vault_role_secret,
+            list_registry_plugins,
+            run_tier0_probe,
             start_lab_session,
             start_proxy_session,
             stop_proxy_session,
@@ -509,7 +1004,9 @@ pub fn run() {
             list_rewrite_rules,
             delete_rewrite_rule,
             run_lab_assessment,
+            run_autonomous_agent,
             replay_http_request,
+            diff_auth_roles_request,
             pty_spawn,
             pty_write,
             pty_paste_for_review,
@@ -518,7 +1015,10 @@ pub fn run() {
             load_dual_graphs,
             list_traffic,
             search_traffic_fts,
+            list_ws_frames,
             export_traffic_har_json,
+            export_findings_report,
+            verify_workspace_integrity,
             list_findings,
             latest_mentor_cards,
         ])

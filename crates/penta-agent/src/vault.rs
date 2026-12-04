@@ -54,6 +54,7 @@ pub struct SealedCredential {
 }
 
 /// In-memory AES-256-GCM sealed credential bank bound to a 256-bit master key.
+#[derive(Clone)]
 pub struct CredentialVault {
     cipher: Aes256Gcm,
     entries: BTreeMap<AuthRole, SealedCredential>,

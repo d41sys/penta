@@ -92,8 +92,11 @@ cargo run -p penta-cli -- export --workspace ./demo-ws --format har --out traffi
 # Run multi-turn autonomous LLM tool-calling agent (OpenAI / Anthropic / Ollama or offline replay)
 cargo run -p penta-cli -- agent --workspace ./demo-ws --objective "Audit /api/invoices for IDOR"
 
-# Run Desktop UI checks & dev server (inside apps/desktop)
-cd apps/desktop && npm ci && npm run check && npm run dev
+# Launch the native Tauri v2 Desktop App (private native IPC, live PTY & MITM proxy)
+cd apps/desktop && npm ci && npm run tauri:dev
+
+# Or build the optimized native desktop binary
+cd apps/desktop && npm run tauri:build -- --no-bundle
 ```
 
 ---

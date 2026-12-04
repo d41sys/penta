@@ -1,3 +1,4 @@
+import { ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../lib/types";
 
 interface Props {
@@ -19,7 +20,7 @@ export function ApprovalModal({ approval, onDeny, onApprove }: Props) {
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(30, 41, 59, 0.35)",
+        background: "rgba(15, 23, 42, 0.36)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -31,37 +32,57 @@ export function ApprovalModal({ approval, onDeny, onApprove }: Props) {
         style={{
           width: "100%",
           maxWidth: "520px",
-          background: "#ffffff",
-          border: "1.5px solid var(--penta-accent)",
-          borderRadius: "6px",
-          padding: "1.25rem",
+          background: "var(--penta-surface)",
+          border: "1px solid var(--penta-accent)",
+          borderRadius: "8px",
+          padding: "1.2rem 1.3rem",
+          boxShadow: "0 14px 36px rgba(15, 23, 42, 0.16)",
           display: "flex",
           flexDirection: "column",
-          gap: "0.75rem",
+          gap: "0.7rem",
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <strong style={{ color: "var(--penta-accent)", fontSize: "14px" }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.45rem",
+              color: "var(--penta-accent)",
+              fontWeight: 600,
+              fontSize: "13.5px",
+            }}
+          >
+            <ShieldAlert size={16} />
             Operator Approval Required
-          </strong>
+          </span>
           <span className="penta-pill penta-pill-accent">{approval.risk}</span>
         </div>
-        <p style={{ fontSize: "12.5px", color: "var(--penta-ink)" }}>{approval.actionSummary}</p>
+        <p style={{ fontSize: "12.5px", color: "var(--penta-ink)", fontWeight: 500 }}>
+          {approval.actionSummary}
+        </p>
         <p style={{ fontSize: "12px", color: "var(--penta-muted)" }}>{approval.reason}</p>
         <pre
+          className="penta-mono"
           style={{
-            padding: "0.6rem",
-            borderRadius: "4px",
-            background: "var(--penta-paper-2)",
+            padding: "0.65rem",
+            borderRadius: "5px",
+            background: "var(--penta-paper)",
             border: "1px solid var(--penta-rule)",
-            fontFamily: "var(--penta-mono)",
-            fontSize: "11px",
+            fontSize: "11.5px",
             overflowX: "auto",
           }}
         >
           {approval.commandPreview}
         </pre>
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            gap: "0.5rem",
+            marginTop: "0.2rem",
+          }}
+        >
           <button type="button" className="penta-btn" onClick={onDeny}>
             Deny
           </button>
