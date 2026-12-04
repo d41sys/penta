@@ -1,5 +1,5 @@
-import { CheckCircle2, Sparkles } from "lucide-react";
-import { useState } from "react";
+import { CheckCircle2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
 
@@ -9,11 +9,10 @@ interface Props {
   allowLoopbackLab: boolean;
   vaultRoles: VaultRoleItem[];
   llmConfig: LlmConfig;
-  labBaseUrl: string;
+  workspaceDir: string;
   onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => void;
   onStoreVaultRole: (role: string, headerName: string, secretValue: string) => void;
   onChangeLlmConfig: (cfg: LlmConfig) => void;
-  onRefreshWorkspace: () => void;
 }
 
 export function SettingsPane({
@@ -22,11 +21,10 @@ export function SettingsPane({
   allowLoopbackLab,
   vaultRoles,
   llmConfig,
-  labBaseUrl,
+  workspaceDir,
   onSaveScope,
   onStoreVaultRole,
   onChangeLlmConfig,
-  onRefreshWorkspace,
 }: Props) {
   const [allowText, setAllowText] = useState(scopeHosts.join(", "));
   const [denyText, setDenyText] = useState(denyHosts.join(", "));
@@ -35,9 +33,13 @@ export function SettingsPane({
   const [vaultRole, setVaultRole] = useState("user_a");
   const [vaultHeader, setVaultHeader] = useState("Authorization");
   const [vaultSecret, setVaultSecret] = useState("");
-
-  const [probeUrl, setProbeUrl] = useState(labBaseUrl);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAllowText(scopeHosts.join(", "));
+    setDenyText(denyHosts.join(", "));
+    setLoopback(allowLoopbackLab);
+  }, [scopeHosts, denyHosts, allowLoopbackLab]);
 
   const handleSaveScopeClick = () => {
     const allow = allowText
@@ -61,26 +63,6 @@ export function SettingsPane({
     setStatusMessage(`Sealed ${vaultRole} credential with AES-256-GCM.`);
   };
 
-  const handleTier0Probe = async () => {
-    try {
-      const res = await invokeNative<{
-        url: string;
-        status_code: number;
-        detected_tech: string[];
-      }>("run_tier0_probe", { url: probeUrl });
-      if (res) {
-        setStatusMessage(
-          `Tier-0 probe ${res.url} returned HTTP ${res.status_code} (tech: ${res.detected_tech.join(", ") || "none"}).`,
-        );
-        onRefreshWorkspace();
-      } else {
-        setStatusMessage(`Tier-0 probe queued for ${probeUrl} (executes live inside Penta.app).`);
-      }
-    } catch (err) {
-      setStatusMessage(`Tier-0 probe blocked: ${String(err)}`);
-    }
-  };
-
   const handleIntegrityCheck = async () => {
     const res = await invokeNative<{ checked_blobs: number; missing_or_corrupt: string[] }>(
       "verify_workspace_integrity",
@@ -92,30 +74,26 @@ export function SettingsPane({
           : `Integrity mismatch on ${res.missing_or_corrupt.length} blob(s).`,
       );
     } else {
-      setStatusMessage("BLAKE3 workspace integrity check verified.");
+      setStatusMessage("BLAKE3 workspace integrity check runs inside Penta.app.");
     }
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="penta-subbar">
-        <span style={{ fontWeight: 600 }}>Workspace settings</span>
-        <button
-          type="button"
-          className="penta-btn penta-btn-sm penta-btn-accent"
-          onClick={() => void handleIntegrityCheck()}
-        >
-          <CheckCircle2 size={13} />
+    <div className="wb-pane" style={{ flex: 1 }}>
+      <div className="wb-toolbar">
+        <span className="wb-toolbar-title">Settings</span>
+        <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
+          <CheckCircle2 size={12} />
           Verify BLAKE3 integrity
         </button>
       </div>
 
       {statusMessage && (
-        <div className="penta-notice">
+        <div className="wb-banner">
           <span>{statusMessage}</span>
           <button
             type="button"
-            className="penta-btn penta-btn-sm penta-btn-ghost"
+            className="wb-btn wb-btn-xs wb-btn-ghost"
             onClick={() => setStatusMessage(null)}
           >
             Dismiss
@@ -123,60 +101,59 @@ export function SettingsPane({
         </div>
       )}
 
-      <div className="penta-settings-grid">
-        <section className="penta-settings-section">
-          <h2>Scope allowlist</h2>
-          <p style={{ color: "var(--color-muted)" }}>
+      <div className="wb-settings-grid">
+        <section className="wb-settings-cell">
+          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Scope allowlist</h2>
+          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
             Empty allowlists fail closed. Private and cloud metadata IP ranges stay blocked.
           </p>
-          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+          <label className="wb-field">
             <span>Allowed hosts</span>
             <input
-              className="penta-input penta-mono"
+              className="wb-input mono"
               value={allowText}
               onChange={(e) => setAllowText(e.target.value)}
-              placeholder="127.0.0.1:3000, *.lab.local"
+              placeholder="127.0.0.1:3000, *.target.local"
             />
           </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+          <label className="wb-field">
             <span>Denied hosts</span>
             <input
-              className="penta-input penta-mono"
+              className="wb-input mono"
               value={denyText}
               onChange={(e) => setDenyText(e.target.value)}
               placeholder="prod.example.com"
             />
           </label>
-          <label className="penta-subbar-group" style={{ cursor: "pointer" }}>
+          <label
+            className="wb-toolbar-group"
+            style={{ cursor: "pointer", fontSize: "var(--text-xs)" }}
+          >
             <input
               type="checkbox"
               checked={loopback}
               onChange={(e) => setLoopback(e.target.checked)}
             />
             <span>
-              Allow loopback Practice Lab (<code className="penta-inline-code">127.0.0.1</code>)
+              Allow loopback target (<code className="penta-inline-code">127.0.0.1</code>)
             </span>
           </label>
           <div>
-            <button
-              type="button"
-              className="penta-btn penta-btn-primary"
-              onClick={handleSaveScopeClick}
-            >
+            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSaveScopeClick}>
               Save scope
             </button>
           </div>
         </section>
 
-        <section className="penta-settings-section">
-          <h2>Credential vault</h2>
-          <p style={{ color: "var(--color-muted)" }}>
-            Sealed in Rust with AES-256-GCM per-row AAD. Secrets are injected at dial-time.
+        <section className="wb-settings-cell">
+          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Credential vault</h2>
+          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+            Sealed in Rust with AES-256-GCM per-row AAD and injected at dial-time for Role Diff.
           </p>
-          <div className="penta-subbar-group">
+          <div className="wb-toolbar-group">
             <select
               aria-label="Vault role"
-              className="penta-select"
+              className="wb-select"
               value={vaultRole}
               onChange={(e) => setVaultRole(e.target.value)}
             >
@@ -187,37 +164,35 @@ export function SettingsPane({
             </select>
             <input
               aria-label="Vault header name"
-              className="penta-input penta-mono"
+              className="wb-input mono"
               style={{ flex: 1 }}
               value={vaultHeader}
               onChange={(e) => setVaultHeader(e.target.value)}
               placeholder="Authorization"
             />
           </div>
-          <div className="penta-subbar-group">
+          <div className="wb-toolbar-group">
             <input
               aria-label="Vault secret token"
               type="password"
-              className="penta-input penta-mono"
+              className="wb-input mono"
               style={{ flex: 1 }}
               value={vaultSecret}
               onChange={(e) => setVaultSecret(e.target.value)}
               placeholder="Bearer token or Cookie value"
             />
-            <button
-              type="button"
-              className="penta-btn penta-btn-primary"
-              onClick={handleSealCredential}
-            >
+            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSealCredential}>
               Seal role
             </button>
           </div>
-          <div className="penta-subbar-group" style={{ flexWrap: "wrap" }}>
+          <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
             {vaultRoles.length === 0 ? (
-              <span style={{ color: "var(--color-muted)" }}>No roles sealed yet.</span>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+                No roles sealed in this workspace.
+              </span>
             ) : (
               vaultRoles.map((r) => (
-                <span key={r.id} className="penta-tag penta-tag-accent">
+                <span key={r.id} className="wb-pill accent mono">
                   {r.role} ({r.header_name})
                 </span>
               ))
@@ -225,15 +200,15 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section className="penta-settings-section">
-          <h2>Autonomous LLM provider</h2>
-          <p style={{ color: "var(--color-muted)" }}>
-            Configure a local Ollama instance or cloud API endpoint for autonomous tool calls.
+        <section className="wb-settings-cell">
+          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>LLM provider</h2>
+          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+            Used by the Autonomous Agent tool loop (Ollama local or OpenAI/Anthropic compatible).
           </p>
-          <div className="penta-subbar-group">
+          <div className="wb-toolbar-group">
             <select
               aria-label="LLM Provider"
-              className="penta-select"
+              className="wb-select"
               value={llmConfig.provider}
               onChange={(e) => {
                 const p = e.target.value as LlmConfig["provider"];
@@ -261,7 +236,7 @@ export function SettingsPane({
             </select>
             <input
               aria-label="LLM Model"
-              className="penta-input penta-mono"
+              className="wb-input mono"
               style={{ flex: 1 }}
               value={llmConfig.model}
               onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
@@ -269,41 +244,31 @@ export function SettingsPane({
           </div>
           <input
             aria-label="LLM Base URL"
-            className="penta-input penta-mono"
+            className="wb-input mono"
             value={llmConfig.baseUrl}
             onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
           />
           <input
             aria-label="LLM API Key"
             type="password"
-            className="penta-input penta-mono"
+            className="wb-input mono"
             value={llmConfig.apiKey}
             onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-            placeholder="API key (blank for Ollama)"
+            placeholder="API key (blank for local Ollama)"
           />
         </section>
 
-        <section className="penta-settings-section">
-          <h2>Tier-0 HTTP prober</h2>
-          <p style={{ color: "var(--color-muted)" }}>
-            Fingerprint an in-scope URL with zero external scanners and add it to the Asset graph.
+        <section className="wb-settings-cell">
+          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Workspace storage</h2>
+          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+            SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed blobs are
+            stored locally on disk.
           </p>
-          <div className="penta-subbar-group">
-            <input
-              aria-label="Tier-0 probe URL"
-              className="penta-input penta-mono"
-              style={{ flex: 1 }}
-              value={probeUrl}
-              onChange={(e) => setProbeUrl(e.target.value)}
-            />
-            <button
-              type="button"
-              className="penta-btn penta-btn-primary"
-              onClick={() => void handleTier0Probe()}
-            >
-              <Sparkles size={12} />
-              Probe
-            </button>
+          <div className="wb-field">
+            <span>Workspace directory</span>
+            <code className="penta-inline-code" style={{ padding: "5px 8px", display: "block" }}>
+              {workspaceDir}
+            </code>
           </div>
         </section>
       </div>

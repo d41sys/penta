@@ -11,22 +11,29 @@ interface State {
 }
 
 export class PaneErrorBoundary extends Component<Props, State> {
-  public override state: State = { hasError: false, message: "" };
+  override state: State = { hasError: false, message: "" };
 
-  public static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, message: error.message };
+  static getDerivedStateFromError(error: Error): State {
+    return { hasError: true, message: error.message || "Unexpected pane error" };
   }
 
-  public override componentDidCatch(error: Error, info: ErrorInfo) {
+  override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error(`[Penta:${this.props.paneName}]`, error, info.componentStack);
   }
 
-  public override render() {
+  override render() {
     if (this.state.hasError) {
       return (
-        <div className="penta-error-boundary">
+        <div className="wb-empty">
           <strong>{this.props.paneName} encountered an error</strong>
-          <p>{this.state.message}</p>
+          <span className="mono">{this.state.message}</span>
+          <button
+            type="button"
+            className="wb-btn"
+            onClick={() => this.setState({ hasError: false, message: "" })}
+          >
+            Reload pane
+          </button>
         </div>
       );
     }

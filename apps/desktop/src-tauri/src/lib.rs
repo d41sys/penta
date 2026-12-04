@@ -36,6 +36,27 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
+const MAX_PTY_SCROLLBACK_BYTES: usize = 131_072;
+
+#[derive(Debug)]
+struct PtyEntry {
+    session: PtySession,
+    scrollback: Arc<Mutex<Vec<u8>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PtyOutputEvent {
+    pub session_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PtyEnsurePayload {
+    pub session_id: String,
+    pub replay_utf8: String,
+    pub existed: bool,
+}
+
 #[derive(Debug)]
 struct DesktopState {
     workspace_dir: PathBuf,
@@ -48,7 +69,7 @@ struct DesktopState {
     mentor: Mutex<MentorLens>,
     active_lab: Mutex<Option<RunningLab>>,
     active_proxy: Mutex<Option<RunningProxy>>,
-    active_pty: Mutex<Option<PtySession>>,
+    pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +127,7 @@ pub struct RegistryPluginPayload {
     pub risk: String,
     pub capabilities: Vec<String>,
     pub ephemeral_supported: bool,
+    pub installed_on_path: bool,
     pub guide_markdown: String,
 }
 
@@ -245,6 +267,7 @@ fn list_registry_plugins() -> Result<Vec<RegistryPluginPayload>, String> {
                     .and_then(|d| PluginManifest::load_from_dir(d).ok())
                     .map(|(_, g)| g)
                     .unwrap_or_else(|| format!("# {}\n\n{}", entry.name, entry.summary));
+                let installed_on_path = is_binary_on_path(&entry.id);
                 out.push(RegistryPluginPayload {
                     id: entry.id,
                     name: entry.name,
@@ -254,6 +277,7 @@ fn list_registry_plugins() -> Result<Vec<RegistryPluginPayload>, String> {
                     risk: format!("{:?}", entry.risk).to_ascii_lowercase(),
                     capabilities: entry.capabilities,
                     ephemeral_supported: entry.ephemeral_supported,
+                    installed_on_path,
                     guide_markdown,
                 });
             }
@@ -683,12 +707,30 @@ async fn diff_auth_roles_request(
 }
 
 #[tauri::command]
-async fn pty_spawn(
+async fn pty_ensure(
     app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
-) -> Result<(), String> {
+) -> Result<PtyEnsurePayload, String> {
+    let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
+    {
+        let sessions = state.pty_sessions.lock().await;
+        if let Some(existing) = sessions.get(&sid) {
+            if let (Some(c), Some(r)) = (cols, rows) {
+                let _ = existing.session.resize(c, r);
+            }
+            let buf = existing.scrollback.lock().await;
+            let replay_utf8 = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(PtyEnsurePayload {
+                session_id: sid,
+                replay_utf8,
+                existed: true,
+            });
+        }
+    }
+
     let proxy_url = state
         .active_proxy
         .lock()
@@ -703,51 +745,111 @@ async fn pty_spawn(
         cfg.rows = r;
     }
     let (session, mut rx) = PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
-    *state.active_pty.lock().await = Some(session);
+    let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let entry = PtyEntry {
+        session,
+        scrollback: Arc::clone(&scrollback),
+    };
+    state.pty_sessions.lock().await.insert(sid.clone(), entry);
 
+    let emit_sid = sid.clone();
     tokio::spawn(async move {
         while let Some(chunk) = rx.recv().await {
+            {
+                let mut buf = scrollback.lock().await;
+                buf.extend_from_slice(&chunk);
+                if buf.len() > MAX_PTY_SCROLLBACK_BYTES {
+                    let excess = buf.len() - MAX_PTY_SCROLLBACK_BYTES;
+                    buf.drain(..excess);
+                }
+            }
             let text = String::from_utf8_lossy(&chunk).into_owned();
-            let _ = app.emit("pty://output", text);
+            let _ = app.emit(
+                "pty://output",
+                PtyOutputEvent {
+                    session_id: emit_sid.clone(),
+                    data: text,
+                },
+            );
         }
     });
-    Ok(())
+
+    Ok(PtyEnsurePayload {
+        session_id: sid,
+        replay_utf8: String::new(),
+        existed: false,
+    })
+}
+
+#[tauri::command]
+async fn pty_spawn(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<PtyEnsurePayload, String> {
+    pty_ensure(app, state, session_id, cols, rows).await
+}
+
+#[tauri::command]
+async fn pty_close(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<bool, String> {
+    Ok(state.pty_sessions.lock().await.remove(&session_id).is_some())
+}
+
+#[tauri::command]
+async fn list_pty_sessions(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<String>, String> {
+    Ok(state.pty_sessions.lock().await.keys().cloned().collect())
 }
 
 #[tauri::command]
 async fn pty_write(
     state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     data: String,
 ) -> Result<(), String> {
-    let guard = state.active_pty.lock().await;
+    let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
+    let guard = state.pty_sessions.lock().await;
     let pty = guard
-        .as_ref()
-        .ok_or_else(|| "PTY session is not running".to_string())?;
-    pty.write_input(data.as_bytes()).map_err(|e| e.to_string())
+        .get(&sid)
+        .ok_or_else(|| format!("PTY session '{sid}' is not running"))?;
+    pty.session
+        .write_input(data.as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn pty_paste_for_review(
     state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     command: String,
 ) -> Result<(), String> {
-    let guard = state.active_pty.lock().await;
+    let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
+    let guard = state.pty_sessions.lock().await;
     let pty = guard
-        .as_ref()
-        .ok_or_else(|| "PTY session is not running".to_string())?;
-    pty.paste_command_for_review(&command)
+        .get(&sid)
+        .ok_or_else(|| format!("PTY session '{sid}' is not running"))?;
+    pty.session
+        .paste_command_for_review(&command)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn pty_resize(
     state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let guard = state.active_pty.lock().await;
-    if let Some(pty) = guard.as_ref() {
-        pty.resize(cols, rows).map_err(|e| e.to_string())?;
+    let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
+    let guard = state.pty_sessions.lock().await;
+    if let Some(pty) = guard.get(&sid) {
+        pty.session.resize(cols, rows).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -944,10 +1046,40 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_binary_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if dir.join(format!("{bin}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn default_workspace_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let p = PathBuf::from(home).join(".penta").join("workspace");
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    let fallback = std::env::temp_dir().join("penta-desktop-workspace");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
 /// Launch the Tauri v2 desktop application with live EventBus forwarding.
 pub fn run() {
-    let workspace_dir = std::env::temp_dir().join("penta-desktop-workspace");
-    let _ = std::fs::create_dir_all(&workspace_dir);
+    let workspace_dir = default_workspace_dir();
     let Ok(blobs) = BlobStore::open(workspace_dir.join("blobs")) else {
         eprintln!("failed to initialize Penta blob store");
         return;
@@ -969,7 +1101,7 @@ pub fn run() {
         mentor: Mutex::new(MentorLens::new()),
         active_lab: Mutex::new(None),
         active_proxy: Mutex::new(None),
-        active_pty: Mutex::new(None),
+        pty_sessions: Mutex::new(BTreeMap::new()),
     });
 
     let _ = tauri::Builder::default()
@@ -1007,7 +1139,10 @@ pub fn run() {
             run_autonomous_agent,
             replay_http_request,
             diff_auth_roles_request,
+            pty_ensure,
             pty_spawn,
+            pty_close,
+            list_pty_sessions,
             pty_write,
             pty_paste_for_review,
             pty_resize,

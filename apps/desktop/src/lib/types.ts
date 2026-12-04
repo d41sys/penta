@@ -1,5 +1,15 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
-export type CenterTab = "split" | "traffic" | "graph" | "findings" | "plugins" | "settings";
+export type WorkbenchView =
+  | "terminal"
+  | "history"
+  | "intercept"
+  | "repeater"
+  | "graph"
+  | "findings"
+  | "notes"
+  | "tools"
+  | "agent"
+  | "settings";
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 export type ActionRisk = "passive" | "active" | "intrusive";
 
@@ -149,4 +159,26 @@ export interface LlmConfig {
 export interface PolicyDecisionResult {
   decision: "allow" | "require_approval" | "deny";
   reason?: string;
+}
+
+export interface PtyOutputEvent {
+  session_id: string;
+  data: string;
+}
+
+export interface PtyEnsurePayload {
+  session_id: string;
+  replay_utf8: string;
+  existed: boolean;
+}
+
+export interface WorkspaceInfoPayload {
+  workspace_dir: string;
+  allow_hosts: string[];
+  deny_hosts: string[];
+  allow_loopback_lab: boolean;
+  proxy_addr: string | null;
+  lab_base_url: string | null;
+  intercept_enabled: boolean;
+  vault_roles: VaultRoleItem[];
 }

@@ -6,11 +6,25 @@ import type { FindingItem } from "../lib/types";
 interface Props {
   findings: FindingItem[];
   onSendToTerminal: (cmd: string) => void;
+  onStartLab: () => void;
 }
 
-export function FindingsPane({ findings, onSendToTerminal }: Props) {
+function severityDotClass(sev: FindingItem["severity"]): string {
+  switch (sev) {
+    case "critical":
+      return "wb-dot err";
+    case "high":
+      return "wb-dot high";
+    case "medium":
+      return "wb-dot warn";
+    default:
+      return "wb-dot accent";
+  }
+}
+
+export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) {
   const [sevFilter, setSevFilter] = useState<"all" | "critical" | "high" | "medium">("all");
-  const [selectedId, setSelectedId] = useState<string>(findings[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
@@ -44,14 +58,14 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="penta-subbar">
-        <div className="penta-tabs">
+    <div className="wb-pane" style={{ flex: 1 }}>
+      <div className="wb-toolbar">
+        <div className="wb-seg">
           {(["all", "critical", "high", "medium"] as const).map((level) => (
             <button
               key={level}
               type="button"
-              className={`penta-tab ${sevFilter === level ? "active" : ""}`}
+              className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
               onClick={() => setSevFilter(level)}
             >
               {level === "all" ? `All (${findings.length})` : level}
@@ -59,10 +73,11 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
           ))}
         </div>
 
-        <div className="penta-subbar-group">
+        <div className="wb-toolbar-group">
           <button
             type="button"
-            className="penta-btn penta-btn-sm"
+            className="wb-btn"
+            disabled={findings.length === 0}
             onClick={() => void handleExport("md")}
           >
             <Download size={12} />
@@ -70,7 +85,8 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
           </button>
           <button
             type="button"
-            className="penta-btn penta-btn-sm penta-btn-accent"
+            className="wb-btn"
+            disabled={findings.length === 0}
             onClick={() => void handleExport("sarif")}
           >
             <Copy size={12} />
@@ -80,11 +96,11 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
       </div>
 
       {exportNotice && (
-        <div className="penta-notice">
+        <div className="wb-banner">
           <span>{exportNotice}</span>
           <button
             type="button"
-            className="penta-btn penta-btn-sm penta-btn-ghost"
+            className="wb-btn wb-btn-xs wb-btn-ghost"
             onClick={() => setExportNotice(null)}
           >
             Dismiss
@@ -92,20 +108,27 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
         </div>
       )}
 
-      <div className="penta-split-even">
-        <div className="penta-pane penta-pane-bordered">
-          {visible.length === 0 ? (
-            <div className="penta-empty">
-              No verified findings match this filter. Run an assessment to populate findings.
-            </div>
-          ) : (
-            <div style={{ flex: 1, overflow: "auto" }}>
-              <table className="penta-table">
+      {findings.length === 0 ? (
+        <div className="wb-empty">
+          <strong>No verified findings in this workspace</strong>
+          <span>
+            Findings appear here only after concrete proof-of-concept verification by the scanner or
+            autonomous agent.
+          </span>
+          <button type="button" className="wb-btn" onClick={onStartLab}>
+            Start local practice lab
+          </button>
+        </div>
+      ) : (
+        <div className="wb-split-master">
+          <div className="wb-pane wb-pane-right-border">
+            <div className="wb-scroll">
+              <table className="wb-table">
                 <thead>
                   <tr>
                     <th>ID</th>
-                    <th>Title</th>
                     <th>Severity</th>
+                    <th>Title</th>
                     <th>Status</th>
                   </tr>
                 </thead>
@@ -116,84 +139,89 @@ export function FindingsPane({ findings, onSendToTerminal }: Props) {
                       className={selected?.id === f.id ? "selected" : ""}
                       onClick={() => setSelectedId(f.id)}
                     >
-                      <td className="penta-mono">{f.id}</td>
-                      <td style={{ fontWeight: 500 }}>{f.title}</td>
+                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                        {f.id}
+                      </td>
                       <td>
-                        <span
-                          className={
-                            f.severity === "critical" || f.severity === "high"
-                              ? "penta-tag penta-tag-accent"
-                              : "penta-tag"
-                          }
-                        >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span className={severityDotClass(f.severity)} />
                           {f.severity}
                         </span>
                       </td>
-                      <td>
-                        <span className="penta-tag">{f.status}</span>
-                      </td>
+                      <td style={{ fontWeight: 500 }}>{f.title}</td>
+                      <td style={{ color: "var(--ink-muted)" }}>{f.status}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          )}
-        </div>
+          </div>
 
-        <div className="penta-pane">
-          {selected ? (
-            <div
-              className="penta-pane-scroll"
-              style={{ display: "flex", flexDirection: "column", gap: "var(--space-md)" }}
-            >
-              <div className="penta-subbar-group">
-                <span className="penta-tag penta-tag-accent">{selected.severity}</span>
-                <span className="penta-tag">{selected.vulnClass}</span>
-                <span className="penta-tag">{selected.status}</span>
-              </div>
-              <h2>{selected.title}</h2>
+          <div className="wb-pane">
+            {selected ? (
               <div
-                className="penta-mono"
-                style={{ fontSize: "var(--text-xs)", color: "var(--color-muted)" }}
+                className="wb-scroll"
+                style={{
+                  padding: "var(--space-md) var(--space-lg)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
               >
-                Asset: {selected.assetId}
-              </div>
-              <p style={{ color: "var(--color-ink-2)" }}>
-                {selected.summary.split(/(`[^`]+`)/g).map((part, idx) => {
-                  const key = `${idx}-${part.slice(0, 10)}`;
-                  if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-                    return (
-                      <code key={key} className="penta-inline-code">
-                        {part.slice(1, -1)}
-                      </code>
-                    );
-                  }
-                  return <span key={key}>{part}</span>;
-                })}
-              </p>
-
-              {selected.pocCurl && (
-                <div className="penta-code-block" style={{ marginBlock: 0 }}>
-                  <div className="penta-code-bar">
-                    <span>Replayable PoC</span>
-                    <button
-                      type="button"
-                      className="penta-btn penta-btn-sm penta-btn-accent"
-                      onClick={() => onSendToTerminal(selected.pocCurl)}
-                    >
-                      <Terminal size={12} />
-                      Paste to terminal
-                    </button>
-                  </div>
-                  <pre>{selected.pocCurl}</pre>
+                <div className="wb-toolbar-group">
+                  <span className="wb-pill">
+                    <span className={severityDotClass(selected.severity)} />
+                    {selected.severity}
+                  </span>
+                  <span className="wb-pill mono">{selected.vulnClass}</span>
+                  <span className="wb-pill">{selected.status}</span>
                 </div>
-              )}
-            </div>
-          ) : (
-            <div className="penta-empty">Select a finding to inspect its proof of concept.</div>
-          )}
+                <h2 style={{ fontSize: "var(--text-lg)", fontWeight: 600 }}>{selected.title}</h2>
+                <div
+                  className="mono"
+                  style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}
+                >
+                  Asset: {selected.assetId}
+                </div>
+                <p style={{ color: "var(--ink-secondary)", lineHeight: 1.6, maxWidth: "68ch" }}>
+                  {selected.summary.split(/(`[^`]+`)/g).map((part, idx) => {
+                    const key = `${idx}-${part.slice(0, 10)}`;
+                    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+                      return (
+                        <code key={key} className="penta-inline-code">
+                          {part.slice(1, -1)}
+                        </code>
+                      );
+                    }
+                    return <span key={key}>{part}</span>;
+                  })}
+                </p>
+
+                {selected.pocCurl && (
+                  <div className="penta-code-block" style={{ margin: 0 }}>
+                    <div className="penta-code-bar">
+                      <span>Replayable PoC</span>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs"
+                        onClick={() => onSendToTerminal(selected.pocCurl)}
+                      >
+                        <Terminal size={11} />
+                        Paste to terminal
+                      </button>
+                    </div>
+                    <pre>{selected.pocCurl}</pre>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="wb-empty">
+                <span>Select a finding to inspect its proof of concept.</span>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

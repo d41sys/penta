@@ -1,14 +1,15 @@
 import {
   Activity,
-  FlaskConical,
+  Bot,
+  FileText,
   GitBranch,
-  Package,
+  PauseCircle,
   Play,
-  Radio,
+  Repeat,
   Settings,
   ShieldCheck,
-  Sparkles,
   Terminal,
+  Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
@@ -20,22 +21,9 @@ import { PluginSidebar } from "./components/PluginSidebar";
 import { SettingsPane } from "./components/SettingsPane";
 import { TerminalPane } from "./components/TerminalPane";
 import { TrafficPane } from "./components/TrafficPane";
-import {
-  INITIAL_ASSET_EDGES,
-  INITIAL_ASSET_NODES,
-  INITIAL_EXPLORATION_EDGES,
-  INITIAL_EXPLORATION_NODES,
-  invokeNative,
-  isTauriRuntime,
-  LAB_SAMPLE_FINDINGS,
-  LAB_SAMPLE_MENTOR,
-  LAB_SAMPLE_TRAFFIC,
-  listenNative,
-  STARTER_PLUGINS,
-} from "./lib/ipc";
+import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./lib/ipc";
 import type {
   AcpProvider,
-  CenterTab,
   FindingItem,
   GraphEdgeData,
   GraphNodeData,
@@ -48,6 +36,8 @@ import type {
   RewriteRuleItem,
   TrafficExchangeItem,
   VaultRoleItem,
+  WorkbenchView,
+  WorkspaceInfoPayload,
   WsFrameItem,
 } from "./lib/types";
 import { formatScopeBadge, requiresApprovalForPlugin } from "./lib/workspace";
@@ -113,47 +103,45 @@ interface NativeRegistryPlugin {
   risk: string;
   capabilities: string[];
   ephemeral_supported: boolean;
+  installed_on_path: boolean;
   guide_markdown: string;
 }
 
 export function App() {
   const native = isTauriRuntime();
-  const [scopeHosts, setScopeHosts] = useState<string[]>(["127.0.0.1:3000"]);
+  const [workspaceDir, setWorkspaceDir] = useState<string>("~/.penta/workspace");
+  const [scopeHosts, setScopeHosts] = useState<string[]>([]);
   const [denyHosts, setDenyHosts] = useState<string[]>([]);
-  const [allowLoopbackLab, setAllowLoopbackLab] = useState(true);
-  const [labBaseUrl, setLabBaseUrl] = useState<string>("http://127.0.0.1:3000");
-  const [labStarted, setLabStarted] = useState(false);
+  const [allowLoopbackLab, setAllowLoopbackLab] = useState(false);
+  const [labBaseUrl, setLabBaseUrl] = useState<string | null>(null);
 
+  const [activeView, setActiveView] = useState<WorkbenchView>("terminal");
   const [mode, setMode] = useState<OperatingMode>("guided_learn");
   const [acpProvider, setAcpProvider] = useState<AcpProvider>("claude_code");
-  const [activeTab, setActiveTab] = useState<CenterTab>("split");
-  const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [plugins, setPlugins] = useState<PluginItem[]>(STARTER_PLUGINS);
   const [activeGuide, setActiveGuide] = useState<PluginItem | null>(STARTER_PLUGINS[0] ?? null);
   const [notes, setNotes] = useState(
-    "# Engagement notes\n\n- Target: `http://127.0.0.1:3000` (local practice lab)\n- Compare `/api/invoices/101` and `/api/invoices/102` with Alice's token to verify IDOR.\n",
+    "# Engagement notes\n\nRecord target scope, observations, and reproducible commands here.\n",
   );
   const [notesSavedLabel, setNotesSavedLabel] = useState("Saved");
   const [pastedCommand, setPastedCommand] = useState<string | null>(null);
 
-  const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>(LAB_SAMPLE_TRAFFIC);
-  const [findings, setFindings] = useState<FindingItem[]>(LAB_SAMPLE_FINDINGS);
-  const [mentorCards, setMentorCards] = useState<MentorCardItem[]>(LAB_SAMPLE_MENTOR);
-  const [assetNodes, setAssetNodes] = useState<GraphNodeData[]>(INITIAL_ASSET_NODES);
-  const [assetEdges, setAssetEdges] = useState<GraphEdgeData[]>(INITIAL_ASSET_EDGES);
-  const [explorationNodes, setExplorationNodes] =
-    useState<GraphNodeData[]>(INITIAL_EXPLORATION_NODES);
-  const [explorationEdges, setExplorationEdges] =
-    useState<GraphEdgeData[]>(INITIAL_EXPLORATION_EDGES);
+  const [repeaterSeed, setRepeaterSeed] = useState<{ method: string; url: string } | null>(null);
+
+  // Real workspace data (never pre-seeded with fake findings in native mode)
+  const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>([]);
+  const [findings, setFindings] = useState<FindingItem[]>([]);
+  const [mentorCards, setMentorCards] = useState<MentorCardItem[]>([]);
+  const [assetNodes, setAssetNodes] = useState<GraphNodeData[]>([]);
+  const [assetEdges, setAssetEdges] = useState<GraphEdgeData[]>([]);
+  const [explorationNodes, setExplorationNodes] = useState<GraphNodeData[]>([]);
+  const [explorationEdges, setExplorationEdges] = useState<GraphEdgeData[]>([]);
 
   const [pendingIntercepts, setPendingIntercepts] = useState<PendingInterceptItem[]>([]);
   const [rewriteRules, setRewriteRules] = useState<RewriteRuleItem[]>([]);
   const [wsFrames, setWsFrames] = useState<WsFrameItem[]>([]);
-  const [vaultRoles, setVaultRoles] = useState<VaultRoleItem[]>([
-    { id: "role-user_a", role: "user_a", header_name: "Authorization" },
-    { id: "role-user_b", role: "user_b", header_name: "Authorization" },
-  ]);
+  const [vaultRoles, setVaultRoles] = useState<VaultRoleItem[]>([]);
   const [llmConfig, setLlmConfig] = useState<LlmConfig>({
     provider: "ollama",
     baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
@@ -166,15 +154,14 @@ export function App() {
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const [statusNote, setStatusNote] = useState<string>(
-    native
-      ? "Native Rust runtime ready"
-      : "Browser preview (launch Penta.app for live OS shell and proxy)",
+    native ? "Workspace ready" : "Browser preview",
   );
 
   const refreshLiveWorkspace = useCallback(async () => {
-    const [rawTraffic, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
+    const [info, rawTraffic, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
       await Promise.all([
-        invokeNative<NativeTrafficDetail[]>("list_traffic", { limit: 200 }),
+        invokeNative<WorkspaceInfoPayload>("get_workspace_info"),
+        invokeNative<NativeTrafficDetail[]>("list_traffic", { limit: 250 }),
         invokeNative<NativeFinding[]>("list_findings"),
         invokeNative<PendingInterceptItem[]>("list_pending_intercepts"),
         invokeNative<NativeDualGraphs>("load_dual_graphs"),
@@ -183,7 +170,18 @@ export function App() {
         invokeNative<WsFrameItem[]>("list_ws_frames", { limit: 200 }),
       ]);
 
-    if (rawTraffic && rawTraffic.length > 0) {
+    if (info) {
+      setWorkspaceDir(info.workspace_dir);
+      setScopeHosts(info.allow_hosts);
+      setDenyHosts(info.deny_hosts);
+      setAllowLoopbackLab(info.allow_loopback_lab);
+      setProxyAddr(info.proxy_addr);
+      setLabBaseUrl(info.lab_base_url);
+      setInterceptEnabled(info.intercept_enabled);
+      setVaultRoles(info.vault_roles);
+    }
+
+    if (rawTraffic) {
       setExchanges(
         rawTraffic.map((item) => ({
           id: item.record.id,
@@ -196,7 +194,8 @@ export function App() {
         })),
       );
     }
-    if (rawFindings && rawFindings.length > 0) {
+
+    if (rawFindings) {
       setFindings(
         rawFindings.map((f) => ({
           id: f.id,
@@ -216,50 +215,49 @@ export function App() {
         })),
       );
     }
+
     if (rawIntercepts) {
       setPendingIntercepts(rawIntercepts);
     }
+
     if (rawGraphs) {
-      if (rawGraphs.assets.nodes.length > 0) {
-        setAssetNodes(
-          rawGraphs.assets.nodes.map((n, idx) => ({
-            id: n.id,
-            label: n.label,
-            kind: n.kind.toUpperCase(),
-            focal: idx === 0 || n.kind.toLowerCase() === "origin",
-            metadata: JSON.stringify(n.metadata, null, 2),
-          })),
-        );
-        setAssetEdges(
-          rawGraphs.assets.edges.map((e) => ({
-            id: e.id,
-            source: e.source,
-            target: e.target,
-            label: e.relation,
-          })),
-        );
-      }
-      if (rawGraphs.exploration.nodes.length > 0) {
-        setExplorationNodes(
-          rawGraphs.exploration.nodes.map((n) => ({
-            id: n.id,
-            label: n.title,
-            kind: n.kind.toUpperCase(),
-            focal: n.kind.toLowerCase() === "goal" || n.kind.toLowerCase() === "finding",
-            metadata: `status: ${n.status}${n.asset_anchor ? `\nanchor: ${n.asset_anchor}` : ""}`,
-          })),
-        );
-        setExplorationEdges(
-          rawGraphs.exploration.edges.map((e) => ({
-            id: e.id,
-            source: e.source,
-            target: e.target,
-            label: e.relation,
-          })),
-        );
-      }
+      setAssetNodes(
+        rawGraphs.assets.nodes.map((n, idx) => ({
+          id: n.id,
+          label: n.label,
+          kind: n.kind.toUpperCase(),
+          focal: idx === 0 || n.kind.toLowerCase() === "origin",
+          metadata: JSON.stringify(n.metadata, null, 2),
+        })),
+      );
+      setAssetEdges(
+        rawGraphs.assets.edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          label: e.relation,
+        })),
+      );
+      setExplorationNodes(
+        rawGraphs.exploration.nodes.map((n) => ({
+          id: n.id,
+          label: n.title,
+          kind: n.kind.toUpperCase(),
+          focal: n.kind.toLowerCase() === "goal" || n.kind.toLowerCase() === "finding",
+          metadata: `status: ${n.status}${n.asset_anchor ? `\nanchor: ${n.asset_anchor}` : ""}`,
+        })),
+      );
+      setExplorationEdges(
+        rawGraphs.exploration.edges.map((e) => ({
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          label: e.relation,
+        })),
+      );
     }
-    if (rawMentor && rawMentor.length > 0) {
+
+    if (rawMentor) {
       setMentorCards(
         rawMentor.map((c) => ({
           conceptKey: c.concept_key,
@@ -305,7 +303,7 @@ export function App() {
                 : "passive",
             capabilities: p.capabilities,
             guideMarkdown: p.guide_markdown,
-            installed: false,
+            installed: p.installed_on_path,
             ephemeralSupported: p.ephemeral_supported,
           }));
           setPlugins(mapped);
@@ -327,73 +325,44 @@ export function App() {
     };
   }, [refreshLiveWorkspace]);
 
-  const handleToggleInstall = (plugin: PluginItem) => {
-    if (!plugin.installed && requiresApprovalForPlugin(plugin)) {
-      setApproval({
-        pluginId: plugin.id,
-        actionSummary: `Enable intrusive Tier ${plugin.tier} plugin ${plugin.name}`,
-        commandPreview: `penta plugin add ${plugin.id} --verify-sha256`,
-        risk: plugin.risk,
-        reason: "Intrusive offensive plugins always require explicit operator approval.",
-      });
-      return;
-    }
-    setPlugins((prev) =>
-      prev.map((item) => (item.id === plugin.id ? { ...item, installed: !item.installed } : item)),
-    );
-  };
-
-  const handlePrimaryLabOrAssess = async () => {
-    if (!labStarted) {
-      const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
-      if (res) {
-        setScopeHosts([res.scope_host]);
-        setAllowLoopbackLab(true);
-        setLabBaseUrl(res.base_url);
-        setLabStarted(true);
-        setStatusNote(`Practice lab running at ${res.base_url}`);
-        const roles = await invokeNative<VaultRoleItem[]>("list_vault_roles");
-        if (roles) {
-          setVaultRoles(roles);
+  // Native desktop keyboard shortcuts (Cmd/Ctrl + 1..9, Cmd/Ctrl + ,)
+  useEffect(() => {
+    const map: Record<string, WorkbenchView> = {
+      "1": "terminal",
+      "2": "history",
+      "3": "intercept",
+      "4": "repeater",
+      "5": "graph",
+      "6": "findings",
+      "7": "notes",
+      "8": "tools",
+      "9": "agent",
+      ",": "settings",
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const target = map[e.key];
+        if (target) {
+          e.preventDefault();
+          setActiveView(target);
         }
-        await refreshLiveWorkspace();
-      } else {
-        setScopeHosts(["127.0.0.1:3000"]);
-        setLabBaseUrl("http://127.0.0.1:3000");
-        setLabStarted(true);
-        setStatusNote("Practice lab ready in browser preview at http://127.0.0.1:3000");
       }
-      return;
-    }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-    setAssessmentBusy(true);
-    try {
-      const scopeHost = scopeHosts[0] ?? "127.0.0.1:3000";
-      const res = await invokeNative<{ verified_findings: NativeFinding[] }>("run_lab_assessment", {
-        baseUrl: labBaseUrl,
-        scopeHost,
-      });
-      if (res) {
-        setStatusNote(`Assessment complete: ${res.verified_findings.length} verified findings`);
-        await refreshLiveWorkspace();
-        setActiveTab("findings");
-      } else {
-        setStatusNote("Preview assessment complete: 2 verified findings ready");
-        setActiveTab("findings");
-      }
-    } catch (err) {
-      setStatusNote(`Assessment error: ${String(err)}`);
-    } finally {
-      setAssessmentBusy(false);
-    }
-  };
+  const sendCommandToTerminal = useCallback((cmd: string) => {
+    setPastedCommand(cmd);
+    setActiveView("terminal");
+  }, []);
 
   const handleToggleProxy = async () => {
     if (proxyAddr) {
       await invokeNative("stop_proxy_session");
       setProxyAddr(null);
       setInterceptEnabled(false);
-      setStatusNote("MITM proxy stopped");
+      setStatusNote("Proxy stopped");
       return;
     }
     try {
@@ -402,13 +371,58 @@ export function App() {
       });
       if (res) {
         setProxyAddr(res.listen_addr);
-        setStatusNote(`MITM proxy listening on http://${res.listen_addr}`);
+        setStatusNote(`Proxy listening on ${res.listen_addr}`);
       } else {
         setProxyAddr("127.0.0.1:8788");
-        setStatusNote("MITM proxy preview active on 127.0.0.1:8788");
+        setStatusNote("Proxy preview on 127.0.0.1:8788");
       }
     } catch (err) {
       setStatusNote(`Proxy error: ${String(err)}`);
+    }
+  };
+
+  const handleStartLab = async () => {
+    try {
+      const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
+      if (res) {
+        setLabBaseUrl(res.base_url);
+        setScopeHosts([res.scope_host]);
+        setAllowLoopbackLab(true);
+        setStatusNote(`Local lab listening on ${res.base_url}`);
+        await refreshLiveWorkspace();
+      } else {
+        setLabBaseUrl("http://127.0.0.1:3000");
+        setScopeHosts(["127.0.0.1:3000"]);
+        setAllowLoopbackLab(true);
+        setStatusNote("Local lab preview ready at http://127.0.0.1:3000");
+      }
+    } catch (err) {
+      setStatusNote(`Lab error: ${String(err)}`);
+    }
+  };
+
+  const handleRunAssessment = async () => {
+    if (!labBaseUrl) {
+      return;
+    }
+    setAssessmentBusy(true);
+    try {
+      const scopeHost = scopeHosts[0] ?? new URL(labBaseUrl).host;
+      const res = await invokeNative<{ verified_findings: NativeFinding[] }>("run_lab_assessment", {
+        baseUrl: labBaseUrl,
+        scopeHost,
+      });
+      if (res) {
+        setStatusNote(`Scan complete: ${res.verified_findings.length} verified findings`);
+        await refreshLiveWorkspace();
+        setActiveView("findings");
+      } else {
+        setStatusNote("Run inside Penta.app to execute live HTTP assessment");
+      }
+    } catch (err) {
+      setStatusNote(`Scan error: ${String(err)}`);
+    } finally {
+      setAssessmentBusy(false);
     }
   };
 
@@ -426,6 +440,7 @@ export function App() {
       denyHosts: deny,
       allowLoopbackLab: allowLoopback,
     });
+    setStatusNote(`Scope updated (${allow.length} allowed)`);
   };
 
   const handleStoreVaultRole = async (role: string, headerName: string, secretValue: string) => {
@@ -475,242 +490,352 @@ export function App() {
     setRewriteRules((prev) => prev.filter((r) => r.id !== id));
   };
 
-  const installedPluginsCount = plugins.filter((p) => p.installed).length;
+  const handleRequestInstallGuide = (plugin: PluginItem) => {
+    if (requiresApprovalForPlugin(plugin)) {
+      setApproval({
+        pluginId: plugin.id,
+        actionSummary: `Approve intrusive Tier ${plugin.tier} tool ${plugin.name}`,
+        commandPreview: `penta plugin add ${plugin.id} --verify-sha256`,
+        risk: plugin.risk,
+        reason: "Intrusive tools require explicit operator approval before execution.",
+      });
+      return;
+    }
+    sendCommandToTerminal(`penta plugin add ${plugin.id}`);
+  };
+
+  const defaultTargetUrl =
+    labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
 
   return (
-    <div className="penta-shell">
-      <header className="penta-topbar">
-        <div className="penta-topbar-left">
-          <span className="penta-brand">
-            <span className="penta-brand-mark">P</span>
-            Penta
-          </span>
+    <div className="wb-shell">
+      <div className="wb-body">
+        <aside className="wb-sidebar" aria-label="Workspace navigation">
+          <div className="wb-brand-row">
+            <span className="wb-brand">
+              <span className="wb-brand-glyph">P</span>
+              Penta
+            </span>
+            <span
+              className={`wb-dot ${scopeHosts.length > 0 ? "ok" : ""}`}
+              title={formatScopeBadge(scopeHosts)}
+            />
+          </div>
 
-          <nav className="penta-nav" aria-label="Primary navigation">
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "split" ? "active" : ""}`}
-              onClick={() => setActiveTab("split")}
-            >
-              <Terminal size={14} />
-              Terminal
-            </button>
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "traffic" ? "active" : ""}`}
-              onClick={() => setActiveTab("traffic")}
-            >
-              <Activity size={14} />
-              Traffic
-              <span className="penta-nav-count">
-                {pendingIntercepts.length > 0 ? pendingIntercepts.length : exchanges.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "graph" ? "active" : ""}`}
-              onClick={() => setActiveTab("graph")}
-            >
-              <GitBranch size={14} />
-              Graph
-            </button>
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "findings" ? "active" : ""}`}
-              onClick={() => setActiveTab("findings")}
-            >
-              <ShieldCheck size={14} />
-              Findings
-              <span className="penta-nav-count">{findings.length}</span>
-            </button>
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "plugins" ? "active" : ""}`}
-              onClick={() => setActiveTab("plugins")}
-            >
-              <Package size={14} />
-              Plugins
-              <span className="penta-nav-count">{installedPluginsCount}</span>
-            </button>
-            <button
-              type="button"
-              className={`penta-nav-link ${activeTab === "settings" ? "active" : ""}`}
-              onClick={() => setActiveTab("settings")}
-            >
-              <Settings size={14} />
-              Settings
-            </button>
+          <nav className="wb-nav-scroll">
+            <div className="wb-nav-group">
+              <div className="wb-nav-heading">Operate</div>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "terminal" ? "active" : ""}`}
+                onClick={() => setActiveView("terminal")}
+              >
+                <span className="wb-nav-item-label">
+                  <Terminal size={14} />
+                  Terminal
+                </span>
+                <span className="wb-nav-meta">⌘1</span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "history" ? "active" : ""}`}
+                onClick={() => setActiveView("history")}
+              >
+                <span className="wb-nav-item-label">
+                  <Activity size={14} />
+                  HTTP History
+                </span>
+                <span className="wb-nav-meta">
+                  {exchanges.length > 0 ? exchanges.length : "⌘2"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "intercept" ? "active" : ""}`}
+                onClick={() => setActiveView("intercept")}
+              >
+                <span className="wb-nav-item-label">
+                  <PauseCircle size={14} />
+                  Intercept
+                </span>
+                <span className="wb-nav-meta">
+                  {interceptEnabled && <span className="wb-dot accent" />}
+                  {pendingIntercepts.length > 0 ? pendingIntercepts.length : "⌘3"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "repeater" ? "active" : ""}`}
+                onClick={() => setActiveView("repeater")}
+              >
+                <span className="wb-nav-item-label">
+                  <Repeat size={14} />
+                  Repeater
+                </span>
+                <span className="wb-nav-meta">⌘4</span>
+              </button>
+            </div>
+
+            <div className="wb-nav-group">
+              <div className="wb-nav-heading">Analyze</div>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "graph" ? "active" : ""}`}
+                onClick={() => setActiveView("graph")}
+              >
+                <span className="wb-nav-item-label">
+                  <GitBranch size={14} />
+                  Attack Graph
+                </span>
+                <span className="wb-nav-meta">⌘5</span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "findings" ? "active" : ""}`}
+                onClick={() => setActiveView("findings")}
+              >
+                <span className="wb-nav-item-label">
+                  <ShieldCheck size={14} />
+                  Findings
+                </span>
+                <span className="wb-nav-meta">{findings.length > 0 ? findings.length : "⌘6"}</span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "notes" ? "active" : ""}`}
+                onClick={() => setActiveView("notes")}
+              >
+                <span className="wb-nav-item-label">
+                  <FileText size={14} />
+                  Notes
+                </span>
+                <span className="wb-nav-meta">⌘7</span>
+              </button>
+            </div>
+
+            <div className="wb-nav-group">
+              <div className="wb-nav-heading">Workspace</div>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "tools" ? "active" : ""}`}
+                onClick={() => setActiveView("tools")}
+              >
+                <span className="wb-nav-item-label">
+                  <Wrench size={14} />
+                  Tools & Guides
+                </span>
+                <span className="wb-nav-meta">⌘8</span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "agent" ? "active" : ""}`}
+                onClick={() => setActiveView("agent")}
+              >
+                <span className="wb-nav-item-label">
+                  <Bot size={14} />
+                  Agent
+                </span>
+                <span className="wb-nav-meta">⌘9</span>
+              </button>
+              <button
+                type="button"
+                className={`wb-nav-item ${activeView === "settings" ? "active" : ""}`}
+                onClick={() => setActiveView("settings")}
+              >
+                <span className="wb-nav-item-label">
+                  <Settings size={14} />
+                  Settings
+                </span>
+                <span className="wb-nav-meta">⌘,</span>
+              </button>
+            </div>
           </nav>
-        </div>
 
-        <div className="penta-topbar-right">
-          <button
-            type="button"
-            className={`penta-btn ${proxyAddr ? "penta-btn-accent" : ""}`}
-            onClick={() => void handleToggleProxy()}
-          >
-            <Radio size={13} />
-            {proxyAddr ? `Proxy ${proxyAddr}` : "Start proxy"}
-          </button>
+          <div className="wb-sidebar-footer">
+            <div className="wb-util-row">
+              <span className="wb-util-label">
+                <span className={`wb-dot ${proxyAddr ? "ok" : ""}`} />
+                <span>
+                  {proxyAddr ? `Proxy :${proxyAddr.split(":")[1] ?? proxyAddr}` : "MITM Proxy"}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                onClick={() => void handleToggleProxy()}
+              >
+                {proxyAddr ? "Stop" : "Start"}
+              </button>
+            </div>
 
-          <button
-            type="button"
-            className="penta-btn penta-btn-primary"
-            disabled={assessmentBusy}
-            onClick={() => void handlePrimaryLabOrAssess()}
-          >
-            {labStarted ? <Play size={13} /> : <FlaskConical size={13} />}
-            {assessmentBusy ? "Assessing..." : labStarted ? "Run assessment" : "Start practice lab"}
-          </button>
+            <div className="wb-util-row">
+              <span className="wb-util-label">
+                <span className={`wb-dot ${labBaseUrl ? "ok" : ""}`} />
+                <span>{labBaseUrl ? `Lab :${new URL(labBaseUrl).port}` : "Practice Lab"}</span>
+              </span>
+              {labBaseUrl ? (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs wb-btn-primary"
+                  disabled={assessmentBusy}
+                  onClick={() => void handleRunAssessment()}
+                >
+                  <Play size={10} />
+                  {assessmentBusy ? "Scanning" : "Assess"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  onClick={() => void handleStartLab()}
+                >
+                  Start
+                </button>
+              )}
+            </div>
+          </div>
+        </aside>
 
-          <button type="button" className="penta-btn" onClick={() => setAssistantOpen(true)}>
-            <Sparkles size={13} />
-            Assistant
-          </button>
-        </div>
-      </header>
-
-      <main className="penta-main">
-        <PaneErrorBoundary paneName="Workspace">
-          {activeTab === "split" && (
-            <div className="penta-split-two">
+        <main className="wb-stage">
+          <PaneErrorBoundary paneName="Workspace">
+            {/* Terminal stays mounted across all tab switches so PTY sessions NEVER reset */}
+            <div className={activeView === "terminal" ? "wb-view" : "wb-view wb-view-hidden"}>
               <TerminalPane
+                visible={activeView === "terminal"}
                 pastedCommand={pastedCommand}
                 proxyAddr={proxyAddr}
                 labBaseUrl={labBaseUrl}
                 onConsumePaste={() => setPastedCommand(null)}
-                onCommandEvaluated={(cmd, decision) => {
-                  if (decision?.decision === "require_approval") {
-                    setApproval({
-                      pluginId: "terminal",
-                      actionSummary: "Approve intrusive terminal command",
-                      commandPreview: cmd,
-                      risk: "intrusive",
-                      reason: decision.reason ?? "Intrusive tool detected by Bash AST guard.",
-                    });
-                  }
-                }}
-              />
-              <DocsNotesPane
-                notes={notes}
-                onChangeNotes={(next) => {
-                  setNotes(next);
-                  setNotesSavedLabel("Unsaved");
-                }}
-                onSaveNotes={() => void handleSaveNotes()}
-                notesSavedLabel={notesSavedLabel}
-                activeGuidePlugin={activeGuide}
-                onPasteToTerminal={(cmd) => setPastedCommand(cmd)}
               />
             </div>
-          )}
 
-          {activeTab === "traffic" && (
-            <TrafficPane
-              exchanges={exchanges}
-              pendingIntercepts={pendingIntercepts}
-              rewriteRules={rewriteRules}
-              wsFrames={wsFrames}
-              interceptEnabled={interceptEnabled}
-              labBaseUrl={labBaseUrl}
-              onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
-              onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
-              onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
-              onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
-              onRefreshTraffic={() => void refreshLiveWorkspace()}
-            />
-          )}
+            {(activeView === "history" ||
+              activeView === "intercept" ||
+              activeView === "repeater") && (
+              <div className="wb-view">
+                <TrafficPane
+                  section={activeView}
+                  exchanges={exchanges}
+                  pendingIntercepts={pendingIntercepts}
+                  rewriteRules={rewriteRules}
+                  wsFrames={wsFrames}
+                  interceptEnabled={interceptEnabled}
+                  defaultTargetUrl={defaultTargetUrl}
+                  repeaterSeed={repeaterSeed}
+                  onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
+                  onOpenInRepeater={(method, url) => {
+                    setRepeaterSeed({ method, url });
+                    setActiveView("repeater");
+                  }}
+                  onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
+                  onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
+                  onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
+                  onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
+                  onRefreshTraffic={() => void refreshLiveWorkspace()}
+                />
+              </div>
+            )}
 
-          {activeTab === "graph" && (
-            <DualGraphPane
-              assetNodes={assetNodes}
-              assetEdges={assetEdges}
-              explorationNodes={explorationNodes}
-              explorationEdges={explorationEdges}
-              onRefreshGraphs={() => void refreshLiveWorkspace()}
-            />
-          )}
+            {activeView === "graph" && (
+              <div className="wb-view">
+                <DualGraphPane
+                  assetNodes={assetNodes}
+                  assetEdges={assetEdges}
+                  explorationNodes={explorationNodes}
+                  explorationEdges={explorationEdges}
+                  onRefreshGraphs={() => void refreshLiveWorkspace()}
+                />
+              </div>
+            )}
 
-          {activeTab === "findings" && (
-            <FindingsPane
-              findings={findings}
-              onSendToTerminal={(cmd) => {
-                setPastedCommand(cmd);
-                setActiveTab("split");
-              }}
-            />
-          )}
+            {activeView === "findings" && (
+              <div className="wb-view">
+                <FindingsPane
+                  findings={findings}
+                  onSendToTerminal={sendCommandToTerminal}
+                  onStartLab={() => void handleStartLab()}
+                />
+              </div>
+            )}
 
-          {activeTab === "plugins" && (
-            <PluginSidebar
-              plugins={plugins}
-              activeGuide={activeGuide}
-              onSelectGuide={setActiveGuide}
-              onToggleInstall={handleToggleInstall}
-              onPasteToTerminal={(cmd) => {
-                setPastedCommand(cmd);
-                setActiveTab("split");
-              }}
-            />
-          )}
+            {activeView === "notes" && (
+              <div className="wb-view">
+                <DocsNotesPane
+                  notes={notes}
+                  onChangeNotes={(next) => {
+                    setNotes(next);
+                    setNotesSavedLabel("Unsaved");
+                  }}
+                  onSaveNotes={() => void handleSaveNotes()}
+                  notesSavedLabel={notesSavedLabel}
+                  onPasteToTerminal={sendCommandToTerminal}
+                />
+              </div>
+            )}
 
-          {activeTab === "settings" && (
-            <SettingsPane
-              scopeHosts={scopeHosts}
-              denyHosts={denyHosts}
-              allowLoopbackLab={allowLoopbackLab}
-              vaultRoles={vaultRoles}
-              llmConfig={llmConfig}
-              labBaseUrl={labBaseUrl}
-              onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
-              onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
-              onChangeLlmConfig={setLlmConfig}
-              onRefreshWorkspace={() => void refreshLiveWorkspace()}
-            />
-          )}
-        </PaneErrorBoundary>
-      </main>
+            {activeView === "tools" && (
+              <div className="wb-view">
+                <PluginSidebar
+                  plugins={plugins}
+                  activeGuide={activeGuide}
+                  onSelectGuide={setActiveGuide}
+                  onRequestInstall={handleRequestInstallGuide}
+                  onPasteToTerminal={sendCommandToTerminal}
+                />
+              </div>
+            )}
 
-      <footer className="penta-statusbar">
-        <div className="penta-statusbar-group">
-          <span>{native ? "Tauri native IPC" : "Browser preview"}</span>
-          <span>{formatScopeBadge(scopeHosts)}</span>
-          <span>Proxy {proxyAddr ?? "off"}</span>
+            {activeView === "agent" && (
+              <div className="wb-view">
+                <MentorPane
+                  mode={mode}
+                  acpProvider={acpProvider}
+                  llmConfig={llmConfig}
+                  cards={mentorCards}
+                  onChangeMode={setMode}
+                  onChangeAcpProvider={setAcpProvider}
+                  onSendToTerminal={sendCommandToTerminal}
+                  onRefreshWorkspace={() => void refreshLiveWorkspace()}
+                />
+              </div>
+            )}
+
+            {activeView === "settings" && (
+              <div className="wb-view">
+                <SettingsPane
+                  scopeHosts={scopeHosts}
+                  denyHosts={denyHosts}
+                  allowLoopbackLab={allowLoopbackLab}
+                  vaultRoles={vaultRoles}
+                  llmConfig={llmConfig}
+                  workspaceDir={workspaceDir}
+                  onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
+                  onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
+                  onChangeLlmConfig={setLlmConfig}
+                />
+              </div>
+            )}
+          </PaneErrorBoundary>
+        </main>
+      </div>
+
+      <footer className="wb-statusbar">
+        <div className="wb-statusbar-group">
+          <span>{native ? "Native Rust" : "Web preview"}</span>
+          <span className="mono">{formatScopeBadge(scopeHosts)}</span>
+          <span className="mono">{workspaceDir}</span>
         </div>
-        <div className="penta-statusbar-group">
+        <div className="wb-statusbar-group">
           <span>{statusNote}</span>
         </div>
       </footer>
-
-      <MentorPane
-        open={assistantOpen}
-        mode={mode}
-        acpProvider={acpProvider}
-        llmConfig={llmConfig}
-        cards={mentorCards}
-        onClose={() => setAssistantOpen(false)}
-        onChangeMode={setMode}
-        onChangeAcpProvider={setAcpProvider}
-        onSendToTerminal={(cmd) => {
-          setPastedCommand(cmd);
-          setActiveTab("split");
-        }}
-        onRefreshWorkspace={() => void refreshLiveWorkspace()}
-      />
 
       <ApprovalModal
         approval={approval}
         onDeny={() => setApproval(null)}
         onApprove={() => {
           if (approval) {
-            if (approval.pluginId === "terminal") {
-              void invokeNative("pty_write", { data: `${approval.commandPreview}\r` });
-            } else {
-              const targetId = approval.pluginId;
-              setPlugins((prev) =>
-                prev.map((item) => (item.id === targetId ? { ...item, installed: true } : item)),
-              );
-            }
+            sendCommandToTerminal(approval.commandPreview);
           }
           setApproval(null);
         }}

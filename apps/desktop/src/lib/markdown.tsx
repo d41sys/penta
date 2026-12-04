@@ -29,12 +29,8 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
           <div className="penta-code-bar">
             <span>{lang}</span>
             {onPasteCode && code && (
-              <button
-                type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent"
-                onClick={() => onPasteCode(code)}
-              >
-                <Terminal size={12} />
+              <button type="button" className="wb-btn wb-btn-xs" onClick={() => onPasteCode(code)}>
+                <Terminal size={11} />
                 Paste to terminal
               </button>
             )}

@@ -23,20 +23,19 @@ function toFlowNodes(items: GraphNodeData[], selectedId: string | null): Node[] 
       id: item.id,
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
-      position: { x: 40 + col * 340, y: 40 + row * 94 },
+      position: { x: 40 + col * 320, y: 40 + row * 86 },
       data: { label: `${item.kind.toLowerCase()}: ${item.label}` },
       style: {
-        background: selected || item.focal ? "var(--color-accent-tint)" : "var(--color-surface)",
+        background: selected || item.focal ? "var(--accent-tint)" : "var(--bg-canvas)",
         border:
-          selected || item.focal
-            ? "1.5px solid var(--color-accent)"
-            : "1px solid var(--color-rule-strong)",
-        borderRadius: "var(--radius-card)",
-        color: "var(--color-ink)",
-        fontSize: "var(--text-xs)",
+          selected || item.focal ? "1.5px solid var(--accent)" : "1px solid var(--border-strong)",
+        borderRadius: "5px",
+        color: "var(--ink-primary)",
+        fontSize: "12px",
+        fontFamily: "var(--font-mono)",
         fontWeight: item.focal ? 600 : 500,
-        padding: "var(--space-xs) var(--space-sm)",
-        width: 248,
+        padding: "8px 10px",
+        width: 244,
       },
     };
   });
@@ -48,13 +47,9 @@ function toFlowEdges(items: GraphEdgeData[]): Edge[] {
     source: e.source,
     target: e.target,
     label: e.label.toLowerCase(),
-    style: { stroke: "var(--color-muted)", strokeWidth: 1.25 },
-    labelStyle: {
-      fill: "var(--color-ink-2)",
-      fontSize: 11,
-      fontWeight: 500,
-    },
-    labelBgStyle: { fill: "var(--color-paper)", fillOpacity: 0.96 },
+    style: { stroke: "var(--ink-muted)", strokeWidth: 1.2 },
+    labelStyle: { fill: "var(--ink-secondary)", fontSize: 11, fontWeight: 500 },
+    labelBgStyle: { fill: "var(--bg-subtle)", fillOpacity: 0.96 },
   }));
 }
 
@@ -75,12 +70,12 @@ export function DualGraphPane({
   const selectedNode = activeItems.find((n) => n.id === selectedNodeId) ?? null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="penta-subbar">
-        <div className="penta-tabs">
+    <div className="wb-pane" style={{ flex: 1 }}>
+      <div className="wb-toolbar">
+        <div className="wb-seg">
           <button
             type="button"
-            className={`penta-tab ${graphView === "asset" ? "active" : ""}`}
+            className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
             onClick={() => {
               setGraphView("asset");
               setSelectedNodeId(null);
@@ -90,7 +85,7 @@ export function DualGraphPane({
           </button>
           <button
             type="button"
-            className={`penta-tab ${graphView === "exploration" ? "active" : ""}`}
+            className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
             onClick={() => {
               setGraphView("exploration");
               setSelectedNodeId(null);
@@ -100,71 +95,80 @@ export function DualGraphPane({
           </button>
         </div>
 
-        <button type="button" className="penta-btn penta-btn-sm" onClick={onRefreshGraphs}>
+        <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
           <RefreshCw size={12} />
-          Sync graph
+          Refresh
         </button>
       </div>
 
-      <div
-        style={{ flex: 1, minHeight: 0, position: "relative", background: "var(--color-paper)" }}
-      >
-        <ReactFlow
-          key={graphView}
-          nodes={nodes}
-          edges={edges}
-          onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
-          fitView
-          fitViewOptions={{ padding: 0.22 }}
+      {activeItems.length === 0 ? (
+        <div className="wb-empty">
+          <strong>No nodes in {graphView === "asset" ? "Asset" : "Exploration"} graph yet</strong>
+          <span>
+            Probe a target in Repeater, proxy HTTP traffic, or run an assessment to populate the
+            graph from SQLite.
+          </span>
+        </div>
+      ) : (
+        <div
+          style={{ flex: 1, minHeight: 0, position: "relative", background: "var(--bg-subtle)" }}
         >
-          <Background color="var(--color-rule-strong)" gap={24} />
-          <Controls />
-        </ReactFlow>
-
-        {selectedNode && (
-          <div
-            style={{
-              position: "absolute",
-              right: "var(--space-md)",
-              bottom: "var(--space-md)",
-              width: "300px",
-              background: "var(--color-surface)",
-              border: "var(--rule-hair) solid var(--color-accent-border)",
-              borderRadius: "var(--radius-card)",
-              padding: "var(--space-md)",
-              boxShadow: "var(--shadow-modal)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "var(--space-xs)",
-            }}
+          <ReactFlow
+            key={graphView}
+            nodes={nodes}
+            edges={edges}
+            onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
+            fitView
+            fitViewOptions={{ padding: 0.22 }}
           >
-            <div className="penta-subbar-group" style={{ justifyContent: "space-between" }}>
-              <span className="penta-tag penta-tag-accent">{selectedNode.kind.toLowerCase()}</span>
-              <button
-                type="button"
-                className="penta-btn penta-btn-sm penta-btn-ghost"
-                onClick={() => setSelectedNodeId(null)}
-              >
-                Close
-              </button>
-            </div>
-            <strong className="penta-mono" style={{ fontSize: "var(--text-sm)" }}>
-              {selectedNode.label}
-            </strong>
+            <Background color="#d6dde8" gap={24} />
+            <Controls />
+          </ReactFlow>
+
+          {selectedNode && (
             <div
-              className="penta-mono"
-              style={{ fontSize: "var(--text-xs)", color: "var(--color-muted)" }}
+              style={{
+                position: "absolute",
+                right: 12,
+                bottom: 12,
+                width: 300,
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--border-strong)",
+                borderRadius: "var(--radius-md)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
             >
-              {selectedNode.id}
-            </div>
-            {selectedNode.metadata && (
-              <div className="penta-code-block" style={{ marginBlock: 0 }}>
-                <pre>{selectedNode.metadata}</pre>
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <span className="wb-pill accent mono">{selectedNode.kind.toLowerCase()}</span>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs wb-btn-ghost"
+                  onClick={() => setSelectedNodeId(null)}
+                >
+                  Close
+                </button>
               </div>
-            )}
-          </div>
-        )}
-      </div>
+              <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                {selectedNode.label}
+              </strong>
+              <div
+                className="mono"
+                style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+              >
+                {selectedNode.id}
+              </div>
+              {selectedNode.metadata && (
+                <div className="penta-code-block" style={{ margin: 0 }}>
+                  <pre>{selectedNode.metadata}</pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
