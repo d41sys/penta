@@ -102,6 +102,7 @@ impl PtySession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| PtyError::Spawn(e.to_string()))?;
+        drop(pair.slave);
 
         let mut reader = pair
             .master
@@ -231,37 +232,87 @@ mod tests {
         );
     }
 
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                match chars.peek() {
+                    Some('[') => {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' || (next == '\x1b' && chars.peek() == Some(&'\\')) {
+                                if next == '\x1b' {
+                                    chars.next();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn pty_spawns_shell_and_echoes_output() -> Result<(), Box<dyn std::error::Error>> {
         let bus = EventBus::new();
         let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
         let (session, mut rx) = PtySession::spawn(&cfg, bus)?;
-        #[cfg(windows)]
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            session.write_input(b"echo PENTA_PTY_OK\r\nexit\r\n")?;
-        }
+
         #[cfg(not(windows))]
-        {
+        let mut command_sent = {
             session.write_input(b"echo PENTA_PTY_OK\nexit\n")?;
-        }
+            true
+        };
+        #[cfg(windows)]
+        let mut command_sent = false;
+
         let mut captured = String::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
                 Ok(Some(chunk)) => {
-                    captured.push_str(&String::from_utf8_lossy(&chunk));
-                    if captured.contains("PENTA_PTY_OK") {
+                    let text = String::from_utf8_lossy(&chunk);
+                    // Windows ConPTY queries cursor position (DSR `\x1b[6n`) on startup and
+                    // waits for a CPR reply (`\x1b[1;1R`) before forwarding shell I/O.
+                    if text.contains("\x1b[6n") {
+                        session.write_input(b"\x1b[1;1R")?;
+                        if !command_sent {
+                            session.write_input(b"echo PENTA_PTY_OK\r\nexit\r\n")?;
+                            command_sent = true;
+                        }
+                    }
+                    captured.push_str(&text);
+                    if strip_ansi(&captured).contains("PENTA_PTY_OK") {
                         break;
                     }
                 }
                 Ok(None) => break,
-                Err(_) => continue,
+                Err(_) => {
+                    if !command_sent {
+                        session.write_input(b"echo PENTA_PTY_OK\r\nexit\r\n")?;
+                        command_sent = true;
+                    }
+                }
             }
         }
+        let plain = strip_ansi(&captured);
         assert!(
-            captured.contains("PENTA_PTY_OK"),
-            "expected PENTA_PTY_OK in PTY output, got: {captured:?}"
+            plain.contains("PENTA_PTY_OK"),
+            "expected PENTA_PTY_OK in PTY output, got raw={captured:?} plain={plain:?}"
         );
         Ok(())
     }
