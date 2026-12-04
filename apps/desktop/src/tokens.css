@@ -233,3 +233,147 @@
   --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.14);
   --shadow-float: 0 12px 24px -6px rgba(15, 23, 42, 0.18);
 }
+
+/* Swatch tokens (always live in tokens.css for Hallmark Gate 48) */
+:root {
+  --swatch-cyan: #1ba6e0;
+  --swatch-cobalt: #4f8df7;
+  --swatch-emerald: #34c174;
+  --swatch-amber: #e8a33d;
+  --swatch-rose: #f06285;
+  --swatch-mono: #9ba3b1;
+}
+
+/* Live Appearance Accent Presets */
+:root[data-accent="cobalt"] {
+  --accent: #4f8df7;
+  --accent-hover: #6ea3ff;
+  --accent-teal: #4f8df7;
+  --accent-tint: rgba(79, 141, 247, 0.14);
+  --accent-border: rgba(79, 141, 247, 0.44);
+  --border-focus: rgba(79, 141, 247, 0.6);
+}
+
+:root[data-theme="light"][data-accent="cobalt"] {
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-teal: #2563eb;
+  --accent-tint: rgba(37, 99, 235, 0.1);
+  --accent-border: rgba(37, 99, 235, 0.34);
+  --border-focus: rgba(37, 99, 235, 0.55);
+}
+
+:root[data-accent="emerald"] {
+  --accent: #34c174;
+  --accent-hover: #4ade80;
+  --accent-teal: #34c174;
+  --accent-tint: rgba(52, 193, 116, 0.14);
+  --accent-border: rgba(52, 193, 116, 0.42);
+  --border-focus: rgba(52, 193, 116, 0.58);
+}
+
+:root[data-theme="light"][data-accent="emerald"] {
+  --accent: #15803d;
+  --accent-hover: #166534;
+  --accent-teal: #15803d;
+  --accent-tint: rgba(21, 128, 61, 0.1);
+  --accent-border: rgba(21, 128, 61, 0.34);
+  --border-focus: rgba(21, 128, 61, 0.55);
+}
+
+:root[data-accent="amber"] {
+  --accent: #e8a33d;
+  --accent-hover: #f5b95b;
+  --accent-teal: #e8a33d;
+  --accent-tint: rgba(232, 163, 61, 0.14);
+  --accent-border: rgba(232, 163, 61, 0.42);
+  --border-focus: rgba(232, 163, 61, 0.58);
+}
+
+:root[data-theme="light"][data-accent="amber"] {
+  --accent: #b45309;
+  --accent-hover: #92400e;
+  --accent-teal: #b45309;
+  --accent-tint: rgba(180, 83, 9, 0.1);
+  --accent-border: rgba(180, 83, 9, 0.34);
+  --border-focus: rgba(180, 83, 9, 0.55);
+}
+
+:root[data-accent="rose"] {
+  --accent: #f06285;
+  --accent-hover: #fb7185;
+  --accent-teal: #f06285;
+  --accent-tint: rgba(240, 98, 133, 0.14);
+  --accent-border: rgba(240, 98, 133, 0.44);
+  --border-focus: rgba(240, 98, 133, 0.58);
+}
+
+:root[data-theme="light"][data-accent="rose"] {
+  --accent: #be123c;
+  --accent-hover: #9f1239;
+  --accent-teal: #be123c;
+  --accent-tint: rgba(190, 18, 60, 0.1);
+  --accent-border: rgba(190, 18, 60, 0.34);
+  --border-focus: rgba(190, 18, 60, 0.55);
+}
+
+:root[data-accent="mono"] {
+  --accent: #b4bcc9;
+  --accent-hover: #d0d4dc;
+  --accent-teal: #b4bcc9;
+  --accent-tint: rgba(180, 188, 201, 0.14);
+  --accent-border: rgba(180, 188, 201, 0.38);
+  --border-focus: rgba(236, 238, 242, 0.45);
+}
+
+:root[data-theme="light"][data-accent="mono"] {
+  --accent: #3f4654;
+  --accent-hover: #1f2430;
+  --accent-teal: #3f4654;
+  --accent-tint: rgba(63, 70, 84, 0.1);
+  --accent-border: rgba(63, 70, 84, 0.3);
+  --border-focus: rgba(31, 36, 48, 0.45);
+}
+
+/* Live Corner Presets */
+:root[data-corners="sharp"] {
+  --radius-xs: 2px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-tile: 0px;
+}
+
+:root[data-corners="soft"] {
+  --radius-xs: 4px;
+  --radius-sm: 5px;
+  --radius-md: 6px;
+  --radius-tile: 6px;
+}
+
+/* Live Layout Presets */
+:root[data-layout="flush"] {
+  --tile-gap: 0px;
+  --radius-tile: 0px;
+}
+
+/* Live Backdrop Mode */
+:root[data-backdrop="solid"] {
+  --w-glass: var(--w-glass-base);
+}
+
+/* Live Density Modes */
+:root[data-density="compact"] {
+  --topbar-height: 40px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 20px;
+}
+
+:root[data-density="comfortable"] {
+  --topbar-height: 48px;
+  --space-sm: 16px;
+  --space-md: 20px;
+  --space-lg: 24px;
+  --space-xl: 28px;
+}

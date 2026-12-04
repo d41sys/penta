@@ -1524,6 +1524,125 @@
   color: var(--ink-secondary);
 }
 
+/* ── Live Appearance Controls (Accent Swatches, Font Stepper, Flush & Privacy) */
+.pro-swatch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.pro-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid transparent;
+  background: var(--swatch-cyan);
+  cursor: pointer;
+  transition: transform var(--dur-micro) var(--ease-out);
+}
+
+.pro-swatch:hover {
+  transform: scale(1.1);
+}
+
+.pro-swatch:active {
+  transform: scale(0.95);
+}
+
+.pro-swatch.active {
+  border-color: var(--ink-bright);
+  box-shadow: 0 0 0 2px var(--layer-01);
+}
+
+.pro-swatch.cyan {
+  background: var(--swatch-cyan);
+}
+.pro-swatch.cobalt {
+  background: var(--swatch-cobalt);
+}
+.pro-swatch.emerald {
+  background: var(--swatch-emerald);
+}
+.pro-swatch.amber {
+  background: var(--swatch-amber);
+}
+.pro-swatch.rose {
+  background: var(--swatch-rose);
+}
+.pro-swatch.mono {
+  background: var(--swatch-mono);
+}
+
+.pro-stepper {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--input-bg);
+  overflow: hidden;
+}
+
+.pro-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.pro-stepper-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.pro-stepper-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+}
+
+.pro-stepper-btn:active:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.pro-stepper-val {
+  min-width: 44px;
+  padding: 0 var(--space-xs);
+  border-left: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-bright);
+}
+
+/* Flush layout: edge-to-edge tiles with clean hairline divider */
+:root[data-layout="flush"] .tern-stage {
+  padding: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+:root[data-layout="flush"] .wb-gutter.col {
+  width: 4px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+:root[data-layout="flush"] .wb-gutter.row {
+  height: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 /* Rune Switch (`controls/switch.rs`): elevated knob with subtle scale feedback */
 .pro-switch {
   position: relative;
@@ -1846,4 +1965,19 @@
   .wb-stat-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+}
+
+/* Privacy Blur mode for red-team demos/recordings (unblurs on hover/focus) */
+:root[data-privacy="on"] .tern-session-badge span,
+:root[data-privacy="on"] .pro-request-input,
+:root[data-privacy="on"] .wb-http-row span:last-child {
+  filter: blur(5px);
+  transition: filter var(--dur-micro) var(--ease-out);
+}
+
+:root[data-privacy="on"] .tern-session-badge:hover span,
+:root[data-privacy="on"] .pro-request-input:hover,
+:root[data-privacy="on"] .pro-request-input:focus,
+:root[data-privacy="on"] .wb-http-row:hover span:last-child {
+  filter: none;
 }

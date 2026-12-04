@@ -1,11 +1,28 @@
 import { useEffect, useState } from "react";
+import {
+  ACCENT_PRESETS,
+  type AppearanceConfig,
+  type CornerStyle,
+  type CursorShape,
+  DEFAULT_APPEARANCE,
+  type LayoutStyle,
+  type UiDensity,
+} from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
-import { LockKeyholeIcon, ShieldCheckIcon, VerifiedCheckIcon } from "./PentaIcons";
+import { LockKeyholeIcon, RefreshIcon, ShieldCheckIcon, VerifiedCheckIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
+const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
+  { value: "block", label: "Block" },
+  { value: "bar", label: "Bar" },
+  { value: "underline", label: "Underline" },
+];
+
 interface Props {
+  appearance: AppearanceConfig;
+  onChangeAppearance: (next: AppearanceConfig) => void;
   scopeHosts: string[];
   denyHosts: string[];
   allowLoopbackLab: boolean;
@@ -18,6 +35,8 @@ interface Props {
 }
 
 export function SettingsPane({
+  appearance,
+  onChangeAppearance,
   scopeHosts,
   denyHosts,
   allowLoopbackLab,
@@ -97,6 +116,248 @@ export function SettingsPane({
             onDismiss={() => setStatusMessage(null)}
           />
         )}
+
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Appearance</h2>
+            <p className="pro-section-desc">
+              Customize window chrome, accent, spacing density, and live terminal rendering. Changes
+              apply immediately and persist across restarts.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Theme</span>
+                <span className="pro-row-hint">Dark Glass or warm Kami light surfaces.</span>
+              </div>
+              <div className="wb-seg">
+                {(
+                  [
+                    { id: "dark", label: "Dark Glass" },
+                    { id: "light", label: "Kami Light" },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`wb-seg-btn ${appearance.theme === t.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, theme: t.id })}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Accent color</span>
+                <span className="pro-row-hint">Focus rings, block icons, and terminal cursor.</span>
+              </div>
+              <fieldset className="pro-swatch-row" aria-label="Accent color">
+                {ACCENT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={appearance.accent === preset.id}
+                    aria-label={preset.label}
+                    title={preset.label}
+                    className={`pro-swatch ${preset.id} ${appearance.accent === preset.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, accent: preset.id })}
+                  />
+                ))}
+              </fieldset>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Layout style</span>
+                <span className="pro-row-hint">
+                  Floating rounded islands or edge-to-edge flush panes.
+                </span>
+              </div>
+              <div className="wb-seg">
+                {(
+                  [
+                    { id: "islands", label: "Islands" },
+                    { id: "flush", label: "Flush" },
+                  ] as Array<{ id: LayoutStyle; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`wb-seg-btn ${appearance.layout === item.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, layout: item.id })}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Density</span>
+                <span className="pro-row-hint">Controls toolbar height and panel spacing.</span>
+              </div>
+              <div className="wb-seg">
+                {(
+                  [
+                    { id: "compact", label: "Compact" },
+                    { id: "default", label: "Default" },
+                    { id: "comfortable", label: "Comfortable" },
+                  ] as Array<{ id: UiDensity; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`wb-seg-btn ${appearance.density === item.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, density: item.id })}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Corners</span>
+                <span className="pro-row-hint">Corner radius for tiles, cards, and controls.</span>
+              </div>
+              <div className="wb-seg">
+                {(
+                  [
+                    { id: "sharp", label: "Sharp" },
+                    { id: "soft", label: "Soft" },
+                    { id: "round", label: "Round" },
+                  ] as Array<{ id: CornerStyle; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`wb-seg-btn ${appearance.corners === item.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, corners: item.id })}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Terminal font size</span>
+                <span className="pro-row-hint">
+                  Geist Mono Variable cell size across all shells.
+                </span>
+              </div>
+              <div className="pro-stepper">
+                <button
+                  type="button"
+                  className="pro-stepper-btn"
+                  aria-label="Decrease terminal font size"
+                  disabled={appearance.termFontSize <= 11}
+                  onClick={() =>
+                    onChangeAppearance({
+                      ...appearance,
+                      termFontSize: Math.max(11, appearance.termFontSize - 1),
+                    })
+                  }
+                >
+                  −
+                </button>
+                <span className="pro-stepper-val">{appearance.termFontSize}px</span>
+                <button
+                  type="button"
+                  className="pro-stepper-btn"
+                  aria-label="Increase terminal font size"
+                  disabled={appearance.termFontSize >= 18}
+                  onClick={() =>
+                    onChangeAppearance({
+                      ...appearance,
+                      termFontSize: Math.min(18, appearance.termFontSize + 1),
+                    })
+                  }
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Terminal cursor</span>
+                <span className="pro-row-hint">
+                  Cursor shape and blink behavior in live shells.
+                </span>
+              </div>
+              <div className="pro-row-control">
+                <ProSelect
+                  ariaLabel="Terminal cursor shape"
+                  value={appearance.cursorStyle}
+                  options={CURSOR_OPTIONS}
+                  onChange={(cursorStyle) => onChangeAppearance({ ...appearance, cursorStyle })}
+                />
+                <span className="pro-row-hint">Blink</span>
+                <RuneSwitch
+                  checked={appearance.cursorBlink}
+                  ariaLabel="Blink terminal cursor"
+                  onToggle={() =>
+                    onChangeAppearance({ ...appearance, cursorBlink: !appearance.cursorBlink })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Glass backdrop</span>
+                <span className="pro-row-hint">
+                  Subtle atmospheric window frame behind floating tiles.
+                </span>
+              </div>
+              <RuneSwitch
+                checked={appearance.glassBackdrop}
+                ariaLabel="Toggle glass backdrop"
+                onToggle={() =>
+                  onChangeAppearance({ ...appearance, glassBackdrop: !appearance.glassBackdrop })
+                }
+              />
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Privacy blur</span>
+                <span className="pro-row-hint">
+                  Blur target hostnames and request URLs for demos; hover to reveal.
+                </span>
+              </div>
+              <RuneSwitch
+                checked={appearance.privacyBlur}
+                ariaLabel="Toggle privacy blur"
+                onToggle={() =>
+                  onChangeAppearance({ ...appearance, privacyBlur: !appearance.privacyBlur })
+                }
+              />
+            </div>
+
+            <div className="pro-row-footer">
+              <span className="pro-footer-status mono">
+                Geist Mono {appearance.termFontSize}px, {appearance.layout}
+              </span>
+              <button
+                type="button"
+                className="wb-btn wb-btn-ghost"
+                onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
+              >
+                <RefreshIcon size={13} />
+                Reset defaults
+              </button>
+            </div>
+          </div>
+        </section>
 
         <section>
           <div className="pro-section-head">

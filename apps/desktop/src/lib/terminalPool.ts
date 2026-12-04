@@ -1,6 +1,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import type { CursorShape } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
 import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
 
@@ -65,10 +66,21 @@ interface PooledTerminal {
 
 const pool = new Map<string, PooledTerminal>();
 let currentTheme: ThemeMode = "dark";
+let currentAccentHex: string | null = null;
+let currentTermFontSize = 13;
+let currentCursorStyle: CursorShape = "block";
+let currentCursorBlink = true;
 let currentMeta = { proxyAddr: null as string | null, labBaseUrl: null as string | null };
 
 function themePalette(theme: ThemeMode): ITheme {
-  return theme === "dark" ? TERN_DARK_XTERM : TERN_LIGHT_XTERM;
+  const base = theme === "dark" ? TERN_DARK_XTERM : TERN_LIGHT_XTERM;
+  if (!currentAccentHex) {
+    return base;
+  }
+  return {
+    ...base,
+    cursor: currentAccentHex,
+  };
 }
 
 export function setTerminalPoolMeta(proxyAddr: string | null, labBaseUrl: string | null): void {
@@ -81,6 +93,34 @@ export function setTerminalPoolTheme(theme: ThemeMode): void {
   for (const entry of pool.values()) {
     if (!entry.disposed) {
       entry.term.options.theme = pal;
+    }
+  }
+}
+
+export function setTerminalPoolAppearance(opts: {
+  theme: ThemeMode;
+  accentHex: string;
+  fontSize: number;
+  cursorStyle: CursorShape;
+  cursorBlink: boolean;
+}): void {
+  currentTheme = opts.theme;
+  currentAccentHex = opts.accentHex;
+  currentTermFontSize = opts.fontSize;
+  currentCursorStyle = opts.cursorStyle;
+  currentCursorBlink = opts.cursorBlink;
+  const pal = themePalette(opts.theme);
+  for (const entry of pool.values()) {
+    if (entry.disposed) {
+      continue;
+    }
+    const sizeChanged = entry.term.options.fontSize !== opts.fontSize;
+    entry.term.options.theme = pal;
+    entry.term.options.fontSize = opts.fontSize;
+    entry.term.options.cursorStyle = opts.cursorStyle;
+    entry.term.options.cursorBlink = opts.cursorBlink;
+    if (sizeChanged) {
+      fitTerminal(entry.sessionId);
     }
   }
 }
@@ -106,9 +146,10 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     cols: 100,
     rows: 26,
     convertEol: false,
-    cursorBlink: true,
+    cursorBlink: currentCursorBlink,
+    cursorStyle: currentCursorStyle,
     fontFamily: monoFont,
-    fontSize: 13,
+    fontSize: currentTermFontSize,
     lineHeight: 1.48,
     letterSpacing: 0,
     scrollback: 5000,

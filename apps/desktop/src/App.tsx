@@ -25,6 +25,13 @@ import { SettingsPane } from "./components/SettingsPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { TrafficPane } from "./components/TrafficPane";
+import {
+  type AppearanceConfig,
+  applyAppearanceToDocument,
+  loadAppearance,
+  resolveAccentHex,
+  saveAppearance,
+} from "./lib/appearance";
 import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./lib/ipc";
 import {
   closeLeaf,
@@ -40,8 +47,8 @@ import {
 import {
   disposeTerminal,
   pasteToTerminal,
+  setTerminalPoolAppearance,
   setTerminalPoolMeta,
-  setTerminalPoolTheme,
 } from "./lib/terminalPool";
 import type {
   AcpProvider,
@@ -57,7 +64,6 @@ import type {
   PendingInterceptItem,
   PluginItem,
   RewriteRuleItem,
-  ThemeMode,
   TrafficExchangeItem,
   VaultRoleItem,
   WorkspaceInfoPayload,
@@ -131,18 +137,12 @@ interface NativeRegistryPlugin {
   guide_markdown: string;
 }
 
-function readInitialTheme(): ThemeMode {
-  if (typeof window !== "undefined") {
-    const saved = window.localStorage.getItem("penta-theme");
-    if (saved === "light" || saved === "dark") {
-      return saved;
-    }
-  }
-  return "dark";
-}
-
 export function App() {
-  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [appearance, setAppearance] = useState<AppearanceConfig>(loadAppearance);
+  const theme = appearance.theme;
+  const setTheme = useCallback((updater: (prev: "dark" | "light") => "dark" | "light") => {
+    setAppearance((prev) => ({ ...prev, theme: updater(prev.theme) }));
+  }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
@@ -216,14 +216,16 @@ export function App() {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    setTerminalPoolTheme(theme);
-    try {
-      window.localStorage.setItem("penta-theme", theme);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [theme]);
+    applyAppearanceToDocument(appearance);
+    saveAppearance(appearance);
+    setTerminalPoolAppearance({
+      theme: appearance.theme,
+      accentHex: resolveAccentHex(appearance.accent, appearance.theme),
+      fontSize: appearance.termFontSize,
+      cursorStyle: appearance.cursorStyle,
+      cursorBlink: appearance.cursorBlink,
+    });
+  }, [appearance]);
 
   useEffect(() => {
     setTerminalPoolMeta(proxyAddr, labBaseUrl);
@@ -805,6 +807,7 @@ export function App() {
     handleToggleProxy,
     handleStartLab,
     handleRunAssessment,
+    setTheme,
   ]);
 
   const handleSaveNotes = async () => {
@@ -974,6 +977,8 @@ export function App() {
       case "settings":
         return (
           <SettingsPane
+            appearance={appearance}
+            onChangeAppearance={setAppearance}
             scopeHosts={scopeHosts}
             denyHosts={denyHosts}
             allowLoopbackLab={allowLoopbackLab}
