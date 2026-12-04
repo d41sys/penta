@@ -177,7 +177,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             autonomous agent.
           </span>
           <button type="button" className="wb-btn wb-btn-primary" onClick={onStartLab}>
-            Start local practice lab
+            Start Practice Lab
           </button>
         </div>
       ) : (

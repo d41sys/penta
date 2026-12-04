@@ -86,7 +86,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                 execute(filtered[clampedCursor]);
               }
             }}
-            placeholder="Jump to view, toggle proxy, start lab, switch theme..."
+            placeholder="Jump to view, toggle proxy, start lab, switch theme…"
           />
           <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onClose}>
             Esc

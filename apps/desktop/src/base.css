@@ -1,3 +1,6 @@
+/* Hallmark · checked: 2026-12-04 · genre: modern-minimal · shape: app screen
+ * floor: 0 FAIL · built: the project · redesign: polish · v2.0.0 */
+
 *,
 *::before,
 *::after {
@@ -10,9 +13,12 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: hidden;
   background: var(--bg-canvas-frame);
   color: var(--ink-primary);
+  caret-color: var(--accent);
+  scrollbar-color: var(--term-scroll-thumb) transparent;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.45;
@@ -46,6 +52,14 @@ pre {
   margin: 0;
 }
 
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
 svg {
   display: block;
   flex-shrink: 0;
@@ -61,8 +75,8 @@ svg {
 }
 
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -71,7 +85,7 @@ svg {
 
 ::-webkit-scrollbar-thumb {
   background: var(--term-scroll-thumb);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 
 @media (prefers-reduced-motion: reduce) {

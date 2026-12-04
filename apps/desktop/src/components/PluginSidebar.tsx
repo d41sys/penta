@@ -55,7 +55,7 @@ export function PluginSidebar({
             style={{ flex: 1, maxWidth: 280 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter tools or capabilities..."
+            placeholder="Filter tools or capabilities…"
           />
           <div className="wb-toolbar-group" style={{ gap: 2 }}>
             {(
@@ -145,11 +145,12 @@ export function PluginSidebar({
 
         <div className="wb-pane">
           <div className="wb-pane-header">
-            <span>{selected ? `${selected.name} — Usage guide` : "Tool guide"}</span>
+            <span>{selected ? `${selected.name} usage guide` : "Tool guide"}</span>
             {selected && (
-              <span className="wb-pill mono">
-                Tier {selected.tier} · v{selected.version}
-              </span>
+              <div className="wb-toolbar-group">
+                <span className="wb-pill mono">Tier {selected.tier}</span>
+                <span className="wb-pill mono">v{selected.version}</span>
+              </div>
             )}
           </div>
           <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>

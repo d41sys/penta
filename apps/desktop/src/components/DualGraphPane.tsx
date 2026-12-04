@@ -11,6 +11,7 @@ import "@xyflow/react/dist/style.css";
 import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import type { GraphEdgeData, GraphNodeData } from "../lib/types";
+import { CodeViewer } from "./CodeViewer";
 
 interface Props {
   assetNodes: GraphNodeData[];
@@ -80,30 +81,27 @@ export function DualGraphPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <span className="wb-page-title">Attack Graph</span>
-          <div className="wb-seg">
-            <button
-              type="button"
-              className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
-              onClick={() => {
-                setGraphView("asset");
-                setSelectedNodeId(null);
-              }}
-            >
-              Asset graph ({assetNodes.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
-              onClick={() => {
-                setGraphView("exploration");
-                setSelectedNodeId(null);
-              }}
-            >
-              Exploration graph ({explorationNodes.length})
-            </button>
-          </div>
+        <div className="wb-seg">
+          <button
+            type="button"
+            className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
+            onClick={() => {
+              setGraphView("asset");
+              setSelectedNodeId(null);
+            }}
+          >
+            Asset graph ({assetNodes.length})
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
+            onClick={() => {
+              setGraphView("exploration");
+              setSelectedNodeId(null);
+            }}
+          >
+            Exploration graph ({explorationNodes.length})
+          </button>
         </div>
 
         <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
@@ -149,7 +147,7 @@ export function DualGraphPane({
             <Controls />
             <MiniMap
               nodeColor="var(--accent)"
-              maskColor="rgba(0, 0, 0, 0.18)"
+              maskColor="var(--scrim)"
               style={{
                 background: "var(--bg-surface)",
                 border: "1px solid var(--border-subtle)",
@@ -194,9 +192,7 @@ export function DualGraphPane({
                 {selectedNode.id}
               </div>
               {selectedNode.metadata && (
-                <div className="penta-code-block" style={{ margin: 0 }}>
-                  <pre>{selectedNode.metadata}</pre>
-                </div>
+                <CodeViewer code={selectedNode.metadata} language="json" showLineNumbers={false} />
               )}
             </div>
           )}

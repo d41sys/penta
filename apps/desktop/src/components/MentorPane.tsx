@@ -3,6 +3,7 @@ import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { ProSelect } from "./ProSelect";
 
 interface Props {
   mode: OperatingMode;
@@ -62,7 +63,7 @@ export function MentorPane({
           {
             id: Date.now() + 1,
             role: "agent",
-            text: `Completed ${res.turns_executed} turns · ${res.tool_calls_executed} tool calls · ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
+            text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
           },
         ]);
         onRefreshWorkspace();
@@ -118,7 +119,7 @@ export function MentorPane({
         </div>
 
         <span className="wb-pill mono">
-          {llmConfig.provider} · {llmConfig.model}
+          {llmConfig.provider} / {llmConfig.model}
         </span>
       </div>
 
@@ -207,16 +208,16 @@ export function MentorPane({
               <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
                 ACP adapter
               </span>
-              <select
-                aria-label="ACP Provider"
-                className="wb-select"
+              <ProSelect
+                ariaLabel="ACP Provider"
                 value={acpProvider}
-                onChange={(e) => onChangeAcpProvider(e.target.value as AcpProvider)}
-              >
-                <option value="claude_code">Claude Code (claude-agent-acp)</option>
-                <option value="codex">Codex (codex-acp)</option>
-                <option value="github_copilot">GitHub Copilot (github-copilot-cli)</option>
-              </select>
+                options={[
+                  { value: "claude_code", label: "Claude Code (claude-agent-acp)" },
+                  { value: "codex", label: "Codex (codex-acp)" },
+                  { value: "github_copilot", label: "GitHub Copilot (github-copilot-cli)" },
+                ]}
+                onChange={onChangeAcpProvider}
+              />
               <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
                 Tool calls are scope-gated and redacted by penta-policy.
               </span>
@@ -249,8 +250,7 @@ export function MentorPane({
                     maxWidth: "82%",
                     padding: "9px 13px",
                     borderRadius: 9,
-                    background:
-                      entry.role === "user" ? "var(--bg-active)" : "rgba(255, 255, 255, 0.025)",
+                    background: entry.role === "user" ? "var(--bg-active)" : "var(--surface-tint)",
                     border:
                       entry.role === "user"
                         ? "1px solid var(--border-strong)"
@@ -279,17 +279,17 @@ export function MentorPane({
 
           <div
             style={{
-              padding: "10px var(--space-md)",
+              padding: "var(--space-xs) var(--space-md)",
               borderTop: "1px solid var(--border-subtle)",
               display: "flex",
               alignItems: "center",
-              gap: 8,
+              gap: "var(--space-xs)",
             }}
           >
             <input
               aria-label="Autonomous agent objective"
               className="wb-input"
-              style={{ flex: 1, height: 32 }}
+              style={{ flex: 1 }}
               value={objective}
               onChange={(e) => setObjective(e.target.value)}
               onKeyDown={(e) => {
@@ -297,17 +297,16 @@ export function MentorPane({
                   void handleRunAgent();
                 }
               }}
-              placeholder="Message the scoped agent (Enter to send)..."
+              placeholder="Message the scoped agent (Enter to send)…"
             />
             <button
               type="button"
               className="wb-btn wb-btn-primary"
-              style={{ height: 32 }}
               disabled={busy || !objective.trim()}
               onClick={() => void handleRunAgent()}
             >
               {busy ? <Play size={12} /> : <Send size={12} />}
-              {busy ? "Running" : "Send"}
+              {busy ? "Running…" : "Send"}
             </button>
           </div>
         </div>

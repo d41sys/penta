@@ -2,6 +2,7 @@ import { CheckCircle2, Lock, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
+import { ProSelect } from "./ProSelect";
 
 interface Props {
   scopeHosts: string[];
@@ -71,8 +72,8 @@ export function SettingsPane({
     if (res) {
       const msg =
         res.missing_or_corrupt.length === 0
-          ? `Verified ${res.checked_blobs} blobs · OK`
-          : `${res.missing_or_corrupt.length} blob mismatch`;
+          ? `Verified ${res.checked_blobs} blobs cleanly.`
+          : `${res.missing_or_corrupt.length} blob mismatch(es) detected.`;
       setIntegrityStatus(msg);
       setStatusMessage(
         res.missing_or_corrupt.length === 0
@@ -173,9 +174,9 @@ export function SettingsPane({
               <span className="pro-row-hint mono">
                 <ShieldCheck
                   size={12}
-                  style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }}
+                  style={{ display: "inline", verticalAlign: "-2px", marginRight: 6 }}
                 />
-                {scopeHosts.length} allowed · {denyHosts.length} denied
+                {scopeHosts.length} allowed, {denyHosts.length} denied
               </span>
               <button
                 type="button"
@@ -201,22 +202,22 @@ export function SettingsPane({
                 <span className="pro-row-label">Role &amp; header</span>
                 <span className="pro-row-hint">Identity slot and HTTP header name to inject.</span>
               </div>
-              <div className="pro-row-control">
-                <select
-                  aria-label="Vault role"
-                  className="wb-select"
+              <div className="pro-row-control pro-row-control-fixed">
+                <ProSelect
+                  ariaLabel="Vault role"
                   value={vaultRole}
-                  onChange={(e) => setVaultRole(e.target.value)}
-                >
-                  <option value="user_a">UserA</option>
-                  <option value="user_b">UserB</option>
-                  <option value="admin">Admin</option>
-                  <option value="anon">Anon</option>
-                </select>
+                  options={[
+                    { value: "user_a", label: "UserA" },
+                    { value: "user_b", label: "UserB" },
+                    { value: "admin", label: "Admin" },
+                    { value: "anon", label: "Anon" },
+                  ]}
+                  onChange={setVaultRole}
+                />
                 <input
                   aria-label="Vault header name"
                   className="wb-input mono"
-                  style={{ width: 168 }}
+                  style={{ flex: 1, minWidth: 0 }}
                   value={vaultHeader}
                   onChange={(e) => setVaultHeader(e.target.value)}
                   placeholder="Authorization"
@@ -231,12 +232,12 @@ export function SettingsPane({
                   Bearer token or Cookie value (never stored plaintext).
                 </span>
               </div>
-              <div className="pro-row-control">
+              <div className="pro-row-control pro-row-control-fixed">
                 <input
                   aria-label="Vault secret token"
                   type="password"
                   className="wb-input mono"
-                  style={{ width: 210 }}
+                  style={{ flex: 1, minWidth: 0 }}
                   value={vaultSecret}
                   onChange={(e) => setVaultSecret(e.target.value)}
                   onKeyDown={(e) => {
@@ -244,7 +245,7 @@ export function SettingsPane({
                       handleSealCredential();
                     }
                   }}
-                  placeholder="Bearer eyJ..."
+                  placeholder="Bearer eyJ…"
                 />
                 <button
                   type="button"
@@ -292,13 +293,16 @@ export function SettingsPane({
                 <span className="pro-row-label">Provider &amp; model</span>
                 <span className="pro-row-hint">Select runtime preset and model identifier.</span>
               </div>
-              <div className="pro-row-control">
-                <select
-                  aria-label="LLM Provider"
-                  className="wb-select"
+              <div className="pro-row-control pro-row-control-fixed">
+                <ProSelect
+                  ariaLabel="LLM Provider"
                   value={llmConfig.provider}
-                  onChange={(e) => {
-                    const p = e.target.value as LlmConfig["provider"];
+                  options={[
+                    { value: "ollama", label: "Ollama (local)" },
+                    { value: "anthropic", label: "Anthropic" },
+                    { value: "openai", label: "OpenAI compatible" },
+                  ]}
+                  onChange={(p) => {
                     const defaults =
                       p === "anthropic"
                         ? {
@@ -316,15 +320,11 @@ export function SettingsPane({
                             };
                     onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
                   }}
-                >
-                  <option value="ollama">Ollama (local)</option>
-                  <option value="anthropic">Anthropic</option>
-                  <option value="openai">OpenAI compatible</option>
-                </select>
+                />
                 <input
                   aria-label="LLM Model"
                   className="wb-input mono"
-                  style={{ width: 185 }}
+                  style={{ flex: 1, minWidth: 0 }}
                   value={llmConfig.model}
                   onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
                 />
@@ -338,8 +338,7 @@ export function SettingsPane({
               </div>
               <input
                 aria-label="LLM Base URL"
-                className="wb-input mono"
-                style={{ width: 320, maxWidth: "56%" }}
+                className="wb-input mono pro-row-control-fixed"
                 value={llmConfig.baseUrl}
                 onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
               />
@@ -353,8 +352,7 @@ export function SettingsPane({
               <input
                 aria-label="LLM API Key"
                 type="password"
-                className="wb-input mono"
-                style={{ width: 320, maxWidth: "56%" }}
+                className="wb-input mono pro-row-control-fixed"
                 value={llmConfig.apiKey}
                 onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
                 placeholder="Blank for local Ollama"

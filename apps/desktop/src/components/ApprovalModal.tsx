@@ -1,5 +1,6 @@
 import { ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../lib/types";
+import { CodeViewer } from "./CodeViewer";
 
 interface Props {
   approval: PendingApproval | null;
@@ -31,13 +32,12 @@ export function ApprovalModal({ approval, onApprove, onDeny }: Props) {
           {approval.actionSummary}
         </p>
 
-        <div className="penta-code-block" style={{ margin: 0 }}>
-          <div className="penta-code-bar">
-            <span>Command preview</span>
-            <span className="wb-pill accent">{approval.risk}</span>
-          </div>
-          <pre>{approval.commandPreview}</pre>
-        </div>
+        <CodeViewer
+          code={approval.commandPreview}
+          language="bash"
+          label={`Command preview (${approval.risk})`}
+          showLineNumbers={false}
+        />
 
         <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>{approval.reason}</p>
 

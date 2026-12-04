@@ -115,7 +115,12 @@ export function SplitTree({
               <button
                 type="button"
                 className="wb-term-icon-btn"
-                style={{ width: "auto", paddingInline: 6, gap: 4, fontSize: 10 }}
+                style={{
+                  width: "auto",
+                  paddingInline: "var(--space-xs)",
+                  gap: "var(--space-2xs)",
+                  fontSize: "var(--text-2xs)",
+                }}
                 title={`Export HTTP_PROXY=http://${proxyAddr}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -126,7 +131,7 @@ export function SplitTree({
                 }}
               >
                 <Radio size={11} strokeWidth={1.5} />
-                <span>proxy</span>
+                <span>Proxy</span>
               </button>
             )}
             <button

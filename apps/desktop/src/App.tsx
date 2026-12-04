@@ -788,7 +788,7 @@ export function App() {
       {
         id: "act-theme",
         group: "Theme",
-        label: theme === "dark" ? "Switch to Kami (warm light)" : "Switch to Tokyo Night (dark)",
+        label: theme === "dark" ? "Switch to Kami (light)" : "Switch to Dark Glass (dark)",
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
     ];
@@ -1064,7 +1064,7 @@ export function App() {
             {addMenuOpen && (
               <div className="tern-popover" style={{ left: addMenuLeft }}>
                 <div className="tern-popover-head">
-                  <span>OPEN TAB OR SPLIT</span>
+                  <span>Open tab or split</span>
                   <span>⌘K</span>
                 </div>
                 {PANE_CATALOG.map((item) => (
@@ -1155,14 +1155,14 @@ export function App() {
               onClick={() => void handleRunAssessment()}
             >
               <Play size={14} strokeWidth={1.5} />
-              <span>{assessmentBusy ? "scan" : "assess"}</span>
+              <span>{assessmentBusy ? "Scanning…" : "Assess"}</span>
             </button>
           ) : (
             <button
               type="button"
               className="tern-tool-icon"
-              aria-label="Start local practice lab"
-              title="Start local practice lab"
+              aria-label="Start Practice Lab"
+              title="Start Practice Lab"
               onClick={() => void handleStartLab()}
             >
               <FlaskConical size={15} strokeWidth={1.4} />

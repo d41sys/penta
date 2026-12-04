@@ -23,6 +23,7 @@ import type {
   WsFrameItem,
 } from "../lib/types";
 import { CodeViewer, parseRawHttp } from "./CodeViewer";
+import { ProSelect } from "./ProSelect";
 
 interface Props {
   section: "history" | "intercept" | "repeater";
@@ -389,7 +390,7 @@ export function TrafficPane({
       if (res) {
         setNotice(
           `Probe ${res.url}: HTTP ${res.status_code}${res.title ? ` (${res.title})` : ""}${
-            res.detected_tech.length > 0 ? ` — ${res.detected_tech.join(", ")}` : ""
+            res.detected_tech.length > 0 ? `, tech: ${res.detected_tech.join(", ")}` : ""
           }`,
         );
         onRefreshTraffic();
@@ -416,10 +417,10 @@ export function TrafficPane({
         setRoleDiffResult(diff);
         onRefreshTraffic();
       } else {
-        setNotice("Role diff requires sealed Vault credentials inside Penta.app.");
+        setNotice("Role Diff requires sealed Vault credentials inside Penta.app.");
       }
     } catch (err) {
-      setNotice(`Role diff failed: ${String(err)}`);
+      setNotice(`Role Diff failed: ${String(err)}`);
     } finally {
       setRepBusy(false);
     }
@@ -480,7 +481,7 @@ export function TrafficPane({
               aria-label="Search traffic FTS5"
               value={searchQuery}
               onChange={(e) => void handleFtsSearch(e.target.value)}
-              placeholder="Filter traffic (FTS5 URL, headers, body)..."
+              placeholder="Filter traffic (FTS5 URL, headers, body)…"
               className="wb-input mono"
               style={{ flex: 1, maxWidth: 320 }}
             />
@@ -839,15 +840,15 @@ export function TrafficPane({
                 onChange={(e) => setRuleName(e.target.value)}
                 placeholder="Rule name"
               />
-              <select
-                aria-label="Rewrite phase"
-                className="wb-select"
+              <ProSelect
+                ariaLabel="Rewrite phase"
                 value={rulePhase}
-                onChange={(e) => setRulePhase(e.target.value as "request" | "response")}
-              >
-                <option value="request">Request</option>
-                <option value="response">Response</option>
-              </select>
+                options={[
+                  { value: "request", label: "Request" },
+                  { value: "response", label: "Response" },
+                ]}
+                onChange={setRulePhase}
+              />
               <input
                 aria-label="Path regex matcher"
                 className="wb-input mono"
@@ -855,17 +856,15 @@ export function TrafficPane({
                 onChange={(e) => setRulePathRegex(e.target.value)}
                 placeholder="/api/.*"
               />
-              <select
-                aria-label="Rewrite action kind"
-                className="wb-select"
+              <ProSelect
+                ariaLabel="Rewrite action kind"
                 value={ruleActionKind}
-                onChange={(e) =>
-                  setRuleActionKind(e.target.value as "set_header" | "replace_body_regex")
-                }
-              >
-                <option value="set_header">Set header</option>
-                <option value="replace_body_regex">Replace body</option>
-              </select>
+                options={[
+                  { value: "set_header", label: "Set header" },
+                  { value: "replace_body_regex", label: "Replace body" },
+                ]}
+                onChange={setRuleActionKind}
+              />
               <input
                 aria-label="Header name or regex pattern"
                 className="wb-input mono"
@@ -963,26 +962,28 @@ export function TrafficPane({
     );
   }
 
-  // Repeater section — Bruno/HTTPie unified URL bar + syntax-highlighted inspector
+  // Repeater section: unified request bar + syntax-highlighted inspector
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
-      <div className="wb-toolbar" style={{ gap: 8 }}>
-        <div className="pro-urlbar">
-          <select
-            aria-label="Replay HTTP method"
-            className={`pro-urlbar-method ${methodClass(repMethod)}`}
+      <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
+        <div className="pro-request-bar">
+          <ProSelect
+            ariaLabel="Replay HTTP method"
+            variant="request-method"
             value={repMethod}
-            onChange={(e) => setRepMethod(e.target.value)}
-          >
-            <option value="GET">GET</option>
-            <option value="POST">POST</option>
-            <option value="PUT">PUT</option>
-            <option value="PATCH">PATCH</option>
-            <option value="DELETE">DELETE</option>
-          </select>
+            valueClassName={methodClass(repMethod)}
+            options={[
+              { value: "GET", label: "GET", className: "m-get mono" },
+              { value: "POST", label: "POST", className: "m-post mono" },
+              { value: "PUT", label: "PUT", className: "m-put mono" },
+              { value: "PATCH", label: "PATCH", className: "m-put mono" },
+              { value: "DELETE", label: "DELETE", className: "m-delete mono" },
+            ]}
+            onChange={setRepMethod}
+          />
           <input
             aria-label="Replay target URL"
-            className="pro-urlbar-input"
+            className="pro-request-input"
             value={repUrl}
             onChange={(e) => setRepUrl(e.target.value)}
             onKeyDown={(e) => {
@@ -1003,7 +1004,7 @@ export function TrafficPane({
             onClick={() => void handleSendRepeater()}
           >
             <Play size={11} />
-            {repBusy ? "Sending..." : "Send"}
+            {repBusy ? "Sending…" : "Send"}
           </button>
           <button
             type="button"
@@ -1023,7 +1024,7 @@ export function TrafficPane({
             onClick={() => void handleRoleDiff()}
           >
             <GitCompare size={12} />
-            Role diff
+            Role Diff
           </button>
         </div>
       </div>
@@ -1046,7 +1047,7 @@ export function TrafficPane({
           <span className="mono">
             {roleDiffResult.baseline_role} HTTP {roleDiffResult.baseline_status} vs{" "}
             {roleDiffResult.test_role} HTTP {roleDiffResult.test_status} (similarity{" "}
-            {Math.round(roleDiffResult.similarity_ratio * 100)}%) —{" "}
+            {Math.round(roleDiffResult.similarity_ratio * 100)}%):{" "}
             {roleDiffResult.potential_auth_bypass ? "Potential IDOR" : "Isolated"}
           </span>
           <button
@@ -1082,7 +1083,14 @@ export function TrafficPane({
           </div>
 
           {repEditTab === "headers" ? (
-            <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+            <div
+              style={{
+                padding: "var(--space-sm)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
               <label className="wb-field">
                 <span>Authorization header</span>
                 <input
@@ -1090,13 +1098,13 @@ export function TrafficPane({
                   className="wb-input mono"
                   value={repAuthHeader}
                   onChange={(e) => setRepAuthHeader(e.target.value)}
-                  placeholder="Bearer eyJ..."
+                  placeholder="Bearer eyJ…"
                 />
               </label>
               <span className="pro-row-hint">
                 DNS-pinned and scope-gated in Rust. Sealed Vault identities can be compared directly
                 with{" "}
-                <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>Role diff</strong>.
+                <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>Role Diff</strong>.
               </span>
             </div>
           ) : (

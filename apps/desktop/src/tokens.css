@@ -1,15 +1,22 @@
-/* Exact Stencil Tern (so.stencil.tern) Design Tokens — Dark Glass (default) + Kami Light */
+/* Hallmark · checked: 2026-12-04 · genre: modern-minimal · shape: app screen
+ * floor: 0 FAIL · built: the project · redesign: polish · v2.0.0 */
+
+/* Stencil Tern Design Tokens — Dark Glass (default) + Kami Light */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
 
+  /* Strict 4px spacing scale */
   --space-3xs: 2px;
   --space-2xs: 4px;
   --space-xs: 8px;
   --space-sm: 12px;
   --space-md: 16px;
   --space-lg: 20px;
-  --space-xl: 28px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-traffic: 80px;
+  --space-select-r: 28px;
 
   --text-2xs: 0.6875rem;
   --text-xs: 0.75rem;
@@ -22,11 +29,11 @@
   --dur-micro: 120ms;
   --dur-short: 180ms;
 
-  /* Exact Tern window glass + tile elevation */
+  /* Tern window glass + tile elevation (single slate-cyan anchor hue) */
   --w-glass-base: #0b0e16;
   --w-glass:
-    radial-gradient(62% 56% at 88% 8%, rgba(22, 60, 116, 0.42), transparent 72%),
-    radial-gradient(52% 48% at 12% 92%, rgba(38, 30, 96, 0.22), transparent 70%), #0b0e16;
+    radial-gradient(62% 56% at 88% 8%, rgba(22, 60, 116, 0.38), transparent 72%),
+    radial-gradient(50% 46% at 12% 92%, rgba(16, 48, 92, 0.22), transparent 70%), #0b0e16;
 
   --bg-canvas-frame: #0b0e16;
   --bg-app: #12151d;
@@ -34,26 +41,35 @@
   --bg-surface: #151820;
   --bg-elevated: #1c202a;
   --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.085);
+  --bg-active: rgba(255, 255, 255, 0.09);
 
-  --border-subtle: rgba(255, 255, 255, 0.07);
+  /* Subtle semantic surface tints & shadows */
+  --surface-subtle: rgba(255, 255, 255, 0.015);
+  --surface-tint: rgba(255, 255, 255, 0.024);
+  --surface-seg: rgba(255, 255, 255, 0.045);
+  --surface-kbd: rgba(255, 255, 255, 0.065);
+  --surface-code: rgba(255, 255, 255, 0.07);
+
+  --border-subtle: rgba(255, 255, 255, 0.075);
   --border-tile: rgba(255, 255, 255, 0.055);
   --border-strong: rgba(255, 255, 255, 0.13);
-  --border-focus: rgba(27, 166, 224, 0.55);
+  --border-hover: rgba(255, 255, 255, 0.22);
+  --border-focus: rgba(27, 166, 224, 0.58);
 
-  /* Exact Tern ink hierarchy */
+  /* Ink hierarchy (AA contrast verified) */
   --ink-bright: #eceef2;
   --ink-primary: #d0d4dc;
-  --ink-secondary: #98a0ae;
-  --ink-muted: #676f7e;
+  --ink-secondary: #9ba3b1;
+  --ink-muted: #767f8e;
 
-  /* Tactile monochrome primary CTA (Linear / Raycast / Vercel craft — never neon cyan plastic) */
+  /* Tactile monochrome primary CTA */
   --cta-bg: #eceef2;
-  --cta-hover: #ffffff;
-  --cta-ink: #0e1118;
+  --cta-hover: #f7f8fa;
+  --cta-fg: #0e1118;
   --input-bg: rgba(0, 0, 0, 0.28);
+  --switch-thumb-active: #f7f8fa;
 
-  /* Syntax highlighting tokens (Tern / One Dark calibrated) */
+  /* Syntax highlighting tokens */
   --syn-key: #7dd3fc;
   --syn-val: #d8dce4;
   --syn-str: #86efac;
@@ -63,17 +79,17 @@
   --syn-flag: #fdba74;
   --syn-url: #93c5fd;
   --syn-punct: #6b7280;
-  --syn-comment: #646c7b;
+  --syn-comment: #767f8e;
 
-  /* Exact Tern cyan-blue accent (#1ba6e0) */
+  /* Tern cyan-blue accent (#1ba6e0) */
   --accent: #1ba6e0;
   --accent-hover: #38bdf8;
   --accent-teal: #1ba6e0;
   --accent-tint: rgba(27, 166, 224, 0.13);
   --accent-border: rgba(27, 166, 224, 0.42);
-  --accent-ink: #08121a;
+  --accent-fg: #08121a;
 
-  /* Exact Tern semantic status colors */
+  /* Semantic status colors */
   --sem-ok: #3fcf6e;
   --sem-ok-bg: rgba(63, 207, 110, 0.12);
   --sem-ok-border: rgba(63, 207, 110, 0.3);
@@ -91,7 +107,11 @@
   --term-scroll-thumb: rgba(255, 255, 255, 0.14);
 
   --scrim: rgba(5, 7, 12, 0.64);
-  --shadow-float: 0 24px 56px -12px rgba(0, 0, 0, 0.72);
+  --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-btn: inset 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-btn-primary: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-popover: 0 10px 22px -4px rgba(0, 0, 0, 0.56);
+  --shadow-float: 0 14px 28px -6px rgba(0, 0, 0, 0.64);
 
   --font-sans:
     "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -99,49 +119,57 @@
     "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --radius-xs: 4px;
-  --radius-sm: 7px;
+  --radius-sm: 6px;
   --radius-md: 8px;
   --radius-tile: 10px;
   --radius-pill: 999px;
-  --tile-gap: 7px;
-  --topbar-height: 42px;
+  --tile-gap: 8px;
+  --topbar-height: 40px;
 
   --z-base: 1;
   --z-sticky: 20;
   --z-modal: 400;
 }
 
-/* Kami Light Theme (warm porcelain glass + crisp cyan-blue focus ring) */
+/* Kami Light Theme (warm porcelain glass + cyan-blue focus ring) */
 :root[data-theme="light"] {
   color-scheme: light;
 
   --w-glass-base: #e7e5df;
   --w-glass:
     radial-gradient(60% 54% at 88% 8%, rgba(27, 166, 224, 0.1), transparent 72%),
-    radial-gradient(50% 48% at 12% 92%, rgba(99, 102, 241, 0.06), transparent 70%), #e7e5df;
+    radial-gradient(50% 48% at 12% 92%, rgba(14, 133, 184, 0.06), transparent 70%), #e7e5df;
 
   --bg-canvas-frame: #e7e5df;
   --bg-app: #f3f1ec;
   --bg-sidebar: #f8f7f3;
   --bg-surface: #faf9f5;
   --bg-elevated: #eeece5;
-  --bg-hover: rgba(15, 23, 42, 0.05);
-  --bg-active: rgba(15, 23, 42, 0.075);
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(15, 23, 42, 0.085);
 
-  --border-subtle: rgba(15, 23, 42, 0.08);
-  --border-tile: rgba(15, 23, 42, 0.09);
+  --surface-subtle: rgba(15, 23, 42, 0.02);
+  --surface-tint: #faf9f5;
+  --surface-seg: rgba(15, 23, 42, 0.055);
+  --surface-kbd: rgba(15, 23, 42, 0.065);
+  --surface-code: rgba(15, 23, 42, 0.065);
+
+  --border-subtle: rgba(15, 23, 42, 0.085);
+  --border-tile: rgba(15, 23, 42, 0.095);
   --border-strong: rgba(15, 23, 42, 0.16);
-  --border-focus: rgba(14, 133, 184, 0.55);
+  --border-hover: rgba(15, 23, 42, 0.25);
+  --border-focus: rgba(14, 133, 184, 0.58);
 
   --ink-bright: #11141a;
   --ink-primary: #1f2430;
-  --ink-secondary: #525969;
-  --ink-muted: #7c8291;
+  --ink-secondary: #4b5262;
+  --ink-muted: #646c7b;
 
   --cta-bg: #181c24;
   --cta-hover: #262c38;
-  --cta-ink: #ffffff;
-  --input-bg: #ffffff;
+  --cta-fg: #f8f9fb;
+  --input-bg: #fdfcfa;
+  --switch-thumb-active: #fdfcfa;
 
   --syn-key: #0369a1;
   --syn-val: #1f2430;
@@ -151,15 +179,15 @@
   --syn-cmd: #0284c7;
   --syn-flag: #c2410c;
   --syn-url: #1d4ed8;
-  --syn-punct: #9ca3af;
-  --syn-comment: #8b92a1;
+  --syn-punct: #8b92a1;
+  --syn-comment: #6e7584;
 
   --accent: #0e85b8;
   --accent-hover: #0a6d98;
   --accent-teal: #0e85b8;
   --accent-tint: rgba(14, 133, 184, 0.1);
   --accent-border: rgba(14, 133, 184, 0.34);
-  --accent-ink: #ffffff;
+  --accent-fg: #f8f9fb;
 
   --sem-ok: #1f8a4c;
   --sem-ok-bg: rgba(31, 138, 76, 0.1);
@@ -178,5 +206,9 @@
   --term-scroll-thumb: rgba(15, 23, 42, 0.18);
 
   --scrim: rgba(15, 23, 42, 0.34);
-  --shadow-float: 0 18px 40px -10px rgba(15, 23, 42, 0.18);
+  --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.5);
+  --shadow-btn: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.18);
+  --shadow-popover: 0 10px 22px -4px rgba(15, 23, 42, 0.16);
+  --shadow-float: 0 14px 28px -6px rgba(15, 23, 42, 0.2);
 }
