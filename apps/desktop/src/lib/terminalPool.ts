@@ -59,9 +59,33 @@ interface PooledTerminal {
   term: Terminal;
   fit: FitAddon;
   previewLine: string;
+  sawFirstPrompt: boolean;
   unlisten: (() => void) | null;
   dataDispose: () => void;
   disposed: boolean;
+}
+
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const RE_CLEAR_THEN_NL = new RegExp(`(${ESC}\\[[0-9;?]*J)(?:\\r?\\n)+`);
+const RE_OSC = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
+const RE_CSI = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+
+/**
+ * Strip the leading blank line zsh/starship/oh-my-zsh emits right after PROMPT_SP
+ * (`\x1b[J\r\n`) on a brand-new terminal so the first prompt starts flush on row 0.
+ * Subsequent prompts keep their normal spacing untouched.
+ */
+function stripInitialLeadingBlankLine(data: string): { out: string; sawContent: boolean } {
+  let out = data.replace(RE_CLEAR_THEN_NL, "$1");
+  out = out.replace(/^(?:\r?\n)+/, "");
+  // Strip zsh PROMPT_SP partial-line flush (`%   \r \r`) before checking for visible prompt text
+  const stripped = out
+    .replace(RE_OSC, "")
+    .replace(RE_CSI, "")
+    .replace(/% +\r ?\r/g, "")
+    .trim();
+  return { out, sawContent: stripped.length > 0 };
 }
 
 const pool = new Map<string, PooledTerminal>();
@@ -150,7 +174,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     cursorStyle: currentCursorStyle,
     fontFamily: monoFont,
     fontSize: currentTermFontSize,
-    lineHeight: 1.48,
+    lineHeight: 1.38,
     letterSpacing: 0,
     scrollback: 5000,
     smoothScrollDuration: 80,
@@ -172,6 +196,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     term,
     fit,
     previewLine: "",
+    sawFirstPrompt: false,
     unlisten: null,
     dataDispose: () => {},
     disposed: false,
@@ -224,24 +249,41 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
   entry.dataDispose = () => sub.dispose();
 
   if (isTauriRuntime()) {
-    void (async () => {
-      entry.unlisten = await listenNative<PtyOutputEvent>("pty://output", (payload) => {
-        if (!entry.disposed && payload.session_id === sessionId) {
-          term.write(payload.data);
+    // Wait one animation frame after mount so FitAddon measures real cols/rows before spawning PTY
+    requestAnimationFrame(() => {
+      if (entry.disposed) {
+        return;
+      }
+      fitTerminal(sessionId);
+      void (async () => {
+        entry.unlisten = await listenNative<PtyOutputEvent>("pty://output", (payload) => {
+          if (entry.disposed || payload.session_id !== sessionId) {
+            return;
+          }
+          if (!entry.sawFirstPrompt) {
+            const cleaned = stripInitialLeadingBlankLine(payload.data);
+            if (cleaned.sawContent) {
+              entry.sawFirstPrompt = true;
+            }
+            term.write(cleaned.out);
+          } else {
+            term.write(payload.data);
+          }
+        });
+        const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
+          sessionId,
+          cols: term.cols,
+          rows: term.rows,
+        });
+        if (!entry.disposed && ensured?.existed && ensured.replay_utf8) {
+          entry.sawFirstPrompt = true;
+          term.write(ensured.replay_utf8);
         }
-      });
-      const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
-        sessionId,
-        cols: term.cols,
-        rows: term.rows,
-      });
-      if (!entry.disposed && ensured?.existed && ensured.replay_utf8) {
-        term.write(ensured.replay_utf8);
-      }
-      if (!entry.disposed) {
-        fitTerminal(sessionId);
-      }
-    })();
+        if (!entry.disposed) {
+          fitTerminal(sessionId);
+        }
+      })();
+    });
   } else {
     term.write("\x1b[90m╭─ ~/penta  \x1b[32mon main\x1b[90m\x1b[0m\r\n");
     term.write("\x1b[38;2;27;166;224m❯\x1b[0m ");

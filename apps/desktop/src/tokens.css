@@ -15,7 +15,7 @@
   --space-lg: 20px;
   --space-xl: 24px;
   --space-2xl: 32px;
-  --space-traffic: 84px;
+  --space-traffic: 80px;
   --space-select-r: 28px;
 
   --text-2xs: 0.71875rem;
@@ -136,7 +136,7 @@
   --radius-tile: 12px;
   --radius-pill: 999px;
   --tile-gap: 8px;
-  --topbar-height: 44px;
+  --topbar-height: 38px;
 
   --z-base: 1;
   --z-sticky: 20;
