@@ -2,6 +2,7 @@
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
+pub mod autonomous;
 pub mod llm;
 pub mod mentor;
 pub mod planner;
@@ -9,8 +10,13 @@ pub mod vault;
 pub mod verifier;
 
 pub use acp::{
-    AcpFrame, AcpProvider, build_prompt_frame, build_steering_frame, evaluate_acp_permission,
-    redact_acp_payload,
+    AcpFrame, AcpProvider, AcpSession, build_prompt_frame, build_steering_frame,
+    evaluate_acp_permission, redact_acp_payload,
+};
+pub use autonomous::{
+    AgentLoopError, AgentMessage, AutonomousConfig, AutonomousRunSummary, HttpLlmBackend,
+    LlmBackend, LlmTurnResponse, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema,
+    agent_tool_schemas, run_autonomous_loop,
 };
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
@@ -122,6 +128,175 @@ mod tests {
         assert_eq!(report.verified_findings.len(), 4);
         assert!(report.discovered_assets >= 5);
         assert_eq!(store.list_findings()?.len(), 4);
+        lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn autonomous_llm_loop_calls_tools_verifies_idor_records_and_replays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Boot real Practice Lab
+        let lab = start_practice_lab(0).await?;
+        let base_url = lab.base_url();
+
+        // 2. Boot a real local OpenAI-compatible mock LLM HTTP server returning tool calls
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let llm_addr = llm_listener.local_addr()?;
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let lab_url_for_llm = base_url.clone();
+        let counter_clone = Arc::clone(&turn_counter);
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 32 * 1024];
+                let _ = sock.read(&mut buf).await;
+                let step = counter_clone.fetch_add(1, Ordering::SeqCst);
+                let body = match step {
+                    0 => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Probing invoice 102 with role differential.",
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_auth_roles",
+                                        "arguments": json!({
+                                            "method": "GET",
+                                            "url": format!("{lab_url_for_llm}/api/invoices/102"),
+                                            "baseline_role": "user_b",
+                                            "test_role": "user_a"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 110, "completion_tokens": 35 }
+                    }),
+                    1 => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Confirming IDOR through PoC Verifier Gate.",
+                                "tool_calls": [{
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "verify_poc",
+                                        "arguments": json!({
+                                            "finding_id": "F-AUTO-IDOR",
+                                            "title": "Autonomous IDOR on /api/invoices/102",
+                                            "severity": "high",
+                                            "vuln_class": "CWE-639",
+                                            "summary": "UserA accessed UserB invoice #102",
+                                            "method": "GET",
+                                            "url": format!("{lab_url_for_llm}/api/invoices/102"),
+                                            "role": "user_a",
+                                            "expected_status": 200,
+                                            "expected_body_substring": "PENTA{idor_verified_102}"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 45 }
+                    }),
+                    _ => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Verified high-severity IDOR on /api/invoices/102."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 220, "completion_tokens": 20 }
+                    }),
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let mut vault = CredentialVault::generate_ephemeral();
+        vault.store_role_secret(
+            "alice",
+            AuthRole::UserA,
+            "Authorization",
+            "Bearer demo-token-alice",
+        )?;
+        vault.store_role_secret(
+            "bob",
+            AuthRole::UserB,
+            "Authorization",
+            "Bearer demo-token-bob",
+        )?;
+
+        let backend = HttpLlmBackend::new(
+            ModelProfile {
+                id: "test-frontier".to_string(),
+                provider: LlmProviderKind::OpenAiCompatible,
+                base_url: format!("http://{llm_addr}/v1/chat/completions"),
+                model: "gpt-test".to_string(),
+            },
+            Some("sk-test".to_string()),
+        );
+        let cfg = AutonomousConfig::new("sess-idor-live");
+        let summary = run_autonomous_loop(
+            &backend,
+            &cfg,
+            "Test /api/invoices/102 for cross-user authorization bypass.",
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+        )
+        .await?;
+
+        assert_eq!(summary.turns_executed, 3);
+        assert_eq!(summary.tool_calls_executed, 2);
+        assert_eq!(summary.verified_findings.len(), 1);
+        assert_eq!(summary.verified_findings[0].id, "F-AUTO-IDOR");
+        assert!(summary.final_answer.contains("Verified high-severity IDOR"));
+        assert_eq!(store.list_llm_turns("sess-idor-live")?.len(), 3);
+        assert_eq!(store.list_poc_replays("F-AUTO-IDOR")?.len(), 1);
+
+        // 3. Replay the exact recorded LLM session offline against the lab deterministically!
+        let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
+        let replay_store = WorkspaceStore::open_in_memory()?;
+        let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
+        replay_cfg.record_turns = false;
+        let replayed = run_autonomous_loop(
+            &replay_backend,
+            &replay_cfg,
+            "Replay assessment",
+            &policy,
+            &replay_store,
+            None,
+            &bus,
+            &vault,
+            None,
+        )
+        .await?;
+        assert_eq!(replayed.turns_executed, 3);
+        assert_eq!(replayed.verified_findings.len(), 1);
+        assert_eq!(replayed.verified_findings[0].id, "F-AUTO-IDOR");
+
         lab.shutdown();
         Ok(())
     }

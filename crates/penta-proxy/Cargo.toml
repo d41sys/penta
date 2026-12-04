@@ -14,7 +14,9 @@ hyper-util.workspace = true
 penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
 rcgen.workspace = true
+regex.workspace = true
 rustls.workspace = true
+webpki-roots.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

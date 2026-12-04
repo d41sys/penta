@@ -9,6 +9,7 @@ description = "Unified security choke point: fail-closed scope gate, dial-time D
 [dependencies]
 brush-parser.workspace = true
 cap-std.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 hickory-resolver.workspace = true
 rand.workspace = true

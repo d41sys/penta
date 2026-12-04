@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MCP, sandboxed Luau, and Tier 0/1/2 runtimes."
 
 [dependencies]
+flate2.workspace = true
 hex.workspace = true
 mlua.workspace = true
 penta-core = { path = "../penta-core" }
@@ -16,8 +17,10 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

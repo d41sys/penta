@@ -3,6 +3,7 @@
 pub mod blobs;
 pub mod events;
 pub mod graph;
+pub mod har;
 pub mod store;
 pub mod workspace;
 
@@ -12,7 +13,11 @@ pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
-pub use store::{FindingRecord, StoreError, TrafficRecord, WorkspaceStore};
+pub use har::{HarError, export_traffic_har, import_traffic_har};
+pub use store::{
+    FindingRecord, IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord,
+    StoreError, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+};
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
     init_workspace, load_manifest,
@@ -70,7 +75,10 @@ mod tests {
         assert!(manifest.scope.allow_loopback_lab);
 
         let store = WorkspaceStore::open(&layout.db_file)?;
-        assert_eq!(store.applied_migrations()?, vec!["0001_initial_schema"]);
+        assert_eq!(
+            store.applied_migrations()?,
+            vec!["0001_initial_schema", "0002_production_fts_and_ledgers"]
+        );
 
         store.upsert_asset(
             &AssetNode {
@@ -136,6 +144,93 @@ mod tests {
         let md_path = export_finding_markdown(&layout, &finding)?;
         assert!(md_path.exists());
         assert_eq!(store.list_findings()?.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fts5_search_har_roundtrip_and_integrity_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("fts-har");
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+
+        let req_body = r#"{"user":"alice","invoice_id":102}"#;
+        let resp_body = r#"{"flag":"PENTA{idor_verified_102}","owner":"bob"}"#;
+        let req_hash = blobs.put(req_body.as_bytes())?;
+        let resp_hash = blobs.put(resp_body.as_bytes())?;
+
+        let tid = store.record_traffic_with_fts(
+            &TrafficRecord {
+                id: 0,
+                timestamp_ms: 1_700_000_000_000,
+                method: "POST".to_string(),
+                host: "127.0.0.1:3000".to_string(),
+                path: "/api/invoices/102".to_string(),
+                status_code: 200,
+                request_blob_hash: Some(req_hash),
+                response_blob_hash: Some(resp_hash),
+                request_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+                response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+            },
+            req_body,
+            resp_body,
+        )?;
+        assert!(store.get_traffic_by_id(tid)?.is_some());
+
+        // FTS5 full-text search finds body content and path tokens cleanly
+        let hits = store.search_traffic_fts("idor_verified_102", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, tid);
+
+        // HAR 1.2 export + import into a fresh store
+        let har = export_traffic_har(&store.list_traffic(10)?, Some(&blobs));
+        assert_eq!(har["log"]["version"], "1.2");
+        let store2 = WorkspaceStore::open_in_memory()?;
+        let count = import_traffic_har(&serde_json::to_string(&har)?, &store2, Some(&blobs))?;
+        assert_eq!(count, 1);
+        assert_eq!(store2.search_traffic_fts("bob", 10)?.len(), 1);
+
+        // Rewrite rules, WS frames, and LLM session replay ledger
+        store.upsert_rewrite_rule(&PersistedRewriteRule {
+            id: "r1".to_string(),
+            name: "Add header".to_string(),
+            enabled: true,
+            priority: 10,
+            rule_json: r#"{"action":"set_header"}"#.to_string(),
+            updated_at_ms: 100,
+        })?;
+        assert_eq!(store.list_rewrite_rules()?.len(), 1);
+
+        store.record_ws_frame(&WebSocketFrameRecord {
+            id: 0,
+            traffic_id: Some(tid),
+            timestamp_ms: 101,
+            direction: "client_to_server".to_string(),
+            opcode: "text".to_string(),
+            payload_preview: "hello ws".to_string(),
+            payload_blob_hash: None,
+        })?;
+        assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);
+
+        store.record_llm_turn(&LlmTurnRecord {
+            id: 0,
+            session_id: "sess-1".to_string(),
+            turn_index: 0,
+            timestamp_ms: 102,
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet".to_string(),
+            request_json: "{}".to_string(),
+            response_json: "{}".to_string(),
+            prompt_tokens: 120,
+            completion_tokens: 45,
+        })?;
+        assert_eq!(store.list_llm_turns("sess-1")?.len(), 1);
+
+        let integrity = store.verify_workspace_integrity(&blobs)?;
+        assert_eq!(integrity.checked_blobs, 2);
+        assert!(integrity.missing_or_corrupt.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

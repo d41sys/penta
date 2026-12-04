@@ -12,6 +12,7 @@ base64.workspace = true
 penta-core = { path = "../penta-core" }
 penta-plugins = { path = "../penta-plugins" }
 penta-policy = { path = "../penta-policy" }
+penta-proxy = { path = "../penta-proxy" }
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

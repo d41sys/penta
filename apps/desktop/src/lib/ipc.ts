@@ -28,6 +28,20 @@ export async function invokeNative<T>(
   return invoke<T>(command, args);
 }
 
+export async function listenNative<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<T>(eventName, (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
 export const STARTER_PLUGINS: PluginItem[] = [
   {
     id: "httpx",

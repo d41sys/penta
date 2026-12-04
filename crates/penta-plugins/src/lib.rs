@@ -1,12 +1,18 @@
 //! Zero-bloat JIT plugin host: `plugin.yaml`, SHA-256 verification, Tier 0/1/2 runtimes,
 //! dual-direction MCP, and sandboxed Luau (`mlua`) scripting.
 
+pub mod installer;
 pub mod luau;
 pub mod manifest;
 pub mod mcp;
 pub mod registry;
 pub mod runner;
 
+pub use installer::{
+    InstallError, InstalledArtifact, PluginExecutionReport, current_platform_key,
+    execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe, install_artifact_bytes,
+    install_artifact_from_url, install_plugin_from_manifest, verify_and_load_signed_registry,
+};
 pub use luau::{LuauError, run_sandboxed_parser};
 pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
 pub use mcp::{
@@ -140,6 +146,154 @@ mod tests {
             render_and_gate_action_args(&sqlmap, "detect_sqli", &params, &policy, true).is_ok()
         );
         assert_eq!(sqlmap.risk, ActionRisk::Intrusive);
+        Ok(())
+    }
+
+    #[test]
+    fn signed_registry_and_zip_slip_protection_enforce_integrity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw_reg = std::fs::read(repo_root.join("registry/registry.json"))?;
+        let kp = penta_policy::SigningKeyPair::generate();
+        let sig = kp.sign_hex(&raw_reg);
+
+        let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
+        assert_eq!(verified.plugins.len(), 6);
+        assert!(matches!(
+            verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
+            Err(InstallError::Signature(_))
+        ));
+
+        // Craft a malicious zip-slip archive targeting ../../escape.txt
+        let mut malicious_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut malicious_buf);
+            zw.start_file("../../escape.txt", zip::write::SimpleFileOptions::default())?;
+            zw.write_all(b"pwned")?;
+            zw.finish()?;
+        }
+        let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "zipslip-test")?;
+        assert!(matches!(
+            extract_zip_safe(&malicious_buf.into_inner(), dest.path()),
+            Err(InstallError::ArchiveEscape(_))
+        ));
+
+        // Craft a valid tar.gz archive and verify SHA-256 + safe extraction
+        let mut tar_gz_bytes = Vec::new();
+        {
+            let enc =
+                flate2::write::GzEncoder::new(&mut tar_gz_bytes, flate2::Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            let data = b"#!/bin/sh\necho ok\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tb.append_data(&mut header, "bin/mock-tool", &data[..])?;
+            tb.finish()?;
+        }
+        let digest = sha256_hex(&tar_gz_bytes);
+        let installed = install_artifact_bytes(
+            "mock-tool.tar.gz",
+            &tar_gz_bytes,
+            &digest,
+            dest.path(),
+            "mock-tool",
+        )?;
+        assert!(installed.entrypoint_path.is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_tier1_sandboxed_execution_and_luau_parsing_work_end_to_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "live-exec")?;
+        let manifest_yaml = r#"
+apiVersion: penta/v1
+id: mock-probe
+name: Mock Probe
+version: 1.0.0
+summary: Mock Tier-1 tool for sandboxed execution test
+license: Apache-2.0
+risk: passive
+runtime:
+  tier: 1
+  binary:
+    entrypoint: mock-probe
+actions:
+  - name: probe
+    description: Print target url
+    risk: passive
+    args_template: ["{{arg}}"]
+    params:
+      arg:
+        type: string
+        required: true
+        scope_checked: false
+guide: GUIDE.md
+"#;
+        let manifest: PluginManifest = serde_yaml_ng::from_str(manifest_yaml)?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let bus = penta_core::EventBus::new();
+        let profile = penta_policy::SandboxProfile::for_workspace(dest.path().to_path_buf(), None);
+
+        #[cfg(windows)]
+        let (manifest, prog, params) = {
+            let mut m = manifest;
+            m.actions[0].args_template =
+                vec!["/C".to_string(), "echo".to_string(), "{{arg}}".to_string()];
+            let mut p = BTreeMap::new();
+            p.insert("arg".to_string(), "FOUND:http://127.0.0.1:3000".to_string());
+            (m, Path::new("cmd.exe").to_path_buf(), p)
+        };
+        #[cfg(not(windows))]
+        let (manifest, prog, params) = {
+            let script_path = dest.path().join("mock-probe");
+            std::fs::write(&script_path, "#!/bin/sh\necho \"FOUND:$1\"\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&script_path)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&script_path, perms)?;
+            }
+            let mut p = BTreeMap::new();
+            p.insert("arg".to_string(), "http://127.0.0.1:3000".to_string());
+            (manifest, script_path, p)
+        };
+
+        let luau = r#"
+            function parse(raw)
+                return { has_found = string.find(raw, "FOUND:") ~= nil }
+            end
+        "#;
+        let report = execute_tier1_plugin_action(
+            &manifest,
+            &prog,
+            "probe",
+            &params,
+            &policy,
+            false,
+            &profile,
+            Some(luau),
+            Some(&bus),
+        )
+        .await?;
+        assert_eq!(report.exit_code, 0);
+        assert!(report.stdout.contains("FOUND:http://127.0.0.1:3000"));
+        assert_eq!(
+            report
+                .parsed_output
+                .as_ref()
+                .and_then(|v| v.get("has_found")),
+            Some(&json!(true))
+        );
+        assert!(
+            bus.snapshot()
+                .iter()
+                .any(|e| e.kind == penta_core::EventKind::PluginExecuted)
+        );
         Ok(())
     }
 }

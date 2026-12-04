@@ -116,6 +116,56 @@ CREATE TABLE IF NOT EXISTS events (
 );
 "#;
 
+const MIGRATION_0002_NAME: &str = "0002_production_fts_and_ledgers";
+const MIGRATION_0002_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS traffic_fts USING fts5(
+    traffic_id UNINDEXED,
+    method,
+    host,
+    path,
+    req_headers,
+    resp_headers,
+    req_body_text,
+    resp_body_text
+);
+
+CREATE TABLE IF NOT EXISTS websocket_frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    traffic_id INTEGER,
+    timestamp_ms INTEGER NOT NULL,
+    direction TEXT NOT NULL,
+    opcode TEXT NOT NULL,
+    payload_preview TEXT NOT NULL,
+    payload_blob_hash TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_frames_traffic ON websocket_frames(traffic_id, id);
+
+CREATE TABLE IF NOT EXISTS rewrite_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    rule_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    turn_index INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_sessions_sid ON llm_sessions(session_id, turn_index);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -156,6 +206,69 @@ pub struct FindingRecord {
     pub created_at_ms: i64,
 }
 
+/// Full-text search hit across HTTP headers, URLs, and request/response bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficSearchHit {
+    pub record: TrafficRecord,
+    pub matched_excerpt: String,
+}
+
+/// Persisted WebSocket frame metadata (raw bytes live in `BlobStore`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSocketFrameRecord {
+    pub id: i64,
+    pub traffic_id: Option<i64>,
+    pub timestamp_ms: i64,
+    pub direction: String,
+    pub opcode: String,
+    pub payload_preview: String,
+    pub payload_blob_hash: Option<String>,
+}
+
+/// Persisted proxy rewrite rule record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedRewriteRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub rule_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// Persisted LLM turn for deterministic audit & replay (`llmrec`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmTurnRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub turn_index: i64,
+    pub timestamp_ms: i64,
+    pub provider: String,
+    pub model: String,
+    pub request_json: String,
+    pub response_json: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Persisted PoC replay execution receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PocReplayRecord {
+    pub id: i64,
+    pub finding_id: String,
+    pub timestamp_ms: i64,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub evidence_blob_hash: Option<String>,
+}
+
+/// Result of verifying all referenced BLAKE3 blobs in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    pub checked_blobs: usize,
+    pub missing_or_corrupt: Vec<String>,
+}
+
 /// Serialized SQLite WAL ledger for a single Penta workspace.
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
@@ -190,6 +303,7 @@ impl WorkspaceStore {
         )?;
 
         apply_migration(&conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
+        apply_migration(&conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -368,6 +482,16 @@ impl WorkspaceStore {
     }
 
     pub fn record_traffic(&self, record: &TrafficRecord) -> Result<i64, StoreError> {
+        self.record_traffic_with_fts(record, "", "")
+    }
+
+    /// Persist a traffic exchange AND index its headers, URL, and text bodies into SQLite FTS5.
+    pub fn record_traffic_with_fts(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+    ) -> Result<i64, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -388,7 +512,361 @@ impl WorkspaceStore {
                 record.response_headers_json,
             ],
         )?;
+        let id = conn.last_insert_rowid();
+        let req_excerpt = truncate_fts_body(req_body_text, 65_536);
+        let resp_excerpt = truncate_fts_body(resp_body_text, 65_536);
+        conn.execute(
+            "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                record.method,
+                record.host,
+                record.path,
+                record.request_headers_json,
+                record.response_headers_json,
+                req_excerpt,
+                resp_excerpt,
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Fetch a single captured traffic exchange by primary key.
+    pub fn get_traffic_by_id(&self, id: i64) -> Result<Option<TrafficRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
+             FROM traffic_exchanges WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            let status_i64: i64 = row.get(5)?;
+            Ok(TrafficRecord {
+                id: row.get(0)?,
+                timestamp_ms: row.get(1)?,
+                method: row.get(2)?,
+                host: row.get(3)?,
+                path: row.get(4)?,
+                status_code: u16::try_from(status_i64).unwrap_or(0),
+                request_blob_hash: row.get(6)?,
+                response_blob_hash: row.get(7)?,
+                request_headers_json: row.get(8)?,
+                response_headers_json: row.get(9)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.
+    pub fn search_traffic_fts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<TrafficSearchHit>, StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sanitized = sanitize_fts5_query(trimmed);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.timestamp_ms, t.method, t.host, t.path, t.status_code,
+                    t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
+                    snippet(traffic_fts, -1, '[', ']', '...', 16)
+             FROM traffic_fts
+             JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
+             WHERE traffic_fts MATCH ?1
+             ORDER BY rank, t.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![sanitized, i64::try_from(limit).unwrap_or(100)],
+            |row| {
+                let status_i64: i64 = row.get(5)?;
+                Ok(TrafficSearchHit {
+                    record: TrafficRecord {
+                        id: row.get(0)?,
+                        timestamp_ms: row.get(1)?,
+                        method: row.get(2)?,
+                        host: row.get(3)?,
+                        path: row.get(4)?,
+                        status_code: u16::try_from(status_i64).unwrap_or(0),
+                        request_blob_hash: row.get(6)?,
+                        response_blob_hash: row.get(7)?,
+                        request_headers_json: row.get(8)?,
+                        response_headers_json: row.get(9)?,
+                    },
+                    matched_excerpt: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_ws_frame(&self, frame: &WebSocketFrameRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO websocket_frames (traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                frame.traffic_id,
+                frame.timestamp_ms,
+                frame.direction,
+                frame.opcode,
+                frame.payload_preview,
+                frame.payload_blob_hash,
+            ],
+        )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_ws_frames(
+        &self,
+        traffic_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<WebSocketFrameRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(200);
+        let mut out = Vec::new();
+        if let Some(tid) = traffic_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
+                 FROM websocket_frames WHERE traffic_id = ?1 ORDER BY id ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![tid, lim], map_ws_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
+                 FROM websocket_frames ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_ws_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rewrite_rule(&self, rule: &PersistedRewriteRule) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO rewrite_rules (id, name, enabled, priority, rule_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               enabled = excluded.enabled,
+               priority = excluded.priority,
+               rule_json = excluded.rule_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                rule.id,
+                rule.name,
+                i64::from(rule.enabled),
+                i64::from(rule.priority),
+                rule.rule_json,
+                rule.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rewrite_rules(&self) -> Result<Vec<PersistedRewriteRule>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, priority, rule_json, updated_at_ms
+             FROM rewrite_rules ORDER BY priority ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(2)?;
+            let priority: i64 = row.get(3)?;
+            Ok(PersistedRewriteRule {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                enabled: enabled != 0,
+                priority: i32::try_from(priority).unwrap_or(100),
+                rule_json: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_rewrite_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deleted = conn.execute("DELETE FROM rewrite_rules WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn record_llm_turn(&self, turn: &LlmTurnRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO llm_sessions
+                (session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                turn.session_id,
+                turn.turn_index,
+                turn.timestamp_ms,
+                turn.provider,
+                turn.model,
+                turn.request_json,
+                turn.response_json,
+                i64::try_from(turn.prompt_tokens).unwrap_or(0),
+                i64::try_from(turn.completion_tokens).unwrap_or(0),
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_llm_turns(&self, session_id: &str) -> Result<Vec<LlmTurnRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens
+             FROM llm_sessions WHERE session_id = ?1 ORDER BY turn_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let pt: i64 = row.get(8)?;
+            let ct: i64 = row.get(9)?;
+            Ok(LlmTurnRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_index: row.get(2)?,
+                timestamp_ms: row.get(3)?,
+                provider: row.get(4)?,
+                model: row.get(5)?,
+                request_json: row.get(6)?,
+                response_json: row.get(7)?,
+                prompt_tokens: u64::try_from(pt).unwrap_or(0),
+                completion_tokens: u64::try_from(ct).unwrap_or(0),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_poc_replay(&self, replay: &PocReplayRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO poc_replays (finding_id, timestamp_ms, passed, exit_code, evidence_blob_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                replay.finding_id,
+                replay.timestamp_ms,
+                i64::from(replay.passed),
+                i64::from(replay.exit_code),
+                replay.evidence_blob_hash,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_poc_replays(&self, finding_id: &str) -> Result<Vec<PocReplayRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, finding_id, timestamp_ms, passed, exit_code, evidence_blob_hash
+             FROM poc_replays WHERE finding_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![finding_id], |row| {
+            let passed: i64 = row.get(3)?;
+            let exit_code: i64 = row.get(4)?;
+            Ok(PocReplayRecord {
+                id: row.get(0)?,
+                finding_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+                passed: passed != 0,
+                exit_code: i32::try_from(exit_code).unwrap_or(-1),
+                evidence_blob_hash: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Verify every BLAKE3 blob hash referenced by `traffic_exchanges` exists and passes hash verification.
+    pub fn verify_workspace_integrity(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<IntegrityReport, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            conn.prepare("SELECT request_blob_hash, response_blob_hash FROM traffic_exchanges")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+        let mut checked = 0_usize;
+        let mut missing_or_corrupt = Vec::new();
+        for row in rows {
+            let (req_h, resp_h) = row?;
+            for hash in req_h.into_iter().chain(resp_h) {
+                checked += 1;
+                if blobs.get(&hash).is_err() {
+                    missing_or_corrupt.push(hash);
+                }
+            }
+        }
+        Ok(IntegrityReport {
+            checked_blobs: checked,
+            missing_or_corrupt,
+        })
     }
 
     pub fn list_traffic(&self, limit: usize) -> Result<Vec<TrafficRecord>, StoreError> {
@@ -591,4 +1069,42 @@ fn apply_migration(conn: &Connection, name: &str, sql: &str) -> Result<(), Store
         params![name, checksum, now_ms],
     )?;
     Ok(())
+}
+
+fn map_ws_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSocketFrameRecord> {
+    Ok(WebSocketFrameRecord {
+        id: row.get(0)?,
+        traffic_id: row.get(1)?,
+        timestamp_ms: row.get(2)?,
+        direction: row.get(3)?,
+        opcode: row.get(4)?,
+        payload_preview: row.get(5)?,
+        payload_blob_hash: row.get(6)?,
+    })
+}
+
+fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
+    if body.len() <= max_bytes {
+        return body;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
+/// Safely quote user search terms for FTS5 so punctuation (like `/api/invoices` or `alg=none`)
+/// never causes SQLite FTS5 syntax errors while preserving multi-term AND matching.
+fn sanitize_fts5_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect();
+    if tokens.is_empty() {
+        "\"\"".to_string()
+    } else {
+        tokens.join(" ")
+    }
 }

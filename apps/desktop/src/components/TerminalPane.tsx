@@ -2,6 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef, useState } from "react";
+import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
 
 interface Props {
   pastedCommand: string | null;
@@ -13,6 +14,7 @@ export function TerminalPane({ pastedCommand, onConsumePaste, onExecuteCommand }
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const [commandInput, setCommandInput] = useState("");
+  const [ptyLive, setPtyLive] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -39,15 +41,41 @@ export function TerminalPane({ pastedCommand, onConsumePaste, onExecuteCommand }
     } catch {
       // Non-layout test environments ignore fit errors
     }
-    term.writeln(
-      "\x1b[34m[penta-pty]\x1b[0m Workspace shell ready (HTTP_PROXY=http://127.0.0.1:8788)",
-    );
-    term.writeln(
-      "\x1b[90mZero pre-installed scanners. Type a command or click 'Send to Terminal' in Mentor Lens.\x1b[0m",
-    );
     termRef.current = term;
 
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const dataSub = term.onData((data) => {
+      if (isTauriRuntime()) {
+        void invokeNative("pty_write", { data });
+      }
+    });
+
+    if (isTauriRuntime()) {
+      void (async () => {
+        unlisten = await listenNative<string>("pty://output", (chunk) => {
+          if (!disposed) {
+            term.write(chunk);
+          }
+        });
+        await invokeNative("pty_spawn", { cols: term.cols, rows: term.rows });
+        if (!disposed) {
+          setPtyLive(true);
+        }
+      })();
+    } else {
+      term.writeln(
+        "\x1b[34m[penta-pty]\x1b[0m Workspace shell ready (HTTP_PROXY=http://127.0.0.1:8788)",
+      );
+      term.writeln(
+        "\x1b[90mZero pre-installed scanners. Type a command or click 'Send to Terminal' in Mentor Lens.\x1b[0m",
+      );
+    }
+
     return () => {
+      disposed = true;
+      dataSub.dispose();
+      unlisten?.();
       term.dispose();
       termRef.current = null;
     };
@@ -56,19 +84,27 @@ export function TerminalPane({ pastedCommand, onConsumePaste, onExecuteCommand }
   useEffect(() => {
     if (pastedCommand) {
       setCommandInput(pastedCommand);
-      termRef.current?.writeln(
-        `\x1b[34m# Mentor pasted (press Run to execute):\x1b[0m ${pastedCommand}`,
-      );
+      if (isTauriRuntime() && ptyLive) {
+        void invokeNative("pty_paste_for_review", { command: pastedCommand });
+      } else {
+        termRef.current?.writeln(
+          `\x1b[34m# Mentor pasted (press Run to execute):\x1b[0m ${pastedCommand}`,
+        );
+      }
       onConsumePaste();
     }
-  }, [pastedCommand, onConsumePaste]);
+  }, [pastedCommand, ptyLive, onConsumePaste]);
 
   const handleRun = () => {
     const trimmed = commandInput.trim();
     if (!trimmed) {
       return;
     }
-    termRef.current?.writeln(`$ ${trimmed}`);
+    if (isTauriRuntime() && ptyLive) {
+      void invokeNative("pty_write", { data: `${trimmed}\r` });
+    } else {
+      termRef.current?.writeln(`$ ${trimmed}`);
+    }
     onExecuteCommand(trimmed);
     setCommandInput("");
   };
@@ -96,7 +132,9 @@ export function TerminalPane({ pastedCommand, onConsumePaste, onExecuteCommand }
         }}
       >
         <span style={{ fontWeight: 600, fontSize: "12px" }}>Built-in Terminal (portable-pty)</span>
-        <span className="penta-pill">HTTP_PROXY Active</span>
+        <span className={ptyLive ? "penta-pill penta-pill-accent" : "penta-pill"}>
+          {ptyLive ? "Live Native PTY" : "HTTP_PROXY Active"}
+        </span>
       </div>
       <div ref={containerRef} style={{ flex: 1, minHeight: "160px", padding: "0.5rem" }} />
       <div

@@ -1,20 +1,24 @@
 //! Native cross-OS `penta` CLI entry point.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use penta_agent::{AuthRole, CredentialVault, run_two_phase_assessment};
+use penta_agent::{
+    AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
+    ReplayLlmBackend, run_autonomous_loop, run_two_phase_assessment,
+};
 use penta_core::{
     BlobStore, EventBus, FindingRecord, WorkspaceLayout, WorkspaceStore, export_finding_markdown,
-    init_workspace, load_manifest,
+    export_traffic_har, import_traffic_har, init_workspace, load_manifest,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{JsonRpcRequest, PluginRegistry, handle_mcp_server_request};
 use penta_policy::ScopePolicy;
-use penta_proxy::{ProxyConfig, start_proxy};
+use penta_proxy::{ProxyConfig, ReplayRequest, replay_request, start_proxy};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -70,7 +74,7 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
-    /// Export verified workspace findings as Markdown or SARIF 2.1.0.
+    /// Export verified workspace findings (md, sarif) or captured traffic (har).
     Export {
         #[arg(long)]
         workspace: PathBuf,
@@ -78,6 +82,60 @@ enum Commands {
         format: ExportFormat,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Full-text search (SQLite FTS5) over captured workspace HTTP traffic.
+    Search {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Execute a scoped, DNS-pinned HTTP/HTTPS replay and record it into the ledger.
+    Replay {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// Import a W3C HAR 1.2 archive into the workspace SQLite + BLAKE3 + FTS5 ledger.
+    ImportHar {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Verify BLAKE3 content integrity of all traffic blobs referenced by the workspace ledger.
+    VerifyIntegrity {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Run Penta's multi-turn autonomous LLM tool-calling loop (or offline recorded replay).
+    Agent {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        objective: String,
+        #[arg(long, default_value = "openai")]
+        provider: String,
+        #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
+        base_url: String,
+        #[arg(long, default_value = "llama3.1")]
+        model: String,
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Deterministically replay a previously recorded LLM session ID offline.
+        #[arg(long)]
+        replay_session: Option<String>,
     },
     /// Print CLI version.
     Version,
@@ -123,6 +181,7 @@ enum McpCommands {
 enum ExportFormat {
     Md,
     Sarif,
+    Har,
 }
 
 /// Render verified findings into SARIF 2.1.0 JSON for CI/CD code scanning.
@@ -310,11 +369,22 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let findings = store.list_findings().map_err(|e| e.to_string())?;
             let rendered = match format {
-                ExportFormat::Md => render_markdown_report(&manifest.name, &findings),
-                ExportFormat::Sarif => serde_json::to_string_pretty(&render_sarif(&findings))
-                    .map_err(|e| e.to_string())?,
+                ExportFormat::Md => {
+                    let findings = store.list_findings().map_err(|e| e.to_string())?;
+                    render_markdown_report(&manifest.name, &findings)
+                }
+                ExportFormat::Sarif => {
+                    let findings = store.list_findings().map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&render_sarif(&findings))
+                        .map_err(|e| e.to_string())?
+                }
+                ExportFormat::Har => {
+                    let blobs = BlobStore::open(&layout.blobs_dir).ok();
+                    let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
+                    let har = export_traffic_har(&traffic, blobs.as_ref());
+                    serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?
+                }
             };
             if let Some(out_path) = out {
                 fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
@@ -322,6 +392,182 @@ async fn execute(cli: Cli) -> Result<(), String> {
             } else {
                 println!("{rendered}");
             }
+            Ok(())
+        }
+        Commands::Search {
+            workspace,
+            query,
+            limit,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let hits = store
+                .search_traffic_fts(&query, limit)
+                .map_err(|e| e.to_string())?;
+            println!("Found {} FTS5 traffic match(es):", hits.len());
+            for hit in hits {
+                println!(
+                    "  #{} {} {}{} -> {}  |  {}",
+                    hit.record.id,
+                    hit.record.method,
+                    hit.record.host,
+                    hit.record.path,
+                    hit.record.status_code,
+                    hit.matched_excerpt
+                );
+            }
+            Ok(())
+        }
+        Commands::Replay {
+            workspace,
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let bus = EventBus::new();
+            let policy = ScopePolicy::new(
+                manifest.scope.allow,
+                manifest.scope.deny,
+                manifest.scope.allow_loopback_lab,
+            );
+            let mut hdr_map = BTreeMap::new();
+            for h in headers {
+                if let Some((k, v)) = h.split_once(':') {
+                    hdr_map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+            let req = ReplayRequest {
+                method,
+                url,
+                headers: hdr_map,
+                body: body.unwrap_or_default().into_bytes(),
+            };
+            let resp = replay_request(&req, &policy, &store, Some(&blobs), Some(&bus))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "HTTP {} ({}ms · recorded traffic #{})\n{}",
+                resp.status_code, resp.duration_ms, resp.traffic_id, resp.body_utf8
+            );
+            Ok(())
+        }
+        Commands::ImportHar { workspace, file } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let raw = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let imported =
+                import_traffic_har(&raw, &store, Some(&blobs)).map_err(|e| e.to_string())?;
+            println!(
+                "Imported {imported} HAR 1.2 exchange(s) into {}",
+                layout.root.display()
+            );
+            Ok(())
+        }
+        Commands::VerifyIntegrity { workspace } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let report = store
+                .verify_workspace_integrity(&blobs)
+                .map_err(|e| e.to_string())?;
+            if report.missing_or_corrupt.is_empty() {
+                println!(
+                    "Workspace integrity OK ({} BLAKE3 blob reference(s) verified).",
+                    report.checked_blobs
+                );
+                Ok(())
+            } else {
+                Err(format!(
+                    "integrity failure: {} corrupt/missing blob(s): {:?}",
+                    report.missing_or_corrupt.len(),
+                    report.missing_or_corrupt
+                ))
+            }
+        }
+        Commands::Agent {
+            workspace,
+            objective,
+            provider,
+            base_url,
+            model,
+            api_key_env,
+            session_id,
+            replay_session,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let bus = EventBus::new();
+            let vault = CredentialVault::generate_ephemeral();
+            let policy = ScopePolicy::new(
+                manifest.scope.allow,
+                manifest.scope.deny,
+                manifest.scope.allow_loopback_lab,
+            );
+            let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
+            let mut cfg = AutonomousConfig::new(sid);
+
+            let summary = if let Some(replay_id) = replay_session {
+                cfg.record_turns = false;
+                let replay =
+                    ReplayLlmBackend::from_store(&store, &replay_id).map_err(|e| e.to_string())?;
+                run_autonomous_loop(
+                    &replay,
+                    &cfg,
+                    &objective,
+                    &policy,
+                    &store,
+                    Some(&blobs),
+                    &bus,
+                    &vault,
+                    None,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            } else {
+                let kind = match provider.to_ascii_lowercase().as_str() {
+                    "anthropic" => LlmProviderKind::Anthropic,
+                    "ollama" => LlmProviderKind::Ollama,
+                    _ => LlmProviderKind::OpenAiCompatible,
+                };
+                let api_key = api_key_env.and_then(|env_name| std::env::var(env_name).ok());
+                let backend = HttpLlmBackend::new(
+                    ModelProfile {
+                        id: "cli".to_string(),
+                        provider: kind,
+                        base_url,
+                        model,
+                    },
+                    api_key,
+                );
+                run_autonomous_loop(
+                    &backend,
+                    &cfg,
+                    &objective,
+                    &policy,
+                    &store,
+                    Some(&blobs),
+                    &bus,
+                    &vault,
+                    None,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            println!(
+                "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
+                summary.turns_executed,
+                summary.tool_calls_executed,
+                summary.verified_findings.len()
+            );
+            println!("{}", summary.final_answer);
             Ok(())
         }
     }

@@ -67,3 +67,22 @@ export interface PendingApproval {
   risk: ActionRisk;
   reason: string;
 }
+
+export interface PendingInterceptItem {
+  id: number;
+  phase: "request" | "response";
+  method: string;
+  host: string;
+  path: string;
+  status_code?: number;
+  headers: Record<string, string>;
+  body_utf8: string;
+}
+
+export interface ReplayResponseItem {
+  traffic_id: number;
+  status_code: number;
+  headers: Record<string, string>;
+  body_utf8: string;
+  duration_ms: number;
+}

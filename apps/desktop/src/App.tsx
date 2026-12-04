@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
@@ -15,6 +15,7 @@ import {
   LAB_SAMPLE_FINDINGS,
   LAB_SAMPLE_MENTOR,
   LAB_SAMPLE_TRAFFIC,
+  listenNative,
   STARTER_PLUGINS,
 } from "./lib/ipc";
 import type {
@@ -23,13 +24,41 @@ import type {
   FindingItem,
   OperatingMode,
   PendingApproval,
+  PendingInterceptItem,
   PluginItem,
+  TrafficExchangeItem,
 } from "./lib/types";
 import { formatScopeBadge, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
 
+interface NativeTrafficDetail {
+  record: {
+    id: number;
+    method: string;
+    host: string;
+    path: string;
+    status_code: number;
+    request_headers_json: string;
+    response_headers_json: string;
+  };
+  request_body: string;
+  response_body: string;
+}
+
+interface NativeFinding {
+  id: string;
+  title: string;
+  severity: string;
+  vuln_class: string;
+  status: string;
+  asset_id?: string | null;
+  summary: string;
+  poc_script?: string | null;
+}
+
 export function App() {
   const [scopeHosts, setScopeHosts] = useState<string[]>(["127.0.0.1:3000"]);
+  const [labBaseUrl, setLabBaseUrl] = useState<string>("http://127.0.0.1:3000");
   const [mode, setMode] = useState<OperatingMode>("guided_learn");
   const [acpProvider, setAcpProvider] = useState<AcpProvider>("claude_code");
   const [activeTab, setActiveTab] = useState<CenterTab>("split");
@@ -39,9 +68,73 @@ export function App() {
     "# lab-01 — Engagement Notes\n\n- Target: http://127.0.0.1:3000 (bundled local Practice Lab)\n- Observe `/api/invoices/101` vs `/api/invoices/102` for IDOR.\n",
   );
   const [pastedCommand, setPastedCommand] = useState<string | null>(null);
-  const [findings] = useState<FindingItem[]>(LAB_SAMPLE_FINDINGS);
+  const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>(LAB_SAMPLE_TRAFFIC);
+  const [findings, setFindings] = useState<FindingItem[]>(LAB_SAMPLE_FINDINGS);
+  const [pendingIntercepts, setPendingIntercepts] = useState<PendingInterceptItem[]>([]);
+  const [interceptEnabled, setInterceptEnabled] = useState(false);
+  const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const [labBanner, setLabBanner] = useState<string>("Local Practice Lab ready (zero Docker)");
+
+  const refreshLiveWorkspace = useCallback(async () => {
+    const [rawTraffic, rawFindings, rawIntercepts] = await Promise.all([
+      invokeNative<NativeTrafficDetail[]>("list_traffic", { limit: 200 }),
+      invokeNative<NativeFinding[]>("list_findings"),
+      invokeNative<PendingInterceptItem[]>("list_pending_intercepts"),
+    ]);
+    if (rawTraffic && rawTraffic.length > 0) {
+      setExchanges(
+        rawTraffic.map((item) => ({
+          id: item.record.id,
+          method: item.record.method,
+          host: item.record.host,
+          path: item.record.path,
+          statusCode: item.record.status_code,
+          requestRaw: `${item.record.method} ${item.record.path}\n${item.record.request_headers_json}\n\n${item.request_body}`,
+          responseRaw: `HTTP ${item.record.status_code}\n${item.record.response_headers_json}\n\n${item.response_body}`,
+        })),
+      );
+    }
+    if (rawFindings && rawFindings.length > 0) {
+      setFindings(
+        rawFindings.map((f) => ({
+          id: f.id,
+          title: f.title,
+          severity:
+            f.severity === "critical" ||
+            f.severity === "high" ||
+            f.severity === "medium" ||
+            f.severity === "low"
+              ? f.severity
+              : "medium",
+          vulnClass: f.vuln_class,
+          status: f.status === "verified" ? "verified" : "candidate",
+          assetId: f.asset_id ?? "unassigned",
+          summary: f.summary,
+          pocCurl: f.poc_script ?? "",
+        })),
+      );
+    }
+    if (rawIntercepts) {
+      setPendingIntercepts(rawIntercepts);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      unlisten = await listenNative("penta://event", () => {
+        if (active) {
+          void refreshLiveWorkspace();
+        }
+      });
+    })();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [refreshLiveWorkspace]);
 
   const handleToggleInstall = (plugin: PluginItem) => {
     if (!plugin.installed && requiresApprovalForPlugin(plugin)) {
@@ -63,11 +156,57 @@ export function App() {
     const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
     if (res) {
       setScopeHosts([res.scope_host]);
+      setLabBaseUrl(res.base_url);
       setLabBanner(`Practice Lab live at ${res.base_url}`);
     } else {
       setScopeHosts(["127.0.0.1:3000"]);
+      setLabBaseUrl("http://127.0.0.1:3000");
       setLabBanner("Practice Lab preview active at http://127.0.0.1:3000");
     }
+  };
+
+  const handleStartProxy = async () => {
+    const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
+      listenAddr: "127.0.0.1:8788",
+    });
+    if (res) {
+      setProxyAddr(res.listen_addr);
+      setLabBanner(`MITM Proxy listening on http://${res.listen_addr}`);
+    } else {
+      setProxyAddr("127.0.0.1:8788");
+      setLabBanner("MITM Proxy preview mode (127.0.0.1:8788)");
+    }
+  };
+
+  const handleRunAssessment = async () => {
+    const scopeHost = scopeHosts[0] ?? "127.0.0.1:3000";
+    const res = await invokeNative<{ verified_findings: NativeFinding[] }>("run_lab_assessment", {
+      baseUrl: labBaseUrl,
+      scopeHost,
+    });
+    if (res) {
+      setLabBanner(`Verified ${res.verified_findings.length} finding(s) via PoC Verifier Gate`);
+      await refreshLiveWorkspace();
+      setActiveTab("findings");
+    } else {
+      setLabBanner("Assessment preview: 2 verified lab findings ready");
+      setActiveTab("findings");
+    }
+  };
+
+  const handleToggleIntercept = async (enabled: boolean) => {
+    setInterceptEnabled(enabled);
+    await invokeNative("set_intercept_enabled", { enabled });
+    await refreshLiveWorkspace();
+  };
+
+  const handleResolveIntercept = async (id: number, action: "forward" | "drop") => {
+    const resolution =
+      action === "forward"
+        ? { action: "forward" }
+        : { action: "drop", status_code: 499, reason: "Dropped from Penta Desktop" };
+    await invokeNative("resolve_intercept", { id, resolution });
+    await refreshLiveWorkspace();
   };
 
   return (
@@ -93,9 +232,10 @@ export function App() {
       >
         <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
           <strong style={{ color: "var(--penta-accent)", letterSpacing: "0.06em" }}>
-            PENTA v0.1
+            PENTA v0.2
           </strong>
           <span className="penta-pill">{formatScopeBadge(scopeHosts)}</span>
+          {proxyAddr && <span className="penta-pill penta-pill-accent">PROXY {proxyAddr}</span>}
           <span style={{ fontSize: "11.5px", color: "var(--penta-muted)" }}>{labBanner}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
@@ -116,6 +256,12 @@ export function App() {
             <option value="autonomous">Autonomous</option>
             <option value="acp_agent">ACP Agent Block</option>
           </select>
+          <button type="button" className="penta-btn" onClick={() => void handleStartProxy()}>
+            Start Proxy
+          </button>
+          <button type="button" className="penta-btn" onClick={() => void handleRunAssessment()}>
+            Run Assessment
+          </button>
           <button
             type="button"
             className="penta-btn penta-btn-primary"
@@ -141,7 +287,7 @@ export function App() {
             onSelectTab={setActiveTab}
             plugins={plugins}
             findingsCount={findings.length}
-            trafficCount={LAB_SAMPLE_TRAFFIC.length}
+            trafficCount={exchanges.length}
             onSelectGuide={(p) => {
               setActiveGuide(p);
               setActiveTab("split");
@@ -184,7 +330,16 @@ export function App() {
             />
           )}
 
-          {activeTab === "traffic" && <TrafficPane exchanges={LAB_SAMPLE_TRAFFIC} />}
+          {activeTab === "traffic" && (
+            <TrafficPane
+              exchanges={exchanges}
+              pendingIntercepts={pendingIntercepts}
+              interceptEnabled={interceptEnabled}
+              onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
+              onResolveIntercept={(id, action) => void handleResolveIntercept(id, action)}
+              onRefreshTraffic={() => void refreshLiveWorkspace()}
+            />
+          )}
 
           {activeTab === "findings" && (
             <div

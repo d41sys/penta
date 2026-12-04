@@ -125,3 +125,108 @@ pub fn redact_acp_payload(value: &Value) -> Value {
         other => other.clone(),
     }
 }
+
+/// Live stdio JSON-RPC 2.0 Agent Client Protocol (ACP) subprocess session.
+pub struct AcpSession {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl std::fmt::Debug for AcpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSession")
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AcpSession {
+    /// Spawn an ACP adapter subprocess with stdio JSON-RPC pipes and `kill_on_drop(true)`.
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        working_dir: &std::path::Path,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, std::io::Error> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .current_dir(working_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(proxy) = proxy_url {
+            cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
+        }
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ACP stdin")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ACP stdout")
+        })?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: tokio::io::BufReader::new(stdout),
+            next_id: 1,
+        })
+    }
+
+    /// Send an ACP `session/prompt` frame over newline-delimited JSON-RPC 2.0.
+    pub async fn send_prompt(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<u64, std::io::Error> {
+        use tokio::io::AsyncWriteExt;
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = build_prompt_frame(id, session_id, prompt);
+        let line = serde_json::to_string(&frame)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        Ok(id)
+    }
+
+    /// Send an ACP `session/steering` frame to redirect an active external agent session.
+    pub async fn send_steering(
+        &mut self,
+        session_id: &str,
+        instruction: &str,
+    ) -> Result<u64, std::io::Error> {
+        use tokio::io::AsyncWriteExt;
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = build_steering_frame(id, session_id, instruction);
+        let line = serde_json::to_string(&frame)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        Ok(id)
+    }
+
+    /// Read the next JSON-RPC line from the ACP adapter, returning its redacted payload.
+    pub async fn read_next_redacted(&mut self) -> Result<Option<Value>, std::io::Error> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let parsed: Value = serde_json::from_str(line.trim())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Some(redact_acp_payload(&parsed)))
+    }
+
+    /// Terminate the underlying ACP adapter process cleanly.
+    pub async fn terminate(&mut self) -> Result<(), std::io::Error> {
+        let _ = self.child.kill().await;
+        Ok(())
+    }
+}

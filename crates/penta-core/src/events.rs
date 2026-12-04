@@ -34,6 +34,10 @@ pub enum EventKind {
     TerminalCommandStarted,
     TerminalCommandFinished,
     TrafficExchangeCaptured,
+    TrafficInterceptPaused,
+    TrafficInterceptResolved,
+    TrafficRewritten,
+    WebSocketFrameCaptured,
     AssetDiscovered,
     AssetUpdated,
     PluginSuggested,
@@ -44,6 +48,8 @@ pub enum EventKind {
     FindingCandidate,
     FindingVerified,
     MentorExplanationReady,
+    AgentToolInvoked,
+    AgentTurnCompleted,
 }
 
 /// Typed event published across terminal, proxy, plugins, LLM, and Mentor Lens.

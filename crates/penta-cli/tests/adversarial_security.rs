@@ -186,3 +186,84 @@ async fn adversarial_redirect_to_metadata_blocked_and_lab_end_to_end_verified()
     lab.shutdown();
     Ok(())
 }
+
+#[test]
+fn adversarial_zip_slip_and_ed25519_tamper_are_blocked() -> Result<(), Box<dyn std::error::Error>> {
+    use penta_plugins::{InstallError, extract_tar_gz_safe, verify_and_load_signed_registry};
+    use penta_policy::SigningKeyPair;
+
+    // 1. Tampered Ed25519 signature rejected
+    let kp = SigningKeyPair::generate();
+    let original = br#"{"registry_version":"1.0","plugins":[]}"#;
+    let sig = kp.sign_hex(original);
+    assert!(verify_and_load_signed_registry(original, &kp.public_key_hex(), &sig).is_ok());
+    assert!(matches!(
+        verify_and_load_signed_registry(
+            br#"{"registry_version":"1.0","plugins":[{"id":"evil"}]}"#,
+            &kp.public_key_hex(),
+            &sig
+        ),
+        Err(InstallError::Signature(_))
+    ));
+
+    // 2. Malicious tar.gz containing symlink entry must be rejected
+    let mut bytes = Vec::new();
+    {
+        let enc = flate2::write::GzEncoder::new(&mut bytes, flate2::Compression::default());
+        let mut tb = tar::Builder::new(enc);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Symlink);
+        hdr.set_size(0);
+        hdr.set_mode(0o777);
+        tb.append_link(&mut hdr, "evil-link", "/etc/passwd")?;
+        tb.finish()?;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "penta-adv-tar-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    assert!(matches!(
+        extract_tar_gz_safe(&bytes, &dir),
+        Err(InstallError::ArchiveEscape(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_replay_ssrf_and_fts5_punctuation_injection_blocked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use penta_proxy::{ReplayError, ReplayRequest, replay_request};
+    use std::collections::BTreeMap;
+
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(vec!["*.target.example".to_string()], vec![], false);
+
+    // Replay engine must block cloud metadata SSRF
+    let ssrf_req = ReplayRequest {
+        method: "GET".to_string(),
+        url: "http://169.254.169.254/latest/meta-data/".to_string(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    assert!(matches!(
+        replay_request(&ssrf_req, &policy, &store, None, None).await,
+        Err(ReplayError::PolicyDenied(_)) | Err(ReplayError::Dns(_))
+    ));
+
+    // Hostile FTS5 syntax / SQL injection strings must never crash or corrupt the DB
+    let hostile_queries = [
+        r#"NEAR/0 " OR ; DROP TABLE findings;--"#,
+        "((((*))))",
+        "'''\"\"\"",
+        "/api/invoices/102?q=' UNION SELECT 1--",
+    ];
+    for q in hostile_queries {
+        let res = store.search_traffic_fts(q, 10);
+        assert!(res.is_ok(), "FTS5 query should be sanitized safely: {q}");
+    }
+    Ok(())
+}

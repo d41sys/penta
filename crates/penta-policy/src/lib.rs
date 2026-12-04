@@ -3,14 +3,23 @@
 pub mod dns_pin;
 pub mod fs_root;
 pub mod nonce;
+pub mod pace;
+pub mod sandbox;
 pub mod scope;
 pub mod shell_ast;
+pub mod signing;
 
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
+pub use pace::{EgressPacer, PaceConfig};
+pub use sandbox::{
+    SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
+    render_macos_seatbelt_profile, run_sandboxed_command,
+};
 pub use scope::{ActionRisk, PolicyDecision, ScopePolicy};
 pub use shell_ast::{ExtractedCommand, evaluate_shell_command, parse_shell_commands};
+pub use signing::{SignatureError, SigningKeyPair, verify_ed25519_hex};
 
 #[cfg(test)]
 mod tests {
@@ -148,6 +157,82 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_signing_accepts_valid_and_rejects_tampered_or_wrong_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let kp = SigningKeyPair::generate();
+        let other = SigningKeyPair::generate();
+        let payload = b"penta-registry-v1-signed-manifest";
+        let sig = kp.sign_hex(payload);
+
+        verify_ed25519_hex(&kp.public_key_hex(), payload, &sig)?;
+        assert!(matches!(
+            verify_ed25519_hex(&kp.public_key_hex(), b"tampered", &sig),
+            Err(SignatureError::VerificationFailed)
+        ));
+        assert!(matches!(
+            verify_ed25519_hex(&other.public_key_hex(), payload, &sig),
+            Err(SignatureError::VerificationFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn egress_pacer_enforces_burst_and_isolates_hosts() {
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 1.0,
+            burst: 2.0,
+        });
+        assert!(pacer.try_acquire("lab-a.local"));
+        assert!(pacer.try_acquire("lab-a.local"));
+        assert!(!pacer.try_acquire("lab-a.local"));
+        // Separate host has independent budget
+        assert!(pacer.try_acquire("lab-b.local"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_runner_executes_and_strips_ambient_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-sbx-{nanos}"));
+        fs::create_dir_all(&dir)?;
+
+        let mut profile = SandboxProfile::for_workspace(dir.clone(), None);
+        profile
+            .env_allowlist
+            .insert("PENTA_SANDBOX_CHECK".to_string(), "isolated-ok".to_string());
+        // Seatbelt profile renders cleanly on all OSes
+        let sb = render_macos_seatbelt_profile(&dir, false);
+        assert!(sb.contains("(deny network*)"));
+
+        #[cfg(windows)]
+        let (prog, args) = (
+            "cmd.exe",
+            vec!["/C".to_string(), "echo %PENTA_SANDBOX_CHECK%".to_string()],
+        );
+        #[cfg(not(windows))]
+        let (prog, args) = (
+            "/bin/sh",
+            vec![
+                "-c".to_string(),
+                "printf '%s|%s' \"$PENTA_SANDBOX_CHECK\" \"${ANTHROPIC_API_KEY:-unset}\""
+                    .to_string(),
+            ],
+        );
+
+        let outcome = run_sandboxed_command(prog, &args, &profile).await?;
+        assert_eq!(outcome.exit_code, 0);
+        assert!(outcome.stdout.contains("isolated-ok"));
+        #[cfg(not(windows))]
+        assert!(outcome.stdout.contains("unset"));
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

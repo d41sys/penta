@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and petgraph dual graphs for Penta."
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 petgraph.workspace = true
 rusqlite.workspace = true

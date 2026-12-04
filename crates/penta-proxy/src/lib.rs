@@ -1,7 +1,12 @@
-//! Built-in local MITM HTTP/HTTPS recording proxy enforcing `penta-policy` and storing
-//! evidence receipts into `penta-core` SQLite + BLAKE3 blobs.
+//! Built-in local MITM HTTP/HTTPS recording proxy enforcing `penta-policy`, compiled
+//! match/rewrite rules, interactive breakpoints, request replay, WebSocket frame capture,
+//! and evidence storage into `penta-core` SQLite + FTS5 + BLAKE3 blobs.
 
 pub mod ca;
+pub mod intercept;
+pub mod replay;
+pub mod rewrite;
+pub mod websocket;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -17,13 +22,27 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use rustls::pki_types::ServerName;
 use serde_json::json;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 pub use ca::{CaError, WorkspaceCa};
+pub use intercept::{
+    InterceptController, InterceptFilter, InterceptPhase, InterceptResolution, PendingIntercept,
+};
+pub use replay::{
+    ReplayError, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay, replay_request,
+    replay_traffic_by_id,
+};
+pub use rewrite::{
+    RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
+    RewriteTraceEntry,
+};
+pub use websocket::{ParsedWsFrame, WsFrameDecoder, persist_ws_frame};
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -63,6 +82,26 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
+/// Establish a rustls TLS client stream using Mozilla root CAs (`webpki-roots`).
+pub async fn connect_upstream_tls(
+    tcp: TcpStream,
+    host: &str,
+) -> Result<TlsStream<TcpStream>, std::io::Error> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    connector.connect(server_name, tcp).await
+}
+
 #[derive(Debug)]
 struct ProxyState {
     config: ProxyConfig,
@@ -72,18 +111,23 @@ struct ProxyState {
     blobs: BlobStore,
     bus: EventBus,
     ca: WorkspaceCa,
+    rewrite: RewriteEngine,
+    intercept: InterceptController,
 }
 
-/// Running local proxy server handle with graceful shutdown.
+/// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
 #[derive(Debug)]
 pub struct RunningProxy {
     pub addr: SocketAddr,
     pub ca_pem: String,
+    pub rewrite: RewriteEngine,
+    pub intercept: InterceptController,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl RunningProxy {
     pub fn shutdown(mut self) {
+        self.intercept.set_enabled(false);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -105,6 +149,16 @@ pub async fn start_proxy(
     let ca_pem = ca.ca_cert_pem().to_string();
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
 
+    let rewrite = RewriteEngine::new();
+    if let Ok(persisted) = store.list_rewrite_rules() {
+        for entry in persisted {
+            if let Ok(rule) = serde_json::from_str::<RewriteRule>(&entry.rule_json) {
+                let _ = rewrite.upsert_rule(rule);
+            }
+        }
+    }
+    let intercept = InterceptController::new(bus.clone());
+
     let state = Arc::new(ProxyState {
         config,
         policy,
@@ -113,6 +167,8 @@ pub async fn start_proxy(
         blobs,
         bus,
         ca,
+        rewrite: rewrite.clone(),
+        intercept: intercept.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -127,7 +183,7 @@ pub async fn start_proxy(
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req| {
                             let state = Arc::clone(&state);
-                            async move { handle_proxy_request(req, state, None).await }
+                            async move { handle_proxy_request(req, state, None, false).await }
                         });
                         let _ = http1::Builder::new()
                             .preserve_header_case(true)
@@ -143,6 +199,8 @@ pub async fn start_proxy(
     Ok(RunningProxy {
         addr,
         ca_pem,
+        rewrite,
+        intercept,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -151,20 +209,22 @@ async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
+    upstream_tls: bool,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state).await);
     }
-    Ok(forward_http_request(req, state, mitm_host).await)
+    Ok(forward_http_request(req, state, mitm_host, upstream_tls).await)
 }
 
 async fn forward_http_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
+    upstream_tls: bool,
 ) -> Response<Full<Bytes>> {
     let method_str = req.method().as_str().to_string();
-    let (host, port, path_and_query) =
+    let (host, port, mut path_and_query) =
         match extract_target(req.uri(), req.headers(), mitm_host.as_ref()) {
             Ok(target) => target,
             Err(msg) => {
@@ -191,16 +251,94 @@ async fn forward_http_request(
         Err(err) => return denied_response(&err.to_string()),
     };
 
-    let req_headers_map = headers_to_map(req.headers());
-    let (parts, body) = req.into_parts();
-    let req_bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => Bytes::new(),
-    };
-
     let Some(&target_addr) = pinned_addrs.first() else {
         return error_response(StatusCode::BAD_GATEWAY, "no pinned target address");
     };
+
+    let is_ws_upgrade = req
+        .headers()
+        .get(hyper::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    if is_ws_upgrade {
+        return handle_websocket_upgrade(
+            &mut req,
+            state,
+            target_addr,
+            &host,
+            &host_port,
+            &path_and_query,
+            upstream_tls,
+        )
+        .await;
+    }
+
+    let mut req_headers_map = headers_to_map(req.headers());
+    let (parts, body) = req.into_parts();
+    let mut req_bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes().to_vec(),
+        Err(_) => Vec::new(),
+    };
+
+    // 1. Request-phase compiled rewrite rules
+    let req_trace = state.rewrite.apply_request(
+        &method_str,
+        &host_port,
+        &mut path_and_query,
+        &mut req_headers_map,
+        &mut req_bytes,
+    );
+    emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
+
+    // 2. Request-phase interactive intercept breakpoint
+    match state
+        .intercept
+        .maybe_pause(
+            InterceptPhase::Request,
+            &method_str,
+            &host_port,
+            &path_and_query,
+            None,
+            &req_headers_map,
+            &req_bytes,
+        )
+        .await
+    {
+        InterceptResolution::Forward => {}
+        InterceptResolution::Modify {
+            path,
+            headers,
+            body_utf8,
+            ..
+        } => {
+            if let Some(p) = path
+                && !p.is_empty()
+            {
+                path_and_query = p;
+            }
+            req_headers_map = headers;
+            req_bytes = body_utf8.into_bytes();
+        }
+        InterceptResolution::Drop {
+            status_code,
+            reason,
+        } => {
+            let st = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            let msg = if reason.is_empty() {
+                "Dropped by Penta Intercept".to_string()
+            } else {
+                reason
+            };
+            return error_response(st, &msg);
+        }
+    }
+
+    // Recompute Content-Length if body changed during rewrite/intercept
+    if !req_bytes.is_empty() {
+        remove_header_ci(&mut req_headers_map, "content-length");
+        req_headers_map.insert("content-length".to_string(), req_bytes.len().to_string());
+    }
 
     let stream = match TcpStream::connect(target_addr).await {
         Ok(s) => s,
@@ -212,58 +350,149 @@ async fn forward_http_request(
         }
     };
 
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream HTTP handshake failed: {err}"),
-            );
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
     let mut upstream_builder = Request::builder().method(parts.method).uri(&path_and_query);
-    for (name, value) in &parts.headers {
-        if !name.as_str().eq_ignore_ascii_case("proxy-connection") {
-            upstream_builder = upstream_builder.header(name, value);
+    let mut has_host = false;
+    for (name, value) in &req_headers_map {
+        if name.eq_ignore_ascii_case("proxy-connection") {
+            continue;
         }
+        if name.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        upstream_builder = upstream_builder.header(name.as_str(), value.as_str());
     }
-    if !parts.headers.contains_key(hyper::header::HOST) {
+    if !has_host {
         upstream_builder = upstream_builder.header(hyper::header::HOST, &host_port);
     }
 
-    let Ok(upstream_req) = upstream_builder.body(Full::new(req_bytes.clone())) else {
+    let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(req_bytes.clone()))) else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to build upstream request",
         );
     };
 
-    let upstream_resp = match sender.send_request(upstream_req).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream request failed: {err}"),
-            );
+    let upstream_resp = if upstream_tls {
+        let tls = match connect_upstream_tls(stream, &host).await {
+            Ok(s) => s,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream TLS handshake failed: {err}"),
+                );
+            }
+        };
+        let (mut sender, conn) =
+            match hyper::client::conn::http1::handshake(TokioIo::new(tls)).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("upstream HTTPS HTTP/1 handshake failed: {err}"),
+                    );
+                }
+            };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        match sender.send_request(upstream_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream HTTPS request failed: {err}"),
+                );
+            }
+        }
+    } else {
+        let (mut sender, conn) =
+            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("upstream HTTP handshake failed: {err}"),
+                    );
+                }
+            };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        match sender.send_request(upstream_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream request failed: {err}"),
+                );
+            }
         }
     };
 
-    let status = upstream_resp.status();
-    let resp_headers_map = headers_to_map(upstream_resp.headers());
-    let (resp_parts, resp_body) = upstream_resp.into_parts();
-    let resp_bytes = match resp_body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => Bytes::new(),
+    let mut status_code = upstream_resp.status().as_u16();
+    let mut resp_headers_map = headers_to_map(upstream_resp.headers());
+    let (_, resp_body) = upstream_resp.into_parts();
+    let mut resp_bytes = match resp_body.collect().await {
+        Ok(collected) => collected.to_bytes().to_vec(),
+        Err(_) => Vec::new(),
     };
 
-    // Persist evidence receipt (metadata -> SQLite, raw bodies -> BLAKE3 blobs)
-    let req_hash = maybe_store_blob(&state, &req_bytes);
-    let resp_hash = maybe_store_blob(&state, &resp_bytes);
+    // 3. Response-phase compiled rewrite rules
+    let resp_trace = state.rewrite.apply_response(
+        &method_str,
+        &host_port,
+        &path_and_query,
+        &mut status_code,
+        &mut resp_headers_map,
+        &mut resp_bytes,
+    );
+    emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
+
+    // 4. Response-phase interactive intercept breakpoint
+    match state
+        .intercept
+        .maybe_pause(
+            InterceptPhase::Response,
+            &method_str,
+            &host_port,
+            &path_and_query,
+            Some(status_code),
+            &resp_headers_map,
+            &resp_bytes,
+        )
+        .await
+    {
+        InterceptResolution::Forward => {}
+        InterceptResolution::Modify {
+            status_code: new_st,
+            headers,
+            body_utf8,
+            ..
+        } => {
+            if let Some(st) = new_st {
+                status_code = st;
+            }
+            resp_headers_map = headers;
+            resp_bytes = body_utf8.into_bytes();
+        }
+        InterceptResolution::Drop {
+            status_code: drop_st,
+            reason,
+        } => {
+            let st = StatusCode::from_u16(drop_st).unwrap_or(StatusCode::BAD_GATEWAY);
+            return error_response(st, &reason);
+        }
+    }
+
+    remove_header_ci(&mut resp_headers_map, "transfer-encoding");
+    remove_header_ci(&mut resp_headers_map, "content-length");
+    resp_headers_map.insert("content-length".to_string(), resp_bytes.len().to_string());
+
+    // 5. Persist evidence receipt (metadata -> SQLite + FTS5, raw bodies -> BLAKE3 blobs)
+    let req_bytes_obj = Bytes::from(req_bytes);
+    let resp_bytes_obj = Bytes::from(resp_bytes);
+    let req_hash = maybe_store_blob(&state, &req_bytes_obj);
+    let resp_hash = maybe_store_blob(&state, &resp_bytes_obj);
     let ts_ms = now_ms();
     let record = TrafficRecord {
         id: 0,
@@ -271,7 +500,7 @@ async fn forward_http_request(
         method: method_str.clone(),
         host: host_port.clone(),
         path: path_and_query.clone(),
-        status_code: status.as_u16(),
+        status_code,
         request_blob_hash: req_hash,
         response_blob_hash: resp_hash,
         request_headers_json: serde_json::to_string(&req_headers_map)
@@ -279,36 +508,249 @@ async fn forward_http_request(
         response_headers_json: serde_json::to_string(&resp_headers_map)
             .unwrap_or_else(|_| "{}".to_string()),
     };
-    if let Ok(traffic_id) = state.store.record_traffic(&record) {
+    let req_text = String::from_utf8_lossy(&req_bytes_obj);
+    let resp_text = String::from_utf8_lossy(&resp_bytes_obj);
+    if let Ok(traffic_id) = state
+        .store
+        .record_traffic_with_fts(&record, &req_text, &resp_text)
+    {
         state.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficExchangeCaptured,
-            format!(
-                "{} {}{} -> {}",
-                method_str,
-                host_port,
-                path_and_query,
-                status.as_u16()
-            ),
+            format!("{method_str} {host_port}{path_and_query} -> {status_code}"),
             json!({
                 "traffic_id": traffic_id,
                 "method": method_str,
                 "host": host_port,
                 "path": path_and_query,
-                "status": status.as_u16(),
+                "status": status_code,
             }),
         );
     }
 
+    let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
-    for (name, value) in &resp_parts.headers {
-        if !name.as_str().eq_ignore_ascii_case("transfer-encoding") {
-            client_resp = client_resp.header(name, value);
+    for (name, value) in &resp_headers_map {
+        client_resp = client_resp.header(name.as_str(), value.as_str());
+    }
+    client_resp
+        .body(Full::new(resp_bytes_obj))
+        .unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
+        })
+}
+
+async fn handle_websocket_upgrade(
+    req: &mut Request<Incoming>,
+    state: Arc<ProxyState>,
+    target_addr: SocketAddr,
+    host: &str,
+    host_port: &str,
+    path_and_query: &str,
+    upstream_tls: bool,
+) -> Response<Full<Bytes>> {
+    let tcp = match TcpStream::connect(target_addr).await {
+        Ok(s) => s,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("websocket upstream connect failed: {err}"),
+            );
+        }
+    };
+
+    let req_headers_map = headers_to_map(req.headers());
+    let mut raw_handshake = format!("GET {path_and_query} HTTP/1.1\r\n");
+    if !req_headers_map
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("host"))
+    {
+        raw_handshake.push_str(&format!("Host: {host_port}\r\n"));
+    }
+    for (k, v) in &req_headers_map {
+        if !k.eq_ignore_ascii_case("proxy-connection") {
+            raw_handshake.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    client_resp.body(Full::new(resp_bytes)).unwrap_or_else(|_| {
-        error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
-    })
+    raw_handshake.push_str("\r\n");
+
+    if upstream_tls {
+        let Ok(tls) = connect_upstream_tls(tcp, host).await else {
+            return error_response(StatusCode::BAD_GATEWAY, "websocket TLS connect failed");
+        };
+        complete_ws_tunnel(
+            req,
+            tls,
+            raw_handshake,
+            state,
+            host_port,
+            path_and_query,
+            req_headers_map,
+        )
+        .await
+    } else {
+        complete_ws_tunnel(
+            req,
+            tcp,
+            raw_handshake,
+            state,
+            host_port,
+            path_and_query,
+            req_headers_map,
+        )
+        .await
+    }
+}
+
+async fn complete_ws_tunnel<S>(
+    req: &mut Request<Incoming>,
+    mut upstream: S,
+    raw_handshake: String,
+    state: Arc<ProxyState>,
+    host_port: &str,
+    path_and_query: &str,
+    req_headers_map: BTreeMap<String, String>,
+) -> Response<Full<Bytes>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if upstream.write_all(raw_handshake.as_bytes()).await.is_err() {
+        return error_response(StatusCode::BAD_GATEWAY, "websocket handshake write failed");
+    }
+
+    let mut header_buf = Vec::new();
+    let mut tmp = [0_u8; 1024];
+    let header_end = loop {
+        match upstream.read(&mut tmp).await {
+            Ok(0) | Err(_) => {
+                return error_response(StatusCode::BAD_GATEWAY, "websocket handshake EOF");
+            }
+            Ok(n) => {
+                header_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if header_buf.len() > 32 * 1024 {
+                    return error_response(StatusCode::BAD_GATEWAY, "websocket header too large");
+                }
+            }
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_num = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+
+    let mut resp_headers = BTreeMap::new();
+    let mut resp_builder =
+        Response::builder().status(StatusCode::from_u16(status_num).unwrap_or(StatusCode::OK));
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            resp_builder = resp_builder.header(key.as_str(), val.as_str());
+            resp_headers.insert(key, val);
+        }
+    }
+
+    let traffic_id = state
+        .store
+        .record_traffic_with_fts(
+            &TrafficRecord {
+                id: 0,
+                timestamp_ms: now_ms(),
+                method: "GET".to_string(),
+                host: host_port.to_string(),
+                path: path_and_query.to_string(),
+                status_code: status_num,
+                request_blob_hash: None,
+                response_blob_hash: None,
+                request_headers_json: serde_json::to_string(&req_headers_map)
+                    .unwrap_or_else(|_| "{}".to_string()),
+                response_headers_json: serde_json::to_string(&resp_headers)
+                    .unwrap_or_else(|_| "{}".to_string()),
+            },
+            "",
+            "websocket-upgrade",
+        )
+        .ok();
+
+    let trailing = header_buf[header_end..].to_vec();
+    if status_num == 101 {
+        let on_upgrade = hyper::upgrade::on(req);
+        tokio::spawn(async move {
+            let Ok(upgraded) = on_upgrade.await else {
+                return;
+            };
+            let mut client = TokioIo::new(upgraded);
+            if !trailing.is_empty() && client.write_all(&trailing).await.is_err() {
+                return;
+            }
+            let (mut c_read, mut c_write) = tokio::io::split(client);
+            let (mut u_read, mut u_write) = tokio::io::split(upstream);
+
+            let st_c2s = Arc::clone(&state);
+            let c2s = async move {
+                let mut dec = WsFrameDecoder::new();
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = c_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if u_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    for frame in dec.push_and_drain(&buf[..n]) {
+                        persist_ws_frame(
+                            &st_c2s.store,
+                            &st_c2s.blobs,
+                            &st_c2s.bus,
+                            traffic_id,
+                            "client_to_server",
+                            &frame,
+                            now_ms(),
+                        );
+                    }
+                }
+            };
+
+            let st_s2c = Arc::clone(&state);
+            let s2c = async move {
+                let mut dec = WsFrameDecoder::new();
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = u_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if c_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    for frame in dec.push_and_drain(&buf[..n]) {
+                        persist_ws_frame(
+                            &st_s2c.store,
+                            &st_s2c.blobs,
+                            &st_s2c.bus,
+                            traffic_id,
+                            "server_to_client",
+                            &frame,
+                            now_ms(),
+                        );
+                    }
+                }
+            };
+
+            let _ = tokio::join!(c2s, s2c);
+        });
+    }
+
+    resp_builder
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws upgrade response failed"))
 }
 
 async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Full<Bytes>> {
@@ -345,10 +787,15 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
                     let state = Arc::clone(&state);
                     let hint = target_hint.clone();
                     async move {
-                        Ok::<_, hyper::Error>(forward_http_request(inner_req, state, hint).await)
+                        Ok::<_, hyper::Error>(
+                            forward_http_request(inner_req, state, hint, true).await,
+                        )
                     }
                 });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
+                let _ = http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
             }
         }
     });
@@ -359,6 +806,29 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "connect response failed")
         })
+}
+
+fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTraceEntry]) {
+    if trace.is_empty() {
+        return;
+    }
+    bus.publish_with_payload(
+        Actor::System,
+        EventKind::TrafficRewritten,
+        format!("Applied {} rewrite action(s) on {host}{path}", trace.len()),
+        json!({ "host": host, "path": path, "trace": trace }),
+    );
+}
+
+fn remove_header_ci(map: &mut BTreeMap<String, String>, key: &str) {
+    let victims: Vec<String> = map
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case(key))
+        .cloned()
+        .collect();
+    for v in victims {
+        map.remove(&v);
+    }
 }
 
 fn extract_target(
@@ -450,7 +920,6 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use std::fs;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn proxy_blocks_out_of_scope_hosts() {
@@ -478,7 +947,6 @@ mod tests {
     #[tokio::test]
     async fn proxy_records_in_scope_http_and_blocks_out_of_scope()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Start tiny loopback upstream HTTP server
         let upstream = TcpListener::bind("127.0.0.1:0").await?;
         let upstream_addr = upstream.local_addr()?;
         tokio::spawn(async move {
@@ -511,11 +979,9 @@ mod tests {
         )
         .await?;
 
-        // 1. In-scope proxied HTTP request succeeds and records receipt
         let mut client = TcpStream::connect(running.addr).await?;
         let raw_req = format!(
-            "GET http://{}/hello HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            upstream_addr, upstream_addr
+            "GET http://{upstream_addr}/hello HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
         );
         client.write_all(raw_req.as_bytes()).await?;
         let mut resp_buf = Vec::new();
@@ -528,22 +994,221 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].path, "/hello");
         assert_eq!(recorded[0].status_code, 200);
-        if let Some(hash) = &recorded[0].response_blob_hash {
-            assert_eq!(blobs.get(hash)?, b"penta-ok!");
-        }
+        // Verify FTS5 index captured response body automatically
+        assert_eq!(store.search_traffic_fts("penta-ok", 10)?.len(), 1);
 
-        // 2. Out-of-scope request is rejected with 403
         let mut blocked_client = TcpStream::connect(running.addr).await?;
         blocked_client
             .write_all(b"GET http://evil.example.com/ HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n")
             .await?;
         let mut blocked_buf = Vec::new();
         blocked_client.read_to_end(&mut blocked_buf).await?;
-        let blocked_text = String::from_utf8_lossy(&blocked_buf);
-        assert!(blocked_text.contains("403 Forbidden"));
+        assert!(String::from_utf8_lossy(&blocked_buf).contains("403 Forbidden"));
 
         running.shutdown();
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_rewrite_engine_and_live_intercept_modify_traffic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Echo server that reflects request headers & path in its response body
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = upstream.accept().await {
+                    let mut buf = [0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body = format!("ECHO:{req_str}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("penta-rewrite-int-{}", now_ms()));
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+
+        let running = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 1024 * 1024,
+            },
+            policy.clone(),
+            store.clone(),
+            blobs.clone(),
+            bus.clone(),
+            "rewrite-test",
+        )
+        .await?;
+
+        // 1. Add request + response rewrite rules
+        running.rewrite.upsert_rule(RewriteRule {
+            id: "inject-hdr".to_string(),
+            name: "Inject audit header".to_string(),
+            enabled: true,
+            priority: 10,
+            phase: RewritePhase::Request,
+            matcher: RewriteMatcher::default(),
+            actions: vec![RewriteAction::SetHeader {
+                name: "X-Penta-Injected".to_string(),
+                value: "yes-123".to_string(),
+            }],
+        })?;
+        running.rewrite.upsert_rule(RewriteRule {
+            id: "replace-body".to_string(),
+            name: "Mask ECHO tag".to_string(),
+            enabled: true,
+            priority: 20,
+            phase: RewritePhase::Response,
+            matcher: RewriteMatcher::default(),
+            actions: vec![RewriteAction::ReplaceBodyRegex {
+                pattern: "ECHO:".to_string(),
+                replacement: "REWRITTEN:".to_string(),
+            }],
+        })?;
+
+        let mut client = TcpStream::connect(running.addr).await?;
+        let raw_req = format!(
+            "GET http://{upstream_addr}/api/test HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(raw_req.as_bytes()).await?;
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await?;
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_text.contains("REWRITTEN:"));
+        assert!(resp_text.contains("yes-123"));
+
+        // 2. Enable interactive intercept, pause a live request, modify its path, and release it
+        running.intercept.set_enabled(true);
+        let proxy_addr = running.addr;
+        let client_task = tokio::spawn(async move {
+            let mut c = TcpStream::connect(proxy_addr).await.ok()?;
+            let req = format!(
+                "GET http://{upstream_addr}/original HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.ok()?;
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).await.ok()?;
+            Some(String::from_utf8_lossy(&out).into_owned())
+        });
+
+        let pending = loop {
+            let list = running.intercept.list_pending();
+            if !list.is_empty() {
+                break list;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        };
+        assert_eq!(pending[0].path, "/original");
+        let mut mod_headers = pending[0].headers.clone();
+        mod_headers.insert("X-Intercept-Mod".to_string(), "modified".to_string());
+        assert!(running.intercept.resolve(
+            pending[0].id,
+            InterceptResolution::Modify {
+                path: Some("/tampered".to_string()),
+                status_code: None,
+                headers: mod_headers,
+                body_utf8: String::new(),
+            },
+        ));
+
+        let intercepted_resp = client_task.await?.unwrap_or_default();
+        assert!(intercepted_resp.contains("/tampered"));
+        assert!(intercepted_resp.contains("modified"));
+
+        running.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeater_and_role_diff_detect_idor_like_similarity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut sock, _)) = upstream.accept().await {
+                    let mut buf = [0_u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"invoice":102,"owner":"bob","amount":9900}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{upstream_addr}/api/invoices/102"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+
+        let diff = diff_role_replay(
+            &req,
+            "UserB",
+            Some(("Authorization", "Bearer bob")),
+            "UserA",
+            Some(("Authorization", "Bearer alice")),
+            &policy,
+            &store,
+            None,
+            Some(&bus),
+        )
+        .await?;
+        assert!(diff.potential_auth_bypass);
+        assert!(diff.similarity_ratio >= 0.99);
+
+        let replayed = replay_traffic_by_id(
+            diff.baseline_traffic_id,
+            &BTreeMap::new(),
+            &policy,
+            &store,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(replayed.status_code, 200);
+        assert!(replayed.body_utf8.contains("9900"));
+        Ok(())
+    }
+
+    #[test]
+    fn ws_frame_decoder_unmasks_client_frames_and_reads_server_frames() {
+        let mut dec = WsFrameDecoder::new();
+        // Masked client text frame: FIN=1, opcode=1, MASK=1, len=5, mask=[1,2,3,4], payload="hello"
+        let mask = [1_u8, 2, 3, 4];
+        let raw_payload = b"hello";
+        let mut wire = vec![0x81, 0x80 | 5, mask[0], mask[1], mask[2], mask[3]];
+        for (i, b) in raw_payload.iter().enumerate() {
+            wire.push(b ^ mask[i % 4]);
+        }
+        // Unmasked server text frame: "world"
+        wire.extend_from_slice(&[0x81, 5]);
+        wire.extend_from_slice(b"world");
+
+        let frames = dec.push_and_drain(&wire);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].opcode_name(), "text");
+        assert_eq!(frames[0].payload, b"hello");
+        assert_eq!(frames[1].payload, b"world");
     }
 }
