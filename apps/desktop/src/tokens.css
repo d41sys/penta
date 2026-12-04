@@ -1,4 +1,4 @@
-/* Cohesive Dark (default) and Light workbench tokens inspired by Caido, Zed, and ARTEX */
+/* Tern Neoterminal Design System: Tokyo Night (default dark) + Kami (warm parchment light) */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -22,47 +22,50 @@
   --dur-micro: 120ms;
   --dur-short: 180ms;
 
-  /* Neutral obsidian charcoal surfaces (zero blue-tint AI cast) */
-  --bg-app: #111215;
-  --bg-sidebar: #16181d;
-  --bg-surface: #1b1e24;
-  --bg-elevated: #22262e;
-  --bg-hover: #262b35;
-  --bg-active: #2a3140;
+  /* Tern Tokyo Night foundation (recessed canvas + floating rounded tiles) */
+  --bg-canvas-frame: #11121a;
+  --bg-app: #161722;
+  --bg-sidebar: #161722;
+  --bg-surface: #1a1b26;
+  --bg-elevated: #222536;
+  --bg-hover: #262a3d;
+  --bg-active: #2b314a;
 
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-subtle: #25283a;
+  --border-strong: #363b54;
+  --border-focus: #7aa2f7;
 
-  --ink-primary: #eceef2;
-  --ink-secondary: #a8b0be;
-  --ink-muted: #70798a;
+  --ink-primary: #c0caf5;
+  --ink-secondary: #9aa5ce;
+  --ink-muted: #5e678c;
 
-  --accent: #3b82f6;
-  --accent-hover: #60a5fa;
-  --accent-tint: rgba(59, 130, 246, 0.14);
-  --accent-border: rgba(59, 130, 246, 0.38);
-  --accent-ink: #ffffff;
+  /* Tern Tokyo Night blue + sea-teal accents */
+  --accent: #7aa2f7;
+  --accent-hover: #89b4fa;
+  --accent-teal: #2ac3de;
+  --accent-tint: rgba(122, 162, 247, 0.13);
+  --accent-border: rgba(122, 162, 247, 0.42);
+  --accent-ink: #11121a;
 
-  /* Restrained semantic status/security tokens */
-  --sem-ok: #34d399;
-  --sem-ok-bg: rgba(52, 211, 153, 0.12);
-  --sem-ok-border: rgba(52, 211, 153, 0.28);
-  --sem-warn: #fbbf24;
-  --sem-warn-bg: rgba(251, 191, 36, 0.12);
-  --sem-warn-border: rgba(251, 191, 36, 0.3);
-  --sem-high: #fb923c;
-  --sem-high-bg: rgba(251, 146, 60, 0.12);
-  --sem-err: #f87171;
-  --sem-err-bg: rgba(248, 113, 113, 0.13);
-  --sem-err-border: rgba(248, 113, 113, 0.32);
+  /* Tern telemetry state colors (Running green, Needs you amber, Updated blue, Critical rose) */
+  --sem-ok: #9ece6a;
+  --sem-ok-bg: rgba(158, 206, 106, 0.12);
+  --sem-ok-border: rgba(158, 206, 106, 0.32);
+  --sem-warn: #e0af68;
+  --sem-warn-bg: rgba(224, 175, 104, 0.12);
+  --sem-warn-border: rgba(224, 175, 104, 0.34);
+  --sem-high: #ff9e64;
+  --sem-high-bg: rgba(255, 158, 100, 0.12);
+  --sem-err: #f7768e;
+  --sem-err-bg: rgba(247, 118, 142, 0.13);
+  --sem-err-border: rgba(247, 118, 142, 0.34);
 
-  /* Terminal matches app canvas seamlessly */
-  --term-bg: #111215;
-  --term-chrome: #16181d;
-  --term-scroll-thumb: #2f3542;
+  --term-bg: #1a1b26;
+  --term-chrome: #161722;
+  --term-scroll-thumb: #363b54;
 
-  --scrim: rgba(0, 0, 0, 0.56);
-  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(10, 11, 18, 0.62);
+  --shadow-float: 0 18px 44px rgba(0, 0, 0, 0.5);
 
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
@@ -71,10 +74,12 @@
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
+  --radius-tile: 10px;
   --radius-pill: 999px;
-  --sidebar-width: 216px;
-  --sidebar-collapsed: 48px;
-  --topbar-height: 40px;
+  --tile-gap: 8px;
+  --sidebar-width: 224px;
+  --sidebar-collapsed: 50px;
+  --topbar-height: 36px;
   --statusbar-height: 24px;
 
   --z-base: 1;
@@ -82,46 +87,49 @@
   --z-modal: 400;
 }
 
+/* Tern Kami Light Theme (warm parchment paper + ink-blue active borders) */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg-app: #ffffff;
-  --bg-sidebar: #f7f7f8;
-  --bg-surface: #ffffff;
-  --bg-elevated: #f3f4f6;
-  --bg-hover: #eceef2;
-  --bg-active: #e7eefb;
+  --bg-canvas-frame: #e9e5dc;
+  --bg-app: #f7f5ef;
+  --bg-sidebar: #f2efe7;
+  --bg-surface: #fbfaf6;
+  --bg-elevated: #ece8de;
+  --bg-hover: #e5e0d4;
+  --bg-active: #dce5f4;
 
-  --border-subtle: #e5e7eb;
-  --border-strong: #d1d5db;
+  --border-subtle: #dcd7ca;
+  --border-strong: #c6bfb0;
+  --border-focus: #2c5ea8;
 
-  --ink-primary: #111827;
-  --ink-secondary: #4b5563;
-  --ink-muted: #6b7280;
+  --ink-primary: #1f2430;
+  --ink-secondary: #485063;
+  --ink-muted: #767d8e;
 
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-tint: rgba(37, 99, 235, 0.08);
-  --accent-border: rgba(37, 99, 235, 0.28);
-  --accent-ink: #ffffff;
+  --accent: #2c5ea8;
+  --accent-hover: #214a88;
+  --accent-teal: #0f766e;
+  --accent-tint: rgba(44, 94, 168, 0.1);
+  --accent-border: rgba(44, 94, 168, 0.34);
+  --accent-ink: #fbfaf6;
 
-  --sem-ok: #15803d;
-  --sem-ok-bg: #ecfdf3;
-  --sem-ok-border: #bbf7d0;
-  --sem-warn: #b45309;
-  --sem-warn-bg: #fffbeb;
-  --sem-warn-border: #fde68a;
-  --sem-high: #c2410c;
-  --sem-high-bg: #fff7ed;
-  --sem-err: #b91c1c;
-  --sem-err-bg: #fef2f2;
-  --sem-err-border: #fecaca;
+  --sem-ok: #2e7d47;
+  --sem-ok-bg: rgba(46, 125, 71, 0.1);
+  --sem-ok-border: rgba(46, 125, 71, 0.28);
+  --sem-warn: #a66912;
+  --sem-warn-bg: rgba(166, 105, 18, 0.1);
+  --sem-warn-border: rgba(166, 105, 18, 0.3);
+  --sem-high: #c2551a;
+  --sem-high-bg: rgba(194, 85, 26, 0.1);
+  --sem-err: #b8324a;
+  --sem-err-bg: rgba(184, 50, 74, 0.1);
+  --sem-err-border: rgba(184, 50, 74, 0.3);
 
-  /* Cohesive light terminal canvas — zero harsh black clash */
-  --term-bg: #fafafa;
-  --term-chrome: #f3f4f6;
-  --term-scroll-thumb: #cbd5e1;
+  --term-bg: #fbfaf6;
+  --term-chrome: #f2efe7;
+  --term-scroll-thumb: #c6bfb0;
 
-  --scrim: rgba(15, 23, 42, 0.34);
-  --shadow-float: 0 16px 36px rgba(15, 23, 42, 0.16);
+  --scrim: rgba(31, 36, 48, 0.34);
+  --shadow-float: 0 16px 36px rgba(31, 36, 48, 0.16);
 }

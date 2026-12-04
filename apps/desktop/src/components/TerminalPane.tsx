@@ -1,74 +1,85 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ChevronDown, ChevronUp, Plus, Radio, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2, Plus, Radio, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
-import type { PtyEnsurePayload, PtyOutputEvent, TerminalDockState, ThemeMode } from "../lib/types";
-
-interface ShellTab {
-  id: string;
-  title: string;
-}
+import type {
+  PtyEnsurePayload,
+  PtyOutputEvent,
+  ShellTab,
+  TernLayoutMode,
+  ThemeMode,
+} from "../lib/types";
 
 interface Props {
-  dockState: TerminalDockState;
-  heightPx: number;
+  tabs: ShellTab[];
+  activeId: string;
+  visible: boolean;
+  focused: boolean;
+  layoutMode: TernLayoutMode;
+  splitSizeStyle?: React.CSSProperties;
   theme: ThemeMode;
   pastedCommand: string | null;
   proxyAddr: string | null;
   labBaseUrl: string | null;
+  onFocusTile: () => void;
+  onSelectTab: (id: string) => void;
+  onAddTab: () => void;
+  onCloseTab: (id: string) => void;
   onConsumePaste: () => void;
   onToggleMaximize: () => void;
-  onCollapse: () => void;
+  onHideTerminal: () => void;
 }
 
-const DARK_XTERM_THEME: ITheme = {
-  background: "#111215",
-  foreground: "#e6edf3",
-  cursor: "#60a5fa",
-  cursorAccent: "#111215",
-  selectionBackground: "rgba(59, 130, 246, 0.28)",
-  black: "#484f58",
-  red: "#f87171",
-  green: "#34d399",
-  yellow: "#fbbf24",
-  blue: "#60a5fa",
-  magenta: "#c084fc",
-  cyan: "#38bdf8",
-  white: "#d1d5db",
-  brightBlack: "#6e7681",
-  brightRed: "#fca5a5",
-  brightGreen: "#6ee7b7",
-  brightYellow: "#fde68a",
-  brightBlue: "#93c5fd",
-  brightMagenta: "#d8b4fe",
-  brightCyan: "#7dd3fc",
-  brightWhite: "#f9fafb",
+/* Tern built-in Tokyo Night terminal palette */
+const TOKYO_NIGHT_XTERM: ITheme = {
+  background: "#1a1b26",
+  foreground: "#c0caf5",
+  cursor: "#7aa2f7",
+  cursorAccent: "#1a1b26",
+  selectionBackground: "rgba(122, 162, 247, 0.25)",
+  black: "#15161e",
+  red: "#f7768e",
+  green: "#9ece6a",
+  yellow: "#e0af68",
+  blue: "#7aa2f7",
+  magenta: "#bb9af7",
+  cyan: "#2ac3de",
+  white: "#a9b1d6",
+  brightBlack: "#414868",
+  brightRed: "#f7768e",
+  brightGreen: "#9ece6a",
+  brightYellow: "#e0af68",
+  brightBlue: "#7aa2f7",
+  brightMagenta: "#bb9af7",
+  brightCyan: "#7dcfff",
+  brightWhite: "#c0caf5",
 };
 
-const LIGHT_XTERM_THEME: ITheme = {
-  background: "#fafafa",
-  foreground: "#111827",
-  cursor: "#2563eb",
-  cursorAccent: "#fafafa",
-  selectionBackground: "rgba(37, 99, 235, 0.18)",
-  black: "#111827",
-  red: "#b91c1c",
-  green: "#15803d",
-  yellow: "#b45309",
-  blue: "#1d4ed8",
-  magenta: "#7e22ce",
-  cyan: "#0e7490",
+/* Tern Kami warm-parchment light terminal palette */
+const KAMI_LIGHT_XTERM: ITheme = {
+  background: "#fbfaf6",
+  foreground: "#1f2430",
+  cursor: "#2c5ea8",
+  cursorAccent: "#fbfaf6",
+  selectionBackground: "rgba(44, 94, 168, 0.16)",
+  black: "#1f2430",
+  red: "#b8324a",
+  green: "#2e7d47",
+  yellow: "#a66912",
+  blue: "#2c5ea8",
+  magenta: "#7c3aed",
+  cyan: "#0f766e",
   white: "#6b7280",
-  brightBlack: "#4b5563",
+  brightBlack: "#525866",
   brightRed: "#dc2626",
   brightGreen: "#16a34a",
-  brightYellow: "#d97706",
+  brightYellow: "#ca8a04",
   brightBlue: "#2563eb",
   brightMagenta: "#9333ea",
-  brightCyan: "#0891b2",
-  brightWhite: "#111827",
+  brightCyan: "#0d9488",
+  brightWhite: "#1f2430",
 };
 
 interface TerminalHandle {
@@ -127,7 +138,7 @@ function TerminalSlot({
         }
       }
     } catch {
-      // Ignore transient fit while collapsed
+      // Ignore transient fit while hidden
     }
   }, [sessionId]);
 
@@ -141,15 +152,15 @@ function TerminalSlot({
       "ui-monospace, Menlo, monospace";
 
     const term = new Terminal({
-      cols: 100,
-      rows: 14,
-      convertEol: !isTauriRuntime(),
+      cols: 88,
+      rows: 22,
+      convertEol: false,
       cursorBlink: true,
       fontFamily: monoFont,
       fontSize: 12.5,
-      lineHeight: 1.4,
+      lineHeight: 1.42,
       scrollback: 5000,
-      theme: initialThemeRef.current === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+      theme: initialThemeRef.current === "dark" ? TOKYO_NIGHT_XTERM : KAMI_LIGHT_XTERM,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -201,7 +212,7 @@ function TerminalSlot({
         if (cmd === "clear") {
           term.clear();
         } else if (cmd === "help") {
-          term.write("Commands: help, status, clear (live OS shell runs in Penta.app)\r\n");
+          term.write("Commands: help, status, clear  (live native PTY runs in Penta.app)\r\n");
         } else if (cmd === "status") {
           term.write(
             `session=${sessionId} proxy=${proxyRef.current ?? "off"} lab=${labRef.current ?? "stopped"}\r\n`,
@@ -209,7 +220,7 @@ function TerminalSlot({
         } else if (cmd.length > 0) {
           term.write(`preview: '${cmd}' (native PTY runs inside Penta.app)\r\n`);
         }
-        term.write("\x1b[34mpenta\x1b[0m $ ");
+        term.write("\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
       } else if (data === "\u007f" || data === "\b") {
         if (previewLineRef.current.length > 0) {
           previewLineRef.current = previewLineRef.current.slice(0, -1);
@@ -217,7 +228,7 @@ function TerminalSlot({
         }
       } else if (data === "\u0003") {
         previewLineRef.current = "";
-        term.write("^C\r\n\x1b[34mpenta\x1b[0m $ ");
+        term.write("^C\r\n\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
       } else if (data >= " ") {
         previewLineRef.current += data;
         term.write(data);
@@ -245,8 +256,8 @@ function TerminalSlot({
         }
       })();
     } else {
-      term.write("\x1b[90mPenta shell preview — launch Penta.app for live native PTY.\x1b[0m\r\n");
-      term.write("\x1b[34mpenta\x1b[0m $ ");
+      term.write("\x1b[90mpenta neoterminal · launch Penta.app for live OS PTY\x1b[0m\r\n");
+      term.write("\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
     }
 
     return () => {
@@ -264,10 +275,10 @@ function TerminalSlot({
     };
   }, [sessionId, registerHandle, safeFit]);
 
-  // Live theme switch without resetting or disposing the terminal
+  // Live theme switch between Tokyo Night and Kami Paper with zero shell reset
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
+      termRef.current.options.theme = theme === "dark" ? TOKYO_NIGHT_XTERM : KAMI_LIGHT_XTERM;
     }
   }, [theme]);
 
@@ -289,21 +300,25 @@ function TerminalSlot({
 }
 
 export function TerminalPane({
-  dockState,
-  heightPx,
+  tabs,
+  activeId,
+  visible,
+  focused,
+  layoutMode,
+  splitSizeStyle,
   theme,
   pastedCommand,
   proxyAddr,
   labBaseUrl,
+  onFocusTile,
+  onSelectTab,
+  onAddTab,
+  onCloseTab,
   onConsumePaste,
   onToggleMaximize,
-  onCollapse,
+  onHideTerminal,
 }: Props) {
-  const [tabs, setTabs] = useState<ShellTab[]>([{ id: "shell-1", title: "zsh 1" }]);
-  const [activeId, setActiveId] = useState("shell-1");
-  const nextNumRef = useRef(2);
   const handlesRef = useRef<Map<string, TerminalHandle>>(new Map());
-  const visible = dockState !== "collapsed";
 
   const registerHandle = useCallback((sid: string, handle: TerminalHandle | null) => {
     if (handle) {
@@ -334,29 +349,9 @@ export function TerminalPane({
       handlesRef.current.get(activeId)?.writeLocal(pastedCommand);
     }
     handlesRef.current.get(activeId)?.focus();
+    onFocusTile();
     onConsumePaste();
-  }, [pastedCommand, activeId, onConsumePaste]);
-
-  const handleAddTab = () => {
-    const n = nextNumRef.current++;
-    const id = `shell-${n}`;
-    setTabs((prev) => [...prev, { id, title: `zsh ${n}` }]);
-    setActiveId(id);
-  };
-
-  const handleCloseTab = (id: string) => {
-    if (tabs.length <= 1) {
-      return;
-    }
-    if (isTauriRuntime()) {
-      void invokeNative("pty_close", { sessionId: id });
-    }
-    const nextTabs = tabs.filter((t) => t.id !== id);
-    setTabs(nextTabs);
-    if (activeId === id && nextTabs[0]) {
-      setActiveId(nextTabs[0].id);
-    }
-  };
+  }, [pastedCommand, activeId, onConsumePaste, onFocusTile]);
 
   const handleExportProxyToShell = () => {
     if (!proxyAddr) {
@@ -371,11 +366,14 @@ export function TerminalPane({
     handlesRef.current.get(activeId)?.focus();
   };
 
+  const isMaximized = layoutMode === "focus";
+
   return (
     <section
       aria-label="Integrated terminal"
-      className={`wb-term-dock ${dockState === "maximized" ? "maximized" : ""} ${dockState === "collapsed" ? "collapsed" : ""}`}
-      style={dockState === "open" ? { height: `${heightPx}px` } : undefined}
+      className={`wb-tile wb-tile-terminal ${focused ? "focused" : ""} ${isMaximized ? "maximized" : ""} ${!visible ? "hidden" : ""}`}
+      style={!isMaximized && visible ? splitSizeStyle : undefined}
+      onMouseDown={onFocusTile}
     >
       <div className="wb-term-header">
         <div className="wb-term-tab-list" role="tablist" aria-label="Shell sessions">
@@ -389,15 +387,16 @@ export function TerminalPane({
                 tabIndex={isActive ? 0 : -1}
                 className={`wb-term-tab ${isActive ? "active" : ""}`}
                 onClick={() => {
-                  setActiveId(tab.id);
+                  onSelectTab(tab.id);
                   requestAnimationFrame(() => handlesRef.current.get(tab.id)?.focus());
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
-                    setActiveId(tab.id);
+                    onSelectTab(tab.id);
                   }
                 }}
               >
+                <span className="wb-dot ok" />
                 <span>{tab.title}</span>
                 {tabs.length > 1 && (
                   <button
@@ -407,7 +406,7 @@ export function TerminalPane({
                     aria-label={`Close ${tab.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleCloseTab(tab.id);
+                      onCloseTab(tab.id);
                     }}
                   >
                     <X size={11} />
@@ -420,8 +419,8 @@ export function TerminalPane({
             type="button"
             className="wb-term-icon-btn"
             aria-label="New shell tab"
-            title="New shell tab"
-            onClick={handleAddTab}
+            title="New shell session"
+            onClick={onAddTab}
           >
             <Plus size={13} />
           </button>
@@ -451,18 +450,18 @@ export function TerminalPane({
           <button
             type="button"
             className="wb-term-icon-btn"
-            aria-label={dockState === "maximized" ? "Restore terminal height" : "Maximize terminal"}
-            title={dockState === "maximized" ? "Restore terminal height" : "Maximize terminal"}
+            aria-label={isMaximized ? "Restore split view" : "Focus terminal"}
+            title={isMaximized ? "Restore split view" : "Focus terminal"}
             onClick={onToggleMaximize}
           >
-            {dockState === "maximized" ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            {isMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
           </button>
           <button
             type="button"
             className="wb-term-icon-btn"
             aria-label="Hide terminal (Cmd+J)"
             title="Hide terminal (⌘J)"
-            onClick={onCollapse}
+            onClick={onHideTerminal}
           >
             <X size={13} />
           </button>

@@ -1,14 +1,18 @@
 import {
   Activity,
   Bot,
+  Columns2,
   FileText,
   GitBranch,
+  Maximize2,
   Moon,
   PanelLeft,
   PauseCircle,
   Play,
+  Plus,
   Radio,
   Repeat,
+  Rows2,
   Search,
   Settings,
   ShieldCheck,
@@ -31,6 +35,7 @@ import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./l
 import type {
   AcpProvider,
   FindingItem,
+  FocusedTile,
   GraphEdgeData,
   GraphNodeData,
   LlmConfig,
@@ -40,7 +45,8 @@ import type {
   PendingInterceptItem,
   PluginItem,
   RewriteRuleItem,
-  TerminalDockState,
+  ShellTab,
+  TernLayoutMode,
   ThemeMode,
   TrafficExchangeItem,
   VaultRoleItem,
@@ -131,11 +137,19 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Persistent resizable bottom terminal drawer (open by default, never unmounts)
-  const [termDock, setTermDock] = useState<TerminalDockState>("open");
-  const [termHeight, setTermHeight] = useState<number>(260);
-  const [draggingResize, setDraggingResize] = useState(false);
-  const mainColRef = useRef<HTMLDivElement | null>(null);
+  // Tern Studio tiled layout: Split (side-by-side) | Stack (bottom) | Focus (full terminal)
+  const [layoutMode, setLayoutMode] = useState<TernLayoutMode>("split");
+  const [terminalVisible, setTerminalVisible] = useState(true);
+  const [focusedTile, setFocusedTile] = useState<FocusedTile>("terminal");
+  const [splitPct, setSplitPct] = useState<number>(48);
+  const [stackPx, setStackPx] = useState<number>(260);
+  const [draggingGutter, setDraggingGutter] = useState(false);
+  const studioRef = useRef<HTMLDivElement | null>(null);
+
+  // Lifted persistent multi-tab shell sessions (synced between rail & terminal tile)
+  const [shellTabs, setShellTabs] = useState<ShellTab[]>([{ id: "shell-1", title: "zsh 1" }]);
+  const [activeShellId, setActiveShellId] = useState<string>("shell-1");
+  const nextShellNumRef = useRef(2);
 
   const [workspaceDir, setWorkspaceDir] = useState<string>("~/.penta/workspace");
   const [scopeHosts, setScopeHosts] = useState<string[]>([]);
@@ -179,11 +193,8 @@ export function App() {
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
-  const [statusNote, setStatusNote] = useState<string>(
-    native ? "Workspace ready" : "Browser preview",
-  );
+  const [statusNote, setStatusNote] = useState<string>(native ? "daemon ready" : "browser preview");
 
-  // Sync unified data-theme attribute
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
@@ -193,28 +204,59 @@ export function App() {
     }
   }, [theme]);
 
-  // Drag-resize handler for persistent bottom Terminal drawer
+  // Drag-resize handler for both Split (horizontal) and Stack (vertical) tile gutters
   useEffect(() => {
-    if (!draggingResize) {
+    if (!draggingGutter) {
       return;
     }
     const onMove = (e: MouseEvent) => {
-      const rect = mainColRef.current?.getBoundingClientRect();
+      const rect = studioRef.current?.getBoundingClientRect();
       if (!rect) {
         return;
       }
-      const next = Math.round(rect.bottom - e.clientY);
-      const maxH = Math.max(200, Math.round(rect.height * 0.8));
-      setTermHeight(Math.max(140, Math.min(maxH, next)));
+      if (layoutMode === "split") {
+        const pct = ((e.clientX - rect.left) / rect.width) * 100;
+        setSplitPct(Math.max(24, Math.min(76, Math.round(pct))));
+      } else if (layoutMode === "stack") {
+        const next = Math.round(rect.bottom - e.clientY);
+        const maxH = Math.max(200, Math.round(rect.height * 0.78));
+        setStackPx(Math.max(140, Math.min(maxH, next)));
+      }
     };
-    const onUp = () => setDraggingResize(false);
+    const onUp = () => setDraggingGutter(false);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [draggingResize]);
+  }, [draggingGutter, layoutMode]);
+
+  const handleAddShell = useCallback(() => {
+    const n = nextShellNumRef.current++;
+    const id = `shell-${n}`;
+    setShellTabs((prev) => [...prev, { id, title: `zsh ${n}` }]);
+    setActiveShellId(id);
+    setTerminalVisible(true);
+    setFocusedTile("terminal");
+  }, []);
+
+  const handleCloseShell = useCallback(
+    (id: string) => {
+      if (shellTabs.length <= 1) {
+        return;
+      }
+      if (isTauriRuntime()) {
+        void invokeNative("pty_close", { sessionId: id });
+      }
+      const next = shellTabs.filter((t) => t.id !== id);
+      setShellTabs(next);
+      if (activeShellId === id && next[0]) {
+        setActiveShellId(next[0].id);
+      }
+    },
+    [shellTabs, activeShellId],
+  );
 
   const refreshLiveWorkspace = useCallback(async () => {
     const [info, rawTraffic, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
@@ -385,7 +427,8 @@ export function App() {
   }, [refreshLiveWorkspace]);
 
   const sendCommandToTerminal = useCallback((cmd: string) => {
-    setTermDock((prev) => (prev === "collapsed" ? "open" : prev));
+    setTerminalVisible(true);
+    setFocusedTile("terminal");
     setPastedCommand(cmd);
   }, []);
 
@@ -394,7 +437,7 @@ export function App() {
       await invokeNative("stop_proxy_session");
       setProxyAddr(null);
       setInterceptEnabled(false);
-      setStatusNote("Proxy stopped");
+      setStatusNote("proxy stopped");
       return;
     }
     try {
@@ -403,13 +446,13 @@ export function App() {
       });
       if (res) {
         setProxyAddr(res.listen_addr);
-        setStatusNote(`Proxy recording on ${res.listen_addr}`);
+        setStatusNote(`proxy listening ${res.listen_addr}`);
       } else {
         setProxyAddr("127.0.0.1:8788");
-        setStatusNote("Proxy preview active on 127.0.0.1:8788");
+        setStatusNote("proxy preview 127.0.0.1:8788");
       }
     } catch (err) {
-      setStatusNote(`Proxy error: ${String(err)}`);
+      setStatusNote(`proxy error: ${String(err)}`);
     }
   }, [proxyAddr]);
 
@@ -420,16 +463,16 @@ export function App() {
         setLabBaseUrl(res.base_url);
         setScopeHosts([res.scope_host]);
         setAllowLoopbackLab(true);
-        setStatusNote(`Practice lab running at ${res.base_url}`);
+        setStatusNote(`lab running ${res.base_url}`);
         await refreshLiveWorkspace();
       } else {
         setLabBaseUrl("http://127.0.0.1:3000");
         setScopeHosts(["127.0.0.1:3000"]);
         setAllowLoopbackLab(true);
-        setStatusNote("Practice lab preview ready at http://127.0.0.1:3000");
+        setStatusNote("lab preview http://127.0.0.1:3000");
       }
     } catch (err) {
-      setStatusNote(`Lab error: ${String(err)}`);
+      setStatusNote(`lab error: ${String(err)}`);
     }
   }, [refreshLiveWorkspace]);
 
@@ -445,20 +488,29 @@ export function App() {
         scopeHost,
       });
       if (res) {
-        setStatusNote(`Assessment complete: ${res.verified_findings.length} verified findings`);
+        setStatusNote(`assessment done · ${res.verified_findings.length} verified`);
         await refreshLiveWorkspace();
         setActiveView("findings");
+        if (layoutMode === "focus") {
+          setLayoutMode("split");
+        }
       } else {
-        setStatusNote("Run inside Penta.app to execute live HTTP assessment");
+        setStatusNote("run inside Penta.app for live HTTP assessment");
       }
     } catch (err) {
-      setStatusNote(`Assessment error: ${String(err)}`);
+      setStatusNote(`assessment error: ${String(err)}`);
     } finally {
       setAssessmentBusy(false);
     }
-  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace]);
+  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, layoutMode]);
 
-  // Global workbench keyboard shortcuts (Cmd+K, Cmd+J, Cmd+B, Cmd+1..8, Cmd+,)
+  const selectView = useCallback((view: WorkbenchView) => {
+    setActiveView(view);
+    setFocusedTile("workspace");
+    setLayoutMode((prev) => (prev === "focus" ? "split" : prev));
+  }, []);
+
+  // Tern keyboard shortcuts: Cmd+K, Cmd+J, Cmd+\, Cmd+B, Cmd+T (new shell), Cmd+1..8, Cmd+,
   useEffect(() => {
     const viewMap: Record<string, WorkbenchView> = {
       "1": "history",
@@ -483,7 +535,13 @@ export function App() {
       }
       if (key === "j" || e.key === "`") {
         e.preventDefault();
-        setTermDock((prev) => (prev === "collapsed" ? "open" : "collapsed"));
+        setTerminalVisible((v) => !v);
+        return;
+      }
+      if (e.key === "\\") {
+        e.preventDefault();
+        setTerminalVisible(true);
+        setLayoutMode((m) => (m === "split" ? "stack" : m === "stack" ? "focus" : "split"));
         return;
       }
       if (key === "b") {
@@ -494,124 +552,138 @@ export function App() {
       const target = viewMap[e.key];
       if (target) {
         e.preventDefault();
-        setActiveView(target);
-        setTermDock((prev) => (prev === "maximized" ? "open" : prev));
+        selectView(target);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [selectView]);
 
   const paletteActions = useMemo<PaletteAction[]>(
     () => [
       {
+        id: "shell-new",
+        group: "Session",
+        label: "New shell session",
+        run: handleAddShell,
+      },
+      {
+        id: "layout-split",
+        group: "Layout",
+        label: "Tern Split (Terminal + Block side-by-side)",
+        shortcut: "⌘\\",
+        run: () => {
+          setTerminalVisible(true);
+          setLayoutMode("split");
+        },
+      },
+      {
+        id: "layout-stack",
+        group: "Layout",
+        label: "Stack (Block top + Terminal bottom)",
+        run: () => {
+          setTerminalVisible(true);
+          setLayoutMode("stack");
+        },
+      },
+      {
+        id: "layout-focus",
+        group: "Layout",
+        label: "Focus Terminal (Full-screen shell)",
+        run: () => {
+          setTerminalVisible(true);
+          setLayoutMode("focus");
+        },
+      },
+      {
         id: "nav-history",
-        group: "Navigate",
+        group: "Block",
         label: "HTTP History",
         shortcut: "⌘1",
-        run: () => setActiveView("history"),
+        run: () => selectView("history"),
       },
       {
         id: "nav-intercept",
-        group: "Navigate",
+        group: "Block",
         label: "Intercept & Rewrite",
         shortcut: "⌘2",
-        run: () => setActiveView("intercept"),
+        run: () => selectView("intercept"),
       },
       {
         id: "nav-repeater",
-        group: "Navigate",
+        group: "Block",
         label: "Repeater & Probe",
         shortcut: "⌘3",
-        run: () => setActiveView("repeater"),
+        run: () => selectView("repeater"),
       },
       {
         id: "nav-findings",
-        group: "Navigate",
+        group: "Block",
         label: "Findings",
         shortcut: "⌘4",
-        run: () => setActiveView("findings"),
+        run: () => selectView("findings"),
       },
       {
         id: "nav-graph",
-        group: "Navigate",
+        group: "Block",
         label: "Attack Graph",
         shortcut: "⌘5",
-        run: () => setActiveView("graph"),
+        run: () => selectView("graph"),
       },
       {
         id: "nav-agent",
-        group: "Navigate",
+        group: "Block",
         label: "Agent & Mentor",
         shortcut: "⌘6",
-        run: () => setActiveView("agent"),
+        run: () => selectView("agent"),
       },
       {
         id: "nav-tools",
-        group: "Navigate",
+        group: "Block",
         label: "Tools & Guides",
         shortcut: "⌘7",
-        run: () => setActiveView("tools"),
+        run: () => selectView("tools"),
       },
       {
         id: "nav-notes",
-        group: "Navigate",
+        group: "Block",
         label: "Notes",
         shortcut: "⌘8",
-        run: () => setActiveView("notes"),
+        run: () => selectView("notes"),
       },
       {
         id: "nav-settings",
-        group: "Navigate",
+        group: "Block",
         label: "Settings & Scope",
         shortcut: "⌘,",
-        run: () => setActiveView("settings"),
-      },
-      {
-        id: "act-term-toggle",
-        group: "Terminal",
-        label: termDock === "collapsed" ? "Show Terminal Drawer" : "Hide Terminal Drawer",
-        shortcut: "⌘J",
-        run: () => setTermDock((p) => (p === "collapsed" ? "open" : "collapsed")),
-      },
-      {
-        id: "act-term-max",
-        group: "Terminal",
-        label: termDock === "maximized" ? "Restore Terminal Height" : "Maximize Terminal",
-        run: () => setTermDock((p) => (p === "maximized" ? "open" : "maximized")),
+        run: () => selectView("settings"),
       },
       {
         id: "act-proxy",
-        group: "Proxy",
+        group: "Daemon",
         label: proxyAddr ? "Stop MITM Proxy" : "Start MITM Proxy (:8788)",
         run: () => void handleToggleProxy(),
       },
       {
         id: "act-lab",
-        group: "Lab",
-        label: labBaseUrl ? "Run Assessment on Practice Lab" : "Start Local Practice Lab",
+        group: "Daemon",
+        label: labBaseUrl ? "Assess Practice Lab" : "Start Practice Lab",
         run: () => void (labBaseUrl ? handleRunAssessment() : handleStartLab()),
       },
       {
         id: "act-theme",
-        group: "Appearance",
-        label: theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
+        group: "Theme",
+        label:
+          theme === "dark" ? "Switch to Kami Light (warm paper)" : "Switch to Tokyo Night (dark)",
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
-      },
-      {
-        id: "act-sidebar",
-        group: "Layout",
-        label: sidebarCollapsed ? "Expand Sidebar" : "Collapse Sidebar",
-        shortcut: "⌘B",
-        run: () => setSidebarCollapsed((c) => !c),
       },
     ],
     [
-      termDock,
+      handleAddShell,
+      selectView,
       proxyAddr,
       labBaseUrl,
       theme,
-      sidebarCollapsed,
       handleToggleProxy,
       handleStartLab,
       handleRunAssessment,
@@ -632,7 +704,7 @@ export function App() {
       denyHosts: deny,
       allowLoopbackLab: allowLoopback,
     });
-    setStatusNote(`Scope updated (${allow.length} allowed)`);
+    setStatusNote(`scope updated (${allow.length} allowed)`);
   };
 
   const handleStoreVaultRole = async (role: string, headerName: string, secretValue: string) => {
@@ -699,12 +771,14 @@ export function App() {
   const defaultTargetUrl =
     labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
 
-  const selectView = (view: WorkbenchView) => {
-    setActiveView(view);
-    if (termDock === "maximized") {
-      setTermDock("open");
-    }
-  };
+  const workspaceVisible = !(terminalVisible && layoutMode === "focus");
+  const showGutter = terminalVisible && workspaceVisible;
+  const termSizeStyle: React.CSSProperties | undefined =
+    layoutMode === "split"
+      ? { width: `${splitPct}%` }
+      : layoutMode === "stack"
+        ? { height: `${stackPx}px` }
+        : undefined;
 
   return (
     <div className="wb-shell">
@@ -713,25 +787,65 @@ export function App() {
           <button
             type="button"
             className="wb-icon-btn"
-            aria-label="Toggle sidebar"
-            title="Toggle sidebar (⌘B)"
+            aria-label="Toggle rail"
+            title="Toggle session rail (⌘B)"
             onClick={() => setSidebarCollapsed((c) => !c)}
           >
-            <PanelLeft size={15} />
+            <PanelLeft size={14} />
           </button>
           <span className="wb-brand">
-            <span className="wb-brand-glyph">P</span>
-            Penta
+            <span className="wb-brand-glyph">p</span>
+            penta
           </span>
           <button
             type="button"
             className="wb-status-pill"
-            title="Configure allowed target scope"
+            title="Configure allowed scope"
             onClick={() => selectView("settings")}
           >
             <span className={`wb-dot ${scopeHosts.length > 0 ? "ok" : ""}`} />
-            <span className="mono">{scopeHosts[0] ?? "No scope"}</span>
+            <span>{scopeHosts[0] ?? "scope: closed"}</span>
           </button>
+
+          <div className="wb-seg">
+            <button
+              type="button"
+              className={`wb-seg-btn ${layoutMode === "split" && terminalVisible ? "active" : ""}`}
+              title="Tern Split: Terminal + Block side-by-side (⌘\)"
+              onClick={() => {
+                setTerminalVisible(true);
+                setLayoutMode("split");
+              }}
+            >
+              <Columns2 size={11} />
+              split
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${layoutMode === "stack" && terminalVisible ? "active" : ""}`}
+              title="Stack: Block above Terminal"
+              onClick={() => {
+                setTerminalVisible(true);
+                setLayoutMode("stack");
+              }}
+            >
+              <Rows2 size={11} />
+              stack
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${layoutMode === "focus" && terminalVisible ? "active" : ""}`}
+              title="Focus: Full-screen Terminal"
+              onClick={() => {
+                setTerminalVisible(true);
+                setLayoutMode("focus");
+                setFocusedTile("terminal");
+              }}
+            >
+              <Maximize2 size={10} />
+              focus
+            </button>
+          </div>
         </div>
 
         <button
@@ -741,8 +855,8 @@ export function App() {
           onClick={() => setPaletteOpen(true)}
         >
           <span className="wb-toolbar-group">
-            <Search size={13} />
-            <span>Search views, tools, commands...</span>
+            <Search size={12} />
+            <span>jump to block, shell, action...</span>
           </span>
           <span className="wb-kbd">⌘K</span>
         </button>
@@ -753,48 +867,94 @@ export function App() {
             className={`wb-status-pill ${proxyAddr ? "live" : ""}`}
             onClick={() => void handleToggleProxy()}
           >
-            <Radio size={12} />
+            <Radio size={11} />
             <span>
-              {proxyAddr ? `Recording :${proxyAddr.split(":")[1] ?? proxyAddr}` : "Proxy off"}
+              {proxyAddr ? `proxy :${proxyAddr.split(":")[1] ?? proxyAddr}` : "proxy off"}
             </span>
           </button>
 
           <button
             type="button"
-            className={`wb-status-pill ${termDock !== "collapsed" ? "active" : ""}`}
-            title="Toggle bottom terminal drawer (⌘J)"
-            onClick={() => setTermDock((p) => (p === "collapsed" ? "open" : "collapsed"))}
+            className={`wb-status-pill ${terminalVisible ? "active" : ""}`}
+            title="Toggle terminal tile (⌘J)"
+            onClick={() => setTerminalVisible((v) => !v)}
           >
-            <Terminal size={12} />
-            <span>Terminal</span>
+            <Terminal size={11} />
+            <span>shell</span>
             <span className="wb-kbd">⌘J</span>
           </button>
 
           <button
             type="button"
-            className="wb-icon-btn"
-            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            className="wb-status-pill"
+            aria-label={
+              theme === "dark" ? "Switch to Kami light theme" : "Switch to Tokyo Night dark theme"
+            }
+            title={theme === "dark" ? "Switch to Kami paper theme" : "Switch to Tokyo Night theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            {theme === "dark" ? <Sun size={12} /> : <Moon size={12} />}
+            <span>{theme === "dark" ? "tokyo" : "kami"}</span>
           </button>
         </div>
       </header>
 
       <div className={`wb-body ${sidebarCollapsed ? "collapsed" : ""}`}>
-        <aside className="wb-sidebar" aria-label="Workspace navigation">
+        <aside className="wb-sidebar" aria-label="Session and block rail">
           <nav className="wb-nav-scroll">
+            {/* Tern-style Live Shells Rail */}
             <div className="wb-nav-group">
-              <div className="wb-nav-heading">Proxy & Testing</div>
+              <div className="wb-nav-heading-row">
+                <span className="wb-nav-heading">Sessions</span>
+                <button
+                  type="button"
+                  className="wb-term-icon-btn"
+                  style={{ width: 18, height: 18 }}
+                  aria-label="Add shell session"
+                  title="New shell session"
+                  onClick={handleAddShell}
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+              {shellTabs.map((tab) => {
+                const isSelected =
+                  terminalVisible && focusedTile === "terminal" && activeShellId === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    title={tab.title}
+                    className={`wb-nav-item ${isSelected ? "active" : ""}`}
+                    onClick={() => {
+                      setActiveShellId(tab.id);
+                      setTerminalVisible(true);
+                      setFocusedTile("terminal");
+                    }}
+                  >
+                    <span className="wb-nav-item-label mono">
+                      <span className="wb-dot ok" />
+                      <span className="wb-nav-text">{tab.title}</span>
+                    </span>
+                    <span className="wb-nav-meta">live</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Companion Surface Blocks */}
+            <div className="wb-nav-group">
+              <div className="wb-nav-heading-row">
+                <span className="wb-nav-heading">Proxy & Test</span>
+              </div>
               <button
                 type="button"
                 title="HTTP History (⌘1)"
-                className={`wb-nav-item ${activeView === "history" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "history" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("history")}
               >
                 <span className="wb-nav-item-label">
-                  <Activity size={14} />
+                  <Activity size={13} />
                   <span className="wb-nav-text">HTTP History</span>
                 </span>
                 <span className="wb-nav-meta">
@@ -804,26 +964,26 @@ export function App() {
               <button
                 type="button"
                 title="Intercept & Rewrite (⌘2)"
-                className={`wb-nav-item ${activeView === "intercept" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "intercept" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("intercept")}
               >
                 <span className="wb-nav-item-label">
-                  <PauseCircle size={14} />
+                  <PauseCircle size={13} />
                   <span className="wb-nav-text">Intercept</span>
                 </span>
                 <span className="wb-nav-meta">
-                  {interceptEnabled && <span className="wb-dot accent" />}
+                  {interceptEnabled && <span className="wb-dot warn" />}
                   {pendingIntercepts.length > 0 ? pendingIntercepts.length : "⌘2"}
                 </span>
               </button>
               <button
                 type="button"
                 title="Repeater & Probe (⌘3)"
-                className={`wb-nav-item ${activeView === "repeater" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "repeater" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("repeater")}
               >
                 <span className="wb-nav-item-label">
-                  <Repeat size={14} />
+                  <Repeat size={13} />
                   <span className="wb-nav-text">Repeater</span>
                 </span>
                 <span className="wb-nav-meta">⌘3</span>
@@ -831,15 +991,17 @@ export function App() {
             </div>
 
             <div className="wb-nav-group">
-              <div className="wb-nav-heading">Intelligence</div>
+              <div className="wb-nav-heading-row">
+                <span className="wb-nav-heading">Intel & Surface</span>
+              </div>
               <button
                 type="button"
                 title="Findings (⌘4)"
-                className={`wb-nav-item ${activeView === "findings" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "findings" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("findings")}
               >
                 <span className="wb-nav-item-label">
-                  <ShieldCheck size={14} />
+                  <ShieldCheck size={13} />
                   <span className="wb-nav-text">Findings</span>
                 </span>
                 <span className="wb-nav-meta">{findings.length > 0 ? findings.length : "⌘4"}</span>
@@ -847,11 +1009,11 @@ export function App() {
               <button
                 type="button"
                 title="Attack Graph (⌘5)"
-                className={`wb-nav-item ${activeView === "graph" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "graph" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("graph")}
               >
                 <span className="wb-nav-item-label">
-                  <GitBranch size={14} />
+                  <GitBranch size={13} />
                   <span className="wb-nav-text">Attack Graph</span>
                 </span>
                 <span className="wb-nav-meta">⌘5</span>
@@ -859,27 +1021,23 @@ export function App() {
               <button
                 type="button"
                 title="Agent & Mentor (⌘6)"
-                className={`wb-nav-item ${activeView === "agent" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "agent" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("agent")}
               >
                 <span className="wb-nav-item-label">
-                  <Bot size={14} />
+                  <Bot size={13} />
                   <span className="wb-nav-text">Agent</span>
                 </span>
                 <span className="wb-nav-meta">⌘6</span>
               </button>
-            </div>
-
-            <div className="wb-nav-group">
-              <div className="wb-nav-heading">Workspace</div>
               <button
                 type="button"
                 title="Tools & Guides (⌘7)"
-                className={`wb-nav-item ${activeView === "tools" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "tools" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("tools")}
               >
                 <span className="wb-nav-item-label">
-                  <Wrench size={14} />
+                  <Wrench size={13} />
                   <span className="wb-nav-text">Tools & Guides</span>
                 </span>
                 <span className="wb-nav-meta">⌘7</span>
@@ -887,11 +1045,11 @@ export function App() {
               <button
                 type="button"
                 title="Notes (⌘8)"
-                className={`wb-nav-item ${activeView === "notes" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "notes" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("notes")}
               >
                 <span className="wb-nav-item-label">
-                  <FileText size={14} />
+                  <FileText size={13} />
                   <span className="wb-nav-text">Notes</span>
                 </span>
                 <span className="wb-nav-meta">⌘8</span>
@@ -899,11 +1057,11 @@ export function App() {
               <button
                 type="button"
                 title="Settings (⌘,)"
-                className={`wb-nav-item ${activeView === "settings" ? "active" : ""}`}
+                className={`wb-nav-item ${activeView === "settings" && workspaceVisible ? "active" : ""}`}
                 onClick={() => selectView("settings")}
               >
                 <span className="wb-nav-item-label">
-                  <Settings size={14} />
+                  <Settings size={13} />
                   <span className="wb-nav-text">Settings</span>
                 </span>
                 <span className="wb-nav-meta">⌘,</span>
@@ -916,10 +1074,9 @@ export function App() {
               <span className="wb-toolbar-group" style={{ overflow: "hidden" }}>
                 <span className={`wb-dot ${labBaseUrl ? "ok" : ""}`} />
                 <span
-                  className="mono"
                   style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                 >
-                  {labBaseUrl ? `Lab :${new URL(labBaseUrl).port}` : "Practice Lab"}
+                  {labBaseUrl ? `lab :${new URL(labBaseUrl).port}` : "practice lab"}
                 </span>
               </span>
               {labBaseUrl ? (
@@ -930,7 +1087,7 @@ export function App() {
                   onClick={() => void handleRunAssessment()}
                 >
                   <Play size={10} />
-                  {assessmentBusy ? "Scanning" : "Assess"}
+                  {assessmentBusy ? "scan" : "assess"}
                 </button>
               ) : (
                 <button
@@ -938,15 +1095,74 @@ export function App() {
                   className="wb-btn wb-btn-xs"
                   onClick={() => void handleStartLab()}
                 >
-                  Start
+                  start
                 </button>
               )}
             </div>
           </div>
         </aside>
 
-        <div ref={mainColRef} className="wb-main-col">
-          <main className={`wb-workspace-pane ${termDock === "maximized" ? "hidden" : ""}`}>
+        {/* Tern Floating Tiled Studio: Terminal Tile + Draggable Gutter + Companion Block Tile */}
+        <div ref={studioRef} className={`wb-studio ${layoutMode === "stack" ? "stack" : ""}`}>
+          <TerminalPane
+            tabs={shellTabs}
+            activeId={activeShellId}
+            visible={terminalVisible}
+            focused={focusedTile === "terminal"}
+            layoutMode={layoutMode}
+            splitSizeStyle={termSizeStyle}
+            theme={theme}
+            pastedCommand={pastedCommand}
+            proxyAddr={proxyAddr}
+            labBaseUrl={labBaseUrl}
+            onFocusTile={() => setFocusedTile("terminal")}
+            onSelectTab={(id) => {
+              setActiveShellId(id);
+              setFocusedTile("terminal");
+            }}
+            onAddTab={handleAddShell}
+            onCloseTab={handleCloseShell}
+            onConsumePaste={() => setPastedCommand(null)}
+            onToggleMaximize={() => setLayoutMode((m) => (m === "focus" ? "split" : "focus"))}
+            onHideTerminal={() => setTerminalVisible(false)}
+          />
+
+          {showGutter && (
+            <hr
+              aria-label="Resize studio tiles"
+              aria-valuenow={layoutMode === "split" ? splitPct : stackPx}
+              aria-valuemin={layoutMode === "split" ? 24 : 140}
+              aria-valuemax={layoutMode === "split" ? 76 : 600}
+              tabIndex={0}
+              className={`wb-gutter ${layoutMode === "split" ? "col" : "row"} ${draggingGutter ? "dragging" : ""}`}
+              onMouseDown={() => setDraggingGutter(true)}
+              onDoubleClick={() => {
+                if (layoutMode === "split") {
+                  setSplitPct(50);
+                } else {
+                  setStackPx(260);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (layoutMode === "split") {
+                  if (e.key === "ArrowLeft") {
+                    setSplitPct((p) => Math.max(24, p - 4));
+                  } else if (e.key === "ArrowRight") {
+                    setSplitPct((p) => Math.min(76, p + 4));
+                  }
+                } else if (e.key === "ArrowUp") {
+                  setStackPx((h) => Math.min(600, h + 24));
+                } else if (e.key === "ArrowDown") {
+                  setStackPx((h) => Math.max(140, h - 24));
+                }
+              }}
+            />
+          )}
+
+          <main
+            className={`wb-tile wb-tile-workspace ${focusedTile === "workspace" ? "focused" : ""} ${!workspaceVisible ? "hidden" : ""}`}
+            onMouseDown={() => setFocusedTile("workspace")}
+          >
             <PaneErrorBoundary paneName="Workspace">
               {(activeView === "history" ||
                 activeView === "intercept" ||
@@ -1042,48 +1258,18 @@ export function App() {
               )}
             </PaneErrorBoundary>
           </main>
-
-          {termDock === "open" && (
-            <hr
-              aria-label="Resize terminal drawer"
-              aria-valuenow={termHeight}
-              aria-valuemin={140}
-              aria-valuemax={600}
-              tabIndex={0}
-              className={`wb-resize-handle ${draggingResize ? "dragging" : ""}`}
-              onMouseDown={() => setDraggingResize(true)}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowUp") {
-                  setTermHeight((h) => Math.min(600, h + 24));
-                } else if (e.key === "ArrowDown") {
-                  setTermHeight((h) => Math.max(140, h - 24));
-                }
-              }}
-            />
-          )}
-
-          {/* Persistent Terminal Drawer: NEVER unmounts when switching views or hiding */}
-          <TerminalPane
-            dockState={termDock}
-            heightPx={termHeight}
-            theme={theme}
-            pastedCommand={pastedCommand}
-            proxyAddr={proxyAddr}
-            labBaseUrl={labBaseUrl}
-            onConsumePaste={() => setPastedCommand(null)}
-            onToggleMaximize={() => setTermDock((p) => (p === "maximized" ? "open" : "maximized"))}
-            onCollapse={() => setTermDock("collapsed")}
-          />
         </div>
       </div>
 
       <footer className="wb-statusbar">
         <div className="wb-statusbar-group">
-          <span>{native ? "Native Rust" : "Web preview"}</span>
-          <span className="mono">{formatScopeBadge(scopeHosts)}</span>
-          <span className="mono">{workspaceDir}</span>
+          <span>{native ? "native pty" : "preview"}</span>
+          <span>{formatScopeBadge(scopeHosts)}</span>
+          <span>{workspaceDir}</span>
         </div>
         <div className="wb-statusbar-group">
+          <span>{theme === "dark" ? "tokyo-night" : "kami"}</span>
+          <span>{layoutMode}</span>
           <span>{statusNote}</span>
         </div>
       </footer>

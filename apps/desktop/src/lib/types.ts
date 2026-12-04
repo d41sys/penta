@@ -1,6 +1,11 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
 export type ThemeMode = "dark" | "light";
-export type TerminalDockState = "open" | "maximized" | "collapsed";
+export type TernLayoutMode = "split" | "stack" | "focus";
+export type FocusedTile = "terminal" | "workspace";
+export interface ShellTab {
+  id: string;
+  title: string;
+}
 export type WorkbenchView =
   | "history"
   | "intercept"
