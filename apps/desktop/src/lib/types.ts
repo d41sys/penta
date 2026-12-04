@@ -1,12 +1,7 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
 export type ThemeMode = "dark" | "light";
-export type TernLayoutMode = "split" | "stack" | "focus";
-export type FocusedTile = "terminal" | "workspace";
-export interface ShellTab {
-  id: string;
-  title: string;
-}
-export type WorkbenchView =
+export type PaneKind =
+  | "terminal"
   | "history"
   | "intercept"
   | "repeater"
@@ -16,6 +11,31 @@ export type WorkbenchView =
   | "tools"
   | "notes"
   | "settings";
+
+export interface LeafPane {
+  id: string;
+  kind: PaneKind;
+  title: string;
+}
+
+export type SplitNode =
+  | { type: "leaf"; pane: LeafPane }
+  | {
+      type: "split";
+      id: string;
+      direction: "horizontal" | "vertical";
+      ratio: number;
+      first: SplitNode;
+      second: SplitNode;
+    };
+
+export interface WorkspaceTab {
+  id: string;
+  root: SplitNode;
+  focusedPaneId: string;
+}
+
+export type WorkbenchView = Exclude<PaneKind, "terminal">;
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 export type ActionRisk = "passive" | "active" | "intrusive";
 

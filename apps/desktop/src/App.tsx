@@ -1,25 +1,4 @@
-import {
-  Activity,
-  Bot,
-  Columns2,
-  FileText,
-  GitBranch,
-  Maximize2,
-  Moon,
-  PanelLeft,
-  PauseCircle,
-  Play,
-  Plus,
-  Radio,
-  Repeat,
-  Rows2,
-  Search,
-  Settings,
-  ShieldCheck,
-  Sun,
-  Terminal,
-  Wrench,
-} from "lucide-react";
+import { Columns2, Moon, Play, Plus, Radio, Rows2, Search, Sun, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
@@ -29,32 +8,48 @@ import { FindingsPane } from "./components/FindingsPane";
 import { MentorPane } from "./components/MentorPane";
 import { PluginSidebar } from "./components/PluginSidebar";
 import { SettingsPane } from "./components/SettingsPane";
+import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { TrafficPane } from "./components/TrafficPane";
 import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./lib/ipc";
+import {
+  closeLeaf,
+  countLeaves,
+  findFirstTerminalId,
+  listLeaves,
+  PANE_CATALOG,
+  splitLeaf,
+  tabDisplayTitle,
+  updateRatio,
+} from "./lib/splitTree";
+import {
+  disposeTerminal,
+  pasteToTerminal,
+  setTerminalPoolMeta,
+  setTerminalPoolTheme,
+} from "./lib/terminalPool";
 import type {
   AcpProvider,
   FindingItem,
-  FocusedTile,
   GraphEdgeData,
   GraphNodeData,
+  LeafPane,
   LlmConfig,
   MentorCardItem,
   OperatingMode,
+  PaneKind,
   PendingApproval,
   PendingInterceptItem,
   PluginItem,
   RewriteRuleItem,
-  ShellTab,
-  TernLayoutMode,
   ThemeMode,
   TrafficExchangeItem,
   VaultRoleItem,
-  WorkbenchView,
   WorkspaceInfoPayload,
+  WorkspaceTab,
   WsFrameItem,
 } from "./lib/types";
-import { formatScopeBadge, requiresApprovalForPlugin } from "./lib/workspace";
+import { requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
 
 interface NativeTrafficDetail {
@@ -132,24 +127,24 @@ function readInitialTheme(): ThemeMode {
 }
 
 export function App() {
-  const native = isTauriRuntime();
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
+  const addBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Tern Studio tiled layout: Split (side-by-side) | Stack (bottom) | Focus (full terminal)
-  const [layoutMode, setLayoutMode] = useState<TernLayoutMode>("split");
-  const [terminalVisible, setTerminalVisible] = useState(true);
-  const [focusedTile, setFocusedTile] = useState<FocusedTile>("terminal");
-  const [splitPct, setSplitPct] = useState<number>(48);
-  const [stackPx, setStackPx] = useState<number>(260);
-  const [draggingGutter, setDraggingGutter] = useState(false);
-  const studioRef = useRef<HTMLDivElement | null>(null);
-
-  // Lifted persistent multi-tab shell sessions (synced between rail & terminal tile)
-  const [shellTabs, setShellTabs] = useState<ShellTab[]>([{ id: "shell-1", title: "zsh 1" }]);
-  const [activeShellId, setActiveShellId] = useState<string>("shell-1");
-  const nextShellNumRef = useRef(2);
+  // Default launch: single full-bleed Terminal tile (zsh 1), zero sidebar
+  const [tabs, setTabs] = useState<WorkspaceTab[]>([
+    {
+      id: "tab-1",
+      root: { type: "leaf", pane: { id: "shell-1", kind: "terminal", title: "zsh 1" } },
+      focusedPaneId: "shell-1",
+    },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>("tab-1");
+  const nextShellRef = useRef(2);
+  const nextPaneRef = useRef(2);
+  const nextTabRef = useRef(2);
 
   const [workspaceDir, setWorkspaceDir] = useState<string>("~/.penta/workspace");
   const [scopeHosts, setScopeHosts] = useState<string[]>([]);
@@ -157,7 +152,6 @@ export function App() {
   const [allowLoopbackLab, setAllowLoopbackLab] = useState(false);
   const [labBaseUrl, setLabBaseUrl] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<WorkbenchView>("history");
   const [mode, setMode] = useState<OperatingMode>("guided_learn");
   const [acpProvider, setAcpProvider] = useState<AcpProvider>("claude_code");
 
@@ -167,7 +161,6 @@ export function App() {
     "# Engagement notes\n\nRecord target scope, observations, and reproducible commands here.\n",
   );
   const [notesSavedLabel, setNotesSavedLabel] = useState("Saved");
-  const [pastedCommand, setPastedCommand] = useState<string | null>(null);
   const [repeaterSeed, setRepeaterSeed] = useState<{ method: string; url: string } | null>(null);
 
   const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>([]);
@@ -193,10 +186,12 @@ export function App() {
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
-  const [statusNote, setStatusNote] = useState<string>(native ? "daemon ready" : "browser preview");
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    setTerminalPoolTheme(theme);
     try {
       window.localStorage.setItem("penta-theme", theme);
     } catch {
@@ -204,58 +199,162 @@ export function App() {
     }
   }, [theme]);
 
-  // Drag-resize handler for both Split (horizontal) and Stack (vertical) tile gutters
   useEffect(() => {
-    if (!draggingGutter) {
+    setTerminalPoolMeta(proxyAddr, labBaseUrl);
+  }, [proxyAddr, labBaseUrl]);
+
+  // Close `+` popover on outside click / Escape
+  useEffect(() => {
+    if (!addMenuOpen) {
       return;
     }
-    const onMove = (e: MouseEvent) => {
-      const rect = studioRef.current?.getBoundingClientRect();
-      if (!rect) {
-        return;
-      }
-      if (layoutMode === "split") {
-        const pct = ((e.clientX - rect.left) / rect.width) * 100;
-        setSplitPct(Math.max(24, Math.min(76, Math.round(pct))));
-      } else if (layoutMode === "stack") {
-        const next = Math.round(rect.bottom - e.clientY);
-        const maxH = Math.max(200, Math.round(rect.height * 0.78));
-        setStackPx(Math.max(140, Math.min(maxH, next)));
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".tern-popover") && !target?.closest(".tern-add-wrap")) {
+        setAddMenuOpen(false);
       }
     };
-    const onUp = () => setDraggingGutter(false);
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAddMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
     };
-  }, [draggingGutter, layoutMode]);
+  }, [addMenuOpen]);
 
-  const handleAddShell = useCallback(() => {
-    const n = nextShellNumRef.current++;
-    const id = `shell-${n}`;
-    setShellTabs((prev) => [...prev, { id, title: `zsh ${n}` }]);
-    setActiveShellId(id);
-    setTerminalVisible(true);
-    setFocusedTile("terminal");
+  const makeLeaf = useCallback((kind: PaneKind): LeafPane => {
+    if (kind === "terminal") {
+      const n = nextShellRef.current++;
+      return { id: `shell-${n}`, kind: "terminal", title: `zsh ${n}` };
+    }
+    const n = nextPaneRef.current++;
+    const meta = PANE_CATALOG.find((p) => p.kind === kind);
+    return { id: `${kind}-${n}`, kind, title: meta?.title ?? kind };
   }, []);
 
-  const handleCloseShell = useCallback(
-    (id: string) => {
-      if (shellTabs.length <= 1) {
+  const openBlockInNewTab = useCallback(
+    (kind: PaneKind) => {
+      const leaf = makeLeaf(kind);
+      const tabId = `tab-${nextTabRef.current++}`;
+      setTabs((prev) => [
+        ...prev,
+        { id: tabId, root: { type: "leaf", pane: leaf }, focusedPaneId: leaf.id },
+      ]);
+      setActiveTabId(tabId);
+      setAddMenuOpen(false);
+    },
+    [makeLeaf],
+  );
+
+  const splitFocusedWith = useCallback(
+    (kind: PaneKind, direction: "horizontal" | "vertical", explicitPaneId?: string) => {
+      const newPane = makeLeaf(kind);
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId) {
+            return tab;
+          }
+          const targetId = explicitPaneId ?? tab.focusedPaneId;
+          return {
+            ...tab,
+            root: splitLeaf(tab.root, targetId, direction, newPane),
+            focusedPaneId: newPane.id,
+          };
+        }),
+      );
+      setAddMenuOpen(false);
+    },
+    [activeTabId, makeLeaf],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target || tabs.length <= 1) {
         return;
       }
-      if (isTauriRuntime()) {
-        void invokeNative("pty_close", { sessionId: id });
+      for (const leaf of listLeaves(target.root)) {
+        if (leaf.kind === "terminal") {
+          disposeTerminal(leaf.id);
+        }
       }
-      const next = shellTabs.filter((t) => t.id !== id);
-      setShellTabs(next);
-      if (activeShellId === id && next[0]) {
-        setActiveShellId(next[0].id);
+      const next = tabs.filter((t) => t.id !== tabId);
+      setTabs(next);
+      if (activeTabId === tabId && next[0]) {
+        setActiveTabId(next[0].id);
       }
     },
-    [shellTabs, activeShellId],
+    [tabs, activeTabId],
+  );
+
+  const handleClosePane = useCallback(
+    (tabId: string, paneId: string) => {
+      const targetTab = tabs.find((t) => t.id === tabId);
+      if (!targetTab) {
+        return;
+      }
+      const closingLeaf = listLeaves(targetTab.root).find((l) => l.id === paneId);
+      const nextRoot = closeLeaf(targetTab.root, paneId);
+      if (!nextRoot) {
+        if (tabs.length > 1) {
+          handleCloseTab(tabId);
+        }
+        return;
+      }
+      if (closingLeaf?.kind === "terminal") {
+        disposeTerminal(closingLeaf.id);
+      }
+      const remaining = listLeaves(nextRoot);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                root: nextRoot,
+                focusedPaneId:
+                  t.focusedPaneId === paneId ? (remaining[0]?.id ?? "") : t.focusedPaneId,
+              }
+            : t,
+        ),
+      );
+    },
+    [tabs, handleCloseTab],
+  );
+
+  const sendCommandToTerminal = useCallback(
+    (cmd: string) => {
+      if (!activeTab) {
+        return;
+      }
+      const existingInTab = findFirstTerminalId(activeTab.root);
+      if (existingInTab) {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === activeTab.id ? { ...t, focusedPaneId: existingInTab } : t)),
+        );
+        requestAnimationFrame(() => pasteToTerminal(existingInTab, cmd));
+        return;
+      }
+      // Split a live terminal tile right next to the current pane so user stays in context
+      const termLeaf = makeLeaf("terminal");
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                root: splitLeaf(t.root, t.focusedPaneId, "horizontal", termLeaf),
+                focusedPaneId: termLeaf.id,
+              }
+            : t,
+        ),
+      );
+      requestAnimationFrame(() => pasteToTerminal(termLeaf.id, cmd));
+    },
+    [activeTab, makeLeaf],
   );
 
   const refreshLiveWorkspace = useCallback(async () => {
@@ -426,53 +525,30 @@ export function App() {
     };
   }, [refreshLiveWorkspace]);
 
-  const sendCommandToTerminal = useCallback((cmd: string) => {
-    setTerminalVisible(true);
-    setFocusedTile("terminal");
-    setPastedCommand(cmd);
-  }, []);
-
   const handleToggleProxy = useCallback(async () => {
     if (proxyAddr) {
       await invokeNative("stop_proxy_session");
       setProxyAddr(null);
       setInterceptEnabled(false);
-      setStatusNote("proxy stopped");
       return;
     }
-    try {
-      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
-        listenAddr: "127.0.0.1:8788",
-      });
-      if (res) {
-        setProxyAddr(res.listen_addr);
-        setStatusNote(`proxy listening ${res.listen_addr}`);
-      } else {
-        setProxyAddr("127.0.0.1:8788");
-        setStatusNote("proxy preview 127.0.0.1:8788");
-      }
-    } catch (err) {
-      setStatusNote(`proxy error: ${String(err)}`);
-    }
+    const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
+      listenAddr: "127.0.0.1:8788",
+    });
+    setProxyAddr(res ? res.listen_addr : "127.0.0.1:8788");
   }, [proxyAddr]);
 
   const handleStartLab = useCallback(async () => {
-    try {
-      const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
-      if (res) {
-        setLabBaseUrl(res.base_url);
-        setScopeHosts([res.scope_host]);
-        setAllowLoopbackLab(true);
-        setStatusNote(`lab running ${res.base_url}`);
-        await refreshLiveWorkspace();
-      } else {
-        setLabBaseUrl("http://127.0.0.1:3000");
-        setScopeHosts(["127.0.0.1:3000"]);
-        setAllowLoopbackLab(true);
-        setStatusNote("lab preview http://127.0.0.1:3000");
-      }
-    } catch (err) {
-      setStatusNote(`lab error: ${String(err)}`);
+    const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
+    if (res) {
+      setLabBaseUrl(res.base_url);
+      setScopeHosts([res.scope_host]);
+      setAllowLoopbackLab(true);
+      await refreshLiveWorkspace();
+    } else {
+      setLabBaseUrl("http://127.0.0.1:3000");
+      setScopeHosts(["127.0.0.1:3000"]);
+      setAllowLoopbackLab(true);
     }
   }, [refreshLiveWorkspace]);
 
@@ -488,31 +564,17 @@ export function App() {
         scopeHost,
       });
       if (res) {
-        setStatusNote(`assessment done · ${res.verified_findings.length} verified`);
         await refreshLiveWorkspace();
-        setActiveView("findings");
-        if (layoutMode === "focus") {
-          setLayoutMode("split");
-        }
-      } else {
-        setStatusNote("run inside Penta.app for live HTTP assessment");
+        splitFocusedWith("findings", "horizontal");
       }
-    } catch (err) {
-      setStatusNote(`assessment error: ${String(err)}`);
     } finally {
       setAssessmentBusy(false);
     }
-  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, layoutMode]);
+  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, splitFocusedWith]);
 
-  const selectView = useCallback((view: WorkbenchView) => {
-    setActiveView(view);
-    setFocusedTile("workspace");
-    setLayoutMode((prev) => (prev === "focus" ? "split" : prev));
-  }, []);
-
-  // Tern keyboard shortcuts: Cmd+K, Cmd+J, Cmd+\, Cmd+B, Cmd+T (new shell), Cmd+1..8, Cmd+,
+  // Tern / Ghostty keyboard shortcuts
   useEffect(() => {
-    const viewMap: Record<string, WorkbenchView> = {
+    const quickBlock: Record<string, PaneKind> = {
       "1": "history",
       "2": "intercept",
       "3": "repeater",
@@ -524,140 +586,67 @@ export function App() {
       ",": "settings",
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) {
         return;
       }
       const key = e.key.toLowerCase();
-      if (key === "k") {
+      if (key === "k" && !e.shiftKey) {
         e.preventDefault();
-        setPaletteOpen((open) => !open);
+        setPaletteOpen((o) => !o);
         return;
       }
-      if (key === "j" || e.key === "`") {
+      if (key === "t" && !e.shiftKey) {
         e.preventDefault();
-        setTerminalVisible((v) => !v);
+        openBlockInNewTab("terminal");
         return;
       }
-      if (e.key === "\\") {
+      if (key === "d") {
         e.preventDefault();
-        setTerminalVisible(true);
-        setLayoutMode((m) => (m === "split" ? "stack" : m === "stack" ? "focus" : "split"));
+        splitFocusedWith("terminal", e.shiftKey ? "vertical" : "horizontal");
         return;
       }
-      if (key === "b") {
+      if (key === "w" && !e.shiftKey && activeTab) {
         e.preventDefault();
-        setSidebarCollapsed((c) => !c);
+        handleClosePane(activeTab.id, activeTab.focusedPaneId);
         return;
       }
-      const target = viewMap[e.key];
-      if (target) {
+      if (!e.shiftKey && quickBlock[e.key]) {
         e.preventDefault();
-        selectView(target);
+        const kind = quickBlock[e.key];
+        if (kind) {
+          splitFocusedWith(kind, "horizontal");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectView]);
+  }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab]);
 
-  const paletteActions = useMemo<PaletteAction[]>(
-    () => [
+  const paletteActions = useMemo<PaletteAction[]>(() => {
+    const splitRight: PaletteAction[] = PANE_CATALOG.map((item) => ({
+      id: `split-r-${item.kind}`,
+      group: "Split right",
+      label: item.title,
+      shortcut: item.kind === "terminal" ? "⌘D" : item.shortcut,
+      run: () => splitFocusedWith(item.kind, "horizontal"),
+    }));
+    const newTab: PaletteAction[] = PANE_CATALOG.map((item) => ({
+      id: `tab-${item.kind}`,
+      group: "New tab",
+      label: item.title,
+      shortcut: item.kind === "terminal" ? "⌘T" : undefined,
+      run: () => openBlockInNewTab(item.kind),
+    }));
+    const splitDown: PaletteAction[] = [
       {
-        id: "shell-new",
-        group: "Session",
-        label: "New shell session",
-        run: handleAddShell,
+        id: "split-d-term",
+        group: "Split down",
+        label: "Shell",
+        shortcut: "⌘⇧D",
+        run: () => splitFocusedWith("terminal", "vertical"),
       },
-      {
-        id: "layout-split",
-        group: "Layout",
-        label: "Tern Split (Terminal + Block side-by-side)",
-        shortcut: "⌘\\",
-        run: () => {
-          setTerminalVisible(true);
-          setLayoutMode("split");
-        },
-      },
-      {
-        id: "layout-stack",
-        group: "Layout",
-        label: "Stack (Block top + Terminal bottom)",
-        run: () => {
-          setTerminalVisible(true);
-          setLayoutMode("stack");
-        },
-      },
-      {
-        id: "layout-focus",
-        group: "Layout",
-        label: "Focus Terminal (Full-screen shell)",
-        run: () => {
-          setTerminalVisible(true);
-          setLayoutMode("focus");
-        },
-      },
-      {
-        id: "nav-history",
-        group: "Block",
-        label: "HTTP History",
-        shortcut: "⌘1",
-        run: () => selectView("history"),
-      },
-      {
-        id: "nav-intercept",
-        group: "Block",
-        label: "Intercept & Rewrite",
-        shortcut: "⌘2",
-        run: () => selectView("intercept"),
-      },
-      {
-        id: "nav-repeater",
-        group: "Block",
-        label: "Repeater & Probe",
-        shortcut: "⌘3",
-        run: () => selectView("repeater"),
-      },
-      {
-        id: "nav-findings",
-        group: "Block",
-        label: "Findings",
-        shortcut: "⌘4",
-        run: () => selectView("findings"),
-      },
-      {
-        id: "nav-graph",
-        group: "Block",
-        label: "Attack Graph",
-        shortcut: "⌘5",
-        run: () => selectView("graph"),
-      },
-      {
-        id: "nav-agent",
-        group: "Block",
-        label: "Agent & Mentor",
-        shortcut: "⌘6",
-        run: () => selectView("agent"),
-      },
-      {
-        id: "nav-tools",
-        group: "Block",
-        label: "Tools & Guides",
-        shortcut: "⌘7",
-        run: () => selectView("tools"),
-      },
-      {
-        id: "nav-notes",
-        group: "Block",
-        label: "Notes",
-        shortcut: "⌘8",
-        run: () => selectView("notes"),
-      },
-      {
-        id: "nav-settings",
-        group: "Block",
-        label: "Settings & Scope",
-        shortcut: "⌘,",
-        run: () => selectView("settings"),
-      },
+    ];
+    const controls: PaletteAction[] = [
       {
         id: "act-proxy",
         group: "Daemon",
@@ -673,22 +662,21 @@ export function App() {
       {
         id: "act-theme",
         group: "Theme",
-        label:
-          theme === "dark" ? "Switch to Kami Light (warm paper)" : "Switch to Tokyo Night (dark)",
+        label: theme === "dark" ? "Switch to Kami (warm light)" : "Switch to Tokyo Night (dark)",
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
-    ],
-    [
-      handleAddShell,
-      selectView,
-      proxyAddr,
-      labBaseUrl,
-      theme,
-      handleToggleProxy,
-      handleStartLab,
-      handleRunAssessment,
-    ],
-  );
+    ];
+    return [...splitRight, ...splitDown, ...newTab, ...controls];
+  }, [
+    splitFocusedWith,
+    openBlockInNewTab,
+    proxyAddr,
+    labBaseUrl,
+    theme,
+    handleToggleProxy,
+    handleStartLab,
+    handleRunAssessment,
+  ]);
 
   const handleSaveNotes = async () => {
     await invokeNative("save_notes", { content: notes });
@@ -704,7 +692,6 @@ export function App() {
       denyHosts: deny,
       allowLoopbackLab: allowLoopback,
     });
-    setStatusNote(`scope updated (${allow.length} allowed)`);
   };
 
   const handleStoreVaultRole = async (role: string, headerName: string, secretValue: string) => {
@@ -724,13 +711,9 @@ export function App() {
   };
 
   const handleToggleIntercept = async (enabled: boolean) => {
-    try {
-      await invokeNative("set_intercept_enabled", { enabled });
-      setInterceptEnabled(enabled);
-      await refreshLiveWorkspace();
-    } catch (err) {
-      setStatusNote(String(err));
-    }
+    await invokeNative("set_intercept_enabled", { enabled });
+    setInterceptEnabled(enabled);
+    await refreshLiveWorkspace();
   };
 
   const handleResolveIntercept = async (
@@ -771,117 +754,279 @@ export function App() {
   const defaultTargetUrl =
     labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
 
-  const workspaceVisible = !(terminalVisible && layoutMode === "focus");
-  const showGutter = terminalVisible && workspaceVisible;
-  const termSizeStyle: React.CSSProperties | undefined =
-    layoutMode === "split"
-      ? { width: `${splitPct}%` }
-      : layoutMode === "stack"
-        ? { height: `${stackPx}px` }
-        : undefined;
+  const renderLeaf = (pane: LeafPane, isTabActive: boolean, focused: boolean) => {
+    switch (pane.kind) {
+      case "terminal":
+        return <TerminalPane sessionId={pane.id} activeTab={isTabActive} focused={focused} />;
+      case "history":
+      case "intercept":
+      case "repeater":
+        return (
+          <TrafficPane
+            section={pane.kind}
+            exchanges={exchanges}
+            pendingIntercepts={pendingIntercepts}
+            rewriteRules={rewriteRules}
+            wsFrames={wsFrames}
+            interceptEnabled={interceptEnabled}
+            defaultTargetUrl={defaultTargetUrl}
+            repeaterSeed={repeaterSeed}
+            onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
+            onOpenInRepeater={(method, url) => {
+              setRepeaterSeed({ method, url });
+              splitFocusedWith("repeater", "horizontal", pane.id);
+            }}
+            onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
+            onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
+            onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
+            onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
+            onRefreshTraffic={() => void refreshLiveWorkspace()}
+          />
+        );
+      case "findings":
+        return (
+          <FindingsPane
+            findings={findings}
+            onSendToTerminal={sendCommandToTerminal}
+            onStartLab={() => void handleStartLab()}
+          />
+        );
+      case "graph":
+        return (
+          <DualGraphPane
+            assetNodes={assetNodes}
+            assetEdges={assetEdges}
+            explorationNodes={explorationNodes}
+            explorationEdges={explorationEdges}
+            onRefreshGraphs={() => void refreshLiveWorkspace()}
+          />
+        );
+      case "agent":
+        return (
+          <MentorPane
+            mode={mode}
+            acpProvider={acpProvider}
+            llmConfig={llmConfig}
+            cards={mentorCards}
+            onChangeMode={setMode}
+            onChangeAcpProvider={setAcpProvider}
+            onSendToTerminal={sendCommandToTerminal}
+            onRefreshWorkspace={() => void refreshLiveWorkspace()}
+          />
+        );
+      case "tools":
+        return (
+          <PluginSidebar
+            plugins={plugins}
+            activeGuide={activeGuide}
+            onSelectGuide={setActiveGuide}
+            onRequestInstall={handleRequestInstallGuide}
+            onPasteToTerminal={sendCommandToTerminal}
+          />
+        );
+      case "notes":
+        return (
+          <DocsNotesPane
+            notes={notes}
+            onChangeNotes={(next) => {
+              setNotes(next);
+              setNotesSavedLabel("Unsaved");
+            }}
+            onSaveNotes={() => void handleSaveNotes()}
+            notesSavedLabel={notesSavedLabel}
+            onPasteToTerminal={sendCommandToTerminal}
+          />
+        );
+      case "settings":
+        return (
+          <SettingsPane
+            scopeHosts={scopeHosts}
+            denyHosts={denyHosts}
+            allowLoopbackLab={allowLoopbackLab}
+            vaultRoles={vaultRoles}
+            llmConfig={llmConfig}
+            workspaceDir={workspaceDir}
+            onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
+            onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
+            onChangeLlmConfig={setLlmConfig}
+          />
+        );
+    }
+  };
 
   return (
-    <div className="wb-shell">
-      <header className="wb-topbar">
-        <div className="wb-topbar-left">
-          <button
-            type="button"
-            className="wb-icon-btn"
-            aria-label="Toggle rail"
-            title="Toggle session rail (⌘B)"
-            onClick={() => setSidebarCollapsed((c) => !c)}
-          >
-            <PanelLeft size={14} />
-          </button>
-          <span className="wb-brand">
-            <span className="wb-brand-glyph">p</span>
-            penta
-          </span>
-          <button
-            type="button"
-            className="wb-status-pill"
-            title="Configure allowed scope"
-            onClick={() => selectView("settings")}
-          >
-            <span className={`wb-dot ${scopeHosts.length > 0 ? "ok" : ""}`} />
-            <span>{scopeHosts[0] ?? "scope: closed"}</span>
-          </button>
+    <div className="tern-shell">
+      {/* Single Minimal Tern Top Tab Bar — Zero Sidebar, Zero Bottom Statusbar */}
+      <header className="tern-tabbar">
+        <div className="tern-tabbar-left" role="tablist" aria-label="Workspace tabs">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            const hasTerm = findFirstTerminalId(tab.root) !== null;
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
+                className={`tern-tab ${isActive ? "active" : ""}`}
+                onClick={() => setActiveTabId(tab.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    setActiveTabId(tab.id);
+                  }
+                }}
+              >
+                {hasTerm && <span className="wb-dot ok" />}
+                <span>{tabDisplayTitle(tab.root)}</span>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    className="wb-term-icon-btn"
+                    style={{ width: 16, height: 16 }}
+                    aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTab(tab.id);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
 
-          <div className="wb-seg">
+          <div className="tern-add-wrap">
             <button
+              ref={addBtnRef}
               type="button"
-              className={`wb-seg-btn ${layoutMode === "split" && terminalVisible ? "active" : ""}`}
-              title="Tern Split: Terminal + Block side-by-side (⌘\)"
+              className="wb-term-icon-btn"
+              aria-label="Open tab or split block"
+              title="Open tab or split block"
               onClick={() => {
-                setTerminalVisible(true);
-                setLayoutMode("split");
+                const rect = addBtnRef.current?.getBoundingClientRect();
+                if (rect) {
+                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 292));
+                }
+                setAddMenuOpen((o) => !o);
               }}
             >
-              <Columns2 size={11} />
-              split
+              <Plus size={14} />
             </button>
             <button
               type="button"
-              className={`wb-seg-btn ${layoutMode === "stack" && terminalVisible ? "active" : ""}`}
-              title="Stack: Block above Terminal"
-              onClick={() => {
-                setTerminalVisible(true);
-                setLayoutMode("stack");
-              }}
+              className="wb-term-icon-btn"
+              aria-label="Split shell right"
+              title="Split right (⌘D)"
+              onClick={() => splitFocusedWith("terminal", "horizontal")}
             >
-              <Rows2 size={11} />
-              stack
+              <Columns2 size={12} />
             </button>
             <button
               type="button"
-              className={`wb-seg-btn ${layoutMode === "focus" && terminalVisible ? "active" : ""}`}
-              title="Focus: Full-screen Terminal"
-              onClick={() => {
-                setTerminalVisible(true);
-                setLayoutMode("focus");
-                setFocusedTile("terminal");
-              }}
+              className="wb-term-icon-btn"
+              aria-label="Split shell down"
+              title="Split down (⌘⇧D)"
+              onClick={() => splitFocusedWith("terminal", "vertical")}
             >
-              <Maximize2 size={10} />
-              focus
+              <Rows2 size={12} />
             </button>
+
+            {addMenuOpen && (
+              <div className="tern-popover" style={{ left: addMenuLeft }}>
+                <div className="tern-popover-head">
+                  <span>OPEN TAB OR SPLIT</span>
+                  <span>⌘K</span>
+                </div>
+                {PANE_CATALOG.map((item) => (
+                  <div key={item.kind} className="tern-popover-row">
+                    <button
+                      type="button"
+                      className="tern-popover-main"
+                      onClick={() => openBlockInNewTab(item.kind)}
+                    >
+                      <span>{item.title}</span>
+                      {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-term-icon-btn"
+                      aria-label={`Split ${item.title} right`}
+                      title={`Split ${item.title} right`}
+                      onClick={() => splitFocusedWith(item.kind, "horizontal")}
+                    >
+                      <Columns2 size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-term-icon-btn"
+                      aria-label={`Split ${item.title} down`}
+                      title={`Split ${item.title} down`}
+                      onClick={() => splitFocusedWith(item.kind, "vertical")}
+                    >
+                      <Rows2 size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
-        <button
-          type="button"
-          className="wb-cmd-trigger"
-          aria-label="Open command palette"
-          onClick={() => setPaletteOpen(true)}
-        >
-          <span className="wb-toolbar-group">
-            <Search size={12} />
-            <span>jump to block, shell, action...</span>
-          </span>
-          <span className="wb-kbd">⌘K</span>
-        </button>
-
-        <div className="wb-topbar-right">
+        {/* Compact Right Controls: Scope, Proxy, Lab, Cmd+K, Theme */}
+        <div className="tern-tabbar-right">
           <button
             type="button"
-            className={`wb-status-pill ${proxyAddr ? "live" : ""}`}
-            onClick={() => void handleToggleProxy()}
+            className="wb-status-pill"
+            title="Open Settings & Scope"
+            onClick={() => splitFocusedWith("settings", "horizontal")}
           >
-            <Radio size={11} />
-            <span>
-              {proxyAddr ? `proxy :${proxyAddr.split(":")[1] ?? proxyAddr}` : "proxy off"}
-            </span>
+            <span className={`wb-dot ${scopeHosts.length > 0 ? "ok" : ""}`} />
+            <span>{scopeHosts[0] ?? "scope"}</span>
           </button>
 
           <button
             type="button"
-            className={`wb-status-pill ${terminalVisible ? "active" : ""}`}
-            title="Toggle terminal tile (⌘J)"
-            onClick={() => setTerminalVisible((v) => !v)}
+            className={`wb-status-pill ${proxyAddr ? "live" : ""}`}
+            title="Toggle MITM Proxy"
+            onClick={() => void handleToggleProxy()}
           >
-            <Terminal size={11} />
-            <span>shell</span>
-            <span className="wb-kbd">⌘J</span>
+            <Radio size={11} />
+            <span>{proxyAddr ? `:${proxyAddr.split(":")[1] ?? proxyAddr}` : "proxy"}</span>
+          </button>
+
+          {labBaseUrl ? (
+            <button
+              type="button"
+              className="wb-status-pill live"
+              disabled={assessmentBusy}
+              title={`Assess practice lab at ${labBaseUrl}`}
+              onClick={() => void handleRunAssessment()}
+            >
+              <Play size={10} />
+              <span>{assessmentBusy ? "scan" : "assess"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="wb-status-pill"
+              title="Start local practice lab"
+              onClick={() => void handleStartLab()}
+            >
+              <span className="wb-dot" />
+              <span>lab</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="wb-status-pill"
+            aria-label="Open command palette"
+            title="Command palette (⌘K)"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Search size={11} />
+            <span>⌘K</span>
           </button>
 
           <button
@@ -893,386 +1038,50 @@ export function App() {
             title={theme === "dark" ? "Switch to Kami paper theme" : "Switch to Tokyo Night theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
-            {theme === "dark" ? <Sun size={12} /> : <Moon size={12} />}
+            {theme === "dark" ? <Sun size={11} /> : <Moon size={11} />}
             <span>{theme === "dark" ? "tokyo" : "kami"}</span>
           </button>
         </div>
       </header>
 
-      <div className={`wb-body ${sidebarCollapsed ? "collapsed" : ""}`}>
-        <aside className="wb-sidebar" aria-label="Session and block rail">
-          <nav className="wb-nav-scroll">
-            {/* Tern-style Live Shells Rail */}
-            <div className="wb-nav-group">
-              <div className="wb-nav-heading-row">
-                <span className="wb-nav-heading">Sessions</span>
-                <button
-                  type="button"
-                  className="wb-term-icon-btn"
-                  style={{ width: 18, height: 18 }}
-                  aria-label="Add shell session"
-                  title="New shell session"
-                  onClick={handleAddShell}
-                >
-                  <Plus size={12} />
-                </button>
-              </div>
-              {shellTabs.map((tab) => {
-                const isSelected =
-                  terminalVisible && focusedTile === "terminal" && activeShellId === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    title={tab.title}
-                    className={`wb-nav-item ${isSelected ? "active" : ""}`}
-                    onClick={() => {
-                      setActiveShellId(tab.id);
-                      setTerminalVisible(true);
-                      setFocusedTile("terminal");
-                    }}
-                  >
-                    <span className="wb-nav-item-label mono">
-                      <span className="wb-dot ok" />
-                      <span className="wb-nav-text">{tab.title}</span>
-                    </span>
-                    <span className="wb-nav-meta">live</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Companion Surface Blocks */}
-            <div className="wb-nav-group">
-              <div className="wb-nav-heading-row">
-                <span className="wb-nav-heading">Proxy & Test</span>
-              </div>
-              <button
-                type="button"
-                title="HTTP History (⌘1)"
-                className={`wb-nav-item ${activeView === "history" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("history")}
-              >
-                <span className="wb-nav-item-label">
-                  <Activity size={13} />
-                  <span className="wb-nav-text">HTTP History</span>
-                </span>
-                <span className="wb-nav-meta">
-                  {exchanges.length > 0 ? exchanges.length : "⌘1"}
-                </span>
-              </button>
-              <button
-                type="button"
-                title="Intercept & Rewrite (⌘2)"
-                className={`wb-nav-item ${activeView === "intercept" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("intercept")}
-              >
-                <span className="wb-nav-item-label">
-                  <PauseCircle size={13} />
-                  <span className="wb-nav-text">Intercept</span>
-                </span>
-                <span className="wb-nav-meta">
-                  {interceptEnabled && <span className="wb-dot warn" />}
-                  {pendingIntercepts.length > 0 ? pendingIntercepts.length : "⌘2"}
-                </span>
-              </button>
-              <button
-                type="button"
-                title="Repeater & Probe (⌘3)"
-                className={`wb-nav-item ${activeView === "repeater" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("repeater")}
-              >
-                <span className="wb-nav-item-label">
-                  <Repeat size={13} />
-                  <span className="wb-nav-text">Repeater</span>
-                </span>
-                <span className="wb-nav-meta">⌘3</span>
-              </button>
-            </div>
-
-            <div className="wb-nav-group">
-              <div className="wb-nav-heading-row">
-                <span className="wb-nav-heading">Intel & Surface</span>
-              </div>
-              <button
-                type="button"
-                title="Findings (⌘4)"
-                className={`wb-nav-item ${activeView === "findings" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("findings")}
-              >
-                <span className="wb-nav-item-label">
-                  <ShieldCheck size={13} />
-                  <span className="wb-nav-text">Findings</span>
-                </span>
-                <span className="wb-nav-meta">{findings.length > 0 ? findings.length : "⌘4"}</span>
-              </button>
-              <button
-                type="button"
-                title="Attack Graph (⌘5)"
-                className={`wb-nav-item ${activeView === "graph" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("graph")}
-              >
-                <span className="wb-nav-item-label">
-                  <GitBranch size={13} />
-                  <span className="wb-nav-text">Attack Graph</span>
-                </span>
-                <span className="wb-nav-meta">⌘5</span>
-              </button>
-              <button
-                type="button"
-                title="Agent & Mentor (⌘6)"
-                className={`wb-nav-item ${activeView === "agent" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("agent")}
-              >
-                <span className="wb-nav-item-label">
-                  <Bot size={13} />
-                  <span className="wb-nav-text">Agent</span>
-                </span>
-                <span className="wb-nav-meta">⌘6</span>
-              </button>
-              <button
-                type="button"
-                title="Tools & Guides (⌘7)"
-                className={`wb-nav-item ${activeView === "tools" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("tools")}
-              >
-                <span className="wb-nav-item-label">
-                  <Wrench size={13} />
-                  <span className="wb-nav-text">Tools & Guides</span>
-                </span>
-                <span className="wb-nav-meta">⌘7</span>
-              </button>
-              <button
-                type="button"
-                title="Notes (⌘8)"
-                className={`wb-nav-item ${activeView === "notes" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("notes")}
-              >
-                <span className="wb-nav-item-label">
-                  <FileText size={13} />
-                  <span className="wb-nav-text">Notes</span>
-                </span>
-                <span className="wb-nav-meta">⌘8</span>
-              </button>
-              <button
-                type="button"
-                title="Settings (⌘,)"
-                className={`wb-nav-item ${activeView === "settings" && workspaceVisible ? "active" : ""}`}
-                onClick={() => selectView("settings")}
-              >
-                <span className="wb-nav-item-label">
-                  <Settings size={13} />
-                  <span className="wb-nav-text">Settings</span>
-                </span>
-                <span className="wb-nav-meta">⌘,</span>
-              </button>
-            </div>
-          </nav>
-
-          <div className="wb-sidebar-footer">
-            <div className="wb-lab-card">
-              <span className="wb-toolbar-group" style={{ overflow: "hidden" }}>
-                <span className={`wb-dot ${labBaseUrl ? "ok" : ""}`} />
-                <span
-                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                >
-                  {labBaseUrl ? `lab :${new URL(labBaseUrl).port}` : "practice lab"}
-                </span>
-              </span>
-              {labBaseUrl ? (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs wb-btn-primary"
-                  disabled={assessmentBusy}
-                  onClick={() => void handleRunAssessment()}
-                >
-                  <Play size={10} />
-                  {assessmentBusy ? "scan" : "assess"}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
-                  onClick={() => void handleStartLab()}
-                >
-                  start
-                </button>
-              )}
-            </div>
-          </div>
-        </aside>
-
-        {/* Tern Floating Tiled Studio: Terminal Tile + Draggable Gutter + Companion Block Tile */}
-        <div ref={studioRef} className={`wb-studio ${layoutMode === "stack" ? "stack" : ""}`}>
-          <TerminalPane
-            tabs={shellTabs}
-            activeId={activeShellId}
-            visible={terminalVisible}
-            focused={focusedTile === "terminal"}
-            layoutMode={layoutMode}
-            splitSizeStyle={termSizeStyle}
-            theme={theme}
-            pastedCommand={pastedCommand}
-            proxyAddr={proxyAddr}
-            labBaseUrl={labBaseUrl}
-            onFocusTile={() => setFocusedTile("terminal")}
-            onSelectTab={(id) => {
-              setActiveShellId(id);
-              setFocusedTile("terminal");
-            }}
-            onAddTab={handleAddShell}
-            onCloseTab={handleCloseShell}
-            onConsumePaste={() => setPastedCommand(null)}
-            onToggleMaximize={() => setLayoutMode((m) => (m === "focus" ? "split" : "focus"))}
-            onHideTerminal={() => setTerminalVisible(false)}
-          />
-
-          {showGutter && (
-            <hr
-              aria-label="Resize studio tiles"
-              aria-valuenow={layoutMode === "split" ? splitPct : stackPx}
-              aria-valuemin={layoutMode === "split" ? 24 : 140}
-              aria-valuemax={layoutMode === "split" ? 76 : 600}
-              tabIndex={0}
-              className={`wb-gutter ${layoutMode === "split" ? "col" : "row"} ${draggingGutter ? "dragging" : ""}`}
-              onMouseDown={() => setDraggingGutter(true)}
-              onDoubleClick={() => {
-                if (layoutMode === "split") {
-                  setSplitPct(50);
-                } else {
-                  setStackPx(260);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (layoutMode === "split") {
-                  if (e.key === "ArrowLeft") {
-                    setSplitPct((p) => Math.max(24, p - 4));
-                  } else if (e.key === "ArrowRight") {
-                    setSplitPct((p) => Math.min(76, p + 4));
+      {/* Full-Bleed Tiled Canvas (All Tabs Stay Mounted — Zero Terminal Reset) */}
+      <main className="tern-stage">
+        {tabs.map((tab) => {
+          const isActive = tab.id === activeTabId;
+          const leavesCount = countLeaves(tab.root);
+          return (
+            <div
+              key={tab.id}
+              className={`tern-tab-canvas ${isActive ? "" : "hidden"}`}
+              aria-hidden={!isActive}
+            >
+              <PaneErrorBoundary paneName={tabDisplayTitle(tab.root)}>
+                <SplitTree
+                  node={tab.root}
+                  leafCount={leavesCount}
+                  focusedPaneId={tab.focusedPaneId}
+                  proxyAddr={proxyAddr}
+                  onFocusPane={(paneId) =>
+                    setTabs((prev) =>
+                      prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: paneId } : t)),
+                    )
                   }
-                } else if (e.key === "ArrowUp") {
-                  setStackPx((h) => Math.min(600, h + 24));
-                } else if (e.key === "ArrowDown") {
-                  setStackPx((h) => Math.max(140, h - 24));
-                }
-              }}
-            />
-          )}
-
-          <main
-            className={`wb-tile wb-tile-workspace ${focusedTile === "workspace" ? "focused" : ""} ${!workspaceVisible ? "hidden" : ""}`}
-            onMouseDown={() => setFocusedTile("workspace")}
-          >
-            <PaneErrorBoundary paneName="Workspace">
-              {(activeView === "history" ||
-                activeView === "intercept" ||
-                activeView === "repeater") && (
-                <TrafficPane
-                  section={activeView}
-                  exchanges={exchanges}
-                  pendingIntercepts={pendingIntercepts}
-                  rewriteRules={rewriteRules}
-                  wsFrames={wsFrames}
-                  interceptEnabled={interceptEnabled}
-                  defaultTargetUrl={defaultTargetUrl}
-                  repeaterSeed={repeaterSeed}
-                  onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
-                  onOpenInRepeater={(method, url) => {
-                    setRepeaterSeed({ method, url });
-                    selectView("repeater");
-                  }}
-                  onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
-                  onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
-                  onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
-                  onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
-                  onRefreshTraffic={() => void refreshLiveWorkspace()}
+                  onResizeSplit={(splitId, ratio) =>
+                    setTabs((prev) =>
+                      prev.map((t) =>
+                        t.id === tab.id ? { ...t, root: updateRatio(t.root, splitId, ratio) } : t,
+                      ),
+                    )
+                  }
+                  onSplitPane={(paneId, dir) => splitFocusedWith("terminal", dir, paneId)}
+                  onClosePane={(paneId) => handleClosePane(tab.id, paneId)}
+                  renderLeaf={(pane, focused) => renderLeaf(pane, isActive, focused)}
                 />
-              )}
-
-              {activeView === "findings" && (
-                <FindingsPane
-                  findings={findings}
-                  onSendToTerminal={sendCommandToTerminal}
-                  onStartLab={() => void handleStartLab()}
-                />
-              )}
-
-              {activeView === "graph" && (
-                <DualGraphPane
-                  assetNodes={assetNodes}
-                  assetEdges={assetEdges}
-                  explorationNodes={explorationNodes}
-                  explorationEdges={explorationEdges}
-                  onRefreshGraphs={() => void refreshLiveWorkspace()}
-                />
-              )}
-
-              {activeView === "agent" && (
-                <MentorPane
-                  mode={mode}
-                  acpProvider={acpProvider}
-                  llmConfig={llmConfig}
-                  cards={mentorCards}
-                  onChangeMode={setMode}
-                  onChangeAcpProvider={setAcpProvider}
-                  onSendToTerminal={sendCommandToTerminal}
-                  onRefreshWorkspace={() => void refreshLiveWorkspace()}
-                />
-              )}
-
-              {activeView === "tools" && (
-                <PluginSidebar
-                  plugins={plugins}
-                  activeGuide={activeGuide}
-                  onSelectGuide={setActiveGuide}
-                  onRequestInstall={handleRequestInstallGuide}
-                  onPasteToTerminal={sendCommandToTerminal}
-                />
-              )}
-
-              {activeView === "notes" && (
-                <DocsNotesPane
-                  notes={notes}
-                  onChangeNotes={(next) => {
-                    setNotes(next);
-                    setNotesSavedLabel("Unsaved");
-                  }}
-                  onSaveNotes={() => void handleSaveNotes()}
-                  notesSavedLabel={notesSavedLabel}
-                  onPasteToTerminal={sendCommandToTerminal}
-                />
-              )}
-
-              {activeView === "settings" && (
-                <SettingsPane
-                  scopeHosts={scopeHosts}
-                  denyHosts={denyHosts}
-                  allowLoopbackLab={allowLoopbackLab}
-                  vaultRoles={vaultRoles}
-                  llmConfig={llmConfig}
-                  workspaceDir={workspaceDir}
-                  onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
-                  onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
-                  onChangeLlmConfig={setLlmConfig}
-                />
-              )}
-            </PaneErrorBoundary>
-          </main>
-        </div>
-      </div>
-
-      <footer className="wb-statusbar">
-        <div className="wb-statusbar-group">
-          <span>{native ? "native pty" : "preview"}</span>
-          <span>{formatScopeBadge(scopeHosts)}</span>
-          <span>{workspaceDir}</span>
-        </div>
-        <div className="wb-statusbar-group">
-          <span>{theme === "dark" ? "tokyo-night" : "kami"}</span>
-          <span>{layoutMode}</span>
-          <span>{statusNote}</span>
-        </div>
-      </footer>
+              </PaneErrorBoundary>
+            </div>
+          );
+        })}
+      </main>
 
       <CommandPalette
         open={paletteOpen}
