@@ -10,8 +10,10 @@ import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
 import { MentorPane } from "./components/MentorPane";
+import { type AppNotification, NotificationCenter } from "./components/NotificationCenter";
 import {
   AddIcon,
+  BellIcon,
   CloseIcon,
   CodeSquareIcon,
   Columns2Icon,
@@ -25,9 +27,11 @@ import {
   RadioMinimalisticIcon,
   Rows2Icon,
   SettingsIcon,
+  ShieldWarningIcon,
   Sun2Icon,
   TrashBinMinimalisticIcon,
 } from "./components/PentaIcons";
+import { PentaSpinner } from "./components/PentaSpinner";
 import { PluginSidebar } from "./components/PluginSidebar";
 import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
 import { SettingsPane } from "./components/SettingsPane";
@@ -64,6 +68,8 @@ import {
 } from "./lib/terminalPool";
 import type {
   AcpProvider,
+  AgentToolTrace,
+  ApprovalRecord,
   FindingItem,
   GraphEdgeData,
   GraphNodeData,
@@ -214,6 +220,21 @@ export function App() {
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [approvalRecords, setApprovalRecords] = useState<ApprovalRecord[]>(() => {
+    if (typeof window === "undefined") {
+      return [];
+    }
+    try {
+      const raw = window.localStorage.getItem("penta-approvals-v1");
+      return raw ? (JSON.parse(raw) as ApprovalRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [toolTraces, setToolTraces] = useState<AgentToolTrace[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [tabSwitchDir, setTabSwitchDir] = useState<"left" | "right" | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -226,13 +247,81 @@ export function App() {
   const [toast, setToast] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
-    setToast({ text, tone });
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
-  }, []);
+  const pushNotification = useCallback(
+    (title: string, tone: AppNotification["tone"] = "info", detail?: string) => {
+      setNotifications((prev) =>
+        [
+          {
+            id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title,
+            detail,
+            tone,
+            timestamp: Date.now(),
+            read: false,
+          },
+          ...prev,
+        ].slice(0, 40),
+      );
+    },
+    [],
+  );
+
+  const showToast = useCallback(
+    (text: string, tone: "info" | "error" = "info") => {
+      setToast({ text, tone });
+      pushNotification(text, tone === "error" ? "error" : "ok");
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
+    },
+    [pushNotification],
+  );
+
+  const switchToTab = useCallback(
+    (nextTabId: string) => {
+      if (nextTabId === activeTabId) {
+        return;
+      }
+      const curIdx = tabs.findIndex((t) => t.id === activeTabId);
+      const nextIdx = tabs.findIndex((t) => t.id === nextTabId);
+      if (curIdx !== -1 && nextIdx !== -1) {
+        setTabSwitchDir(nextIdx > curIdx ? "right" : "left");
+      }
+      setActiveTabId(nextTabId);
+    },
+    [activeTabId, tabs],
+  );
+
+  const recordApprovalDecision = useCallback(
+    (item: PendingApproval, decision: "approved" | "denied") => {
+      const entry: ApprovalRecord = {
+        id: `apr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: Date.now(),
+        pluginId: item.pluginId,
+        actionSummary: item.actionSummary,
+        commandPreview: item.commandPreview,
+        risk: item.risk,
+        decision,
+        reason: item.reason,
+      };
+      setApprovalRecords((prev) => {
+        const next = [entry, ...prev].slice(0, 100);
+        try {
+          window.localStorage.setItem("penta-approvals-v1", JSON.stringify(next));
+        } catch {
+          // Ignore storage write errors
+        }
+        return next;
+      });
+      pushNotification(
+        `${decision === "approved" ? "Approved" : "Denied"}: ${item.actionSummary}`,
+        decision === "approved" ? "ok" : "warn",
+        item.commandPreview,
+      );
+    },
+    [pushNotification],
+  );
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
@@ -646,11 +735,29 @@ export function App() {
         await refreshLiveWorkspace();
       }
 
-      unlisten = await listenNative("penta://event", () => {
-        if (active) {
+      unlisten = await listenNative<{ kind?: string; message?: string; payload?: unknown }>(
+        "penta://event",
+        (ev) => {
+          if (!active) {
+            return;
+          }
+          if (ev?.kind || ev?.message) {
+            setToolTraces((prev) =>
+              [
+                ...prev,
+                {
+                  id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: Date.now(),
+                  kind: String(ev.kind ?? "event"),
+                  summary: String(ev.message ?? ""),
+                  detail: ev.payload ? JSON.stringify(ev.payload, null, 2) : undefined,
+                },
+              ].slice(-60),
+            );
+          }
           void refreshLiveWorkspace();
-        }
-      });
+        },
+      );
     })();
 
     return () => {
@@ -775,25 +882,35 @@ export function App() {
   }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
+    const renderIcon = (kind: PaneKind) => {
+      const Icon = PANE_ICONS[kind];
+      return Icon ? <Icon size={14} /> : undefined;
+    };
+    const openViews: PaletteAction[] = PANE_CATALOG.map((item) => ({
+      id: `tab-${item.kind}`,
+      group: "Open View",
+      label: item.title,
+      keywords: `${item.kind} tab open`,
+      icon: renderIcon(item.kind),
+      shortcut: item.kind === "terminal" ? "⌘T" : item.shortcut,
+      run: () => openBlockInNewTab(item.kind),
+    }));
     const splitRight: PaletteAction[] = PANE_CATALOG.map((item) => ({
       id: `split-r-${item.kind}`,
-      group: "Split right",
-      label: item.title,
-      shortcut: item.kind === "terminal" ? "⌘D" : item.shortcut,
+      group: "Split Right",
+      label: `Split ${item.title} right`,
+      keywords: `split horizontal right ${item.kind}`,
+      icon: <Columns2Icon size={14} />,
+      shortcut: item.kind === "terminal" ? "⌘D" : undefined,
       run: () => splitFocusedWith(item.kind, "horizontal"),
-    }));
-    const newTab: PaletteAction[] = PANE_CATALOG.map((item) => ({
-      id: `tab-${item.kind}`,
-      group: "New tab",
-      label: item.title,
-      shortcut: item.kind === "terminal" ? "⌘T" : undefined,
-      run: () => openBlockInNewTab(item.kind),
     }));
     const splitDown: PaletteAction[] = [
       {
         id: "split-d-term",
-        group: "Split down",
-        label: "Shell",
+        group: "Split Down",
+        label: "Split Shell down",
+        keywords: "split vertical terminal shell",
+        icon: <Rows2Icon size={14} />,
         shortcut: "⌘⇧D",
         run: () => splitFocusedWith("terminal", "vertical"),
       },
@@ -801,24 +918,38 @@ export function App() {
     const controls: PaletteAction[] = [
       {
         id: "act-proxy",
-        group: "Daemon",
+        group: "Workspace & Daemons",
         label: proxyAddr ? "Stop MITM Proxy" : "Start MITM Proxy (:8788)",
+        keywords: "proxy mitm intercept http",
+        icon: <RadioMinimalisticIcon size={14} />,
         run: () => void handleToggleProxy(),
       },
       {
         id: "act-lab",
-        group: "Daemon",
+        group: "Workspace & Daemons",
         label: labBaseUrl ? "Assess Practice Lab" : "Start Practice Lab",
+        keywords: "lab scan assess target",
+        icon: <FlaskIcon size={14} />,
         run: () => void (labBaseUrl ? handleRunAssessment() : handleStartLab()),
       },
       {
+        id: "act-notifs",
+        group: "Workspace & Daemons",
+        label: "Toggle Notifications",
+        keywords: "alerts bell activity log",
+        icon: <BellIcon size={14} />,
+        run: () => setNotifOpen((o) => !o),
+      },
+      {
         id: "act-theme",
-        group: "Theme",
-        label: theme === "dark" ? "Switch to Kami (light)" : "Switch to Dark Glass (dark)",
+        group: "Workspace & Daemons",
+        label: theme === "dark" ? "Switch to Kami Light" : "Switch to Dark Glass",
+        keywords: "theme appearance dark light",
+        icon: theme === "dark" ? <Sun2Icon size={14} /> : <MoonIcon size={14} />,
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
     ];
-    return [...splitRight, ...splitDown, ...newTab, ...controls];
+    return [...openViews, ...splitRight, ...splitDown, ...controls];
   }, [
     splitFocusedWith,
     openBlockInNewTab,
@@ -928,6 +1059,7 @@ export function App() {
             wsFrames={wsFrames}
             interceptEnabled={interceptEnabled}
             defaultTargetUrl={defaultTargetUrl}
+            spinnerStyle={appearance.spinnerStyle}
             repeaterSeed={repeaterSeed}
             onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
             onOpenInRepeater={(method, url) => {
@@ -946,6 +1078,10 @@ export function App() {
           <FindingsPane
             findings={findings}
             onSendToTerminal={sendCommandToTerminal}
+            onOpenInRepeater={(method, url) => {
+              setRepeaterSeed({ method, url });
+              splitFocusedWith("repeater", "horizontal", pane.id);
+            }}
             onStartLab={() => void handleStartLab()}
           />
         );
@@ -965,10 +1101,21 @@ export function App() {
             mode={mode}
             acpProvider={acpProvider}
             llmConfig={llmConfig}
+            spinnerStyle={appearance.spinnerStyle}
             cards={mentorCards}
+            approvalRecords={approvalRecords}
+            toolTraces={toolTraces}
             onChangeMode={setMode}
             onChangeAcpProvider={setAcpProvider}
             onSendToTerminal={sendCommandToTerminal}
+            onClearApprovals={() => {
+              setApprovalRecords([]);
+              try {
+                window.localStorage.removeItem("penta-approvals-v1");
+              } catch {
+                // Ignore storage remove errors
+              }
+            }}
             onRefreshWorkspace={() => void refreshLiveWorkspace()}
           />
         );
@@ -1316,7 +1463,7 @@ export function App() {
                   aria-selected={isActive}
                   tabIndex={isActive ? 0 : -1}
                   className={`tern-tab ${isActive ? "active" : ""}`}
-                  onClick={() => setActiveTabId(tab.id)}
+                  onClick={() => switchToTab(tab.id)}
                   onContextMenu={(e) => openTabContextMenu(tab.id, e)}
                   onAuxClick={(e) => {
                     if (e.button === 1 && tabs.length > 1) {
@@ -1326,7 +1473,7 @@ export function App() {
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
-                      setActiveTabId(tab.id);
+                      switchToTab(tab.id);
                     }
                   }}
                 >
@@ -1446,6 +1593,19 @@ export function App() {
             <MagnifierIcon size={16} />
           </button>
 
+          {(interceptEnabled || pendingIntercepts.length > 0) && (
+            <button
+              type="button"
+              className="tern-tool-icon warn"
+              aria-label={`Intercept active (${pendingIntercepts.length} queued)`}
+              title={`Intercept holding traffic (${pendingIntercepts.length} queued)`}
+              onClick={() => openBlockInNewTab("intercept")}
+            >
+              <ShieldWarningIcon size={15} />
+              <span className="mono">{pendingIntercepts.length}</span>
+            </button>
+          )}
+
           <button
             type="button"
             className={`tern-tool-icon ${proxyAddr ? "live" : ""}`}
@@ -1466,8 +1626,12 @@ export function App() {
               title={`Run assessment on Practice Lab (${labBaseUrl})`}
               onClick={() => void handleRunAssessment()}
             >
-              <PlayIcon size={14} />
-              <span>{assessmentBusy ? "Scanning…" : "Assess"}</span>
+              {assessmentBusy ? (
+                <PentaSpinner variant={appearance.spinnerStyle} size={14} label="Assessing lab" />
+              ) : (
+                <PlayIcon size={14} />
+              )}
+              <span>Assess</span>
             </button>
           ) : (
             <button
@@ -1480,6 +1644,23 @@ export function App() {
               <FlaskIcon size={16} />
             </button>
           )}
+
+          <button
+            type="button"
+            data-notif-trigger="true"
+            className={`tern-tool-icon ${notifOpen ? "accent" : ""}`}
+            aria-label="Notifications"
+            title="Notifications"
+            onClick={() => {
+              setAddMenuOpen(false);
+              setNotifOpen((o) => !o);
+            }}
+          >
+            <BellIcon size={16} />
+            {notifications.some((n) => !n.read) && (
+              <span className="tern-notif-dot" aria-hidden="true" />
+            )}
+          </button>
 
           <button
             type="button"
@@ -1498,10 +1679,16 @@ export function App() {
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const leavesCount = countLeaves(tab.root);
+          const slideClass =
+            isActive && tabSwitchDir === "right"
+              ? "slide-from-right"
+              : isActive && tabSwitchDir === "left"
+                ? "slide-from-left"
+                : "";
           return (
             <div
               key={tab.id}
-              className={`tern-tab-canvas ${isActive ? "" : "hidden"}`}
+              className={`tern-tab-canvas ${isActive ? slideClass : "hidden"}`}
               aria-hidden={!isActive}
             >
               <PaneErrorBoundary paneName={tabDisplayTitle(tab.root)}>
@@ -1533,6 +1720,16 @@ export function App() {
 
       {toast && <RuneToast text={toast.text} tone={toast.tone} onClose={() => setToast(null)} />}
 
+      <NotificationCenter
+        open={notifOpen}
+        notifications={notifications}
+        onClose={() => setNotifOpen(false)}
+        onMarkAllRead={() =>
+          setNotifications((prev) => prev.map((item) => ({ ...item, read: true })))
+        }
+        onClearAll={() => setNotifications([])}
+      />
+
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
       <CommandPalette
@@ -1543,9 +1740,15 @@ export function App() {
 
       <ApprovalModal
         approval={approval}
-        onDeny={() => setApproval(null)}
+        onDeny={() => {
+          if (approval) {
+            recordApprovalDecision(approval, "denied");
+          }
+          setApproval(null);
+        }}
         onApprove={() => {
           if (approval) {
+            recordApprovalDecision(approval, "approved");
             sendCommandToTerminal(approval.commandPreview);
           }
           setApproval(null);

@@ -1,3 +1,4 @@
+import type { SpinnerVariant } from "../components/PentaSpinner";
 import type { ThemeMode } from "./types";
 
 export type AccentPresetId = "cyan" | "cobalt" | "emerald" | "amber" | "rose" | "mono";
@@ -5,6 +6,7 @@ export type LayoutStyle = "islands" | "flush";
 export type UiDensity = "compact" | "default" | "comfortable";
 export type CornerStyle = "sharp" | "soft" | "round";
 export type CursorShape = "block" | "bar" | "underline";
+export type LoaderStyle = Exclude<SpinnerVariant, "pulse">;
 
 export interface AppearanceConfig {
   theme: ThemeMode;
@@ -15,6 +17,7 @@ export interface AppearanceConfig {
   termFontSize: number;
   cursorStyle: CursorShape;
   cursorBlink: boolean;
+  spinnerStyle: LoaderStyle;
   glassBackdrop: boolean;
   privacyBlur: boolean;
 }
@@ -44,6 +47,7 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   termFontSize: 13,
   cursorStyle: "block",
   cursorBlink: true,
+  spinnerStyle: "orbit",
   glassBackdrop: true,
   privacyBlur: false,
 };
@@ -79,6 +83,10 @@ export function loadAppearance(): AppearanceConfig {
             ? parsed.cursorStyle
             : "block",
         cursorBlink: typeof parsed.cursorBlink === "boolean" ? parsed.cursorBlink : true,
+        spinnerStyle:
+          parsed.spinnerStyle === "dual-orbit" || parsed.spinnerStyle === "triad"
+            ? parsed.spinnerStyle
+            : "orbit",
         glassBackdrop: typeof parsed.glassBackdrop === "boolean" ? parsed.glassBackdrop : true,
         privacyBlur: typeof parsed.privacyBlur === "boolean" ? parsed.privacyBlur : false,
       };

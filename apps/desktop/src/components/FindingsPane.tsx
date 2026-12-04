@@ -2,13 +2,26 @@ import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { FindingItem } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { CopyIcon, DownloadMinimalisticIcon } from "./PentaIcons";
+import { ArrowRightUpIcon, CopyIcon, DownloadMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 
 interface Props {
   findings: FindingItem[];
   onSendToTerminal: (cmd: string) => void;
+  onOpenInRepeater: (method: string, url: string) => void;
   onStartLab: () => void;
+}
+
+function extractRequestFromPoc(poc: string): { method: string; url: string } | null {
+  const urlMatch = poc.match(/https?:\/\/[^\s'"]+/);
+  if (!urlMatch) {
+    return null;
+  }
+  const methodMatch = poc.match(/-X\s+([A-Z]+)/);
+  return {
+    method: methodMatch?.[1] ?? (poc.includes(" -d ") ? "POST" : "GET"),
+    url: urlMatch[0],
+  };
 }
 
 type SevLevel = "all" | "critical" | "high" | "medium" | "low";
@@ -26,7 +39,7 @@ function severityDotClass(sev: FindingItem["severity"]): string {
   }
 }
 
-export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) {
+export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onStartLab }: Props) {
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
@@ -238,25 +251,42 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
                   gap: "var(--space-sm)",
                 }}
               >
-                <div className="wb-toolbar-group">
-                  <RuneBadge
-                    variant={
-                      selected.severity === "critical"
-                        ? "danger"
-                        : selected.severity === "high" || selected.severity === "medium"
-                          ? "warn"
-                          : "info"
-                    }
-                  >
-                    <span className={severityDotClass(selected.severity)} />
-                    {selected.severity}
-                  </RuneBadge>
-                  <RuneBadge variant="subtle" mono>
-                    {selected.vulnClass}
-                  </RuneBadge>
-                  <RuneBadge variant={selected.status === "verified" ? "ok" : "neutral"}>
-                    {selected.status}
-                  </RuneBadge>
+                <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                  <div className="wb-toolbar-group">
+                    <RuneBadge
+                      variant={
+                        selected.severity === "critical"
+                          ? "danger"
+                          : selected.severity === "high" || selected.severity === "medium"
+                            ? "warn"
+                            : "info"
+                      }
+                    >
+                      <span className={severityDotClass(selected.severity)} />
+                      {selected.severity}
+                    </RuneBadge>
+                    <RuneBadge variant="subtle" mono>
+                      {selected.vulnClass}
+                    </RuneBadge>
+                    <RuneBadge variant={selected.status === "verified" ? "ok" : "neutral"}>
+                      {selected.status}
+                    </RuneBadge>
+                  </div>
+                  {selected.pocCurl && extractRequestFromPoc(selected.pocCurl) && (
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={() => {
+                        const req = extractRequestFromPoc(selected.pocCurl);
+                        if (req) {
+                          onOpenInRepeater(req.method, req.url);
+                        }
+                      }}
+                    >
+                      <ArrowRightUpIcon size={12} />
+                      Open in Repeater
+                    </button>
+                  )}
                 </div>
                 <h2 style={{ fontSize: "var(--text-lg)", fontWeight: 600 }}>{selected.title}</h2>
                 <div

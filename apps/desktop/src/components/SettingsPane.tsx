@@ -6,11 +6,13 @@ import {
   type CursorShape,
   DEFAULT_APPEARANCE,
   type LayoutStyle,
+  type LoaderStyle,
   type UiDensity,
 } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
 import { LockKeyholeIcon, RefreshIcon, ShieldCheckIcon, VerifiedCheckIcon } from "./PentaIcons";
+import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
@@ -308,6 +310,38 @@ export function SettingsPane({
                     onChangeAppearance({ ...appearance, cursorBlink: !appearance.cursorBlink })
                   }
                 />
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Activity spinner</span>
+                <span className="pro-row-hint">
+                  3D orbital loader used across Repeater, Agent, and live scans.
+                </span>
+              </div>
+              <div className="pro-row-control">
+                <span className="pro-spinner-preview">
+                  <PentaSpinner variant={appearance.spinnerStyle} size={18} />
+                </span>
+                <div className="wb-seg">
+                  {(
+                    [
+                      { id: "orbit", label: "Orbit 3D" },
+                      { id: "dual-orbit", label: "Dual" },
+                      { id: "triad", label: "Triad" },
+                    ] as Array<{ id: LoaderStyle; label: string }>
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`wb-seg-btn ${appearance.spinnerStyle === item.id ? "active" : ""}`}
+                      onClick={() => onChangeAppearance({ ...appearance, spinnerStyle: item.id })}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 

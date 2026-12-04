@@ -1,5 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { LoaderStyle } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import type {
   PendingInterceptItem,
@@ -15,6 +16,7 @@ import {
   ArrowRightUpIcon,
   CheckIcon,
   CloseCircleIcon,
+  CloseIcon,
   CopyIcon,
   DownloadMinimalisticIcon,
   GitDiffIcon,
@@ -23,6 +25,7 @@ import {
   Radar2Icon,
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
+import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
@@ -34,6 +37,7 @@ interface Props {
   wsFrames: WsFrameItem[];
   interceptEnabled: boolean;
   defaultTargetUrl: string;
+  spinnerStyle: LoaderStyle;
   repeaterSeed: { method: string; url: string } | null;
   onConsumeRepeaterSeed: () => void;
   onOpenInRepeater: (method: string, url: string) => void;
@@ -52,6 +56,26 @@ interface Props {
 
 type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
 type InspectorMode = "pretty" | "headers" | "raw";
+type RepeaterResMode = InspectorMode | "diff";
+
+interface RepeaterTabItem {
+  id: string;
+  name: string;
+  method: string;
+  url: string;
+  authHeader: string;
+  body: string;
+  response: string;
+  meta: {
+    statusCode: number;
+    durationMs: number;
+    bytes: number;
+    trafficId: number;
+  } | null;
+  roleDiffResult: RoleDiffResponseItem | null;
+}
+
+const RE_STATIC_ASSET = /\.(?:png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|map)(?:\?|$)/i;
 
 function methodClass(method: string): string {
   switch (method.toUpperCase()) {
@@ -168,6 +192,7 @@ export function TrafficPane({
   wsFrames,
   interceptEnabled,
   defaultTargetUrl,
+  spinnerStyle,
   repeaterSeed,
   onConsumeRepeaterSeed,
   onOpenInRepeater,
@@ -180,6 +205,7 @@ export function TrafficPane({
   const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws">("queue");
   const [searchQuery, setSearchQuery] = useState("");
   const [statusChip, setStatusChip] = useState<StatusChip>("all");
+  const [hideStatic, setHideStatic] = useState(false);
   const [ftsIds, setFtsIds] = useState<Set<number> | null>(null);
   const [selectedId, setSelectedId] = useState<number>(0);
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
@@ -190,21 +216,71 @@ export function TrafficPane({
   const [editBodies, setEditBodies] = useState<Record<number, string>>({});
   const [editPaths, setEditPaths] = useState<Record<number, string>>({});
 
-  const [repMethod, setRepMethod] = useState("GET");
-  const [repUrl, setRepUrl] = useState(`${defaultTargetUrl}/api/invoices/101`);
-  const [repAuthHeader, setRepAuthHeader] = useState("");
-  const [repBody, setRepBody] = useState("");
+  const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => [
+    {
+      id: "rep-1",
+      name: "Request 1",
+      method: "GET",
+      url: `${defaultTargetUrl}/api/invoices/101`,
+      authHeader: "",
+      body: "",
+      response: "",
+      meta: null,
+      roleDiffResult: null,
+    },
+  ]);
+  const [activeRepTabId, setActiveRepTabId] = useState("rep-1");
+  const nextRepTabRef = useRef(2);
   const [repEditTab, setRepEditTab] = useState<"headers" | "body">("headers");
-  const [repResMode, setRepResMode] = useState<InspectorMode>("pretty");
-  const [repBusy, setRepBusy] = useState(false);
-  const [repResponse, setRepResponse] = useState<string>("");
-  const [repMeta, setRepMeta] = useState<{
-    statusCode: number;
-    durationMs: number;
-    bytes: number;
-    trafficId: number;
-  } | null>(null);
-  const [roleDiffResult, setRoleDiffResult] = useState<RoleDiffResponseItem | null>(null);
+  const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
+  const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
+  const repBusy = repAction !== null;
+
+  const activeRep = repTabs.find((t) => t.id === activeRepTabId) ?? repTabs[0];
+  const repMethod = activeRep?.method ?? "GET";
+  const repUrl = activeRep?.url ?? `${defaultTargetUrl}/api/invoices/101`;
+  const repAuthHeader = activeRep?.authHeader ?? "";
+  const repBody = activeRep?.body ?? "";
+  const repResponse = activeRep?.response ?? "";
+  const repMeta = activeRep?.meta ?? null;
+  const roleDiffResult = activeRep?.roleDiffResult ?? null;
+
+  const updateActiveRep = (patch: Partial<RepeaterTabItem>) => {
+    setRepTabs((prev) => prev.map((t) => (t.id === activeRepTabId ? { ...t, ...patch } : t)));
+  };
+
+  const handleAddRepTab = () => {
+    const n = nextRepTabRef.current++;
+    const id = `rep-${n}`;
+    setRepTabs((prev) => [
+      ...prev,
+      {
+        id,
+        name: `Request ${n}`,
+        method: "GET",
+        url: `${defaultTargetUrl}/api/invoices/101`,
+        authHeader: "",
+        body: "",
+        response: "",
+        meta: null,
+        roleDiffResult: null,
+      },
+    ]);
+    setActiveRepTabId(id);
+  };
+
+  const handleCloseRepTab = (tabId: string) => {
+    setRepTabs((prev) => {
+      if (prev.length <= 1) {
+        return prev;
+      }
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeRepTabId === tabId && next[0]) {
+        setActiveRepTabId(next[0].id);
+      }
+      return next;
+    });
+  };
 
   const [ruleName, setRuleName] = useState("Add audit header");
   const [rulePhase, setRulePhase] = useState<"request" | "response">("request");
@@ -217,23 +293,33 @@ export function TrafficPane({
 
   useEffect(() => {
     if (repeaterSeed) {
-      setRepMethod(repeaterSeed.method);
-      setRepUrl(repeaterSeed.url);
+      setRepTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeRepTabId
+            ? { ...t, method: repeaterSeed.method, url: repeaterSeed.url }
+            : t,
+        ),
+      );
       onConsumeRepeaterSeed();
     }
-  }, [repeaterSeed, onConsumeRepeaterSeed]);
+  }, [repeaterSeed, activeRepTabId, onConsumeRepeaterSeed]);
 
   // Keep Repeater default URL synced when Practice Lab binds a fresh loopback port
   useEffect(() => {
-    setRepUrl((prev) =>
-      prev.startsWith("http://127.0.0.1:3000")
-        ? prev.replace("http://127.0.0.1:3000", defaultTargetUrl)
-        : prev,
+    setRepTabs((prev) =>
+      prev.map((t) =>
+        t.url.startsWith("http://127.0.0.1:3000")
+          ? { ...t, url: t.url.replace("http://127.0.0.1:3000", defaultTargetUrl) }
+          : t,
+      ),
     );
   }, [defaultTargetUrl]);
 
   const filtered = useMemo(() => {
     let base = exchanges;
+    if (hideStatic) {
+      base = base.filter((e) => !RE_STATIC_ASSET.test(e.path));
+    }
     if (ftsIds) {
       base = base.filter((e) => ftsIds.has(e.id));
     } else {
@@ -264,7 +350,7 @@ export function TrafficPane({
       );
     }
     return base;
-  }, [exchanges, searchQuery, ftsIds, statusChip]);
+  }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic]);
 
   const parentRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
@@ -340,8 +426,14 @@ export function TrafficPane({
   };
 
   const handleSendRepeater = async () => {
-    setRepBusy(true);
-    setRoleDiffResult(null);
+    if (repBusy) {
+      return;
+    }
+    const targetTabId = activeRepTabId;
+    setRepAction("send");
+    setRepTabs((prev) =>
+      prev.map((t) => (t.id === targetTabId ? { ...t, roleDiffResult: null } : t)),
+    );
     const headers: Record<string, string> = {};
     if (repAuthHeader.trim()) {
       headers.Authorization = repAuthHeader.trim();
@@ -357,30 +449,52 @@ export function TrafficPane({
         const hdrLines = Object.entries(res.headers)
           .map(([k, v]) => `${k}: ${v}`)
           .join("\n");
-        setRepMeta({
+        const meta = {
           statusCode: res.status_code,
           durationMs: res.duration_ms,
           bytes: new TextEncoder().encode(res.body_utf8).length,
           trafficId: res.traffic_id,
-        });
-        setRepResponse(`HTTP/1.1 ${res.status_code}\n${hdrLines}\n\n${res.body_utf8}`);
+        };
+        const response = `HTTP/1.1 ${res.status_code}\n${hdrLines}\n\n${res.body_utf8}`;
+        setRepTabs((prev) =>
+          prev.map((t) => (t.id === targetTabId ? { ...t, meta, response } : t)),
+        );
+        if (repResMode === "diff") {
+          setRepResMode("pretty");
+        }
         onRefreshTraffic();
       } else {
-        setRepMeta(null);
-        setRepResponse(
-          "HTTP/1.1 501 Desktop Runtime Required\n\nDNS-pinned HTTP replay runs inside Penta.app.",
+        setRepTabs((prev) =>
+          prev.map((t) =>
+            t.id === targetTabId
+              ? {
+                  ...t,
+                  meta: null,
+                  response:
+                    "HTTP/1.1 501 Desktop Runtime Required\n\nDNS-pinned HTTP replay runs inside Penta.app.",
+                }
+              : t,
+          ),
         );
       }
     } catch (err) {
-      setRepMeta(null);
-      setRepResponse(`Request blocked: ${String(err)}`);
+      setRepTabs((prev) =>
+        prev.map((t) =>
+          t.id === targetTabId
+            ? { ...t, meta: null, response: `Request blocked: ${String(err)}` }
+            : t,
+        ),
+      );
     } finally {
-      setRepBusy(false);
+      setRepAction(null);
     }
   };
 
   const handleQuickProbe = async () => {
-    setRepBusy(true);
+    if (repBusy) {
+      return;
+    }
+    setRepAction("probe");
     try {
       const res = await invokeNative<{
         url: string;
@@ -401,12 +515,16 @@ export function TrafficPane({
     } catch (err) {
       setNotice(`Probe blocked: ${String(err)}`);
     } finally {
-      setRepBusy(false);
+      setRepAction(null);
     }
   };
 
   const handleRoleDiff = async () => {
-    setRepBusy(true);
+    if (repBusy) {
+      return;
+    }
+    const targetTabId = activeRepTabId;
+    setRepAction("diff");
     try {
       const diff = await invokeNative<RoleDiffResponseItem>("diff_auth_roles_request", {
         method: repMethod,
@@ -415,7 +533,10 @@ export function TrafficPane({
         testRole: "user_a",
       });
       if (diff) {
-        setRoleDiffResult(diff);
+        setRepTabs((prev) =>
+          prev.map((t) => (t.id === targetTabId ? { ...t, roleDiffResult: diff } : t)),
+        );
+        setRepResMode("diff");
         onRefreshTraffic();
       } else {
         setNotice("Role Diff requires sealed Vault credentials inside Penta.app.");
@@ -423,7 +544,7 @@ export function TrafficPane({
     } catch (err) {
       setNotice(`Role Diff failed: ${String(err)}`);
     } finally {
-      setRepBusy(false);
+      setRepAction(null);
     }
   };
 
@@ -497,6 +618,14 @@ export function TrafficPane({
                   {c.label}
                 </button>
               ))}
+              <button
+                type="button"
+                className={`pro-chip ${hideStatic ? "active" : ""}`}
+                title="Hide static asset requests (png, svg, css, js, fonts)"
+                onClick={() => setHideStatic((v) => !v)}
+              >
+                Hide static
+              </button>
             </div>
           </div>
           <div className="wb-toolbar-group">
@@ -958,9 +1087,70 @@ export function TrafficPane({
     );
   }
 
-  // Repeater section: unified request bar + syntax-highlighted inspector
+  const baselineExchange = roleDiffResult
+    ? exchanges.find((e) => e.id === roleDiffResult.baseline_traffic_id)
+    : undefined;
+  const testExchange = roleDiffResult
+    ? exchanges.find((e) => e.id === roleDiffResult.test_traffic_id)
+    : undefined;
+  const baselineLines = (
+    baselineExchange?.responseRaw ?? "(Baseline response not in buffer)"
+  ).split(/\r?\n/);
+  const testLines = (testExchange?.responseRaw ?? "(Test response not in buffer)").split(/\r?\n/);
+  const diffRows = Array.from({ length: Math.max(baselineLines.length, testLines.length) }).map(
+    (_, idx) => {
+      const left = baselineLines[idx] ?? "";
+      const right = testLines[idx] ?? "";
+      return { lineNo: idx + 1, left, right, changed: left !== right };
+    },
+  );
+
+  // Repeater section: saved replay tabs + zero-shift request bar + syntax-highlighted inspector & diff
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
+      <div className="pro-rep-tabs">
+        {repTabs.map((tab) => (
+          <div key={tab.id} className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}>
+            <button
+              type="button"
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "var(--space-2xs)",
+                cursor: "pointer",
+              }}
+              onClick={() => setActiveRepTabId(tab.id)}
+            >
+              <span className={`mono ${methodClass(tab.method)}`}>{tab.method}</span>
+              <span>{tab.name}</span>
+            </button>
+            {repTabs.length > 1 && (
+              <button
+                type="button"
+                className="wb-term-icon-btn"
+                style={{ width: 16, height: 16, minWidth: 16 }}
+                aria-label={`Close ${tab.name}`}
+                onClick={() => handleCloseRepTab(tab.id)}
+              >
+                <CloseIcon size={10} />
+              </button>
+            )}
+          </div>
+        ))}
+        <button
+          type="button"
+          className="pro-rep-tab"
+          aria-label="New repeater request tab"
+          onClick={handleAddRepTab}
+        >
+          <AddIcon size={12} />
+          <span>New</span>
+        </button>
+      </div>
+
       <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
         <div className="pro-request-bar">
           <ProSelect
@@ -975,13 +1165,13 @@ export function TrafficPane({
               { value: "PATCH", label: "PATCH", className: "m-put mono" },
               { value: "DELETE", label: "DELETE", className: "m-delete mono" },
             ]}
-            onChange={setRepMethod}
+            onChange={(method) => updateActiveRep({ method })}
           />
           <input
             aria-label="Replay target URL"
             className="pro-request-input"
             value={repUrl}
-            onChange={(e) => setRepUrl(e.target.value)}
+            onChange={(e) => updateActiveRep({ url: e.target.value })}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
                 e.preventDefault();
@@ -994,33 +1184,48 @@ export function TrafficPane({
         <div className="wb-toolbar-group">
           <button
             type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={repBusy}
+            className={`wb-btn wb-btn-primary wb-btn-fixed ${repAction === "send" ? "busy" : ""}`}
+            aria-busy={repAction === "send"}
+            aria-disabled={repBusy}
             title="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
             onClick={() => void handleSendRepeater()}
           >
-            <PlayIcon size={13} />
-            {repBusy ? "Sending…" : "Send"}
+            {repAction === "send" ? (
+              <PentaSpinner variant={spinnerStyle} size={14} label="Sending request" />
+            ) : (
+              <PlayIcon size={13} />
+            )}
+            <span>Send</span>
           </button>
           <button
             type="button"
-            className="wb-btn"
-            disabled={repBusy}
+            className={`wb-btn wb-btn-fixed ${repAction === "probe" ? "busy" : ""}`}
+            aria-busy={repAction === "probe"}
+            aria-disabled={repBusy}
             title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
             onClick={() => void handleQuickProbe()}
           >
-            <Radar2Icon size={14} />
-            Probe
+            {repAction === "probe" ? (
+              <PentaSpinner variant={spinnerStyle} size={14} label="Probing target" />
+            ) : (
+              <Radar2Icon size={14} />
+            )}
+            <span>Probe</span>
           </button>
           <button
             type="button"
-            className="wb-btn"
-            disabled={repBusy}
+            className={`wb-btn ${repAction === "diff" ? "busy" : ""}`}
+            aria-busy={repAction === "diff"}
+            aria-disabled={repBusy}
             title="Compare UserB vs UserA Vault credentials for authorization bypass"
             onClick={() => void handleRoleDiff()}
           >
-            <GitDiffIcon size={14} />
-            Role Diff
+            {repAction === "diff" ? (
+              <PentaSpinner variant={spinnerStyle} size={14} label="Diffing roles" />
+            ) : (
+              <GitDiffIcon size={14} />
+            )}
+            <span>Role Diff</span>
           </button>
         </div>
       </div>
@@ -1045,7 +1250,7 @@ export function TrafficPane({
                 {Math.round(roleDiffResult.similarity_ratio * 100)}%)
               </span>
             }
-            onDismiss={() => setRoleDiffResult(null)}
+            onDismiss={() => updateActiveRep({ roleDiffResult: null })}
           />
         </div>
       )}
@@ -1087,7 +1292,7 @@ export function TrafficPane({
                   aria-label="Authorization header"
                   className="wb-input mono"
                   value={repAuthHeader}
-                  onChange={(e) => setRepAuthHeader(e.target.value)}
+                  onChange={(e) => updateActiveRep({ authHeader: e.target.value })}
                   placeholder="Bearer eyJ…"
                 />
               </label>
@@ -1112,7 +1317,7 @@ export function TrafficPane({
                 className="wb-textarea"
                 style={{ flex: 1 }}
                 value={repBody}
-                onChange={(e) => setRepBody(e.target.value)}
+                onChange={(e) => updateActiveRep({ body: e.target.value })}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
                     e.preventDefault();
@@ -1155,24 +1360,66 @@ export function TrafficPane({
               )}
             </div>
             <div className="wb-seg" style={{ flexShrink: 0 }}>
-              {(["pretty", "headers", "raw"] as const).map((m) => (
+              {(roleDiffResult
+                ? (["pretty", "headers", "raw", "diff"] as const)
+                : (["pretty", "headers", "raw"] as const)
+              ).map((m) => (
                 <button
                   key={m}
                   type="button"
                   className={`wb-seg-btn ${repResMode === m ? "active" : ""}`}
                   onClick={() => setRepResMode(m)}
                 >
-                  {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                  {m === "pretty"
+                    ? "Pretty"
+                    : m === "headers"
+                      ? "Headers"
+                      : m === "raw"
+                        ? "Raw"
+                        : "Diff"}
                 </button>
               ))}
             </div>
           </div>
 
-          <HttpMessageView
-            raw={repResponse || null}
-            mode={repResMode}
-            emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
-          />
+          {repResMode === "diff" && roleDiffResult ? (
+            <div className="pro-diff-grid">
+              <div className="pro-diff-col">
+                <div className="pro-diff-col-head">
+                  <span>{roleDiffResult.baseline_role}</span>
+                  <span className="mono">HTTP {roleDiffResult.baseline_status}</span>
+                </div>
+                {diffRows.map((row) => (
+                  <div
+                    key={`base-${row.lineNo}`}
+                    className={`pro-diff-line ${row.changed ? "changed" : ""}`}
+                  >
+                    {row.left || " "}
+                  </div>
+                ))}
+              </div>
+              <div className="pro-diff-col">
+                <div className="pro-diff-col-head">
+                  <span>{roleDiffResult.test_role}</span>
+                  <span className="mono">HTTP {roleDiffResult.test_status}</span>
+                </div>
+                {diffRows.map((row) => (
+                  <div
+                    key={`test-${row.lineNo}`}
+                    className={`pro-diff-line ${row.changed ? "changed" : ""}`}
+                  >
+                    {row.right || " "}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <HttpMessageView
+              raw={repResponse || null}
+              mode={repResMode === "diff" ? "pretty" : repResMode}
+              emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+            />
+          )}
         </div>
       </div>
     </div>

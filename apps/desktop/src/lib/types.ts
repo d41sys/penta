@@ -106,6 +106,25 @@ export interface PendingApproval {
   reason: string;
 }
 
+export interface ApprovalRecord {
+  id: string;
+  timestamp: number;
+  pluginId: string;
+  actionSummary: string;
+  commandPreview: string;
+  risk: ActionRisk;
+  decision: "approved" | "denied";
+  reason: string;
+}
+
+export interface AgentToolTrace {
+  id: string;
+  timestamp: number;
+  kind: string;
+  summary: string;
+  detail?: string;
+}
+
 export interface PendingInterceptItem {
   id: number;
   phase: "request" | "response";

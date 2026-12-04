@@ -1,8 +1,17 @@
 import { useState } from "react";
+import type { LoaderStyle } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
-import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
+import type {
+  AcpProvider,
+  AgentToolTrace,
+  ApprovalRecord,
+  LlmConfig,
+  MentorCardItem,
+  OperatingMode,
+} from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { PlayIcon, SendSquareIcon } from "./PentaIcons";
+import { AltArrowDownIcon, BoltIcon, SendSquareIcon } from "./PentaIcons";
+import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 
@@ -10,10 +19,14 @@ interface Props {
   mode: OperatingMode;
   acpProvider: AcpProvider;
   llmConfig: LlmConfig;
+  spinnerStyle: LoaderStyle;
   cards: MentorCardItem[];
+  approvalRecords: ApprovalRecord[];
+  toolTraces: AgentToolTrace[];
   onChangeMode: (m: OperatingMode) => void;
   onChangeAcpProvider: (p: AcpProvider) => void;
   onSendToTerminal: (cmd: string) => void;
+  onClearApprovals: () => void;
   onRefreshWorkspace: () => void;
 }
 
@@ -21,30 +34,76 @@ interface AgentLogEntry {
   id: number;
   role: "user" | "agent" | "system";
   text: string;
+  tools?: AgentToolTrace[];
+}
+
+type AgentSubTab = "mentor" | "autonomous" | "acp_agent" | "approvals";
+type ApprovalFilter = "all" | "approved" | "denied";
+
+function formatClock(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
 }
 
 export function MentorPane({
   mode,
   acpProvider,
   llmConfig,
+  spinnerStyle,
   cards,
+  approvalRecords,
+  toolTraces,
   onChangeMode,
   onChangeAcpProvider,
   onSendToTerminal,
+  onClearApprovals,
   onRefreshWorkspace,
 }: Props) {
+  const [subTab, setSubTab] = useState<AgentSubTab>(
+    mode === "autonomous" ? "autonomous" : mode === "acp_agent" ? "acp_agent" : "mentor",
+  );
+  const [approvalFilter, setApprovalFilter] = useState<ApprovalFilter>("all");
   const [objective, setObjective] = useState("");
   const [busy, setBusy] = useState(false);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+
+  const activeTab: AgentSubTab =
+    subTab === "approvals"
+      ? "approvals"
+      : mode === "autonomous"
+        ? "autonomous"
+        : mode === "acp_agent"
+          ? "acp_agent"
+          : "mentor";
+
+  const handleSelectTab = (next: AgentSubTab) => {
+    setSubTab(next);
+    if (next === "mentor") {
+      onChangeMode("guided_learn");
+    } else if (next === "autonomous") {
+      onChangeMode("autonomous");
+    } else if (next === "acp_agent") {
+      onChangeMode("acp_agent");
+    }
+  };
 
   const handleRunAgent = async () => {
     const prompt = objective.trim();
-    if (!prompt) {
+    if (!prompt || busy) {
       return;
     }
+    const startTs = Date.now();
     setBusy(true);
     setObjective("");
-    setLogs((prev) => [...prev, { id: Date.now(), role: "user", text: prompt }]);
+    setLogs((prev) => [...prev, { id: startTs, role: "user", text: prompt }]);
     try {
       const res = await invokeNative<{
         turns_executed: number;
@@ -58,6 +117,7 @@ export function MentorPane({
         model: llmConfig.model,
         apiKey: llmConfig.apiKey || null,
       });
+      const relatedTools = toolTraces.filter((t) => t.timestamp >= startTs);
       if (res) {
         setLogs((prev) => [
           ...prev,
@@ -65,6 +125,7 @@ export function MentorPane({
             id: Date.now() + 1,
             role: "agent",
             text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
+            tools: relatedTools,
           },
         ]);
         onRefreshWorkspace();
@@ -92,34 +153,45 @@ export function MentorPane({
     }
   };
 
+  const filteredApprovals = approvalRecords.filter((rec) =>
+    approvalFilter === "all" ? true : rec.decision === approvalFilter,
+  );
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-seg">
           <button
             type="button"
-            className={`wb-seg-btn ${mode === "guided_learn" || mode === "manual_copilot" ? "active" : ""}`}
-            onClick={() => onChangeMode("guided_learn")}
+            className={`wb-seg-btn ${activeTab === "mentor" ? "active" : ""}`}
+            onClick={() => handleSelectTab("mentor")}
           >
             Mentor
           </button>
           <button
             type="button"
-            className={`wb-seg-btn ${mode === "autonomous" ? "active" : ""}`}
-            onClick={() => onChangeMode("autonomous")}
+            className={`wb-seg-btn ${activeTab === "autonomous" ? "active" : ""}`}
+            onClick={() => handleSelectTab("autonomous")}
           >
             Autonomous
           </button>
           <button
             type="button"
-            className={`wb-seg-btn ${mode === "acp_agent" ? "active" : ""}`}
-            onClick={() => onChangeMode("acp_agent")}
+            className={`wb-seg-btn ${activeTab === "acp_agent" ? "active" : ""}`}
+            onClick={() => handleSelectTab("acp_agent")}
           >
             ACP Bridge
           </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${activeTab === "approvals" ? "active" : ""}`}
+            onClick={() => handleSelectTab("approvals")}
+          >
+            Approvals{approvalRecords.length > 0 ? ` (${approvalRecords.length})` : ""}
+          </button>
         </div>
 
-        {mode === "acp_agent" ? (
+        {activeTab === "acp_agent" ? (
           <ProSelect
             ariaLabel="ACP Provider"
             value={acpProvider}
@@ -130,6 +202,28 @@ export function MentorPane({
             ]}
             onChange={onChangeAcpProvider}
           />
+        ) : activeTab === "approvals" ? (
+          <div className="wb-toolbar-group">
+            {(["all", "approved", "denied"] as const).map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                className={`pro-chip ${approvalFilter === chip ? "active" : ""}`}
+                onClick={() => setApprovalFilter(chip)}
+              >
+                {chip === "all" ? "All" : chip === "approved" ? "Approved" : "Denied"}
+              </button>
+            ))}
+            {approvalRecords.length > 0 && (
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs wb-btn-ghost"
+                onClick={onClearApprovals}
+              >
+                Clear
+              </button>
+            )}
+          </div>
         ) : (
           <RuneBadge variant="subtle" mono>
             {llmConfig.provider} / {llmConfig.model}
@@ -137,7 +231,7 @@ export function MentorPane({
         )}
       </div>
 
-      {(mode === "guided_learn" || mode === "manual_copilot") &&
+      {activeTab === "mentor" &&
         (cards.length === 0 ? (
           <div className="wb-empty wb-empty-composer-offset">
             <strong>No mentor context yet</strong>
@@ -192,15 +286,15 @@ export function MentorPane({
           </div>
         ))}
 
-      {(mode === "autonomous" || mode === "acp_agent") && (
+      {(activeTab === "autonomous" || activeTab === "acp_agent") && (
         <div className="wb-pane" style={{ flex: 1 }}>
-          {logs.length === 0 ? (
+          {logs.length === 0 && !busy ? (
             <div className="wb-empty">
               <strong>
-                {mode === "acp_agent" ? "ACP agent bridge" : "Scoped autonomous agent"}
+                {activeTab === "acp_agent" ? "ACP agent bridge" : "Scoped autonomous agent"}
               </strong>
               <span>
-                {mode === "acp_agent"
+                {activeTab === "acp_agent"
                   ? "Send an objective below to run your selected ACP adapter. Tool calls stay scope-gated and redacted."
                   : "Describe an objective below to run scoped checks and verify proof-of-concept findings within your allowlist."}
               </span>
@@ -214,8 +308,53 @@ export function MentorPane({
                 >
                   <div className="pro-chat-role">{entry.role}</div>
                   <div>{entry.text}</div>
+                  {entry.tools && entry.tools.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "var(--space-2xs)",
+                        marginTop: "var(--space-2xs)",
+                      }}
+                    >
+                      {entry.tools.map((trace) => {
+                        const open = Boolean(expandedTools[trace.id]);
+                        return (
+                          <div key={trace.id} className="pro-tool-card">
+                            <button
+                              type="button"
+                              className="pro-tool-head"
+                              onClick={() =>
+                                setExpandedTools((prev) => ({ ...prev, [trace.id]: !open }))
+                              }
+                            >
+                              <span className="wb-toolbar-group">
+                                <BoltIcon size={13} className="tern-pane-icon" />
+                                <span className="mono">{trace.kind}</span>
+                                <span style={{ color: "var(--ink-secondary)" }}>
+                                  {trace.summary}
+                                </span>
+                              </span>
+                              <AltArrowDownIcon size={12} />
+                            </button>
+                            {open && trace.detail && (
+                              <div className="pro-tool-body">{trace.detail}</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               ))}
+              {busy && (
+                <div className="pro-chat-msg">
+                  <div className="wb-toolbar-group">
+                    <PentaSpinner variant={spinnerStyle} size={15} label="Agent executing" />
+                    <span className="pro-chat-role">Executing scoped tool loop…</span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -235,16 +374,77 @@ export function MentorPane({
             />
             <button
               type="button"
-              className="wb-btn wb-btn-primary"
+              className={`wb-btn wb-btn-primary wb-btn-fixed ${busy ? "busy" : ""}`}
               disabled={busy || !objective.trim()}
               onClick={() => void handleRunAgent()}
             >
-              {busy ? <PlayIcon size={13} /> : <SendSquareIcon size={14} />}
-              {busy ? "Running…" : "Send"}
+              {busy ? (
+                <PentaSpinner variant={spinnerStyle} size={14} />
+              ) : (
+                <SendSquareIcon size={14} />
+              )}
+              <span>Send</span>
             </button>
           </div>
         </div>
       )}
+
+      {activeTab === "approvals" &&
+        (filteredApprovals.length === 0 ? (
+          <div className="wb-empty wb-empty-composer-offset">
+            <strong>No approval records yet</strong>
+            <span>
+              Allowed and denied intrusive commands or plugin installs are logged here with
+              timestamps and risk tiers.
+            </span>
+          </div>
+        ) : (
+          <div className="wb-scroll">
+            <table className="wb-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Decision</th>
+                  <th>Risk</th>
+                  <th>Action &amp; Command</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredApprovals.map((rec) => (
+                  <tr key={rec.id}>
+                    <td
+                      className="mono"
+                      style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}
+                    >
+                      {formatClock(rec.timestamp)}
+                    </td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <RuneBadge variant={rec.decision === "approved" ? "ok" : "danger"}>
+                        {rec.decision}
+                      </RuneBadge>
+                    </td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <RuneBadge variant={rec.risk === "intrusive" ? "danger" : "warn"}>
+                        {rec.risk}
+                      </RuneBadge>
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
+                        {rec.actionSummary}
+                      </div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: "var(--text-2xs)", color: "var(--ink-secondary)" }}
+                      >
+                        {rec.commandPreview}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ))}
     </div>
   );
 }
