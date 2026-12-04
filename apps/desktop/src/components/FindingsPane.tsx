@@ -145,7 +145,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
           >
             <span
               className="wb-stat-label"
-              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              style={{ display: "inline-flex", alignItems: "center", gap: "var(--space-xs)" }}
             >
               {item.dot && <span className={item.dot} />}
               {item.label}
@@ -198,17 +198,28 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
                       className={selected?.id === f.id ? "selected" : ""}
                       onClick={() => setSelectedId(f.id)}
                     >
-                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                      <td
+                        className="mono"
+                        style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}
+                      >
                         {f.id}
                       </td>
-                      <td>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "var(--space-xs)",
+                          }}
+                        >
                           <span className={severityDotClass(f.severity)} />
                           {f.severity}
                         </span>
                       </td>
                       <td style={{ fontWeight: 500 }}>{f.title}</td>
-                      <td style={{ color: "var(--ink-muted)" }}>{f.status}</td>
+                      <td style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+                        {f.status}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -224,7 +235,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
                   padding: "var(--space-md) var(--space-lg)",
                   display: "flex",
                   flexDirection: "column",
-                  gap: 12,
+                  gap: "var(--space-sm)",
                 }}
               >
                 <div className="wb-toolbar-group">

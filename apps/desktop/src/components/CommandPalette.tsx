@@ -96,7 +96,9 @@ export function CommandPalette({ open, actions, onClose }: Props) {
 
         <div className="wb-palette-list">
           {filtered.length === 0 ? (
-            <div style={{ padding: "16px", textAlign: "center", color: "var(--ink-muted)" }}>
+            <div
+              style={{ padding: "var(--space-md)", textAlign: "center", color: "var(--ink-muted)" }}
+            >
               No matching commands
             </div>
           ) : (
@@ -109,7 +111,9 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                 onClick={() => execute(item)}
               >
                 <span>
-                  <span style={{ color: "var(--ink-muted)", marginRight: 8 }}>{item.group}</span>
+                  <span style={{ color: "var(--ink-muted)", marginRight: "var(--space-xs)" }}>
+                    {item.group}
+                  </span>
                   <span>{item.label}</span>
                 </span>
                 {item.shortcut && <RuneKeybind shortcut={item.shortcut} />}

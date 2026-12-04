@@ -141,7 +141,7 @@ export function MentorPane({
                 margin: "0 auto",
                 display: "flex",
                 flexDirection: "column",
-                gap: 14,
+                gap: "var(--space-sm)",
               }}
             >
               {cards.map((card) => (
@@ -183,15 +183,7 @@ export function MentorPane({
       {(mode === "autonomous" || mode === "acp_agent") && (
         <div className="wb-pane" style={{ flex: 1 }}>
           {mode === "acp_agent" && (
-            <div
-              style={{
-                padding: "8px var(--space-md)",
-                borderBottom: "1px solid var(--border-subtle)",
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
+            <div className="wb-subbar">
               <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
                 ACP adapter
               </span>
@@ -211,15 +203,7 @@ export function MentorPane({
             </div>
           )}
 
-          <div
-            className="wb-scroll"
-            style={{
-              padding: "var(--space-md) var(--space-lg)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
+          <div className="wb-scroll pro-chat-log">
             {logs.length === 0 ? (
               <div className="wb-empty">
                 <strong>Scoped autonomous agent</strong>
@@ -232,47 +216,16 @@ export function MentorPane({
               logs.map((entry) => (
                 <div
                   key={entry.id}
-                  style={{
-                    alignSelf: entry.role === "user" ? "flex-end" : "flex-start",
-                    maxWidth: "82%",
-                    padding: "9px 13px",
-                    borderRadius: 9,
-                    background: entry.role === "user" ? "var(--bg-active)" : "var(--surface-tint)",
-                    border:
-                      entry.role === "user"
-                        ? "1px solid var(--border-strong)"
-                        : "1px solid var(--border-subtle)",
-                    fontSize: "var(--text-xs)",
-                    whiteSpace: "pre-wrap",
-                    lineHeight: 1.55,
-                  }}
+                  className={`pro-chat-msg ${entry.role === "user" ? "user" : ""}`}
                 >
-                  <div
-                    className="mono"
-                    style={{
-                      fontWeight: 600,
-                      marginBottom: 4,
-                      color: "var(--ink-muted)",
-                      fontSize: 10.5,
-                    }}
-                  >
-                    {entry.role}
-                  </div>
+                  <div className="pro-chat-role">{entry.role}</div>
                   <div>{entry.text}</div>
                 </div>
               ))
             )}
           </div>
 
-          <div
-            style={{
-              padding: "var(--space-xs) var(--space-md)",
-              borderTop: "1px solid var(--border-subtle)",
-              display: "flex",
-              alignItems: "center",
-              gap: "var(--space-xs)",
-            }}
-          >
+          <div className="pro-chat-composer">
             <input
               aria-label="Autonomous agent objective"
               className="wb-input"

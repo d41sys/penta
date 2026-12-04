@@ -594,7 +594,10 @@ export function TrafficPane({
                   <div className="wb-toolbar-group">
                     <span>Request</span>
                     {selected && (
-                      <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      <span
+                        className="mono"
+                        style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                      >
                         #{selected.id}
                       </span>
                     )}
@@ -697,7 +700,7 @@ export function TrafficPane({
           <div className="wb-toolbar-group">
             <span
               style={{
-                fontSize: 12,
+                fontSize: "var(--text-xs)",
                 color: interceptEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
               }}
             >
@@ -739,11 +742,11 @@ export function TrafficPane({
                     key={item.id}
                     className="pro-card"
                     style={{
-                      marginBottom: 12,
-                      padding: 12,
+                      marginBottom: "var(--space-sm)",
+                      padding: "var(--space-sm)",
                       display: "flex",
                       flexDirection: "column",
-                      gap: 8,
+                      gap: "var(--space-xs)",
                     }}
                   >
                     <div
@@ -819,7 +822,7 @@ export function TrafficPane({
           <div className="wb-pane" style={{ flex: 1 }}>
             <div
               style={{
-                padding: "var(--space-sm)",
+                padding: "var(--space-sm) var(--space-md)",
                 borderBottom: "1px solid var(--border-subtle)",
                 display: "grid",
                 gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))",
@@ -1072,7 +1075,7 @@ export function TrafficPane({
           {repEditTab === "headers" ? (
             <div
               style={{
-                padding: "var(--space-sm)",
+                padding: "var(--space-md)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "var(--space-sm)",
@@ -1097,7 +1100,7 @@ export function TrafficPane({
           ) : (
             <div
               style={{
-                padding: 12,
+                padding: "var(--space-md)",
                 flex: 1,
                 display: "flex",
                 flexDirection: "column",

@@ -39,12 +39,12 @@ function toFlowNodes(items: GraphNodeData[], selectedId: string | null): Node[] 
         background: selected || item.focal ? "var(--accent-tint)" : "var(--bg-surface)",
         border:
           selected || item.focal ? "1.5px solid var(--accent)" : "1px solid var(--border-strong)",
-        borderRadius: "6px",
+        borderRadius: "var(--radius-sm)",
         color: "var(--ink-primary)",
-        fontSize: "12px",
+        fontSize: "var(--text-xs)",
         fontFamily: "var(--font-mono)",
         fontWeight: item.focal ? 600 : 500,
-        padding: "8px 10px",
+        padding: "var(--space-xs) var(--space-sm)",
         width: 244,
       },
     };
@@ -157,22 +157,7 @@ export function DualGraphPane({
           </ReactFlow>
 
           {selectedNode && (
-            <div
-              style={{
-                position: "absolute",
-                left: 12,
-                bottom: 52,
-                width: 300,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-strong)",
-                borderRadius: "var(--radius-md)",
-                padding: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                zIndex: 15,
-              }}
-            >
+            <div className="wb-graph-card">
               <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
                 <RuneBadge variant="accent" mono>
                   {selectedNode.kind.toLowerCase()}

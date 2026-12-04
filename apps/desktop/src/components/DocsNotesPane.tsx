@@ -61,8 +61,7 @@ export function DocsNotesPane({
               value={notes}
               onChange={(e) => onChangeNotes(e.target.value)}
               onKeyDown={handleEditorKeyDown}
-              className="wb-textarea"
-              style={{ flex: 1, border: "none", borderRadius: 0, padding: "var(--space-md)" }}
+              className="wb-textarea pro-editor-flush"
             />
           </div>
           <div className="wb-pane">
@@ -77,8 +76,7 @@ export function DocsNotesPane({
           value={notes}
           onChange={(e) => onChangeNotes(e.target.value)}
           onKeyDown={handleEditorKeyDown}
-          className="wb-textarea"
-          style={{ flex: 1, border: "none", borderRadius: 0, padding: "var(--space-md)" }}
+          className="wb-textarea pro-editor-flush"
         />
       ) : (
         <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>

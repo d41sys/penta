@@ -128,7 +128,13 @@ export function PluginSidebar({
                         </RuneBadge>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "var(--space-xs)",
+                          }}
+                        >
                           <span className={`wb-dot ${p.installed ? "ok" : ""}`} />
                           {p.installed ? "On PATH" : "Not found"}
                         </span>

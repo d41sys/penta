@@ -358,11 +358,11 @@
   display: flex;
   flex-direction: column;
   background: var(--layer-01);
+  border: 1px solid var(--border-tile);
   border-radius: var(--radius-tile);
-  box-shadow: inset 0 0 0 1px var(--border-tile);
   overflow: hidden;
   container-type: inline-size;
-  transition: box-shadow var(--dur-micro) var(--ease-out);
+  transition: border-color var(--dur-micro) var(--ease-out);
 }
 
 .tern-tile-term {
@@ -370,7 +370,7 @@
 }
 
 .tern-tile.focused {
-  box-shadow: inset 0 0 0 1px var(--border-focus);
+  border-color: var(--border-focus);
 }
 
 .tern-pane-bar {
@@ -720,10 +720,22 @@
   min-height: 48px;
   padding: var(--space-xs) var(--space-md);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-sm);
+  gap: var(--space-xs) var(--space-sm);
   background: transparent;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.wb-subbar {
+  min-height: 44px;
+  padding: var(--space-xs) var(--space-md);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -1025,7 +1037,7 @@
 }
 
 .wb-pane-header {
-  height: 36px;
+  height: 40px;
   padding: 0 var(--space-md);
   display: flex;
   align-items: center;
@@ -1039,6 +1051,14 @@
   white-space: nowrap;
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.wb-pane-header .wb-seg {
+  height: 28px;
+}
+
+.wb-pane-header .wb-seg-btn {
+  padding: 0 var(--space-xs);
 }
 
 .wb-scroll {
@@ -1637,6 +1657,11 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+:root[data-layout="flush"] .tern-tile {
+  border-width: 0;
+  border-radius: 0;
+}
+
 :root[data-layout="flush"] .wb-gutter.col {
   width: 4px;
   border-left: 1px solid var(--border-subtle);
@@ -1645,6 +1670,66 @@
 :root[data-layout="flush"] .wb-gutter.row {
   height: 4px;
   border-top: 1px solid var(--border-subtle);
+}
+
+/* Mentor / Autonomous Chat Composer & Bubbles (equal 12px padding all sides) */
+.pro-chat-log {
+  padding: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.pro-chat-msg {
+  align-self: flex-start;
+  max-width: 82%;
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-md);
+  background: var(--surface-tint);
+  border: 1px solid var(--border-subtle);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.pro-chat-msg.user {
+  align-self: flex-end;
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+}
+
+.pro-chat-role {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ink-muted);
+}
+
+.pro-chat-composer {
+  padding: var(--space-sm);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-shrink: 0;
+}
+
+.pro-editor-flush {
+  flex: 1;
+  border: none;
+  border-radius: 0;
+  padding: var(--space-md);
+  background: transparent;
+}
+
+.pro-editor-flush:focus {
+  border-color: transparent;
+  box-shadow: none;
 }
 
 /* Rune Switch (`controls/switch.rs`): elevated knob with subtle scale feedback */
@@ -1961,6 +2046,57 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2xs);
+}
+
+.wb-graph-card {
+  position: absolute;
+  left: var(--space-sm);
+  bottom: var(--space-2xl);
+  width: 300px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  padding: var(--space-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  z-index: 15;
+}
+
+/* Theme ReactFlow controls/minimap so Attack Graph matches Dark Glass & Kami Light */
+.react-flow__controls {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  box-shadow: var(--shadow-popover);
+}
+
+.react-flow__controls-button {
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  fill: var(--ink-primary);
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+  fill: var(--ink-bright);
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.react-flow__minimap {
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.react-flow__attribution {
+  background: transparent;
+  color: var(--ink-muted);
 }
 
 @container (max-width: 760px) {
