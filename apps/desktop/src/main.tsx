@@ -1,3 +1,5 @@
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import { SolarProvider } from "@solar-icons/react/lib/SolarProvider";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

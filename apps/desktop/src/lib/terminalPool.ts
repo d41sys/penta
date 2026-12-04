@@ -109,13 +109,21 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     cursorBlink: true,
     fontFamily: monoFont,
     fontSize: 13,
-    lineHeight: 1.42,
+    lineHeight: 1.48,
+    letterSpacing: 0,
     scrollback: 5000,
+    smoothScrollDuration: 80,
     theme: themePalette(currentTheme),
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(hostEl);
+
+  const viewport = hostEl.querySelector<HTMLElement>(".xterm-viewport");
+  if (viewport) {
+    viewport.style.overflowY = "auto";
+    viewport.style.scrollbarWidth = "none";
+  }
 
   const entry: PooledTerminal = {
     sessionId,
@@ -127,6 +135,14 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     dataDispose: () => {},
     disposed: false,
   };
+
+  if (typeof document !== "undefined" && document.fonts?.ready) {
+    void document.fonts.ready.then(() => {
+      if (!entry.disposed) {
+        fitTerminal(sessionId);
+      }
+    });
+  }
 
   const sub = term.onData((data) => {
     if (isTauriRuntime()) {

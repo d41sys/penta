@@ -819,11 +819,11 @@ export function TrafficPane({
           <div className="wb-pane" style={{ flex: 1 }}>
             <div
               style={{
-                padding: "var(--space-sm) var(--space-md)",
+                padding: "var(--space-sm)",
                 borderBottom: "1px solid var(--border-subtle)",
                 display: "grid",
-                gridTemplateColumns: "1fr 104px 1fr 132px 1fr 1fr auto",
-                gap: 6,
+                gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))",
+                gap: "var(--space-xs)",
               }}
             >
               <input

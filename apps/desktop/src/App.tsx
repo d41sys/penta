@@ -147,6 +147,7 @@ export function App() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
 
   // Default launch: single full-bleed Terminal tile (zsh 1), zero sidebar
   const [tabs, setTabs] = useState<WorkspaceTab[]>([
@@ -987,14 +988,46 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || !isTauriRuntime()) {
+      return;
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, [role="tab"], .tern-popover')) {
+        return;
+      }
+      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        if (e.detail === 2) {
+          void win.toggleMaximize();
+        } else {
+          void win.startDragging();
+        }
+      });
+    };
+    el.addEventListener("mousedown", onMouseDown);
+    return () => el.removeEventListener("mousedown", onMouseDown);
+  }, []);
+
   return (
     <div className="tern-shell">
-      {/* Exact Stencil Tern Top Bar: Session · Pill Tabs · + · Thin-Stroke Icon Toolbar */}
+      {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip */}
       <header
+        ref={headerRef}
         data-tauri-drag-region
         className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}
       >
-        <div className="tern-tabbar-left" role="tablist" aria-label="Workspace tabs">
+        <div
+          data-tauri-drag-region
+          className="tern-tabbar-left"
+          role="tablist"
+          aria-label="Workspace tabs"
+        >
           <button
             type="button"
             className="tern-session-badge"
@@ -1114,6 +1147,7 @@ export function App() {
               </div>
             )}
           </div>
+          <div className="tern-drag-spacer" data-tauri-drag-region />
         </div>
 
         <div className="tern-tabbar-right">

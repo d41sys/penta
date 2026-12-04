@@ -35,7 +35,21 @@
   gap: var(--space-3xs);
   min-width: 0;
   flex: 1;
+  height: 100%;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tern-tabbar-left::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.tern-drag-spacer {
+  flex: 1;
+  min-width: 24px;
+  height: 100%;
 }
 
 .tern-session-badge {
@@ -352,8 +366,8 @@
 }
 
 .tern-pane-bar {
-  height: 36px;
-  padding: 0 var(--space-xs) 0 var(--space-sm);
+  height: 40px;
+  padding: 0 var(--space-sm);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -437,6 +451,18 @@
 
 .xterm-viewport {
   background-color: var(--term-bg);
+}
+
+/* Completely hide ugly native terminal scrollbars while keeping smooth wheel/trackpad scroll */
+.tern-term-host .xterm .xterm-viewport {
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.tern-term-host .xterm .xterm-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 /* Draggable 8px Tile Gutters */
@@ -704,8 +730,8 @@
 
 /* Compact inner toolbars inside blocks */
 .wb-toolbar {
-  min-height: 40px;
-  padding: var(--space-2xs) var(--space-sm);
+  min-height: 44px;
+  padding: var(--space-xs) var(--space-sm);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1030,7 +1056,7 @@
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--space-xs);
-  padding: var(--space-xs) var(--space-sm);
+  padding: var(--space-sm);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -1041,7 +1067,7 @@
   background: var(--input-bg);
   border: 1px solid var(--border-subtle);
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-xs);
   cursor: pointer;
@@ -1115,10 +1141,10 @@
 
 .wb-http-head {
   display: grid;
-  grid-template-columns: 44px 56px 52px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
-  height: 28px;
+  height: 30px;
   padding: 0 var(--space-sm);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
@@ -1134,7 +1160,7 @@
   left: 0;
   width: 100%;
   display: grid;
-  grid-template-columns: 44px 56px 52px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
   padding: 0 var(--space-sm);
@@ -1260,17 +1286,23 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--space-xs);
-  padding: var(--space-lg);
+  gap: var(--space-sm);
+  padding: var(--space-xl);
   text-align: center;
-  color: var(--ink-muted);
-  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
 }
 
 .wb-empty strong {
   color: var(--ink-bright);
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.wb-empty span {
+  max-width: 44ch;
+  line-height: 1.55;
 }
 
 /* ── Syntax-Highlighted Code Viewer with Line Numbers ─────────────── */
@@ -1387,11 +1419,11 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--space-lg) var(--space-xl) var(--space-2xl);
+  padding: var(--space-xl) var(--space-xl) var(--space-2xl);
 }
 
 .pro-settings-inner {
-  max-width: 720px;
+  max-width: 740px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -1402,18 +1434,19 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2xs);
-  margin-bottom: var(--space-xs);
+  margin-bottom: var(--space-sm);
 }
 
 .pro-section-title {
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   color: var(--ink-bright);
 }
 
 .pro-section-desc {
   font-size: var(--text-xs);
+  line-height: 1.5;
   color: var(--ink-secondary);
 }
 
@@ -1428,7 +1461,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-md);
+  gap: var(--space-lg);
   padding: var(--space-sm) var(--space-md);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1451,13 +1484,14 @@
 }
 
 .pro-row-label {
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: 500;
   color: var(--ink-bright);
 }
 
 .pro-row-hint {
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
+  line-height: 1.45;
   color: var(--ink-secondary);
 }
 
@@ -1469,7 +1503,7 @@
 }
 
 .pro-row-control-fixed {
-  width: min(304px, 56%);
+  width: min(320px, 54%);
 }
 
 .pro-row-footer {
@@ -1480,6 +1514,14 @@
   padding: var(--space-xs) var(--space-md);
   background: var(--surface-subtle);
   border-top: 1px solid var(--border-subtle);
+}
+
+.pro-footer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
 }
 
 /* Rune Switch (`controls/switch.rs`): elevated knob with subtle scale feedback */

@@ -159,12 +159,11 @@ export function SettingsPane({
             </div>
 
             <div className="pro-row-footer">
-              <span className="pro-row-hint mono">
-                <ShieldCheckIcon
-                  size={13}
-                  style={{ display: "inline", verticalAlign: "-2px", marginRight: 6 }}
-                />
-                {scopeHosts.length} allowed, {denyHosts.length} denied
+              <span className="pro-footer-status mono">
+                <ShieldCheckIcon size={14} />
+                <span>
+                  {scopeHosts.length} allowed, {denyHosts.length} denied
+                </span>
               </span>
               <button
                 type="button"

@@ -21,8 +21,10 @@ body,
   scrollbar-color: var(--term-scroll-thumb) transparent;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
-  line-height: 1.45;
+  line-height: 1.5;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
@@ -57,6 +59,7 @@ h2,
 h3 {
   text-wrap: balance;
   overflow-wrap: break-word;
+  letter-spacing: -0.015em;
   min-width: 0;
 }
 
@@ -75,8 +78,8 @@ svg {
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
