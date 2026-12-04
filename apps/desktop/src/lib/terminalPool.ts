@@ -4,52 +4,52 @@ import "@xterm/xterm/css/xterm.css";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
 import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
 
-const TOKYO_NIGHT_XTERM: ITheme = {
-  background: "#1a1b26",
-  foreground: "#c0caf5",
-  cursor: "#7aa2f7",
-  cursorAccent: "#1a1b26",
-  selectionBackground: "rgba(122, 162, 247, 0.25)",
-  black: "#15161e",
-  red: "#f7768e",
-  green: "#9ece6a",
-  yellow: "#e0af68",
-  blue: "#7aa2f7",
-  magenta: "#bb9af7",
-  cyan: "#2ac3de",
-  white: "#a9b1d6",
-  brightBlack: "#414868",
-  brightRed: "#f7768e",
-  brightGreen: "#9ece6a",
-  brightYellow: "#e0af68",
-  brightBlue: "#7aa2f7",
-  brightMagenta: "#bb9af7",
-  brightCyan: "#7dcfff",
-  brightWhite: "#c0caf5",
+const TERN_DARK_XTERM: ITheme = {
+  background: "#151820",
+  foreground: "#c8cad0",
+  cursor: "#1ba6e0",
+  cursorAccent: "#151820",
+  selectionBackground: "rgba(27, 166, 224, 0.24)",
+  black: "#151820",
+  red: "#e5484d",
+  green: "#3fcf6e",
+  yellow: "#e8a33d",
+  blue: "#1ba6e0",
+  magenta: "#8e5cf7",
+  cyan: "#1ba6e0",
+  white: "#c8cad0",
+  brightBlack: "#5f646e",
+  brightRed: "#f0524f",
+  brightGreen: "#34c174",
+  brightYellow: "#e8a33d",
+  brightBlue: "#38bdf8",
+  brightMagenta: "#a78bfa",
+  brightCyan: "#38bdf8",
+  brightWhite: "#eef0f3",
 };
 
-const KAMI_LIGHT_XTERM: ITheme = {
-  background: "#fbfaf6",
+const TERN_LIGHT_XTERM: ITheme = {
+  background: "#faf9f5",
   foreground: "#1f2430",
-  cursor: "#2c5ea8",
-  cursorAccent: "#fbfaf6",
-  selectionBackground: "rgba(44, 94, 168, 0.16)",
+  cursor: "#0e85b8",
+  cursorAccent: "#faf9f5",
+  selectionBackground: "rgba(14, 133, 184, 0.16)",
   black: "#1f2430",
-  red: "#b8324a",
-  green: "#2e7d47",
-  yellow: "#a66912",
-  blue: "#2c5ea8",
+  red: "#c9333a",
+  green: "#1f8a4c",
+  yellow: "#b37010",
+  blue: "#0e85b8",
   magenta: "#7c3aed",
-  cyan: "#0f766e",
+  cyan: "#0e85b8",
   white: "#6b7280",
-  brightBlack: "#525866",
+  brightBlack: "#525969",
   brightRed: "#dc2626",
   brightGreen: "#16a34a",
   brightYellow: "#ca8a04",
-  brightBlue: "#2563eb",
+  brightBlue: "#0284c7",
   brightMagenta: "#9333ea",
-  brightCyan: "#0d9488",
-  brightWhite: "#1f2430",
+  brightCyan: "#0891b2",
+  brightWhite: "#11141a",
 };
 
 interface PooledTerminal {
@@ -68,7 +68,7 @@ let currentTheme: ThemeMode = "dark";
 let currentMeta = { proxyAddr: null as string | null, labBaseUrl: null as string | null };
 
 function themePalette(theme: ThemeMode): ITheme {
-  return theme === "dark" ? TOKYO_NIGHT_XTERM : KAMI_LIGHT_XTERM;
+  return theme === "dark" ? TERN_DARK_XTERM : TERN_LIGHT_XTERM;
 }
 
 export function setTerminalPoolMeta(proxyAddr: string | null, labBaseUrl: string | null): void {
@@ -150,7 +150,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
       } else if (cmd.length > 0) {
         term.write(`preview: '${cmd}' (native PTY runs inside Penta.app)\r\n`);
       }
-      term.write("\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
+      term.write("\x1b[38;2;27;166;224m❯\x1b[0m ");
     } else if (data === "\u007f" || data === "\b") {
       if (entry.previewLine.length > 0) {
         entry.previewLine = entry.previewLine.slice(0, -1);
@@ -158,7 +158,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
       }
     } else if (data === "\u0003") {
       entry.previewLine = "";
-      term.write("^C\r\n\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
+      term.write("^C\r\n\x1b[38;2;27;166;224m❯\x1b[0m ");
     } else if (data >= " ") {
       entry.previewLine += data;
       term.write(data);
@@ -186,10 +186,8 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
       }
     })();
   } else {
-    term.write(
-      "\x1b[90mpenta neoterminal · Cmd+D split right · Cmd+K commands · launch Penta.app for live OS PTY\x1b[0m\r\n",
-    );
-    term.write("\x1b[36mpenta\x1b[0m \x1b[34m❯\x1b[0m ");
+    term.write("\x1b[90m╭─ ~/penta  \x1b[32mon main\x1b[90m\x1b[0m\r\n");
+    term.write("\x1b[38;2;27;166;224m❯\x1b[0m ");
   }
 
   pool.set(sessionId, entry);

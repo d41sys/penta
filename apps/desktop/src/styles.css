@@ -1,24 +1,31 @@
 @import url("./tokens.css");
 @import url("./base.css");
 
-/* ── Pure Tern Shell: Minimal Single Top Tab Bar + Full-Bleed Tile Canvas ── */
+/* ── Exact Stencil Tern Window Shell (Atmospheric Glass + Floating Tiles) ── */
 .tern-shell {
   height: 100dvh;
   display: grid;
-  grid-template-rows: 38px minmax(0, 1fr);
-  background: var(--bg-canvas-frame);
+  grid-template-rows: var(--topbar-height) minmax(0, 1fr);
+  background: var(--w-glass);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.06);
 }
 
-/* ── Single Minimal Top Tab Bar (Zero Sidebar, Zero Statusbar) ────── */
+/* ── Tern Top Window Bar (Session · Pill Tabs · + · Thin-Stroke Icon Tools) ── */
 .tern-tabbar {
+  height: var(--topbar-height);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 10px;
-  background: var(--bg-canvas-frame);
+  gap: 12px;
+  padding: 0 14px;
+  background: transparent;
   user-select: none;
   min-width: 0;
+}
+
+/* Leave breathing room for native macOS traffic lights inside Tauri overlay titlebar */
+.tern-tabbar.macos-native {
+  padding-left: 78px;
 }
 
 .tern-tabbar-left {
@@ -30,10 +37,32 @@
   overflow-x: auto;
 }
 
-.tern-tabbar-right {
-  display: flex;
+.tern-session-badge {
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 7px;
+  height: 28px;
+  padding: 0 8px 0 4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--dur-micro) var(--ease-out);
+}
+
+.tern-session-badge:hover {
+  color: var(--ink-bright);
+}
+
+.tern-vsep {
+  width: 1px;
+  height: 15px;
+  background: var(--border-subtle);
+  margin: 0 6px;
   flex-shrink: 0;
 }
 
@@ -41,46 +70,128 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 26px;
-  padding: 0 7px 0 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: none;
   background: transparent;
-  color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  font-weight: 450;
   white-space: nowrap;
   cursor: pointer;
   transition:
     background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out),
     color var(--dur-micro) var(--ease-out);
 }
 
 .tern-tab:hover {
   background: var(--bg-hover);
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .tern-tab.active {
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
-  color: var(--ink-primary);
+  background: var(--bg-active);
+  color: var(--ink-bright);
+}
+
+.tern-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: -4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted);
+  opacity: 0;
+  cursor: pointer;
+  padding: 0;
+  transition:
+    opacity var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
+}
+
+.tern-tab-close:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+}
+
+.tern-tab:hover .tern-tab-close,
+.tern-tab.active .tern-tab-close {
+  opacity: 1;
 }
 
 .tern-add-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
+  margin-left: 2px;
 }
 
+/* Tern's signature thin-stroke icon-only right toolbar (zero chunky pill boxes) */
+.tern-tabbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tern-tool-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
+}
+
+.tern-tool-icon:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+}
+
+.tern-tool-icon.live {
+  color: var(--sem-ok);
+}
+
+.tern-tool-icon.accent {
+  color: var(--accent);
+}
+
+.tern-tool-dot {
+  position: absolute;
+  top: 5px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sem-ok);
+}
+
+/* ── Block / Split Popover ────────────────────────────────────────── */
 .tern-popover {
   position: fixed;
-  top: 40px;
+  top: 44px;
   z-index: var(--z-modal);
-  width: 280px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-focus);
+  width: 286px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-tile);
   box-shadow: var(--shadow-float);
   padding: 6px;
@@ -109,12 +220,12 @@
   padding: 5px 8px;
   border-radius: var(--radius-sm);
   font-size: var(--text-xs);
-  color: var(--ink-secondary);
+  color: var(--ink-primary);
 }
 
 .tern-popover-row:hover {
   background: var(--bg-hover);
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .tern-popover-main {
@@ -129,15 +240,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-family: var(--font-mono);
   font-size: var(--text-xs);
 }
 
-/* ── Full-Bleed Tiled Stage ───────────────────────────────────────── */
+/* ── Full-Bleed Tern Tiled Stage (7px Outer Padding + 7px Gaps) ───── */
 .tern-stage {
   min-width: 0;
   min-height: 0;
-  padding: 0 8px 8px;
+  padding: 0 var(--tile-gap) var(--tile-gap);
   display: flex;
   position: relative;
   overflow: hidden;
@@ -154,7 +264,6 @@
   display: none;
 }
 
-/* Recursive Split Tree */
 .tern-split {
   flex: 1;
   min-width: 0;
@@ -183,19 +292,20 @@
   flex-shrink: 1;
 }
 
-/* Floating Rounded Tile */
+/* Exact Tern Floating Tile: #151820, 10px radius, inset 1px white/5.5%, cyan focus ring */
 .tern-tile {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-tile);
+  box-shadow: inset 0 0 0 1px var(--border-tile);
   overflow: hidden;
   container-type: inline-size;
-  transition: border-color var(--dur-micro) var(--ease-out);
+  transition: box-shadow var(--dur-micro) var(--ease-out);
 }
 
 .tern-tile-term {
@@ -203,17 +313,18 @@
 }
 
 .tern-tile.focused {
-  border-color: var(--border-focus);
+  box-shadow: inset 0 0 0 1px var(--border-focus);
 }
 
+/* Unified 37px Tern Block Header Bar (cyan block icon + title + controls) */
 .tern-pane-bar {
-  height: 28px;
-  padding: 0 8px 0 10px;
+  height: 37px;
+  padding: 0 10px 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--term-chrome);
+  background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   user-select: none;
   flex-shrink: 0;
@@ -222,18 +333,41 @@
 .tern-pane-title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-size: 11px;
+  gap: 8px;
+  font-size: var(--text-sm);
   font-weight: 500;
-  color: var(--ink-secondary);
+  color: var(--ink-bright);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.tern-tile.focused .tern-pane-title {
-  color: var(--ink-primary);
+.tern-pane-icon {
+  color: var(--accent);
+}
+
+/* Hover-only floating corner controls for pure headerless Tern terminal tiles */
+.tern-term-hover-bar {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.tern-tile-term:hover .tern-term-hover-bar,
+.tern-tile-term:focus-within .tern-term-hover-bar {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .tern-tile-body {
@@ -251,7 +385,7 @@
   min-height: 0;
   width: 100%;
   height: 100%;
-  padding: 10px 12px;
+  padding: 12px 14px;
   background: var(--term-bg);
   overflow: hidden;
 }
@@ -271,7 +405,7 @@
   background-color: var(--term-bg);
 }
 
-/* Draggable Tern Tile Gutters */
+/* Draggable 7px Tern Tile Gutters */
 .wb-gutter {
   margin: 0;
   border: none;
@@ -291,7 +425,7 @@
 }
 
 .wb-gutter.col {
-  width: 8px;
+  width: var(--tile-gap);
   height: 100%;
   cursor: col-resize;
 }
@@ -302,7 +436,7 @@
 }
 
 .wb-gutter.row {
-  height: 8px;
+  height: var(--tile-gap);
   width: 100%;
   cursor: row-resize;
 }
@@ -314,78 +448,45 @@
 
 .wb-gutter:hover::after,
 .wb-gutter.dragging::after {
-  background: var(--border-focus);
+  background: var(--accent);
 }
 
-/* ── Topbar Compact Status Pills ──────────────────────────────────── */
-.wb-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out);
-}
-
-.wb-status-pill:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--ink-primary);
-}
-
-.wb-status-pill.live {
-  background: var(--sem-ok-bg);
-  border-color: var(--sem-ok-border);
-  color: var(--sem-ok);
-}
-
-.wb-status-pill.active {
-  background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent);
-}
-
+/* ── Shared Inline Controls & Utilities ───────────────────────────── */
 .wb-kbd {
   font-family: var(--font-mono);
   font-size: 10px;
   padding: 1px 5px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
   color: var(--ink-muted);
+}
+
+:root[data-theme="light"] .wb-kbd {
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .wb-term-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   cursor: pointer;
   padding: 0;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
 }
 
 .wb-term-icon-btn:hover {
   background: var(--bg-hover);
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
-/* ── Telemetry Dots ───────────────────────────────────────────────── */
 .wb-dot {
   width: 7px;
   height: 7px;
@@ -414,15 +515,15 @@
   background: var(--sem-err);
 }
 
-/* ── Block View Toolbars & Controls ───────────────────────────────── */
+/* Compact inner toolbars inside blocks */
 .wb-toolbar {
   min-height: 36px;
-  padding: 5px var(--space-sm);
+  padding: 5px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-xs);
-  background: var(--bg-sidebar);
+  background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -435,11 +536,15 @@
 }
 
 .wb-page-title {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--ink-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-bright);
   white-space: nowrap;
+}
+
+/* Hide redundant title inside block toolbar when SplitTree already renders the unified Tern header */
+.tern-has-pane-bar .wb-toolbar .wb-page-title {
+  display: none;
 }
 
 .wb-btn {
@@ -447,10 +552,10 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 25px;
+  height: 26px;
   padding: 0 9px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--ink-primary);
   font-size: var(--text-xs);
@@ -459,17 +564,19 @@
   cursor: pointer;
   transition:
     background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out);
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
 }
 
 .wb-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 
 .wb-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--accent-border);
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--ink-bright);
 }
 
 .wb-btn-primary {
@@ -482,6 +589,7 @@
 .wb-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+  color: var(--accent-ink);
 }
 
 .wb-btn-ghost {
@@ -493,11 +601,11 @@
 .wb-btn-ghost:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: transparent;
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .wb-btn-xs {
-  height: 21px;
+  height: 22px;
   padding: 0 7px;
   font-size: var(--text-2xs);
 }
@@ -505,17 +613,17 @@
 .wb-input,
 .wb-select,
 .wb-textarea {
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
   background: var(--bg-app);
-  color: var(--ink-primary);
+  color: var(--ink-bright);
   font-size: var(--text-xs);
   transition: border-color var(--dur-micro) var(--ease-out);
 }
 
 .wb-input,
 .wb-select {
-  height: 25px;
+  height: 26px;
   padding: 0 8px;
 }
 
@@ -530,44 +638,46 @@
 .wb-input:focus,
 .wb-select:focus,
 .wb-textarea:focus {
-  border-color: var(--border-focus);
+  border-color: var(--accent);
   outline: none;
 }
 
+/* Tern frosted segmented pills (Rendered | Source) */
 .wb-seg {
   display: inline-flex;
   align-items: center;
   padding: 2px;
   border-radius: var(--radius-sm);
-  background: var(--bg-app);
-  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
   gap: 2px;
+}
+
+:root[data-theme="light"] .wb-seg {
+  background: rgba(15, 23, 42, 0.05);
 }
 
 .wb-seg-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
-  padding: 0 7px;
+  height: 22px;
+  padding: 0 9px;
   border: none;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
-  color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
 }
 
 .wb-seg-btn:hover {
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .wb-seg-btn.active {
   background: var(--bg-active);
-  color: var(--ink-primary);
-  font-weight: 600;
+  color: var(--ink-bright);
 }
 
 .wb-banner {
@@ -575,7 +685,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
-  padding: 6px var(--space-sm);
+  padding: 6px 12px;
   background: var(--accent-tint);
   border-bottom: 1px solid var(--accent-border);
   color: var(--accent);
@@ -617,7 +727,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
+  background: transparent;
   overflow: hidden;
 }
 
@@ -630,17 +740,17 @@
 }
 
 .wb-pane-header {
-  height: 28px;
-  padding: 0 var(--space-sm);
+  height: 30px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-xs);
-  background: var(--bg-sidebar);
+  background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink-secondary);
   flex-shrink: 0;
 }
@@ -655,16 +765,15 @@
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
-  padding: 8px var(--space-sm);
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-app);
   flex-shrink: 0;
 }
 
 .wb-stat-card {
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  background: var(--bg-app);
   border: 1px solid var(--border-subtle);
   display: flex;
   align-items: baseline;
@@ -673,9 +782,8 @@
 }
 
 .wb-stat-label {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
 }
 
 .wb-stat-value {
@@ -683,7 +791,7 @@
   font-size: var(--text-md);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .wb-table {
@@ -695,11 +803,11 @@
 .wb-table th {
   text-align: left;
   font-family: var(--font-mono);
-  font-weight: 600;
+  font-weight: 500;
   font-size: 10.5px;
   color: var(--ink-muted);
-  padding: 6px var(--space-sm);
-  background: var(--bg-sidebar);
+  padding: 7px 12px;
+  background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   position: sticky;
   top: 0;
@@ -707,7 +815,7 @@
 }
 
 .wb-table td {
-  padding: 7px var(--space-sm);
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
 }
@@ -733,10 +841,10 @@
   grid-template-columns: 44px 54px 48px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-  padding: 0 var(--space-sm);
+  padding: 0 12px;
   border: none;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: transparent;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
@@ -756,7 +864,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--space-sm);
+  padding: 12px;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.55;
@@ -788,7 +896,7 @@
   font-weight: 600;
 }
 .st-3xx {
-  color: var(--accent-teal);
+  color: var(--accent);
   font-weight: 600;
 }
 .st-4xx {
@@ -828,31 +936,35 @@
   color: var(--ink-secondary);
 }
 
-/* ── Markdown & Code Snippets ─────────────────────────────────────── */
+/* ── Tern Editorial Markdown & Code Blocks ────────────────────────── */
 .penta-md {
   font-size: var(--text-sm);
-  line-height: 1.6;
+  line-height: 1.62;
   color: var(--ink-primary);
-  max-width: 68ch;
+  max-width: 66ch;
 }
 
 .penta-md h1 {
-  font-size: var(--text-lg);
+  font-size: 1.45rem;
   font-weight: 600;
-  margin-bottom: 8px;
+  letter-spacing: -0.02em;
+  color: var(--ink-bright);
+  margin-bottom: 10px;
 }
 .penta-md h2 {
-  font-size: var(--text-md);
+  font-size: 1.05rem;
   font-weight: 600;
-  margin: 14px 0 6px;
+  color: var(--ink-bright);
+  margin: 16px 0 6px;
 }
 .penta-md h3 {
   font-size: var(--text-sm);
   font-weight: 600;
-  margin: 10px 0 4px;
+  color: var(--ink-bright);
+  margin: 12px 0 4px;
 }
 .penta-md p {
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   color: var(--ink-secondary);
 }
 .penta-md ul {
@@ -861,24 +973,28 @@
   color: var(--ink-secondary);
 }
 .penta-md li {
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 
 .penta-inline-code,
 .penta-md code {
   font-family: var(--font-mono);
-  font-size: 0.92em;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  color: var(--ink-primary);
+  font-size: 0.9em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ink-bright);
+}
+
+:root[data-theme="light"] .penta-inline-code,
+:root[data-theme="light"] .penta-md code {
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .penta-code-block {
   margin: 10px 0;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-app);
   overflow: hidden;
 }
@@ -887,8 +1003,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
-  background: var(--bg-sidebar);
+  padding: 5px 10px;
+  background: transparent;
   border-bottom: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
@@ -896,12 +1012,12 @@
 }
 
 .penta-code-block pre {
-  padding: 10px;
+  padding: 10px 12px;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  line-height: 1.5;
-  color: var(--ink-primary);
+  line-height: 1.55;
+  color: var(--ink-bright);
 }
 
 .wb-empty {
@@ -918,7 +1034,7 @@
 }
 
 .wb-empty strong {
-  color: var(--ink-primary);
+  color: var(--ink-bright);
   font-size: var(--text-sm);
   font-weight: 600;
 }
@@ -942,7 +1058,7 @@
 
 .wb-modal {
   width: min(480px, 100%);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-focus);
   border-radius: var(--radius-tile);
   padding: var(--space-md);
@@ -954,7 +1070,7 @@
 
 .wb-palette {
   width: min(520px, 100%);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-focus);
   border-radius: var(--radius-tile);
   overflow: hidden;
@@ -967,7 +1083,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -975,8 +1091,7 @@
   flex: 1;
   border: none;
   background: transparent;
-  color: var(--ink-primary);
-  font-family: var(--font-mono);
+  color: var(--ink-bright);
   font-size: var(--text-sm);
   outline: none;
 }
@@ -999,7 +1114,7 @@
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink-secondary);
+  color: var(--ink-primary);
   font-size: var(--text-xs);
   cursor: pointer;
   text-align: left;
@@ -1008,7 +1123,7 @@
 .wb-palette-item:hover,
 .wb-palette-item.selected {
   background: var(--bg-active);
-  color: var(--ink-primary);
+  color: var(--ink-bright);
 }
 
 .wb-pill {
@@ -1040,9 +1155,9 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 5px 9px;
+  padding: 5px 10px;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -1055,7 +1170,6 @@
   gap: 5px;
 }
 
-/* Responsive container reflow inside narrow split tiles */
 @container (max-width: 760px) {
   .wb-split-master {
     grid-template-columns: minmax(0, 1fr);

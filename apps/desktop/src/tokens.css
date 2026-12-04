@@ -1,4 +1,4 @@
-/* Tern Neoterminal Design System: Tokyo Night (default dark) + Kami (warm parchment light) */
+/* Exact Stencil Tern (so.stencil.tern) Design Tokens — Dark Glass (default) + Kami Light */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -16,120 +16,133 @@
   --text-sm: 0.8125rem;
   --text-md: 0.875rem;
   --text-lg: 1rem;
-  --text-xl: 1.1875rem;
+  --text-xl: 1.25rem;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-micro: 120ms;
   --dur-short: 180ms;
 
-  /* Tern Tokyo Night foundation (recessed canvas + floating rounded tiles) */
-  --bg-canvas-frame: #11121a;
-  --bg-app: #161722;
-  --bg-sidebar: #161722;
-  --bg-surface: #1a1b26;
-  --bg-elevated: #222536;
-  --bg-hover: #262a3d;
-  --bg-active: #2b314a;
+  /* Exact Tern window glass + tile elevation */
+  --w-glass-base: #0b0e16;
+  --w-glass:
+    radial-gradient(62% 56% at 88% 8%, rgba(22, 60, 116, 0.42), transparent 72%),
+    radial-gradient(52% 48% at 12% 92%, rgba(38, 30, 96, 0.22), transparent 70%), #0b0e16;
 
-  --border-subtle: #25283a;
-  --border-strong: #363b54;
-  --border-focus: #7aa2f7;
+  --bg-canvas-frame: #0b0e16;
+  --bg-app: #12151d;
+  --bg-sidebar: #151820;
+  --bg-surface: #151820;
+  --bg-elevated: #1c202a;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.085);
 
-  --ink-primary: #c0caf5;
-  --ink-secondary: #9aa5ce;
-  --ink-muted: #5e678c;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-tile: rgba(255, 255, 255, 0.055);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-focus: rgba(27, 166, 224, 0.55);
 
-  /* Tern Tokyo Night blue + sea-teal accents */
-  --accent: #7aa2f7;
-  --accent-hover: #89b4fa;
-  --accent-teal: #2ac3de;
-  --accent-tint: rgba(122, 162, 247, 0.13);
-  --accent-border: rgba(122, 162, 247, 0.42);
-  --accent-ink: #11121a;
+  /* Exact Tern ink hierarchy */
+  --ink-bright: #eef0f3;
+  --ink-primary: #c8cad0;
+  --ink-secondary: #979ca7;
+  --ink-muted: #5f646e;
 
-  /* Tern telemetry state colors (Running green, Needs you amber, Updated blue, Critical rose) */
-  --sem-ok: #9ece6a;
-  --sem-ok-bg: rgba(158, 206, 106, 0.12);
-  --sem-ok-border: rgba(158, 206, 106, 0.32);
-  --sem-warn: #e0af68;
-  --sem-warn-bg: rgba(224, 175, 104, 0.12);
-  --sem-warn-border: rgba(224, 175, 104, 0.34);
-  --sem-high: #ff9e64;
-  --sem-high-bg: rgba(255, 158, 100, 0.12);
-  --sem-err: #f7768e;
-  --sem-err-bg: rgba(247, 118, 142, 0.13);
-  --sem-err-border: rgba(247, 118, 142, 0.34);
+  /* Exact Tern cyan-blue accent (#1ba6e0) */
+  --accent: #1ba6e0;
+  --accent-hover: #38bdf8;
+  --accent-teal: #1ba6e0;
+  --accent-tint: rgba(27, 166, 224, 0.13);
+  --accent-border: rgba(27, 166, 224, 0.42);
+  --accent-ink: #08121a;
 
-  --term-bg: #1a1b26;
-  --term-chrome: #161722;
-  --term-scroll-thumb: #363b54;
+  /* Exact Tern semantic status colors */
+  --sem-ok: #3fcf6e;
+  --sem-ok-bg: rgba(63, 207, 110, 0.12);
+  --sem-ok-border: rgba(63, 207, 110, 0.3);
+  --sem-warn: #e8a33d;
+  --sem-warn-bg: rgba(232, 163, 61, 0.12);
+  --sem-warn-border: rgba(232, 163, 61, 0.32);
+  --sem-high: #f0883e;
+  --sem-high-bg: rgba(240, 136, 62, 0.12);
+  --sem-err: #e5484d;
+  --sem-err-bg: rgba(229, 72, 77, 0.13);
+  --sem-err-border: rgba(229, 72, 77, 0.32);
 
-  --scrim: rgba(10, 11, 18, 0.62);
-  --shadow-float: 0 18px 44px rgba(0, 0, 0, 0.5);
+  --term-bg: #151820;
+  --term-chrome: #151820;
+  --term-scroll-thumb: rgba(255, 255, 255, 0.14);
+
+  --scrim: rgba(5, 7, 12, 0.64);
+  --shadow-float: 0 24px 56px -12px rgba(0, 0, 0, 0.72);
 
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono:
+    "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --radius-xs: 4px;
-  --radius-sm: 6px;
+  --radius-sm: 7px;
   --radius-md: 8px;
   --radius-tile: 10px;
   --radius-pill: 999px;
-  --tile-gap: 8px;
-  --sidebar-width: 224px;
-  --sidebar-collapsed: 50px;
-  --topbar-height: 36px;
-  --statusbar-height: 24px;
+  --tile-gap: 7px;
+  --topbar-height: 42px;
 
   --z-base: 1;
   --z-sticky: 20;
   --z-modal: 400;
 }
 
-/* Tern Kami Light Theme (warm parchment paper + ink-blue active borders) */
+/* Kami Light Theme (warm porcelain glass + crisp cyan-blue focus ring) */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg-canvas-frame: #e9e5dc;
-  --bg-app: #f7f5ef;
-  --bg-sidebar: #f2efe7;
-  --bg-surface: #fbfaf6;
-  --bg-elevated: #ece8de;
-  --bg-hover: #e5e0d4;
-  --bg-active: #dce5f4;
+  --w-glass-base: #e7e5df;
+  --w-glass:
+    radial-gradient(60% 54% at 88% 8%, rgba(27, 166, 224, 0.1), transparent 72%),
+    radial-gradient(50% 48% at 12% 92%, rgba(99, 102, 241, 0.06), transparent 70%), #e7e5df;
 
-  --border-subtle: #dcd7ca;
-  --border-strong: #c6bfb0;
-  --border-focus: #2c5ea8;
+  --bg-canvas-frame: #e7e5df;
+  --bg-app: #f3f1ec;
+  --bg-sidebar: #f8f7f3;
+  --bg-surface: #faf9f5;
+  --bg-elevated: #eeece5;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(15, 23, 42, 0.075);
 
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-tile: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-focus: rgba(14, 133, 184, 0.55);
+
+  --ink-bright: #11141a;
   --ink-primary: #1f2430;
-  --ink-secondary: #485063;
-  --ink-muted: #767d8e;
+  --ink-secondary: #525969;
+  --ink-muted: #7c8291;
 
-  --accent: #2c5ea8;
-  --accent-hover: #214a88;
-  --accent-teal: #0f766e;
-  --accent-tint: rgba(44, 94, 168, 0.1);
-  --accent-border: rgba(44, 94, 168, 0.34);
-  --accent-ink: #fbfaf6;
+  --accent: #0e85b8;
+  --accent-hover: #0a6d98;
+  --accent-teal: #0e85b8;
+  --accent-tint: rgba(14, 133, 184, 0.1);
+  --accent-border: rgba(14, 133, 184, 0.34);
+  --accent-ink: #ffffff;
 
-  --sem-ok: #2e7d47;
-  --sem-ok-bg: rgba(46, 125, 71, 0.1);
-  --sem-ok-border: rgba(46, 125, 71, 0.28);
-  --sem-warn: #a66912;
-  --sem-warn-bg: rgba(166, 105, 18, 0.1);
-  --sem-warn-border: rgba(166, 105, 18, 0.3);
-  --sem-high: #c2551a;
-  --sem-high-bg: rgba(194, 85, 26, 0.1);
-  --sem-err: #b8324a;
-  --sem-err-bg: rgba(184, 50, 74, 0.1);
-  --sem-err-border: rgba(184, 50, 74, 0.3);
+  --sem-ok: #1f8a4c;
+  --sem-ok-bg: rgba(31, 138, 76, 0.1);
+  --sem-ok-border: rgba(31, 138, 76, 0.28);
+  --sem-warn: #b37010;
+  --sem-warn-bg: rgba(179, 112, 16, 0.1);
+  --sem-warn-border: rgba(179, 112, 16, 0.28);
+  --sem-high: #c9581a;
+  --sem-high-bg: rgba(201, 88, 26, 0.1);
+  --sem-err: #c9333a;
+  --sem-err-bg: rgba(201, 51, 58, 0.1);
+  --sem-err-border: rgba(201, 51, 58, 0.28);
 
-  --term-bg: #fbfaf6;
-  --term-chrome: #f2efe7;
-  --term-scroll-thumb: #c6bfb0;
+  --term-bg: #faf9f5;
+  --term-chrome: #faf9f5;
+  --term-scroll-thumb: rgba(15, 23, 42, 0.18);
 
-  --scrim: rgba(31, 36, 48, 0.34);
-  --shadow-float: 0 16px 36px rgba(31, 36, 48, 0.16);
+  --scrim: rgba(15, 23, 42, 0.34);
+  --shadow-float: 0 18px 40px -10px rgba(15, 23, 42, 0.18);
 }

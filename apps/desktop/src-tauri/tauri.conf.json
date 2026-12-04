@@ -12,11 +12,13 @@
   "app": {
     "windows": [
       {
-        "title": "Penta — Red-Team Learning Workspace",
+        "title": "Penta",
         "width": 1360,
         "height": 860,
         "minWidth": 960,
-        "minHeight": 640
+        "minHeight": 640,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {

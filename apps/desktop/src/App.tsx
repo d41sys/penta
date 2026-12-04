@@ -1,4 +1,16 @@
-import { Columns2, Moon, Play, Plus, Radio, Rows2, Search, Sun, X } from "lucide-react";
+import {
+  Columns2,
+  FlaskConical,
+  Home,
+  Moon,
+  Play,
+  Plus,
+  Radio,
+  Rows2,
+  Search,
+  Sun,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
@@ -856,12 +868,28 @@ export function App() {
 
   return (
     <div className="tern-shell">
-      {/* Single Minimal Tern Top Tab Bar — Zero Sidebar, Zero Bottom Statusbar */}
-      <header className="tern-tabbar">
+      {/* Exact Stencil Tern Top Bar: Session · Pill Tabs · + · Thin-Stroke Icon Toolbar */}
+      <header
+        data-tauri-drag-region
+        className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}
+      >
         <div className="tern-tabbar-left" role="tablist" aria-label="Workspace tabs">
+          <button
+            type="button"
+            className="tern-session-badge"
+            title={
+              scopeHosts.length > 0 ? `Scope: ${scopeHosts.join(", ")}` : "Configure target scope"
+            }
+            onClick={() => splitFocusedWith("settings", "horizontal")}
+          >
+            <Home size={14} strokeWidth={1.5} style={{ color: "var(--ink-secondary)" }} />
+            <span>{scopeHosts[0] ?? "Default"}</span>
+          </button>
+
+          <span className="tern-vsep" aria-hidden="true" />
+
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
-            const hasTerm = findFirstTerminalId(tab.root) !== null;
             return (
               <div
                 key={tab.id}
@@ -876,20 +904,18 @@ export function App() {
                   }
                 }}
               >
-                {hasTerm && <span className="wb-dot ok" />}
                 <span>{tabDisplayTitle(tab.root)}</span>
                 {tabs.length > 1 && (
                   <button
                     type="button"
-                    className="wb-term-icon-btn"
-                    style={{ width: 16, height: 16 }}
+                    className="tern-tab-close"
                     aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleCloseTab(tab.id);
                     }}
                   >
-                    <X size={11} />
+                    <X size={11} strokeWidth={1.5} />
                   </button>
                 )}
               </div>
@@ -900,36 +926,18 @@ export function App() {
             <button
               ref={addBtnRef}
               type="button"
-              className="wb-term-icon-btn"
+              className="tern-tool-icon"
               aria-label="Open tab or split block"
               title="Open tab or split block"
               onClick={() => {
                 const rect = addBtnRef.current?.getBoundingClientRect();
                 if (rect) {
-                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 292));
+                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 296));
                 }
                 setAddMenuOpen((o) => !o);
               }}
             >
-              <Plus size={14} />
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label="Split shell right"
-              title="Split right (⌘D)"
-              onClick={() => splitFocusedWith("terminal", "horizontal")}
-            >
-              <Columns2 size={12} />
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label="Split shell down"
-              title="Split down (⌘⇧D)"
-              onClick={() => splitFocusedWith("terminal", "vertical")}
-            >
-              <Rows2 size={12} />
+              <Plus size={15} strokeWidth={1.5} />
             </button>
 
             {addMenuOpen && (
@@ -955,7 +963,7 @@ export function App() {
                       title={`Split ${item.title} right`}
                       onClick={() => splitFocusedWith(item.kind, "horizontal")}
                     >
-                      <Columns2 size={11} />
+                      <Columns2 size={12} strokeWidth={1.5} />
                     </button>
                     <button
                       type="button"
@@ -964,7 +972,7 @@ export function App() {
                       title={`Split ${item.title} down`}
                       onClick={() => splitFocusedWith(item.kind, "vertical")}
                     >
-                      <Rows2 size={11} />
+                      <Rows2 size={12} strokeWidth={1.5} />
                     </button>
                   </div>
                 ))}
@@ -973,73 +981,85 @@ export function App() {
           </div>
         </div>
 
-        {/* Compact Right Controls: Scope, Proxy, Lab, Cmd+K, Theme */}
+        {/* Exact Tern Right Toolbar: Thin-Stroke Monochrome Icons (Zero Chunky Boxes) */}
         <div className="tern-tabbar-right">
           <button
             type="button"
-            className="wb-status-pill"
-            title="Open Settings & Scope"
-            onClick={() => splitFocusedWith("settings", "horizontal")}
+            className="tern-tool-icon"
+            aria-label="Split shell right"
+            title="Split right (⌘D)"
+            onClick={() => splitFocusedWith("terminal", "horizontal")}
           >
-            <span className={`wb-dot ${scopeHosts.length > 0 ? "ok" : ""}`} />
-            <span>{scopeHosts[0] ?? "scope"}</span>
+            <Columns2 size={15} strokeWidth={1.4} />
           </button>
 
           <button
             type="button"
-            className={`wb-status-pill ${proxyAddr ? "live" : ""}`}
-            title="Toggle MITM Proxy"
+            className="tern-tool-icon"
+            aria-label="Split shell down"
+            title="Split down (⌘⇧D)"
+            onClick={() => splitFocusedWith("terminal", "vertical")}
+          >
+            <Rows2 size={15} strokeWidth={1.4} />
+          </button>
+
+          <button
+            type="button"
+            className="tern-tool-icon"
+            aria-label="Open command palette"
+            title="Command palette (⌘K)"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Search size={15} strokeWidth={1.4} />
+          </button>
+
+          <button
+            type="button"
+            className={`tern-tool-icon ${proxyAddr ? "live" : ""}`}
+            aria-label={proxyAddr ? `MITM Proxy active on ${proxyAddr}` : "Start MITM Proxy"}
+            title={proxyAddr ? `Stop MITM Proxy (${proxyAddr})` : "Start MITM Proxy (:8788)"}
             onClick={() => void handleToggleProxy()}
           >
-            <Radio size={11} />
-            <span>{proxyAddr ? `:${proxyAddr.split(":")[1] ?? proxyAddr}` : "proxy"}</span>
+            <Radio size={15} strokeWidth={1.4} />
+            {proxyAddr && <span>:{proxyAddr.split(":")[1] ?? proxyAddr}</span>}
           </button>
 
           {labBaseUrl ? (
             <button
               type="button"
-              className="wb-status-pill live"
+              className="tern-tool-icon live"
               disabled={assessmentBusy}
-              title={`Assess practice lab at ${labBaseUrl}`}
+              aria-label="Run lab assessment"
+              title={`Run assessment on Practice Lab (${labBaseUrl})`}
               onClick={() => void handleRunAssessment()}
             >
-              <Play size={10} />
+              <Play size={14} strokeWidth={1.5} />
               <span>{assessmentBusy ? "scan" : "assess"}</span>
             </button>
           ) : (
             <button
               type="button"
-              className="wb-status-pill"
+              className="tern-tool-icon"
+              aria-label="Start local practice lab"
               title="Start local practice lab"
               onClick={() => void handleStartLab()}
             >
-              <span className="wb-dot" />
-              <span>lab</span>
+              <FlaskConical size={15} strokeWidth={1.4} />
             </button>
           )}
 
           <button
             type="button"
-            className="wb-status-pill"
-            aria-label="Open command palette"
-            title="Command palette (⌘K)"
-            onClick={() => setPaletteOpen(true)}
-          >
-            <Search size={11} />
-            <span>⌘K</span>
-          </button>
-
-          <button
-            type="button"
-            className="wb-status-pill"
-            aria-label={
-              theme === "dark" ? "Switch to Kami light theme" : "Switch to Tokyo Night dark theme"
-            }
-            title={theme === "dark" ? "Switch to Kami paper theme" : "Switch to Tokyo Night theme"}
+            className="tern-tool-icon"
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
-            {theme === "dark" ? <Sun size={11} /> : <Moon size={11} />}
-            <span>{theme === "dark" ? "tokyo" : "kami"}</span>
+            {theme === "dark" ? (
+              <Sun size={15} strokeWidth={1.4} />
+            ) : (
+              <Moon size={15} strokeWidth={1.4} />
+            )}
           </button>
         </div>
       </header>

@@ -1,7 +1,23 @@
-import { Columns2, Radio, Rows2, Trash2, X } from "lucide-react";
+import {
+  Activity,
+  Bot,
+  Columns2,
+  FileText,
+  GitBranch,
+  PauseCircle,
+  Radio,
+  Repeat,
+  Rows2,
+  Settings,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { clearTerminal, sendLineToTerminal } from "../lib/terminalPool";
-import type { LeafPane, SplitNode } from "../lib/types";
+import type { LeafPane, PaneKind, SplitNode } from "../lib/types";
 
 interface Props {
   node: SplitNode;
@@ -13,6 +29,32 @@ interface Props {
   onSplitPane: (paneId: string, direction: "horizontal" | "vertical") => void;
   onClosePane: (paneId: string) => void;
   renderLeaf: (pane: LeafPane, focused: boolean) => ReactNode;
+}
+
+function renderBlockIcon(kind: PaneKind): ReactNode {
+  const props = { size: 14, strokeWidth: 1.6, className: "tern-pane-icon" };
+  switch (kind) {
+    case "terminal":
+      return <Terminal {...props} />;
+    case "history":
+      return <Activity {...props} />;
+    case "intercept":
+      return <PauseCircle {...props} />;
+    case "repeater":
+      return <Repeat {...props} />;
+    case "findings":
+      return <ShieldCheck {...props} />;
+    case "graph":
+      return <GitBranch {...props} />;
+    case "agent":
+      return <Bot {...props} />;
+    case "tools":
+      return <Wrench {...props} />;
+    case "notes":
+      return <FileText {...props} />;
+    case "settings":
+      return <Settings {...props} />;
+  }
 }
 
 export function SplitTree({
@@ -58,55 +100,95 @@ export function SplitTree({
   if (node.type === "leaf") {
     const { pane } = node;
     const focused = pane.id === focusedPaneId;
-    const showHeader = leafCount > 1;
     const isTerminal = pane.kind === "terminal";
 
     return (
       <section
         aria-label={pane.title}
-        className={`tern-tile ${isTerminal ? "tern-tile-term" : ""} ${focused && leafCount > 1 ? "focused" : ""}`}
+        className={`tern-tile ${isTerminal ? "tern-tile-term" : "tern-has-pane-bar"} ${focused ? "focused" : ""}`}
         onMouseDown={() => onFocusPane(pane.id)}
       >
-        {showHeader && (
+        {/* Terminal tiles stay 100% headerless like Tern; subtle corner controls appear on hover */}
+        {isTerminal ? (
+          <div className="tern-term-hover-bar">
+            {proxyAddr && (
+              <button
+                type="button"
+                className="wb-term-icon-btn"
+                style={{ width: "auto", paddingInline: 6, gap: 4, fontSize: 10 }}
+                title={`Export HTTP_PROXY=http://${proxyAddr}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  sendLineToTerminal(
+                    pane.id,
+                    `export HTTP_PROXY="http://${proxyAddr}" HTTPS_PROXY="http://${proxyAddr}"`,
+                  );
+                }}
+              >
+                <Radio size={11} strokeWidth={1.5} />
+                <span>proxy</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="wb-term-icon-btn"
+              aria-label={`Clear ${pane.title}`}
+              title="Clear terminal"
+              onClick={(e) => {
+                e.stopPropagation();
+                clearTerminal(pane.id);
+              }}
+            >
+              <Trash2 size={12} strokeWidth={1.5} />
+            </button>
+            <button
+              type="button"
+              className="wb-term-icon-btn"
+              aria-label={`Split ${pane.title} right`}
+              title="Split right (⌘D)"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSplitPane(pane.id, "horizontal");
+              }}
+            >
+              <Columns2 size={12} strokeWidth={1.5} />
+            </button>
+            <button
+              type="button"
+              className="wb-term-icon-btn"
+              aria-label={`Split ${pane.title} down`}
+              title="Split down (⌘⇧D)"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSplitPane(pane.id, "vertical");
+              }}
+            >
+              <Rows2 size={12} strokeWidth={1.5} />
+            </button>
+            {leafCount > 1 && (
+              <button
+                type="button"
+                className="wb-term-icon-btn"
+                aria-label={`Close ${pane.title}`}
+                title="Close pane (⌘W)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClosePane(pane.id);
+                }}
+              >
+                <X size={13} strokeWidth={1.5} />
+              </button>
+            )}
+          </div>
+        ) : (
+          /* Non-terminal blocks get Tern's unified 37px header with cyan block icon */
           <div className="tern-pane-bar">
             <span className="tern-pane-title">
-              {isTerminal && <span className="wb-dot ok" />}
+              {renderBlockIcon(pane.kind)}
               <span>{pane.title}</span>
             </span>
 
             <div className="wb-toolbar-group">
-              {isTerminal && proxyAddr && (
-                <button
-                  type="button"
-                  className="wb-term-icon-btn"
-                  style={{ width: "auto", paddingInline: 6, gap: 4, fontSize: 10 }}
-                  title={`Export HTTP_PROXY=http://${proxyAddr}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    sendLineToTerminal(
-                      pane.id,
-                      `export HTTP_PROXY="http://${proxyAddr}" HTTPS_PROXY="http://${proxyAddr}"`,
-                    );
-                  }}
-                >
-                  <Radio size={10} />
-                  <span>proxy</span>
-                </button>
-              )}
-              {isTerminal && (
-                <button
-                  type="button"
-                  className="wb-term-icon-btn"
-                  aria-label={`Clear ${pane.title}`}
-                  title="Clear terminal"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    clearTerminal(pane.id);
-                  }}
-                >
-                  <Trash2 size={11} />
-                </button>
-              )}
               <button
                 type="button"
                 className="wb-term-icon-btn"
@@ -117,7 +199,7 @@ export function SplitTree({
                   onSplitPane(pane.id, "horizontal");
                 }}
               >
-                <Columns2 size={11} />
+                <Columns2 size={13} strokeWidth={1.4} />
               </button>
               <button
                 type="button"
@@ -129,20 +211,22 @@ export function SplitTree({
                   onSplitPane(pane.id, "vertical");
                 }}
               >
-                <Rows2 size={11} />
+                <Rows2 size={13} strokeWidth={1.4} />
               </button>
-              <button
-                type="button"
-                className="wb-term-icon-btn"
-                aria-label={`Close ${pane.title}`}
-                title="Close pane (⌘W)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClosePane(pane.id);
-                }}
-              >
-                <X size={12} />
-              </button>
+              {leafCount > 1 && (
+                <button
+                  type="button"
+                  className="wb-term-icon-btn"
+                  aria-label={`Close ${pane.title}`}
+                  title="Close pane (⌘W)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClosePane(pane.id);
+                  }}
+                >
+                  <X size={13} strokeWidth={1.4} />
+                </button>
+              )}
             </div>
           </div>
         )}
