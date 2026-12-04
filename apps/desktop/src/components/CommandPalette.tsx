@@ -59,6 +59,11 @@ export function CommandPalette({ open, actions, onClose }: Props) {
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="wb-palette">
         <div className="wb-palette-input-row">
@@ -110,11 +115,9 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                 onMouseEnter={() => setCursor(idx)}
                 onClick={() => execute(item)}
               >
-                <span>
-                  <span style={{ color: "var(--ink-muted)", marginRight: "var(--space-xs)" }}>
-                    {item.group}
-                  </span>
-                  <span>{item.label}</span>
+                <span className="wb-palette-item-main">
+                  <span className="wb-palette-group">{item.group}</span>
+                  <span className="wb-palette-label">{item.label}</span>
                 </span>
                 {item.shortcut && <RuneKeybind shortcut={item.shortcut} />}
               </button>

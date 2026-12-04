@@ -67,6 +67,7 @@ export {
   RefreshIcon,
   Rows2Icon,
   SendSquareIcon,
+  SettingsIcon,
   ShieldCheckIcon,
   ShieldWarningIcon,
   Sun2Icon,

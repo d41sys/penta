@@ -77,9 +77,14 @@ svg {
   font-family: var(--font-mono);
 }
 
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--term-scroll-thumb) transparent;
+}
+
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -87,8 +92,23 @@ svg {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--term-scroll-thumb);
-  border-radius: var(--radius-xs);
+  background-color: var(--term-scroll-thumb);
+  border: 2px solid transparent;
+  border-radius: var(--radius-pill);
+  background-clip: content-box;
+  min-height: 28px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--term-scroll-thumb-hover);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--term-scroll-thumb-active);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

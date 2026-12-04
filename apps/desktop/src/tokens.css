@@ -112,7 +112,9 @@
 
   --term-bg: #151820;
   --term-chrome: #151820;
-  --term-scroll-thumb: rgba(255, 255, 255, 0.14);
+  --term-scroll-thumb: rgba(255, 255, 255, 0.12);
+  --term-scroll-thumb-hover: rgba(255, 255, 255, 0.26);
+  --term-scroll-thumb-active: rgba(255, 255, 255, 0.38);
 
   /* Rune Elevation recipes (ring + drop shadow) */
   --scrim: rgba(5, 7, 12, 0.62);
@@ -137,6 +139,7 @@
   --radius-pill: 999px;
   --tile-gap: 8px;
   --topbar-height: 38px;
+  --composer-h: 56px;
 
   --z-base: 1;
   --z-sticky: 20;
@@ -224,7 +227,9 @@
 
   --term-bg: #faf9f5;
   --term-chrome: #faf9f5;
-  --term-scroll-thumb: rgba(15, 23, 42, 0.18);
+  --term-scroll-thumb: rgba(15, 23, 42, 0.14);
+  --term-scroll-thumb-hover: rgba(15, 23, 42, 0.28);
+  --term-scroll-thumb-active: rgba(15, 23, 42, 0.42);
 
   --scrim: rgba(15, 23, 42, 0.32);
   --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.5);

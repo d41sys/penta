@@ -335,6 +335,14 @@ export function clearTerminal(sessionId: string): void {
   }
 }
 
+export function getTerminalSelection(sessionId: string): string {
+  const entry = pool.get(sessionId);
+  if (!entry || entry.disposed) {
+    return "";
+  }
+  return entry.term.getSelection();
+}
+
 export function pasteToTerminal(sessionId: string, command: string): void {
   const entry = getOrCreateTerminal(sessionId);
   if (isTauriRuntime()) {

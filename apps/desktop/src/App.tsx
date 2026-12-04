@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+  type ContextMenuState,
+} from "./components/ContextMenu";
 import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
@@ -8,7 +13,9 @@ import { MentorPane } from "./components/MentorPane";
 import {
   AddIcon,
   CloseIcon,
+  CodeSquareIcon,
   Columns2Icon,
+  CopyIcon,
   FlaskIcon,
   Home2Icon,
   MagnifierIcon,
@@ -17,7 +24,9 @@ import {
   PlayIcon,
   RadioMinimalisticIcon,
   Rows2Icon,
+  SettingsIcon,
   Sun2Icon,
+  TrashBinMinimalisticIcon,
 } from "./components/PentaIcons";
 import { PluginSidebar } from "./components/PluginSidebar";
 import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
@@ -45,8 +54,11 @@ import {
   updateRatio,
 } from "./lib/splitTree";
 import {
+  clearTerminal,
   disposeTerminal,
+  getTerminalSelection,
   pasteToTerminal,
+  sendLineToTerminal,
   setTerminalPoolAppearance,
   setTerminalPoolMeta,
 } from "./lib/terminalPool";
@@ -202,6 +214,15 @@ export function App() {
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const indicatorMountedRef = useRef(false);
+  const [tabIndicator, setTabIndicator] = useState<{
+    left: number;
+    width: number;
+    animated: boolean;
+  }>({ left: 0, width: 0, animated: false });
   const [toast, setToast] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -993,6 +1014,225 @@ export function App() {
     }
   };
 
+  // Smooth Tern sliding tab indicator pill synced with active tab geometry
+  const updateTabIndicator = useCallback(
+    (animate: boolean) => {
+      const el = tabElsRef.current.get(activeTabId);
+      if (!el) {
+        return;
+      }
+      setTabIndicator({ left: el.offsetLeft, width: el.offsetWidth, animated: animate });
+    },
+    [activeTabId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure indicator whenever tab list or titles change
+  useLayoutEffect(() => {
+    const shouldAnimate = indicatorMountedRef.current;
+    updateTabIndicator(shouldAnimate);
+    indicatorMountedRef.current = true;
+  }, [updateTabIndicator, tabs]);
+
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new ResizeObserver(() => updateTabIndicator(false));
+    ro.observe(strip);
+    return () => ro.disconnect();
+  }, [updateTabIndicator]);
+
+  const openTabContextMenu = useCallback(
+    (tabId: string, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setAddMenuOpen(false);
+      const entries: ContextMenuEntry[] = [
+        {
+          type: "item",
+          id: "new-shell",
+          label: "New shell tab",
+          icon: <AddIcon size={14} />,
+          shortcut: "⌘T",
+          onSelect: () => openBlockInNewTab("terminal"),
+        },
+        {
+          type: "item",
+          id: "split-r",
+          label: "Split shell right",
+          icon: <Columns2Icon size={14} />,
+          shortcut: "⌘D",
+          onSelect: () => {
+            setActiveTabId(tabId);
+            splitFocusedWith("terminal", "horizontal");
+          },
+        },
+        {
+          type: "item",
+          id: "split-d",
+          label: "Split shell down",
+          icon: <Rows2Icon size={14} />,
+          shortcut: "⌘⇧D",
+          onSelect: () => {
+            setActiveTabId(tabId);
+            splitFocusedWith("terminal", "vertical");
+          },
+        },
+        { type: "sep", id: "sep-tab-close" },
+        {
+          type: "item",
+          id: "close-tab",
+          label: "Close tab",
+          icon: <CloseIcon size={13} />,
+          shortcut: "⌘W",
+          danger: true,
+          disabled: tabs.length <= 1,
+          onSelect: () => handleCloseTab(tabId),
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, entries });
+    },
+    [tabs.length, openBlockInNewTab, splitFocusedWith, handleCloseTab],
+  );
+
+  const openPaneContextMenu = useCallback(
+    (tabId: string, leafCount: number, pane: LeafPane, e: React.MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setAddMenuOpen(false);
+      const entries: ContextMenuEntry[] = [];
+
+      if (pane.kind === "terminal") {
+        const selection = getTerminalSelection(pane.id);
+        entries.push(
+          {
+            type: "item",
+            id: "copy-term",
+            label: "Copy selection",
+            icon: <CopyIcon size={14} />,
+            shortcut: "⌘C",
+            disabled: !selection,
+            onSelect: () => {
+              if (selection && typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.writeText(selection);
+              }
+            },
+          },
+          {
+            type: "item",
+            id: "paste-term",
+            label: "Paste",
+            icon: <CodeSquareIcon size={14} />,
+            shortcut: "⌘V",
+            onSelect: () => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.readText().then((txt) => {
+                  if (txt) {
+                    pasteToTerminal(pane.id, txt);
+                  }
+                });
+              }
+            },
+          },
+          {
+            type: "item",
+            id: "clear-term",
+            label: "Clear terminal",
+            icon: <TrashBinMinimalisticIcon size={14} />,
+            onSelect: () => clearTerminal(pane.id),
+          },
+          { type: "sep", id: "sep-term-split" },
+        );
+      }
+
+      entries.push(
+        {
+          type: "item",
+          id: "split-right",
+          label: "Split shell right",
+          icon: <Columns2Icon size={14} />,
+          shortcut: "⌘D",
+          onSelect: () => splitFocusedWith("terminal", "horizontal", pane.id),
+        },
+        {
+          type: "item",
+          id: "split-down",
+          label: "Split shell down",
+          icon: <Rows2Icon size={14} />,
+          shortcut: "⌘⇧D",
+          onSelect: () => splitFocusedWith("terminal", "vertical", pane.id),
+        },
+        {
+          type: "item",
+          id: "open-palette",
+          label: "Command palette",
+          icon: <MagnifierIcon size={14} />,
+          shortcut: "⌘K",
+          onSelect: () => setPaletteOpen(true),
+        },
+      );
+
+      if (pane.kind === "terminal" && proxyAddr) {
+        entries.push(
+          { type: "sep", id: "sep-term-proxy" },
+          {
+            type: "item",
+            id: "export-proxy",
+            label: `Export proxy (${proxyAddr})`,
+            icon: <RadioMinimalisticIcon size={14} />,
+            onSelect: () =>
+              sendLineToTerminal(
+                pane.id,
+                `export HTTP_PROXY="http://${proxyAddr}" HTTPS_PROXY="http://${proxyAddr}"`,
+              ),
+          },
+        );
+      }
+
+      entries.push(
+        { type: "sep", id: "sep-pane-app" },
+        {
+          type: "item",
+          id: "toggle-theme",
+          label: theme === "dark" ? "Switch to Kami Light" : "Switch to Dark Glass",
+          icon: theme === "dark" ? <Sun2Icon size={14} /> : <MoonIcon size={14} />,
+          onSelect: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
+        },
+        {
+          type: "item",
+          id: "open-settings",
+          label: "Settings & Appearance",
+          icon: <SettingsIcon size={14} />,
+          shortcut: "⌘,",
+          onSelect: () => openBlockInNewTab("settings"),
+        },
+      );
+
+      if (leafCount > 1) {
+        entries.push(
+          { type: "sep", id: "sep-pane-close" },
+          {
+            type: "item",
+            id: "close-pane",
+            label: `Close ${pane.title}`,
+            icon: <CloseIcon size={13} />,
+            shortcut: "⌘W",
+            danger: true,
+            onSelect: () => handleClosePane(tabId, pane.id),
+          },
+        );
+      }
+
+      setContextMenu({ x: e.clientX, y: e.clientY, entries });
+    },
+    [proxyAddr, theme, setTheme, splitFocusedWith, openBlockInNewTab, handleClosePane],
+  );
+
   useEffect(() => {
     const el = headerRef.current;
     if (!el || !isTauriRuntime()) {
@@ -1049,45 +1289,65 @@ export function App() {
 
           <span className="tern-vsep" aria-hidden="true" />
 
-          {tabs.map((tab) => {
-            const isActive = tab.id === activeTabId;
-            return (
+          <div ref={tabStripRef} className="tern-tab-strip">
+            {tabIndicator.width > 0 && (
               <div
-                key={tab.id}
-                role="tab"
-                aria-selected={isActive}
-                tabIndex={isActive ? 0 : -1}
-                className={`tern-tab ${isActive ? "active" : ""}`}
-                onClick={() => setActiveTabId(tab.id)}
-                onAuxClick={(e) => {
-                  if (e.button === 1 && tabs.length > 1) {
-                    e.preventDefault();
-                    handleCloseTab(tab.id);
-                  }
+                aria-hidden="true"
+                className={`tern-tab-indicator ${tabIndicator.animated ? "animated" : ""}`}
+                style={{
+                  transform: `translate3d(${tabIndicator.left}px, 0, 0)`,
+                  width: tabIndicator.width,
                 }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    setActiveTabId(tab.id);
-                  }
-                }}
-              >
-                <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
-                {tabs.length > 1 && (
-                  <button
-                    type="button"
-                    className="tern-tab-close"
-                    aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
+              />
+            )}
+            {tabs.map((tab) => {
+              const isActive = tab.id === activeTabId;
+              return (
+                <div
+                  key={tab.id}
+                  ref={(node) => {
+                    if (node) {
+                      tabElsRef.current.set(tab.id, node);
+                    } else {
+                      tabElsRef.current.delete(tab.id);
+                    }
+                  }}
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  className={`tern-tab ${isActive ? "active" : ""}`}
+                  onClick={() => setActiveTabId(tab.id)}
+                  onContextMenu={(e) => openTabContextMenu(tab.id, e)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && tabs.length > 1) {
+                      e.preventDefault();
                       handleCloseTab(tab.id);
-                    }}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      setActiveTabId(tab.id);
+                    }
+                  }}
+                >
+                  <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
+                  {tabs.length > 1 && (
+                    <button
+                      type="button"
+                      className="tern-tab-close"
+                      aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseTab(tab.id);
+                      }}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
 
           <div className="tern-add-wrap">
             <button
@@ -1262,6 +1522,7 @@ export function App() {
                     )
                   }
                   onClosePane={(paneId) => handleClosePane(tab.id, paneId)}
+                  onContextMenuPane={(pane, e) => openPaneContextMenu(tab.id, leavesCount, pane, e)}
                   renderLeaf={(pane, focused) => renderLeaf(pane, isActive, focused)}
                 />
               </PaneErrorBoundary>
@@ -1271,6 +1532,8 @@ export function App() {
       </main>
 
       {toast && <RuneToast text={toast.text} tone={toast.tone} onClose={() => setToast(null)} />}
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
       <CommandPalette
         open={paletteOpen}

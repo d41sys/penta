@@ -9,6 +9,7 @@ interface Props {
   onFocusPane: (paneId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
   onClosePane: (paneId: string) => void;
+  onContextMenuPane?: (pane: LeafPane, e: React.MouseEvent) => void;
   renderLeaf: (pane: LeafPane, focused: boolean) => ReactNode;
 }
 
@@ -27,6 +28,7 @@ export function SplitTree({
   onFocusPane,
   onResizeSplit,
   onClosePane,
+  onContextMenuPane,
   renderLeaf,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -68,6 +70,10 @@ export function SplitTree({
         aria-label={pane.title}
         className={`tern-tile ${isTerminal ? "tern-tile-term" : "tern-has-pane-bar"} ${focused ? "focused" : ""}`}
         onMouseDown={() => onFocusPane(pane.id)}
+        onContextMenu={(e) => {
+          onFocusPane(pane.id);
+          onContextMenuPane?.(pane, e);
+        }}
       >
         {/* Terminal tiles stay 100% pure and headerless; non-terminal blocks get a compact header */}
         {!isTerminal && (
@@ -117,6 +123,7 @@ export function SplitTree({
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
           onClosePane={onClosePane}
+          onContextMenuPane={onContextMenuPane}
           renderLeaf={renderLeaf}
         />
       </div>
@@ -151,6 +158,7 @@ export function SplitTree({
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
           onClosePane={onClosePane}
+          onContextMenuPane={onContextMenuPane}
           renderLeaf={renderLeaf}
         />
       </div>

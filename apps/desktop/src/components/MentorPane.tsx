@@ -119,22 +119,35 @@ export function MentorPane({
           </button>
         </div>
 
-        <RuneBadge variant="subtle" mono>
-          {llmConfig.provider} / {llmConfig.model}
-        </RuneBadge>
+        {mode === "acp_agent" ? (
+          <ProSelect
+            ariaLabel="ACP Provider"
+            value={acpProvider}
+            options={[
+              { value: "claude_code", label: "Claude Code (claude-agent-acp)" },
+              { value: "codex", label: "Codex (codex-acp)" },
+              { value: "github_copilot", label: "GitHub Copilot (github-copilot-cli)" },
+            ]}
+            onChange={onChangeAcpProvider}
+          />
+        ) : (
+          <RuneBadge variant="subtle" mono>
+            {llmConfig.provider} / {llmConfig.model}
+          </RuneBadge>
+        )}
       </div>
 
-      {(mode === "guided_learn" || mode === "manual_copilot") && (
-        <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
-          {cards.length === 0 ? (
-            <div className="wb-empty">
-              <strong>No mentor context yet</strong>
-              <span>
-                Capture HTTP traffic or run an assessment to get OWASP ASVS explanations and live
-                terminal commands here.
-              </span>
-            </div>
-          ) : (
+      {(mode === "guided_learn" || mode === "manual_copilot") &&
+        (cards.length === 0 ? (
+          <div className="wb-empty wb-empty-composer-offset">
+            <strong>No mentor context yet</strong>
+            <span>
+              Capture HTTP traffic or run an assessment to get OWASP ASVS explanations and live
+              terminal commands here.
+            </span>
+          </div>
+        ) : (
+          <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
             <div
               style={{
                 maxWidth: 740,
@@ -176,44 +189,25 @@ export function MentorPane({
                 </RuneCallout>
               ))}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        ))}
 
       {(mode === "autonomous" || mode === "acp_agent") && (
         <div className="wb-pane" style={{ flex: 1 }}>
-          {mode === "acp_agent" && (
-            <div className="wb-subbar">
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-                ACP adapter
-              </span>
-              <ProSelect
-                ariaLabel="ACP Provider"
-                value={acpProvider}
-                options={[
-                  { value: "claude_code", label: "Claude Code (claude-agent-acp)" },
-                  { value: "codex", label: "Codex (codex-acp)" },
-                  { value: "github_copilot", label: "GitHub Copilot (github-copilot-cli)" },
-                ]}
-                onChange={onChangeAcpProvider}
-              />
-              <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
-                Tool calls are scope-gated and redacted by penta-policy.
+          {logs.length === 0 ? (
+            <div className="wb-empty">
+              <strong>
+                {mode === "acp_agent" ? "ACP agent bridge" : "Scoped autonomous agent"}
+              </strong>
+              <span>
+                {mode === "acp_agent"
+                  ? "Send an objective below to run your selected ACP adapter. Tool calls stay scope-gated and redacted."
+                  : "Describe an objective below to run scoped checks and verify proof-of-concept findings within your allowlist."}
               </span>
             </div>
-          )}
-
-          <div className="wb-scroll pro-chat-log">
-            {logs.length === 0 ? (
-              <div className="wb-empty">
-                <strong>Scoped autonomous agent</strong>
-                <span>
-                  Describe an objective below (for example: “Test /api/invoices/102 for cross-user
-                  IDOR and verify with verify_poc”). All requests stay within your scope allowlist.
-                </span>
-              </div>
-            ) : (
-              logs.map((entry) => (
+          ) : (
+            <div className="wb-scroll pro-chat-log">
+              {logs.map((entry) => (
                 <div
                   key={entry.id}
                   className={`pro-chat-msg ${entry.role === "user" ? "user" : ""}`}
@@ -221,9 +215,9 @@ export function MentorPane({
                   <div className="pro-chat-role">{entry.role}</div>
                   <div>{entry.text}</div>
                 </div>
-              ))
-            )}
-          </div>
+              ))}
+            </div>
+          )}
 
           <div className="pro-chat-composer">
             <input
