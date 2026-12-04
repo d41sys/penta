@@ -36,10 +36,10 @@ import {
   ToolboxIcon,
   TrashBinMinimalisticIcon,
   VerifiedCheckIcon,
-} from "@solar-icons/react/line-duotone";
+} from "@solar-icons/react/linear";
 
 /**
- * Solar Icons (https://solar-icons.dev/ — @solar-icons/react/line-duotone)
+ * Solar Icons (https://solar-icons.dev/ — @solar-icons/react/linear, strokeWidth 1.8)
  * mapped cleanly to Penta's workspace shell, 10 domain blocks, and actions.
  */
 export {

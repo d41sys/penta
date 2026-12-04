@@ -8,7 +8,7 @@ const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <SolarProvider size={15} strokeWidth={1.6} secondaryOpacity={0.4} color="currentColor">
+      <SolarProvider size={15} strokeWidth={1.8} color="currentColor">
         <App />
       </SolarProvider>
     </StrictMode>,
