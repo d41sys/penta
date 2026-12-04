@@ -1039,7 +1039,28 @@
   font-weight: 600;
 }
 
-/* ── Command Palette & Modals ─────────────────────────────────────── */
+/* Floating Tern Toast Notification */
+.tern-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: var(--z-modal);
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-bright);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  box-shadow: var(--shadow-float);
+}
+
+.tern-toast.error {
+  border-color: var(--sem-err-border);
+  color: var(--sem-err);
+}
+
+/* Command Palette & Modals */
 .wb-modal-backdrop {
   position: fixed;
   inset: 0;

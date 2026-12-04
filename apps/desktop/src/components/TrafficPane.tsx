@@ -128,6 +128,15 @@ export function TrafficPane({
     }
   }, [repeaterSeed, onConsumeRepeaterSeed]);
 
+  // Keep Repeater default URL synced when Practice Lab binds a fresh loopback port
+  useEffect(() => {
+    setRepUrl((prev) =>
+      prev.startsWith("http://127.0.0.1:3000")
+        ? prev.replace("http://127.0.0.1:3000", defaultTargetUrl)
+        : prev,
+    );
+  }, [defaultTargetUrl]);
+
   const filtered = useMemo(() => {
     if (ftsIds) {
       return exchanges.filter((e) => ftsIds.has(e.id));

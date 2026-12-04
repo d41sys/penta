@@ -68,9 +68,13 @@ export function listLeaves(node: SplitNode): LeafPane[] {
 }
 
 export function findFirstTerminalId(node: SplitNode): string | null {
+  return findLeafByKind(node, "terminal")?.id ?? null;
+}
+
+export function findLeafByKind(node: SplitNode, kind: PaneKind): LeafPane | null {
   for (const leaf of listLeaves(node)) {
-    if (leaf.kind === "terminal") {
-      return leaf.id;
+    if (leaf.kind === kind) {
+      return leaf;
     }
   }
   return null;

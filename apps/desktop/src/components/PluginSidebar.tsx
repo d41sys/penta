@@ -30,7 +30,7 @@ export function PluginSidebar({
     : plugins;
 
   const detectedCount = plugins.filter((p) => p.installed).length;
-  const selected = activeGuide ?? visible[0] ?? null;
+  const selected = visible.find((p) => p.id === activeGuide?.id) ?? visible[0] ?? null;
 
   return (
     <div className="wb-pane" style={{ flex: 1 }}>

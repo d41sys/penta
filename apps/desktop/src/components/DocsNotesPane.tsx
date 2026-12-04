@@ -32,8 +32,7 @@ export function DocsNotesPane({
                 className={`wb-seg-btn ${viewMode === m ? "active" : ""}`}
                 onClick={() => setViewMode(m)}
               >
-                {m[0]?.toUpperCase()}
-                {m.slice(1)}
+                {`${m[0]?.toUpperCase() ?? ""}${m.slice(1)}`}
               </button>
             ))}
           </div>

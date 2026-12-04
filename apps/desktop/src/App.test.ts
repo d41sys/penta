@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { STARTER_PLUGINS } from "./lib/ipc";
+import { closeLeaf, countLeaves, findLeafByKind, splitLeaf } from "./lib/splitTree";
+import type { SplitNode } from "./lib/types";
 import {
   formatScopeBadge,
   requiresApprovalForPlugin,
@@ -30,5 +32,27 @@ describe("Penta Desktop workspace logic", () => {
   it("suggests only matching plugins by capability", () => {
     const matches = suggestPluginsForCapability(STARTER_PLUGINS, "sqli-test");
     expect(matches.map((m) => m.id)).toEqual(["sqlmap"]);
+  });
+
+  it("splits, locates singleton panels by kind, and closes panes cleanly", () => {
+    const initial: SplitNode = {
+      type: "leaf",
+      pane: { id: "shell-1", kind: "terminal", title: "zsh 1" },
+    };
+    const withSettings = splitLeaf(initial, "shell-1", "horizontal", {
+      id: "settings-2",
+      kind: "settings",
+      title: "Settings",
+    });
+    expect(countLeaves(withSettings)).toBe(2);
+    expect(findLeafByKind(withSettings, "settings")?.id).toBe("settings-2");
+    expect(findLeafByKind(withSettings, "findings")).toBeNull();
+
+    const closed = closeLeaf(withSettings, "settings-2");
+    expect(closed).not.toBeNull();
+    if (closed) {
+      expect(countLeaves(closed)).toBe(1);
+      expect(findLeafByKind(closed, "terminal")?.id).toBe("shell-1");
+    }
   });
 });

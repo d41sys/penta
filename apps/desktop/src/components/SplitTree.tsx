@@ -189,30 +189,6 @@ export function SplitTree({
             </span>
 
             <div className="wb-toolbar-group">
-              <button
-                type="button"
-                className="wb-term-icon-btn"
-                aria-label={`Split ${pane.title} right`}
-                title="Split right (⌘D)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSplitPane(pane.id, "horizontal");
-                }}
-              >
-                <Columns2 size={13} strokeWidth={1.4} />
-              </button>
-              <button
-                type="button"
-                className="wb-term-icon-btn"
-                aria-label={`Split ${pane.title} down`}
-                title="Split down (⌘⇧D)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSplitPane(pane.id, "vertical");
-                }}
-              >
-                <Rows2 size={13} strokeWidth={1.4} />
-              </button>
               {leafCount > 1 && (
                 <button
                   type="button"

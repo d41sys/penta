@@ -28,6 +28,7 @@ import {
   closeLeaf,
   countLeaves,
   findFirstTerminalId,
+  findLeafByKind,
   listLeaves,
   PANE_CATALOG,
   splitLeaf,
@@ -198,6 +199,16 @@ export function App() {
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
+  const [toast, setToast] = useState<{ text: string; tone: "info" | "error" } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
+    setToast({ text, tone });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
+  }, []);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
@@ -251,6 +262,20 @@ export function App() {
 
   const openBlockInNewTab = useCallback(
     (kind: PaneKind) => {
+      setAddMenuOpen(false);
+      // Non-terminal panels are strictly singleton: focus existing instance instead of duplicating
+      if (kind !== "terminal") {
+        for (const tab of tabs) {
+          const existing = findLeafByKind(tab.root, kind);
+          if (existing) {
+            setActiveTabId(tab.id);
+            setTabs((prev) =>
+              prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: existing.id } : t)),
+            );
+            return;
+          }
+        }
+      }
       const leaf = makeLeaf(kind);
       const tabId = `tab-${nextTabRef.current++}`;
       setTabs((prev) => [
@@ -258,14 +283,73 @@ export function App() {
         { id: tabId, root: { type: "leaf", pane: leaf }, focusedPaneId: leaf.id },
       ]);
       setActiveTabId(tabId);
-      setAddMenuOpen(false);
     },
-    [makeLeaf],
+    [tabs, makeLeaf],
   );
 
   const splitFocusedWith = useCallback(
     (kind: PaneKind, direction: "horizontal" | "vertical", explicitPaneId?: string) => {
-      const newPane = makeLeaf(kind);
+      setAddMenuOpen(false);
+      // Non-terminal panels never duplicate inside a tab or across tabs
+      if (kind !== "terminal") {
+        const current = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+        if (current) {
+          const inCurrent = findLeafByKind(current.root, kind);
+          if (inCurrent) {
+            setTabs((prev) =>
+              prev.map((t) => (t.id === current.id ? { ...t, focusedPaneId: inCurrent.id } : t)),
+            );
+            return;
+          }
+        }
+        // If already open in another tab, move that singleton panel into this split
+        let movedLeaf: LeafPane | null = null;
+        let sourceTabId: string | null = null;
+        for (const tab of tabs) {
+          if (tab.id === activeTabId) {
+            continue;
+          }
+          const found = findLeafByKind(tab.root, kind);
+          if (found) {
+            movedLeaf = found;
+            sourceTabId = tab.id;
+            break;
+          }
+        }
+        const leafToInsert = movedLeaf ?? makeLeaf(kind);
+        setTabs((prev) => {
+          const updated: WorkspaceTab[] = [];
+          for (const tab of prev) {
+            if (tab.id === sourceTabId && movedLeaf) {
+              const shrunk = closeLeaf(tab.root, movedLeaf.id);
+              if (shrunk) {
+                const rem = listLeaves(shrunk);
+                updated.push({
+                  ...tab,
+                  root: shrunk,
+                  focusedPaneId:
+                    tab.focusedPaneId === movedLeaf.id ? (rem[0]?.id ?? "") : tab.focusedPaneId,
+                });
+              }
+              continue;
+            }
+            if (tab.id === activeTabId) {
+              const targetId = explicitPaneId ?? tab.focusedPaneId;
+              updated.push({
+                ...tab,
+                root: splitLeaf(tab.root, targetId, direction, leafToInsert),
+                focusedPaneId: leafToInsert.id,
+              });
+              continue;
+            }
+            updated.push(tab);
+          }
+          return updated;
+        });
+        return;
+      }
+
+      const newPane = makeLeaf("terminal");
       setTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== activeTabId) {
@@ -279,9 +363,8 @@ export function App() {
           };
         }),
       );
-      setAddMenuOpen(false);
     },
-    [activeTabId, makeLeaf],
+    [tabs, activeTabId, makeLeaf],
   );
 
   const handleCloseTab = useCallback(
@@ -343,6 +426,7 @@ export function App() {
       if (!activeTab) {
         return;
       }
+      // 1. Prefer an existing terminal inside the active tab
       const existingInTab = findFirstTerminalId(activeTab.root);
       if (existingInTab) {
         setTabs((prev) =>
@@ -351,7 +435,19 @@ export function App() {
         requestAnimationFrame(() => pasteToTerminal(existingInTab, cmd));
         return;
       }
-      // Split a live terminal tile right next to the current pane so user stays in context
+      // 2. Reuse an existing terminal in another tab instead of spawning endless shells
+      for (const tab of tabs) {
+        const termId = findFirstTerminalId(tab.root);
+        if (termId) {
+          setActiveTabId(tab.id);
+          setTabs((prev) =>
+            prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: termId } : t)),
+          );
+          requestAnimationFrame(() => pasteToTerminal(termId, cmd));
+          return;
+        }
+      }
+      // 3. Only create a new terminal if none exists anywhere
       const termLeaf = makeLeaf("terminal");
       setTabs((prev) =>
         prev.map((t) =>
@@ -366,7 +462,7 @@ export function App() {
       );
       requestAnimationFrame(() => pasteToTerminal(termLeaf.id, cmd));
     },
-    [activeTab, makeLeaf],
+    [activeTab, tabs, makeLeaf],
   );
 
   const refreshLiveWorkspace = useCallback(async () => {
@@ -538,31 +634,44 @@ export function App() {
   }, [refreshLiveWorkspace]);
 
   const handleToggleProxy = useCallback(async () => {
-    if (proxyAddr) {
-      await invokeNative("stop_proxy_session");
-      setProxyAddr(null);
-      setInterceptEnabled(false);
-      return;
+    try {
+      if (proxyAddr) {
+        await invokeNative("stop_proxy_session");
+        setProxyAddr(null);
+        setInterceptEnabled(false);
+        showToast("MITM proxy stopped");
+        return;
+      }
+      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
+        listenAddr: "127.0.0.1:8788",
+      });
+      const addr = res ? res.listen_addr : "127.0.0.1:8788";
+      setProxyAddr(addr);
+      showToast(`MITM proxy listening on ${addr}`);
+    } catch (err) {
+      showToast(`Proxy error: ${String(err)}`, "error");
     }
-    const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
-      listenAddr: "127.0.0.1:8788",
-    });
-    setProxyAddr(res ? res.listen_addr : "127.0.0.1:8788");
-  }, [proxyAddr]);
+  }, [proxyAddr, showToast]);
 
   const handleStartLab = useCallback(async () => {
-    const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
-    if (res) {
-      setLabBaseUrl(res.base_url);
-      setScopeHosts([res.scope_host]);
-      setAllowLoopbackLab(true);
-      await refreshLiveWorkspace();
-    } else {
-      setLabBaseUrl("http://127.0.0.1:3000");
-      setScopeHosts(["127.0.0.1:3000"]);
-      setAllowLoopbackLab(true);
+    try {
+      const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
+      if (res) {
+        setLabBaseUrl(res.base_url);
+        setScopeHosts([res.scope_host]);
+        setAllowLoopbackLab(true);
+        await refreshLiveWorkspace();
+        showToast(`Practice lab running at ${res.base_url}`);
+      } else {
+        setLabBaseUrl("http://127.0.0.1:3000");
+        setScopeHosts(["127.0.0.1:3000"]);
+        setAllowLoopbackLab(true);
+        showToast("Practice lab preview ready at http://127.0.0.1:3000");
+      }
+    } catch (err) {
+      showToast(`Lab error: ${String(err)}`, "error");
     }
-  }, [refreshLiveWorkspace]);
+  }, [refreshLiveWorkspace, showToast]);
 
   const handleRunAssessment = useCallback(async () => {
     if (!labBaseUrl) {
@@ -577,12 +686,17 @@ export function App() {
       });
       if (res) {
         await refreshLiveWorkspace();
-        splitFocusedWith("findings", "horizontal");
+        showToast(`Assessment finished: ${res.verified_findings.length} verified findings`);
+        openBlockInNewTab("findings");
+      } else {
+        showToast("Live HTTP assessment runs inside Penta.app");
       }
+    } catch (err) {
+      showToast(`Assessment error: ${String(err)}`, "error");
     } finally {
       setAssessmentBusy(false);
     }
-  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, splitFocusedWith]);
+  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, openBlockInNewTab, showToast]);
 
   // Tern / Ghostty keyboard shortcuts
   useEffect(() => {
@@ -626,7 +740,7 @@ export function App() {
         e.preventDefault();
         const kind = quickBlock[e.key];
         if (kind) {
-          splitFocusedWith(kind, "horizontal");
+          openBlockInNewTab(kind);
         }
       }
     };
@@ -723,9 +837,14 @@ export function App() {
   };
 
   const handleToggleIntercept = async (enabled: boolean) => {
-    await invokeNative("set_intercept_enabled", { enabled });
-    setInterceptEnabled(enabled);
-    await refreshLiveWorkspace();
+    try {
+      await invokeNative("set_intercept_enabled", { enabled });
+      setInterceptEnabled(enabled);
+      await refreshLiveWorkspace();
+      showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
   };
 
   const handleResolveIntercept = async (
@@ -878,9 +997,11 @@ export function App() {
             type="button"
             className="tern-session-badge"
             title={
-              scopeHosts.length > 0 ? `Scope: ${scopeHosts.join(", ")}` : "Configure target scope"
+              scopeHosts.length > 0
+                ? `Scope: ${scopeHosts.join(", ")} (click for Settings)`
+                : "Workspace & Scope Settings (⌘,)"
             }
-            onClick={() => splitFocusedWith("settings", "horizontal")}
+            onClick={() => openBlockInNewTab("settings")}
           >
             <Home size={14} strokeWidth={1.5} style={{ color: "var(--ink-secondary)" }} />
             <span>{scopeHosts[0] ?? "Default"}</span>
@@ -1102,6 +1223,16 @@ export function App() {
           );
         })}
       </main>
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`tern-toast ${toast.tone === "error" ? "error" : ""}`}
+        >
+          <span>{toast.text}</span>
+        </div>
+      )}
 
       <CommandPalette
         open={paletteOpen}
