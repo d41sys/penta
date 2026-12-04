@@ -1,23 +1,13 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { clearTerminal, sendLineToTerminal } from "../lib/terminalPool";
 import type { LeafPane, PaneKind, SplitNode } from "../lib/types";
-import {
-  CloseIcon,
-  Columns2Icon,
-  PANE_ICONS,
-  RadioMinimalisticIcon,
-  Rows2Icon,
-  TrashBinMinimalisticIcon,
-} from "./PentaIcons";
+import { CloseIcon, PANE_ICONS } from "./PentaIcons";
 
 interface Props {
   node: SplitNode;
   leafCount: number;
   focusedPaneId: string;
-  proxyAddr: string | null;
   onFocusPane: (paneId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
-  onSplitPane: (paneId: string, direction: "horizontal" | "vertical") => void;
   onClosePane: (paneId: string) => void;
   renderLeaf: (pane: LeafPane, focused: boolean) => ReactNode;
 }
@@ -34,10 +24,8 @@ export function SplitTree({
   node,
   leafCount,
   focusedPaneId,
-  proxyAddr,
   onFocusPane,
   onResizeSplit,
-  onSplitPane,
   onClosePane,
   renderLeaf,
 }: Props) {
@@ -81,85 +69,8 @@ export function SplitTree({
         className={`tern-tile ${isTerminal ? "tern-tile-term" : "tern-has-pane-bar"} ${focused ? "focused" : ""}`}
         onMouseDown={() => onFocusPane(pane.id)}
       >
-        {/* Terminal tiles stay 100% headerless like Tern; subtle corner controls appear on hover */}
-        {isTerminal ? (
-          <div className="tern-term-hover-bar">
-            {proxyAddr && (
-              <button
-                type="button"
-                className="wb-term-icon-btn"
-                style={{
-                  width: "auto",
-                  paddingInline: "var(--space-xs)",
-                  gap: "var(--space-2xs)",
-                  fontSize: "var(--text-2xs)",
-                }}
-                title={`Export HTTP_PROXY=http://${proxyAddr}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  sendLineToTerminal(
-                    pane.id,
-                    `export HTTP_PROXY="http://${proxyAddr}" HTTPS_PROXY="http://${proxyAddr}"`,
-                  );
-                }}
-              >
-                <RadioMinimalisticIcon size={13} />
-                <span>Proxy</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label={`Clear ${pane.title}`}
-              title="Clear terminal"
-              onClick={(e) => {
-                e.stopPropagation();
-                clearTerminal(pane.id);
-              }}
-            >
-              <TrashBinMinimalisticIcon size={13} />
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label={`Split ${pane.title} right`}
-              title="Split right (⌘D)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSplitPane(pane.id, "horizontal");
-              }}
-            >
-              <Columns2Icon size={13} />
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label={`Split ${pane.title} down`}
-              title="Split down (⌘⇧D)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSplitPane(pane.id, "vertical");
-              }}
-            >
-              <Rows2Icon size={13} />
-            </button>
-            {leafCount > 1 && (
-              <button
-                type="button"
-                className="wb-term-icon-btn"
-                aria-label={`Close ${pane.title}`}
-                title="Close pane (⌘W)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClosePane(pane.id);
-                }}
-              >
-                <CloseIcon size={13} />
-              </button>
-            )}
-          </div>
-        ) : (
-          /* Non-terminal blocks get Tern's unified 37px header with cyan block icon */
+        {/* Terminal tiles stay 100% pure and headerless; non-terminal blocks get a compact header */}
+        {!isTerminal && (
           <div className="tern-pane-bar">
             <span className="tern-pane-title">
               {renderBlockIcon(pane.kind)}
@@ -203,10 +114,8 @@ export function SplitTree({
           node={node.first}
           leafCount={leafCount}
           focusedPaneId={focusedPaneId}
-          proxyAddr={proxyAddr}
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
-          onSplitPane={onSplitPane}
           onClosePane={onClosePane}
           renderLeaf={renderLeaf}
         />
@@ -239,10 +148,8 @@ export function SplitTree({
           node={node.second}
           leafCount={leafCount}
           focusedPaneId={focusedPaneId}
-          proxyAddr={proxyAddr}
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
-          onSplitPane={onSplitPane}
           onClosePane={onClosePane}
           renderLeaf={renderLeaf}
         />

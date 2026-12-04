@@ -118,6 +118,7 @@
   --scrim: rgba(5, 7, 12, 0.62);
   --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.06);
   --shadow-btn: 0 1px 1.5px rgba(0, 0, 0, 0.24), inset 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-seg-active: 0 1px 2px rgba(0, 0, 0, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-btn-primary: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.42);
   --shadow-popover: 0 8px 18px -4px rgba(0, 0, 0, 0.52);
@@ -130,9 +131,9 @@
     "Geist Mono Variable", "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-tile: 10px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-tile: 12px;
   --radius-pill: 999px;
   --tile-gap: 8px;
   --topbar-height: 44px;
@@ -228,6 +229,7 @@
   --scrim: rgba(15, 23, 42, 0.32);
   --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.5);
   --shadow-btn: 0 1px 1.5px rgba(15, 23, 42, 0.08);
+  --shadow-seg-active: 0 1px 2px rgba(15, 23, 42, 0.1), inset 0 0 0 1px rgba(15, 23, 42, 0.08);
   --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.18);
   --shadow-knob: 0 1px 2.5px rgba(15, 23, 42, 0.24);
   --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.14);
@@ -335,19 +337,19 @@
   --border-focus: rgba(31, 36, 48, 0.45);
 }
 
-/* Live Corner Presets */
+/* Live Corner Presets (mathematically concentric outer/inner pairings) */
 :root[data-corners="sharp"] {
   --radius-xs: 2px;
-  --radius-sm: 2px;
-  --radius-md: 2px;
+  --radius-sm: 3px;
+  --radius-md: 4px;
   --radius-tile: 0px;
 }
 
 :root[data-corners="soft"] {
   --radius-xs: 4px;
-  --radius-sm: 5px;
-  --radius-md: 6px;
-  --radius-tile: 6px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-tile: 8px;
 }
 
 /* Live Layout Presets */
@@ -361,9 +363,8 @@
   --w-glass: var(--w-glass-base);
 }
 
-/* Live Density Modes */
+/* Live Density Modes (--topbar-height stays locked at 44px to match native macOS traffic lights) */
 :root[data-density="compact"] {
-  --topbar-height: 40px;
   --space-sm: 8px;
   --space-md: 12px;
   --space-lg: 16px;
@@ -371,7 +372,6 @@
 }
 
 :root[data-density="comfortable"] {
-  --topbar-height: 48px;
   --space-sm: 16px;
   --space-md: 20px;
   --space-lg: 24px;

@@ -58,7 +58,7 @@ export function PluginSidebar({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter tools or capabilities…"
           />
-          <div className="wb-toolbar-group" style={{ gap: 2 }}>
+          <div className="wb-toolbar-group" style={{ gap: "var(--space-2xs)" }}>
             {(
               [
                 { id: "all", label: "All" },

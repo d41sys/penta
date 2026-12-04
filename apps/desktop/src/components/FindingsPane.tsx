@@ -158,7 +158,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
       </div>
 
       {exportNotice && (
-        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
           <RuneCallout
             tone="ok"
             description={exportNotice}

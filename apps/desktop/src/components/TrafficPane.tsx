@@ -486,7 +486,7 @@ export function TrafficPane({
               className="wb-input mono"
               style={{ flex: 1, maxWidth: 320 }}
             />
-            <div className="wb-toolbar-group" style={{ gap: 2 }}>
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-2xs)" }}>
               {chips.map((c) => (
                 <button
                   key={c.id}
@@ -530,7 +530,7 @@ export function TrafficPane({
         </div>
 
         {notice && (
-          <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+          <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
             <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
           </div>
         )}
@@ -712,7 +712,7 @@ export function TrafficPane({
         </div>
 
         {notice && (
-          <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+          <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
             <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
           </div>
         )}
@@ -1023,13 +1023,13 @@ export function TrafficPane({
       </div>
 
       {notice && (
-        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
           <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
         </div>
       )}
 
       {roleDiffResult && (
-        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
           <RuneCallout
             tone={roleDiffResult.potential_auth_bypass ? "warn" : "ok"}
             title={

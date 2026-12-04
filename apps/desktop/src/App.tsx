@@ -1249,7 +1249,6 @@ export function App() {
                   node={tab.root}
                   leafCount={leavesCount}
                   focusedPaneId={tab.focusedPaneId}
-                  proxyAddr={proxyAddr}
                   onFocusPane={(paneId) =>
                     setTabs((prev) =>
                       prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: paneId } : t)),
@@ -1262,7 +1261,6 @@ export function App() {
                       ),
                     )
                   }
-                  onSplitPane={(paneId, dir) => splitFocusedWith("terminal", dir, paneId)}
                   onClosePane={(paneId) => handleClosePane(tab.id, paneId)}
                   renderLeaf={(pane, focused) => renderLeaf(pane, isActive, focused)}
                 />
