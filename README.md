@@ -68,15 +68,32 @@ penta/
 
 ---
 
-## Quick Start (Development)
+## Quick Start (CLI & Desktop)
 
 ```bash
-# Run Rust workspace checks and tests
+# Run full Rust workspace + adversarial security suite (46 tests)
 cargo test --workspace
-cargo run -p penta-cli -- --help
 
-# Run frontend checks (inside apps/desktop)
-cd apps/desktop && npm ci && npm run check
+# Inspect built-in loopback practice labs and zero-bloat plugins
+cargo run -p penta-cli -- lab list
+cargo run -p penta-cli -- plugin list
+
+# Run an end-to-end assessment against the bundled Practice Lab (zero Docker)
+cargo run -p penta-cli -- init ./demo-ws --scope 127.0.0.1
+cargo run -p penta-cli -- run --workspace ./demo-ws --lab
+
+# Search captured HTTP traffic (SQLite FTS5), replay, verify BLAKE3 integrity, and export reports
+cargo run -p penta-cli -- search --workspace ./demo-ws --query "invoices"
+cargo run -p penta-cli -- replay --workspace ./demo-ws --url http://127.0.0.1:3000/api/invoices/101
+cargo run -p penta-cli -- verify-integrity --workspace ./demo-ws
+cargo run -p penta-cli -- export --workspace ./demo-ws --format sarif --out findings.sarif
+cargo run -p penta-cli -- export --workspace ./demo-ws --format har --out traffic.har
+
+# Run multi-turn autonomous LLM tool-calling agent (OpenAI / Anthropic / Ollama or offline replay)
+cargo run -p penta-cli -- agent --workspace ./demo-ws --objective "Audit /api/invoices for IDOR"
+
+# Run Desktop UI checks & dev server (inside apps/desktop)
+cd apps/desktop && npm ci && npm run check && npm run dev
 ```
 
 ---
