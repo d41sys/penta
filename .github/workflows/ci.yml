@@ -32,12 +32,13 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test workspace
+      - name: Test workspace & adversarial security suite
         run: cargo test --workspace
       - name: Smoke test penta CLI
         run: |
           cargo run -p penta-cli -- version
           cargo run -p penta-cli -- lab list
+          cargo run -p penta-cli -- plugin list
 
   desktop-ui:
     name: Desktop UI (Lint · Typecheck · Test · Build)
@@ -68,12 +69,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify reference plugin manifests and beginner guides exist
+      - name: Verify all 6 starter plugin manifests, beginner guides, and registry
         run: |
+          test -f registry/registry.json
+          count=0
           for dir in examples/plugins/*; do
             test -f "$dir/plugin.yaml"
             test -f "$dir/GUIDE.md"
+            count=$((count + 1))
           done
+          test "$count" -ge 6
+      - name: Verify Tauri v2 strict CSP configuration
+        run: |
+          grep -q '"csp":' apps/desktop/src-tauri/tauri.conf.json
+          grep -q "object-src 'none'" apps/desktop/src-tauri/tauri.conf.json
       - name: Verify diagrams are self-contained HTML with accessible SVG titles
         run: |
           for html in docs/diagrams/*.html; do

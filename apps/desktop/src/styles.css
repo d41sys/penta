@@ -1,0 +1,96 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --penta-paper: #f8fafc;
+  --penta-paper-2: #f1f5f9;
+  --penta-surface: #ffffff;
+  --penta-ink: #1e293b;
+  --penta-muted: #475569;
+  --penta-soft: #526071;
+  --penta-rule: rgba(30, 41, 59, 0.12);
+  --penta-rule-solid: #cbd5e1;
+  --penta-accent: #1d4ed8;
+  --penta-accent-tint: rgba(29, 78, 216, 0.06);
+  --penta-link: #2563eb;
+  --penta-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --penta-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background: var(--penta-paper);
+  color: var(--penta-ink);
+  font-family: var(--penta-sans);
+  font-size: 13px;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+.penta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.65rem;
+  border-radius: 5px;
+  border: 1px solid var(--penta-rule-solid);
+  background: var(--penta-surface);
+  color: var(--penta-ink);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.penta-btn:hover {
+  background: var(--penta-paper-2);
+}
+
+.penta-btn-primary {
+  border-color: var(--penta-accent);
+  background: var(--penta-accent);
+  color: #ffffff;
+}
+
+.penta-btn-primary:hover {
+  background: #1e40af;
+}
+
+.penta-btn-accent-ghost {
+  border-color: rgba(29, 78, 216, 0.35);
+  background: var(--penta-accent-tint);
+  color: var(--penta-accent);
+}
+
+.penta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.45rem;
+  border-radius: 3px;
+  font-family: var(--penta-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--penta-rule-solid);
+  background: var(--penta-paper-2);
+  color: var(--penta-muted);
+}
+
+.penta-pill-accent {
+  border-color: rgba(29, 78, 216, 0.35);
+  background: var(--penta-accent-tint);
+  color: var(--penta-accent);
+}

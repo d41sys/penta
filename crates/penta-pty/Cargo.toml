@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cross-OS PTY terminal session bridge for Penta (Unix PTY + Windows ConPTY)."
+description = "Cross-OS PTY terminal session bridge for Penta (Unix PTY + Windows ConPTY via portable-pty)."
+
+[dependencies]
+penta-core = { path = "../penta-core" }
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

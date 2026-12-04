@@ -11,9 +11,15 @@ name = "penta"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
+penta-agent = { path = "../penta-agent" }
 penta-core = { path = "../penta-core" }
 penta-lab = { path = "../penta-lab" }
+penta-plugins = { path = "../penta-plugins" }
 penta-policy = { path = "../penta-policy" }
+penta-proxy = { path = "../penta-proxy" }
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

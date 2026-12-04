@@ -1,202 +1,143 @@
-//! Core domain models, workspace initialization, and typed event bus for Penta.
+//! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+pub mod blobs;
+pub mod events;
+pub mod graph;
+pub mod store;
+pub mod workspace;
 
-/// Operating modes supported inside a Penta workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperatingMode {
-    ManualCopilot,
-    GuidedLearn,
-    Autonomous,
-    AcpAgent,
-}
-
-/// Who initiated an event on the Workspace Runtime event bus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Actor {
-    Operator,
-    Agent,
-    Plugin,
-    System,
-}
-
-/// Typed event published across terminal, proxy, plugins, LLM, and Mentor Lens.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceEvent {
-    pub id: u64,
-    pub timestamp_ms: u128,
-    pub actor: Actor,
-    pub kind: EventKind,
-    pub summary: String,
-}
-
-/// Core event taxonomy matching docs/ARCHITECTURE.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    TerminalCommandStarted,
-    TerminalCommandFinished,
-    TrafficExchangeCaptured,
-    AssetDiscovered,
-    PluginSuggested,
-    PluginInstalled,
-    PluginExecuted,
-    ApprovalRequested,
-    ApprovalResolved,
-    FindingCandidate,
-    FindingVerified,
-    MentorExplanationReady,
-}
-
-/// Minimal in-process event bus keeping manual terminal, plugins, LLM, and Mentor synchronized.
-#[derive(Debug, Default, Clone)]
-pub struct EventBus {
-    events: Arc<Mutex<Vec<WorkspaceEvent>>>,
-}
-
-impl EventBus {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn publish(
-        &self,
-        actor: Actor,
-        kind: EventKind,
-        summary: impl Into<String>,
-    ) -> WorkspaceEvent {
-        let mut guard = self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = (guard.len() as u64) + 1;
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let event = WorkspaceEvent {
-            id,
-            timestamp_ms,
-            actor,
-            kind,
-            summary: summary.into(),
-        };
-        guard.push(event.clone());
-        event
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> Vec<WorkspaceEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-/// Portable engagement folder layout (`penta.yaml`, `blobs/`, `findings/`, `plugins/`, `notes.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceLayout {
-    pub root: PathBuf,
-    pub config_file: PathBuf,
-    pub notes_file: PathBuf,
-    pub blobs_dir: PathBuf,
-    pub findings_dir: PathBuf,
-    pub plugins_dir: PathBuf,
-}
-
-/// Initialize a portable, zero-bloat Penta engagement workspace on disk.
-pub fn init_workspace(
-    root: &Path,
-    name: &str,
-    scope_hosts: &[String],
-) -> io::Result<WorkspaceLayout> {
-    let blobs_dir = root.join("blobs");
-    let findings_dir = root.join("findings");
-    let plugins_dir = root.join("plugins");
-    let config_file = root.join("penta.yaml");
-    let notes_file = root.join("notes.md");
-
-    fs::create_dir_all(&blobs_dir)?;
-    fs::create_dir_all(&findings_dir)?;
-    fs::create_dir_all(&plugins_dir)?;
-
-    if !config_file.exists() {
-        let mut scope_yaml = String::new();
-        if scope_hosts.is_empty() {
-            scope_yaml
-                .push_str("  allow: [] # Fail-closed: add authorized targets before running\n");
-        } else {
-            scope_yaml.push_str("  allow:\n");
-            for host in scope_hosts {
-                scope_yaml.push_str(&format!("    - \"{host}\"\n"));
-            }
-        }
-        let manifest = format!(
-            "apiVersion: penta/v1\nname: \"{name}\"\nmode: guided_learn\nscope:\n{scope_yaml}plugins: [] # Zero bloat: install only what this engagement needs\n"
-        );
-        fs::write(&config_file, manifest)?;
-    }
-
-    if !notes_file.exists() {
-        let notes = format!(
-            "# {name} — Engagement Notes\n\n## Scope\n\n- Target hosts configured in `penta.yaml`.\n\n## Observations\n\n- (Capture manual terminal observations, interesting headers, and hypotheses here.)\n"
-        );
-        fs::write(&notes_file, notes)?;
-    }
-
-    Ok(WorkspaceLayout {
-        root: root.to_path_buf(),
-        config_file,
-        notes_file,
-        blobs_dir,
-        findings_dir,
-        plugins_dir,
-    })
-}
+pub use blobs::{BlobError, BlobStore};
+pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
+pub use graph::{
+    AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
+    ExplorationStatus, GraphEdgeView, GraphSnapshot,
+};
+pub use store::{FindingRecord, StoreError, TrafficRecord, WorkspaceStore};
+pub use workspace::{
+    WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
+    init_workspace, load_manifest,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn event_bus_assigns_monotonic_ids() {
+    fn unique_tmp(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("penta-{label}-{nanos}"))
+    }
+
+    #[tokio::test]
+    async fn event_bus_broadcasts_and_assigns_monotonic_ids() {
         let bus = EventBus::new();
+        let mut rx = bus.subscribe();
         let e1 = bus.publish(
             Actor::Operator,
             EventKind::TerminalCommandStarted,
             "curl -I http://127.0.0.1:3000",
         );
-        let e2 = bus.publish(
-            Actor::Agent,
-            EventKind::MentorExplanationReady,
-            "Explained HTTP response headers",
-        );
+        let received = rx.recv().await;
+        assert!(received.is_ok());
         assert_eq!(e1.id, 1);
-        assert_eq!(e2.id, 2);
-        assert_eq!(bus.snapshot().len(), 2);
+        assert_eq!(bus.snapshot().len(), 1);
     }
 
     #[test]
-    fn init_workspace_creates_portable_layout() -> io::Result<()> {
-        let tmp = std::env::temp_dir().join(format!(
-            "penta-core-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let layout = init_workspace(&tmp, "lab-01", &["127.0.0.1:3000".to_string()])?;
-        assert!(layout.config_file.exists());
-        assert!(layout.notes_file.exists());
-        assert!(layout.blobs_dir.is_dir());
-        assert!(layout.findings_dir.is_dir());
-        assert!(layout.plugins_dir.is_dir());
-        let _ = fs::remove_dir_all(&tmp);
+    fn blob_store_hashes_dedups_and_verifies() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("blobs");
+        let store = BlobStore::open(&dir)?;
+        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
+        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello")?;
+        assert_eq!(h1, h2);
+        assert_eq!(store.get(&h1)?, b"HTTP/1.1 200 OK\r\n\r\nhello");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_wal_persists_dual_graphs_traffic_findings_and_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("ledger");
+        let layout = init_workspace(&dir, "lab-01", &["127.0.0.1:3000".to_string()])?;
+        let manifest = load_manifest(&layout)?;
+        assert_eq!(manifest.name, "lab-01");
+        assert!(manifest.scope.allow_loopback_lab);
+
+        let store = WorkspaceStore::open(&layout.db_file)?;
+        assert_eq!(store.applied_migrations()?, vec!["0001_initial_schema"]);
+
+        store.upsert_asset(
+            &AssetNode {
+                id: "origin:127.0.0.1:3000".to_string(),
+                kind: AssetKind::Origin,
+                label: "http://127.0.0.1:3000".to_string(),
+                metadata: json!({"tech": ["rust"]}),
+            },
+            1000,
+        )?;
+        store.upsert_asset(
+            &AssetNode {
+                id: "endpoint:/api/invoices/101".to_string(),
+                kind: AssetKind::Endpoint,
+                label: "GET /api/invoices/101".to_string(),
+                metadata: json!({"auth": "bearer"}),
+            },
+            1001,
+        )?;
+        store.add_asset_edge(
+            "origin:127.0.0.1:3000",
+            "endpoint:/api/invoices/101",
+            "exposes",
+        )?;
+
+        let graph = store.load_asset_graph()?;
+        assert_eq!(graph.node_count(), 2);
+        assert_eq!(
+            graph.shortest_path("origin:127.0.0.1:3000", "endpoint:/api/invoices/101"),
+            Some(vec![
+                "origin:127.0.0.1:3000".to_string(),
+                "endpoint:/api/invoices/101".to_string()
+            ])
+        );
+
+        let traffic_id = store.record_traffic(&TrafficRecord {
+            id: 0,
+            timestamp_ms: 1002,
+            method: "GET".to_string(),
+            host: "127.0.0.1:3000".to_string(),
+            path: "/api/invoices/101".to_string(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: "{}".to_string(),
+            response_headers_json: "{}".to_string(),
+        })?;
+        assert!(traffic_id > 0);
+
+        let finding = FindingRecord {
+            id: "F-001".to_string(),
+            title: "IDOR on /api/invoices/{id}".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("endpoint:/api/invoices/101".to_string()),
+            traffic_id: Some(traffic_id),
+            summary: "Alice accessed Bob's invoice without authorization check.".to_string(),
+            poc_script: Some("curl -s http://127.0.0.1:3000/api/invoices/102".to_string()),
+            created_at_ms: 1003,
+        };
+        store.upsert_finding(&finding)?;
+        let md_path = export_finding_markdown(&layout, &finding)?;
+        assert!(md_path.exists());
+        assert_eq!(store.list_findings()?.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

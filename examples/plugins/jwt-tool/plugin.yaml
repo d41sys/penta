@@ -1,0 +1,49 @@
+apiVersion: penta/v1
+id: jwt-tool
+name: jwt-tool
+version: 2.3.0
+summary: Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.
+license: GPL-3.0
+
+capabilities:
+  - jwt-audit
+  - auth-test
+
+suggest_when:
+  tech:
+    - jwt
+  asset_types:
+    - api_endpoint
+
+risk: active
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: jwt_tool
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
+        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+      linux-amd64:
+        url: https://github.com/ticarpi/jwt_tool/archive/refs/tags/v2.3.0.tar.gz
+        sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+
+actions:
+  - name: inspect_jwt
+    description: Decode JWT header/claims and check for alg=none and weak configuration risks.
+    risk: passive
+    args_template:
+      - "{{token}}"
+    params:
+      token:
+        type: string
+        required: true
+    output:
+      format: text
+      ingest_as: finding_candidate
+
+guide: GUIDE.md

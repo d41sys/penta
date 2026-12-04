@@ -1,0 +1,77 @@
+{
+  "registry_version": "1.0.0",
+  "plugins": [
+    {
+      "id": "httpx",
+      "name": "httpx",
+      "version": "1.6.10",
+      "summary": "Fast HTTP prober for status codes, titles, TLS info, and tech detection.",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["http-probe", "tech-detect"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/httpx/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "ffuf",
+      "name": "ffuf",
+      "version": "2.1.0",
+      "summary": "Fast Go web fuzzer for discovering hidden paths, parameters, and vhosts.",
+      "tier": 1,
+      "risk": "active",
+      "capabilities": ["dir-fuzz", "param-fuzz"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/ffuf/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "nuclei",
+      "name": "nuclei",
+      "version": "3.3.7",
+      "summary": "Template-based vulnerability scanner for known CVEs and misconfigurations.",
+      "tier": 1,
+      "risk": "active",
+      "capabilities": ["template-scan", "cve-check"],
+      "suggest_tech": ["nginx", "spring", "wordpress"],
+      "manifest_path": "examples/plugins/nuclei/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "jwt-tool",
+      "name": "jwt-tool",
+      "version": "2.3.0",
+      "summary": "Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.",
+      "tier": 1,
+      "risk": "active",
+      "capabilities": ["jwt-audit", "auth-test"],
+      "suggest_tech": ["jwt"],
+      "manifest_path": "examples/plugins/jwt-tool/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "opengrep",
+      "name": "opengrep",
+      "version": "1.0.0",
+      "summary": "Fast open-source static analysis (SAST) for optional grey-box code auditing.",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["sast-scan", "greybox-audit"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/opengrep/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "sqlmap",
+      "name": "sqlmap",
+      "version": "1.8.12",
+      "summary": "Automated SQL injection detection and proof-of-concept extraction tool.",
+      "tier": 2,
+      "risk": "intrusive",
+      "capabilities": ["sqli-test"],
+      "suggest_tech": ["sql", "mysql", "postgres", "sqlite"],
+      "manifest_path": "examples/plugins/sqlmap/plugin.yaml",
+      "ephemeral_supported": true
+    }
+  ]
+}

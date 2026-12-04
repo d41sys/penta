@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core workspace runtime, event bus, dual graphs, and local engagement ledger for Penta."
+description = "Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and petgraph dual graphs for Penta."
+
+[dependencies]
+blake3.workspace = true
+petgraph.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

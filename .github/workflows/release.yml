@@ -18,15 +18,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: penta-linux-x86_64.tar.gz
+            asset: penta-cli-linux-x86_64.tar.gz
             bin: penta
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset: penta-macos-arm64.tar.gz
+            asset: penta-cli-macos-arm64.tar.gz
             bin: penta
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: penta-windows-x86_64.zip
+            asset: penta-cli-windows-x86_64.zip
             bin: penta.exe
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +34,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
+      - name: Build release CLI binary
         run: cargo build --release --target ${{ matrix.target }} -p penta-cli
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -50,8 +50,42 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
+  build-desktop:
+    name: Build Penta Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build frontend
+        working-directory: apps/desktop
+        run: npm ci && npm run build
+      - name: Build Tauri v2 bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          includeUpdaterJson: false
+
   publish:
-    name: Publish GitHub Release
+    name: Publish CLI & Checksums
     needs: [build-cli]
     runs-on: ubuntu-latest
     steps:

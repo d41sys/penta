@@ -1,0 +1,49 @@
+apiVersion: penta/v1
+id: opengrep
+name: opengrep
+version: 1.0.0
+summary: Fast open-source static analysis (SAST) for optional grey-box code auditing.
+license: LGPL-2.1
+
+capabilities:
+  - sast-scan
+  - greybox-audit
+
+suggest_when:
+  asset_types:
+    - source_repo
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: opengrep
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/opengrep/opengrep/releases/download/v1.0.0/opengrep_osx_arm64
+        sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+      linux-amd64:
+        url: https://github.com/opengrep/opengrep/releases/download/v1.0.0/opengrep_manylinux_x86
+        sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+
+actions:
+  - name: scan_repo
+    description: Run local static security rules against a read-only target source directory.
+    risk: passive
+    args_template:
+      - "scan"
+      - "--json"
+      - "{{repo_path}}"
+    params:
+      repo_path:
+        type: string
+        required: true
+    output:
+      format: json
+      ingest_as: finding_candidate
+
+guide: GUIDE.md

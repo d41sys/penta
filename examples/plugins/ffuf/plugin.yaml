@@ -1,0 +1,61 @@
+apiVersion: penta/v1
+id: ffuf
+name: ffuf
+version: 2.1.0
+summary: Fast Go web fuzzer for discovering hidden paths, parameters, and vhosts.
+license: MIT
+
+capabilities:
+  - dir-fuzz
+  - param-fuzz
+
+suggest_when:
+  asset_types:
+    - http_origin
+    - api_endpoint
+
+risk: active
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: ffuf
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_macOS_arm64.tar.gz
+        sha256: "e1e544634873a9923d409e3940c76667c84781f90f5621330e2740d4660166f4"
+      linux-amd64:
+        url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz
+        sha256: "b67780f65653411548b4899616667890f54605531a16670096f627057c45f7f3"
+      windows-amd64:
+        url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_windows_amd64.zip
+        sha256: "a856b8685c30c988c07671f7f003990349741f648e91b6f377758101c166f7f1"
+
+actions:
+  - name: fuzz_paths
+    description: Discover endpoints on a scoped origin using a compact wordlist.
+    risk: active
+    args_template:
+      - "-u"
+      - "{{target_url}}/FUZZ"
+      - "-w"
+      - "{{wordlist}}"
+      - "-mc"
+      - "200,204,301,302,401,403"
+      - "-json"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      wordlist:
+        type: string
+        required: true
+    output:
+      format: jsonl
+      ingest_as: asset_endpoint
+
+guide: GUIDE.md

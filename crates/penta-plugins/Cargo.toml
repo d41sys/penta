@@ -4,10 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MCP, Luau, and Tier 0/1/2 runtimes."
+description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MCP, sandboxed Luau, and Tier 0/1/2 runtimes."
 
 [dependencies]
+hex.workspace = true
+mlua.workspace = true
+penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

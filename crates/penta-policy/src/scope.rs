@@ -1,0 +1,219 @@
+//! Fail-closed target scope allowlist/denylist and IPv4/IPv6 SSRF guard.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Risk tier declared on every tool action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionRisk {
+    Passive,
+    Active,
+    Intrusive,
+}
+
+/// Decision returned by the Policy Gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PolicyDecision {
+    Allow,
+    RequireApproval { reason: String },
+    Deny { reason: String },
+}
+
+/// Fail-closed target scope allowlist/denylist.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopePolicy {
+    allow_hosts: Vec<String>,
+    deny_hosts: Vec<String>,
+    allow_loopback_lab: bool,
+}
+
+impl ScopePolicy {
+    #[must_use]
+    pub fn new(
+        allow_hosts: Vec<String>,
+        deny_hosts: Vec<String>,
+        allow_loopback_lab: bool,
+    ) -> Self {
+        Self {
+            allow_hosts: allow_hosts
+                .into_iter()
+                .map(|h| normalize_host_rule(&h))
+                .collect(),
+            deny_hosts: deny_hosts
+                .into_iter()
+                .map(|h| normalize_host_rule(&h))
+                .collect(),
+            allow_loopback_lab,
+        }
+    }
+
+    #[must_use]
+    pub const fn allow_loopback_lab(&self) -> bool {
+        self.allow_loopback_lab
+    }
+
+    /// Evaluate whether an action targeting `host` at `risk` is permitted.
+    /// Empty allowlist fails closed.
+    #[must_use]
+    pub fn evaluate_host(&self, host: &str, risk: ActionRisk) -> PolicyDecision {
+        let normalized = normalize_host_rule(host);
+        if normalized.is_empty() {
+            return PolicyDecision::Deny {
+                reason: "empty target host rejected (fail-closed)".to_string(),
+            };
+        }
+        if self.allow_hosts.is_empty() {
+            return PolicyDecision::Deny {
+                reason: "workspace scope allowlist is empty (fail-closed)".to_string(),
+            };
+        }
+        if self.deny_hosts.iter().any(|d| host_matches(&normalized, d)) {
+            return PolicyDecision::Deny {
+                reason: format!("target '{normalized}' matches workspace denylist"),
+            };
+        }
+        if !self
+            .allow_hosts
+            .iter()
+            .any(|a| host_matches(&normalized, a))
+        {
+            return PolicyDecision::Deny {
+                reason: format!("target '{normalized}' is outside workspace scope"),
+            };
+        }
+        match risk {
+            ActionRisk::Passive | ActionRisk::Active => PolicyDecision::Allow,
+            ActionRisk::Intrusive => PolicyDecision::RequireApproval {
+                reason: format!(
+                    "intrusive action against '{normalized}' requires explicit operator approval"
+                ),
+            },
+        }
+    }
+
+    /// Evaluate a full URL (scheme + host + optional port) against scope policy.
+    #[must_use]
+    pub fn evaluate_url(&self, raw_url: &str, risk: ActionRisk) -> PolicyDecision {
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return PolicyDecision::Deny {
+                reason: format!("malformed target URL '{raw_url}'"),
+            };
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+            return PolicyDecision::Deny {
+                reason: format!("disallowed URL scheme '{}'", parsed.scheme()),
+            };
+        }
+        let Some(host) = parsed.host_str() else {
+            return PolicyDecision::Deny {
+                reason: "URL missing host".to_string(),
+            };
+        };
+        let host_with_port = parsed
+            .port()
+            .map_or_else(|| host.to_string(), |p| format!("{host}:{p}"));
+        let decision = self.evaluate_host(&host_with_port, risk);
+        if matches!(decision, PolicyDecision::Deny { .. }) && parsed.port().is_some() {
+            // Also allow matching host-only allowlist rule when a port is present.
+            return self.evaluate_host(host, risk);
+        }
+        decision
+    }
+
+    /// Validate a dial-time resolved IP address against SSRF/metadata/private ranges.
+    #[must_use]
+    pub fn is_dial_ip_allowed(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => self.is_ipv4_allowed(v4),
+            IpAddr::V6(v6) => self.is_ipv6_allowed(v6),
+        }
+    }
+
+    fn is_ipv4_allowed(&self, ip: Ipv4Addr) -> bool {
+        if ip.is_loopback() {
+            return self.allow_loopback_lab;
+        }
+        let octets = ip.octets();
+        !(ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+            || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+            || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)))
+    }
+
+    fn is_ipv6_allowed(&self, ip: Ipv6Addr) -> bool {
+        if ip.is_loopback() {
+            return self.allow_loopback_lab;
+        }
+        if let Some(mapped) = ip.to_ipv4_mapped() {
+            return self.is_ipv4_allowed(mapped);
+        }
+        let segs = ip.segments();
+        // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in low 32 bits
+        if segs[0] == 0x0064
+            && segs[1] == 0xff9b
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0
+            && segs[5] == 0
+        {
+            let embedded = Ipv4Addr::new(
+                (segs[6] >> 8) as u8,
+                (segs[6] & 0xff) as u8,
+                (segs[7] >> 8) as u8,
+                (segs[7] & 0xff) as u8,
+            );
+            return self.is_ipv4_allowed(embedded);
+        }
+        // NAT64 local-use prefix 64:ff9b:1::/48 -> block completely as private translation range
+        if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+            return false;
+        }
+        // 6to4 prefix 2002::/16 -> embedded IPv4 in bits 16..48
+        if segs[0] == 0x2002 {
+            let embedded = Ipv4Addr::new(
+                (segs[1] >> 8) as u8,
+                (segs[1] & 0xff) as u8,
+                (segs[2] >> 8) as u8,
+                (segs[2] & 0xff) as u8,
+            );
+            return self.is_ipv4_allowed(embedded);
+        }
+        !(ip.is_unspecified()
+            || ip.is_multicast()
+            || (segs[0] & 0xfe00) == 0xfc00
+            || (segs[0] & 0xffc0) == 0xfe80)
+    }
+}
+
+fn normalize_host_rule(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_matches(host: &str, rule: &str) -> bool {
+    if let Some(suffix) = rule.strip_prefix("*.") {
+        let host_no_port = strip_port(host);
+        host_no_port == suffix || host_no_port.ends_with(&format!(".{suffix}"))
+    } else if rule.contains(':') {
+        host == rule
+    } else {
+        strip_port(host) == rule
+    }
+}
+
+fn strip_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .map_or(host, |s| s.trim_start_matches('['))
+    } else {
+        host.split(':').next().unwrap_or(host)
+    }
+}

@@ -7,7 +7,20 @@ repository.workspace = true
 description = "Built-in MITM HTTP/HTTPS recording proxy and traffic evidence store for Penta."
 
 [dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

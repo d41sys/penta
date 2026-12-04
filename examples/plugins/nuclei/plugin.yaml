@@ -1,0 +1,60 @@
+apiVersion: penta/v1
+id: nuclei
+name: nuclei
+version: 3.3.7
+summary: Template-based vulnerability scanner for known CVEs and misconfigurations.
+license: MIT
+
+capabilities:
+  - template-scan
+  - cve-check
+
+suggest_when:
+  asset_types:
+    - http_origin
+  tech:
+    - nginx
+    - spring
+    - wordpress
+
+risk: active
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: nuclei
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/projectdiscovery/nuclei/releases/download/v3.3.7/nuclei_3.3.7_macOS_arm64.zip
+        sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+      linux-amd64:
+        url: https://github.com/projectdiscovery/nuclei/releases/download/v3.3.7/nuclei_3.3.7_linux_amd64.zip
+        sha256: "2222222222222222222222222222222222222222222222222222222222222222"
+
+actions:
+  - name: scan_templates
+    description: Run targeted YAML templates matching detected technologies.
+    risk: active
+    args_template:
+      - "-u"
+      - "{{target_url}}"
+      - "-tags"
+      - "{{tags}}"
+      - "-jsonl"
+      - "-silent"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      tags:
+        type: string
+        required: true
+    output:
+      format: jsonl
+      ingest_as: finding_candidate
+
+guide: GUIDE.md

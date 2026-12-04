@@ -1,0 +1,29 @@
+[package]
+name = "penta-desktop-tauri"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "Tauri v2 native desktop shell linking pure-Rust penta-* crates over private native IPC (zero localhost API port)."
+
+[lib]
+name = "penta_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+penta-agent = { path = "../../../crates/penta-agent" }
+penta-core = { path = "../../../crates/penta-core" }
+penta-lab = { path = "../../../crates/penta-lab" }
+penta-plugins = { path = "../../../crates/penta-plugins" }
+penta-policy = { path = "../../../crates/penta-policy" }
+penta-proxy = { path = "../../../crates/penta-proxy" }
+penta-pty = { path = "../../../crates/penta-pty" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"
