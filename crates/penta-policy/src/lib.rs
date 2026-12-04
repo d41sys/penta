@@ -103,19 +103,14 @@ impl ScopePolicy {
         }
         let octets = ip.octets();
         // Block private, link-local (includes 169.254.169.254 metadata), CGNAT, IETF protocol, benchmarking, multicast, unspecified, broadcast.
-        if ip.is_private()
+        !(ip.is_private()
             || ip.is_link_local()
             || ip.is_unspecified()
             || ip.is_broadcast()
             || ip.is_multicast()
-            || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
-            || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // 192.0.0.0/24
-            || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        // 198.18.0.0/15
-        {
-            return false;
-        }
-        true
+            || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+            || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+            || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)))
     }
 
     fn is_ipv6_allowed(&self, ip: Ipv6Addr) -> bool {
@@ -153,14 +148,10 @@ impl ScopePolicy {
             return self.is_ipv4_allowed(embedded);
         }
         // Block ULA fc00::/7, link-local fe80::/10, multicast, unspecified.
-        if ip.is_unspecified()
+        !(ip.is_unspecified()
             || ip.is_multicast()
             || (segs[0] & 0xfe00) == 0xfc00
-            || (segs[0] & 0xffc0) == 0xfe80
-        {
-            return false;
-        }
-        true
+            || (segs[0] & 0xffc0) == 0xfe80)
     }
 }
 
