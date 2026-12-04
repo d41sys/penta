@@ -28,7 +28,7 @@ tracing = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 blake3 = "1.8"
 petgraph = "0.8"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 brush-parser = "0.5"
 cap-std = "3"
 rand = "0.9"
