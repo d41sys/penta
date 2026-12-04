@@ -1,7 +1,7 @@
 /* Hallmark · checked: 2026-12-04 · genre: modern-minimal · shape: app screen
  * floor: 0 FAIL · built: the project · redesign: polish · v2.0.0 */
 
-/* Stencil Tern Design Tokens — Dark Glass (default) + Kami Light */
+/* Rune + Stencil Tern Design Tokens — Dark Glass (default) + Kami Light */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -29,7 +29,7 @@
   --dur-micro: 120ms;
   --dur-short: 180ms;
 
-  /* Tern window glass + tile elevation (single slate-cyan anchor hue) */
+  /* Window glass + Rune 4-layer neutral surface ladder */
   --w-glass-base: #0b0e16;
   --w-glass:
     radial-gradient(62% 56% at 88% 8%, rgba(22, 60, 116, 0.38), transparent 72%),
@@ -40,14 +40,18 @@
   --bg-sidebar: #151820;
   --bg-surface: #151820;
   --bg-elevated: #1c202a;
+  --layer-01: #151820;
+  --layer-02: rgba(255, 255, 255, 0.04);
+  --layer-03: rgba(255, 255, 255, 0.075);
+  --layer-04: #242936;
   --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-active: rgba(255, 255, 255, 0.095);
 
-  /* Subtle semantic surface tints & shadows */
+  /* Semantic surface tints */
   --surface-subtle: rgba(255, 255, 255, 0.015);
   --surface-tint: rgba(255, 255, 255, 0.024);
-  --surface-seg: rgba(255, 255, 255, 0.045);
-  --surface-kbd: rgba(255, 255, 255, 0.065);
+  --surface-seg: var(--layer-02);
+  --surface-kbd: var(--layer-03);
   --surface-code: rgba(255, 255, 255, 0.07);
 
   --border-subtle: rgba(255, 255, 255, 0.075);
@@ -62,23 +66,24 @@
   --ink-secondary: #9ba3b1;
   --ink-muted: #767f8e;
 
-  /* Tactile monochrome primary CTA */
+  /* Rune Contrast CTA with top-edge sheen */
   --cta-bg: #eceef2;
   --cta-hover: #f7f8fa;
   --cta-fg: #0e1118;
+  --cta-sheen: rgba(255, 255, 255, 0.28);
   --input-bg: rgba(0, 0, 0, 0.28);
   --switch-thumb-active: #f7f8fa;
 
-  /* Syntax highlighting tokens */
-  --syn-key: #7dd3fc;
+  /* Rune SyntaxTheme (crates/rune-kit/src/syntax/theme.rs — OKLCH matched perceptual lightness) */
+  --syn-key: oklch(0.76 0.1 195);
   --syn-val: #d8dce4;
-  --syn-str: #86efac;
-  --syn-num: #fbbf24;
-  --syn-kw: #c4b5fd;
-  --syn-cmd: #38bdf8;
-  --syn-flag: #fdba74;
-  --syn-url: #93c5fd;
-  --syn-punct: #6b7280;
+  --syn-str: oklch(0.76 0.1 145);
+  --syn-num: oklch(0.76 0.1 60);
+  --syn-kw: oklch(0.76 0.1 305);
+  --syn-cmd: oklch(0.76 0.1 255);
+  --syn-flag: oklch(0.76 0.1 40);
+  --syn-url: oklch(0.76 0.1 225);
+  --syn-punct: #767f8e;
   --syn-comment: #767f8e;
 
   /* Tern cyan-blue accent (#1ba6e0) */
@@ -89,29 +94,34 @@
   --accent-border: rgba(27, 166, 224, 0.42);
   --accent-fg: #08121a;
 
-  /* Semantic status colors */
-  --sem-ok: #3fcf6e;
-  --sem-ok-bg: rgba(63, 207, 110, 0.12);
-  --sem-ok-border: rgba(63, 207, 110, 0.3);
-  --sem-warn: #e8a33d;
-  --sem-warn-bg: rgba(232, 163, 61, 0.12);
-  --sem-warn-border: rgba(232, 163, 61, 0.32);
-  --sem-high: #f0883e;
-  --sem-high-bg: rgba(240, 136, 62, 0.12);
-  --sem-err: #e5484d;
-  --sem-err-bg: rgba(229, 72, 77, 0.13);
-  --sem-err-border: rgba(229, 72, 77, 0.32);
+  /* Rune OKLCH Semantic State Tokens (ok, warn, high, err, info) */
+  --sem-ok: oklch(0.75 0.14 150);
+  --sem-ok-bg: oklch(0.3 0.04 150 / 0.45);
+  --sem-ok-border: oklch(0.45 0.09 150 / 0.6);
+  --sem-warn: oklch(0.78 0.14 80);
+  --sem-warn-bg: oklch(0.3 0.04 80 / 0.45);
+  --sem-warn-border: oklch(0.48 0.09 80 / 0.6);
+  --sem-high: oklch(0.75 0.15 48);
+  --sem-high-bg: oklch(0.3 0.05 48 / 0.45);
+  --sem-err: oklch(0.72 0.16 25);
+  --sem-err-bg: oklch(0.3 0.05 25 / 0.48);
+  --sem-err-border: oklch(0.46 0.1 25 / 0.65);
+  --sem-info: oklch(0.76 0.13 245);
+  --sem-info-bg: oklch(0.3 0.04 245 / 0.42);
+  --sem-info-border: oklch(0.46 0.08 245 / 0.55);
 
   --term-bg: #151820;
   --term-chrome: #151820;
   --term-scroll-thumb: rgba(255, 255, 255, 0.14);
 
-  --scrim: rgba(5, 7, 12, 0.64);
+  /* Rune Elevation recipes (ring + drop shadow) */
+  --scrim: rgba(5, 7, 12, 0.62);
   --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.06);
-  --shadow-btn: inset 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.2);
-  --shadow-btn-primary: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-popover: 0 10px 22px -4px rgba(0, 0, 0, 0.56);
-  --shadow-float: 0 14px 28px -6px rgba(0, 0, 0, 0.64);
+  --shadow-btn: 0 1px 1.5px rgba(0, 0, 0, 0.24), inset 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-btn-primary: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.42);
+  --shadow-popover: 0 8px 18px -4px rgba(0, 0, 0, 0.52);
+  --shadow-float: 0 12px 24px -6px rgba(0, 0, 0, 0.6);
 
   --font-sans:
     "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -131,7 +141,7 @@
   --z-modal: 400;
 }
 
-/* Kami Light Theme (warm porcelain glass + cyan-blue focus ring) */
+/* Kami Light Theme (warm porcelain glass + Rune light OKLCH ladder) */
 :root[data-theme="light"] {
   color-scheme: light;
 
@@ -145,13 +155,17 @@
   --bg-sidebar: #f8f7f3;
   --bg-surface: #faf9f5;
   --bg-elevated: #eeece5;
+  --layer-01: #faf9f5;
+  --layer-02: rgba(15, 23, 42, 0.05);
+  --layer-03: rgba(15, 23, 42, 0.08);
+  --layer-04: #e4e1d8;
   --bg-hover: rgba(15, 23, 42, 0.055);
-  --bg-active: rgba(15, 23, 42, 0.085);
+  --bg-active: rgba(15, 23, 42, 0.09);
 
   --surface-subtle: rgba(15, 23, 42, 0.02);
   --surface-tint: #faf9f5;
-  --surface-seg: rgba(15, 23, 42, 0.055);
-  --surface-kbd: rgba(15, 23, 42, 0.065);
+  --surface-seg: var(--layer-02);
+  --surface-kbd: var(--layer-03);
   --surface-code: rgba(15, 23, 42, 0.065);
 
   --border-subtle: rgba(15, 23, 42, 0.085);
@@ -168,18 +182,20 @@
   --cta-bg: #181c24;
   --cta-hover: #262c38;
   --cta-fg: #f8f9fb;
+  --cta-sheen: rgba(255, 255, 255, 0.16);
   --input-bg: #fdfcfa;
   --switch-thumb-active: #fdfcfa;
 
-  --syn-key: #0369a1;
+  /* Rune light OKLCH muted syntax theme */
+  --syn-key: oklch(0.45 0.12 195);
   --syn-val: #1f2430;
-  --syn-str: #15803d;
-  --syn-num: #b45309;
-  --syn-kw: #6d28d9;
-  --syn-cmd: #0284c7;
-  --syn-flag: #c2410c;
-  --syn-url: #1d4ed8;
-  --syn-punct: #8b92a1;
+  --syn-str: oklch(0.45 0.12 145);
+  --syn-num: oklch(0.48 0.12 60);
+  --syn-kw: oklch(0.46 0.12 305);
+  --syn-cmd: oklch(0.46 0.12 255);
+  --syn-flag: oklch(0.48 0.12 40);
+  --syn-url: oklch(0.46 0.12 225);
+  --syn-punct: #646c7b;
   --syn-comment: #6e7584;
 
   --accent: #0e85b8;
@@ -189,26 +205,30 @@
   --accent-border: rgba(14, 133, 184, 0.34);
   --accent-fg: #f8f9fb;
 
-  --sem-ok: #1f8a4c;
-  --sem-ok-bg: rgba(31, 138, 76, 0.1);
-  --sem-ok-border: rgba(31, 138, 76, 0.28);
-  --sem-warn: #b37010;
-  --sem-warn-bg: rgba(179, 112, 16, 0.1);
-  --sem-warn-border: rgba(179, 112, 16, 0.28);
-  --sem-high: #c9581a;
-  --sem-high-bg: rgba(201, 88, 26, 0.1);
-  --sem-err: #c9333a;
-  --sem-err-bg: rgba(201, 51, 58, 0.1);
-  --sem-err-border: rgba(201, 51, 58, 0.28);
+  --sem-ok: oklch(0.48 0.14 150);
+  --sem-ok-bg: oklch(0.95 0.035 150);
+  --sem-ok-border: oklch(0.84 0.07 150);
+  --sem-warn: oklch(0.5 0.14 78);
+  --sem-warn-bg: oklch(0.96 0.035 80);
+  --sem-warn-border: oklch(0.85 0.08 80);
+  --sem-high: oklch(0.52 0.15 48);
+  --sem-high-bg: oklch(0.95 0.035 48);
+  --sem-err: oklch(0.5 0.16 25);
+  --sem-err-bg: oklch(0.95 0.035 25);
+  --sem-err-border: oklch(0.84 0.08 25);
+  --sem-info: oklch(0.48 0.13 245);
+  --sem-info-bg: oklch(0.95 0.03 245);
+  --sem-info-border: oklch(0.84 0.07 245);
 
   --term-bg: #faf9f5;
   --term-chrome: #faf9f5;
   --term-scroll-thumb: rgba(15, 23, 42, 0.18);
 
-  --scrim: rgba(15, 23, 42, 0.34);
+  --scrim: rgba(15, 23, 42, 0.32);
   --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.5);
-  --shadow-btn: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-btn: 0 1px 1.5px rgba(15, 23, 42, 0.08);
   --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.18);
-  --shadow-popover: 0 10px 22px -4px rgba(15, 23, 42, 0.16);
-  --shadow-float: 0 14px 28px -6px rgba(15, 23, 42, 0.2);
+  --shadow-knob: 0 1px 2.5px rgba(15, 23, 42, 0.24);
+  --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.14);
+  --shadow-float: 0 12px 24px -6px rgba(15, 23, 42, 0.18);
 }

@@ -1,5 +1,5 @@
-import { Check, ChevronDown } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { AltArrowDownIcon, CheckIcon } from "./PentaIcons";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -101,12 +101,7 @@ export function ProSelect<T extends string = string>({
         }}
       >
         <span className="pro-select-label">{selected?.label ?? value}</span>
-        <ChevronDown
-          size={12}
-          strokeWidth={1.75}
-          className="pro-select-chevron"
-          aria-hidden="true"
-        />
+        <AltArrowDownIcon size={13} className="pro-select-chevron" aria-hidden="true" />
       </button>
 
       {open && (
@@ -133,7 +128,7 @@ export function ProSelect<T extends string = string>({
                 }}
               >
                 <span className={opt.className}>{opt.label}</span>
-                {isSelected && <Check size={12} strokeWidth={2} aria-hidden="true" />}
+                {isSelected && <CheckIcon size={13} aria-hidden="true" />}
               </button>
             );
           })}

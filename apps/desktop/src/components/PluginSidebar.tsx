@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { MarkdownView } from "../lib/markdown";
 import type { PluginItem } from "../lib/types";
-import { SearchLensIcon, ShellBlockIcon } from "./PentaIcons";
+import { CodeSquareIcon, MagnifierIcon } from "./PentaIcons";
+import { RuneBadge } from "./RunePrimitives";
 
 interface Props {
   plugins: PluginItem[];
@@ -48,11 +49,7 @@ export function PluginSidebar({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 200 }}>
-          <SearchLensIcon
-            size={14}
-            strokeWidth={1.6}
-            style={{ color: "var(--ink-muted)", flexShrink: 0 }}
-          />
+          <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
           <input
             aria-label="Filter plugins"
             className="wb-input"
@@ -80,9 +77,9 @@ export function PluginSidebar({
             ))}
           </div>
         </div>
-        <span className="wb-pill mono">
+        <RuneBadge variant="subtle" mono>
           {detectedCount}/{plugins.length} installed
-        </span>
+        </RuneBadge>
       </div>
 
       <div className="wb-split-master">
@@ -118,7 +115,17 @@ export function PluginSidebar({
                         </div>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
-                        <span className="wb-pill">{p.risk}</span>
+                        <RuneBadge
+                          variant={
+                            p.risk === "intrusive"
+                              ? "danger"
+                              : p.risk === "active"
+                                ? "warn"
+                                : "subtle"
+                          }
+                        >
+                          {p.risk}
+                        </RuneBadge>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -135,7 +142,7 @@ export function PluginSidebar({
                             onRequestInstall(p);
                           }}
                         >
-                          <ShellBlockIcon size={12} strokeWidth={1.6} />
+                          <CodeSquareIcon size={13} />
                           Install cmd
                         </button>
                       </td>
@@ -152,8 +159,12 @@ export function PluginSidebar({
             <span>{selected ? `${selected.name} usage guide` : "Tool guide"}</span>
             {selected && (
               <div className="wb-toolbar-group">
-                <span className="wb-pill mono">Tier {selected.tier}</span>
-                <span className="wb-pill mono">v{selected.version}</span>
+                <RuneBadge variant="subtle" mono>
+                  Tier {selected.tier}
+                </RuneBadge>
+                <RuneBadge variant="neutral" mono>
+                  v{selected.version}
+                </RuneBadge>
               </div>
             )}
           </div>

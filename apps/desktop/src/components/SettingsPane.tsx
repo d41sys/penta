@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
-import { FindingsBlockIcon, VaultLockIcon, VerifySealIcon } from "./PentaIcons";
+import { LockKeyholeIcon, ShieldCheckIcon, VerifiedCheckIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
+import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
 interface Props {
   scopeHosts: string[];
@@ -90,19 +91,11 @@ export function SettingsPane({
     <div className="pro-settings-wrap">
       <div className="pro-settings-inner">
         {statusMessage && (
-          <div
-            className="wb-banner"
-            style={{ borderRadius: 8, border: "1px solid var(--border-subtle)" }}
-          >
-            <span>{statusMessage}</span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
-              onClick={() => setStatusMessage(null)}
-            >
-              Dismiss
-            </button>
-          </div>
+          <RuneCallout
+            tone="ok"
+            description={statusMessage}
+            onDismiss={() => setStatusMessage(null)}
+          />
         )}
 
         <section>
@@ -158,23 +151,17 @@ export function SettingsPane({
                   targets and the Practice Lab.
                 </span>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={loopback}
-                aria-label="Allow loopback target"
-                className={`pro-switch ${loopback ? "checked" : ""}`}
-                onClick={() => setLoopback((prev) => !prev)}
-              >
-                <span className="pro-switch-thumb" />
-              </button>
+              <RuneSwitch
+                checked={loopback}
+                ariaLabel="Allow loopback target"
+                onToggle={() => setLoopback((prev) => !prev)}
+              />
             </div>
 
             <div className="pro-row-footer">
               <span className="pro-row-hint mono">
-                <FindingsBlockIcon
+                <ShieldCheckIcon
                   size={13}
-                  strokeWidth={1.6}
                   style={{ display: "inline", verticalAlign: "-2px", marginRight: 6 }}
                 />
                 {scopeHosts.length} allowed, {denyHosts.length} denied
@@ -254,7 +241,7 @@ export function SettingsPane({
                   disabled={!vaultSecret.trim()}
                   onClick={handleSealCredential}
                 >
-                  <VaultLockIcon size={12} strokeWidth={1.6} />
+                  <LockKeyholeIcon size={13} />
                   Seal role
                 </button>
               </div>
@@ -270,9 +257,9 @@ export function SettingsPane({
                   <span className="pro-row-hint">No roles sealed in this workspace</span>
                 ) : (
                   vaultRoles.map((r) => (
-                    <span key={r.id} className="wb-pill accent mono">
+                    <RuneBadge key={r.id} variant="accent" mono>
                       {r.role} ({r.header_name})
-                    </span>
+                    </RuneBadge>
                   ))
                 )}
               </div>
@@ -393,7 +380,7 @@ export function SettingsPane({
                 </span>
               </div>
               <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
-                <VerifySealIcon size={13} strokeWidth={1.6} />
+                <VerifiedCheckIcon size={14} />
                 Verify integrity
               </button>
             </div>

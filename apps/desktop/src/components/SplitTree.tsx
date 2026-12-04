@@ -1,8 +1,14 @@
-import { Trash2, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { clearTerminal, sendLineToTerminal } from "../lib/terminalPool";
 import type { LeafPane, PaneKind, SplitNode } from "../lib/types";
-import { PANE_ICONS, ProxyPulseIcon, SplitDownIcon, SplitRightIcon } from "./PentaIcons";
+import {
+  CloseIcon,
+  Columns2Icon,
+  PANE_ICONS,
+  RadioMinimalisticIcon,
+  Rows2Icon,
+  TrashBinMinimalisticIcon,
+} from "./PentaIcons";
 
 interface Props {
   node: SplitNode;
@@ -21,7 +27,7 @@ function renderBlockIcon(kind: PaneKind): ReactNode {
   if (!Icon) {
     return null;
   }
-  return <Icon size={15} strokeWidth={1.6} className="tern-pane-icon" />;
+  return <Icon size={15} className="tern-pane-icon" />;
 }
 
 export function SplitTree({
@@ -97,7 +103,7 @@ export function SplitTree({
                   );
                 }}
               >
-                <ProxyPulseIcon size={12} strokeWidth={1.6} />
+                <RadioMinimalisticIcon size={13} />
                 <span>Proxy</span>
               </button>
             )}
@@ -111,7 +117,7 @@ export function SplitTree({
                 clearTerminal(pane.id);
               }}
             >
-              <Trash2 size={12} strokeWidth={1.5} />
+              <TrashBinMinimalisticIcon size={13} />
             </button>
             <button
               type="button"
@@ -123,7 +129,7 @@ export function SplitTree({
                 onSplitPane(pane.id, "horizontal");
               }}
             >
-              <SplitRightIcon size={13} strokeWidth={1.6} />
+              <Columns2Icon size={13} />
             </button>
             <button
               type="button"
@@ -135,7 +141,7 @@ export function SplitTree({
                 onSplitPane(pane.id, "vertical");
               }}
             >
-              <SplitDownIcon size={13} strokeWidth={1.6} />
+              <Rows2Icon size={13} />
             </button>
             {leafCount > 1 && (
               <button
@@ -148,7 +154,7 @@ export function SplitTree({
                   onClosePane(pane.id);
                 }}
               >
-                <X size={13} strokeWidth={1.5} />
+                <CloseIcon size={13} />
               </button>
             )}
           </div>
@@ -172,7 +178,7 @@ export function SplitTree({
                     onClosePane(pane.id);
                   }}
                 >
-                  <X size={13} strokeWidth={1.4} />
+                  <CloseIcon size={13} />
                 </button>
               )}
             </div>

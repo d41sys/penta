@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { SearchLensIcon } from "./PentaIcons";
+import { MagnifierIcon } from "./PentaIcons";
+import { RuneKeybind } from "./RunePrimitives";
 
 export interface PaletteAction {
   id: string;
@@ -61,7 +62,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
     >
       <div className="wb-palette">
         <div className="wb-palette-input-row">
-          <SearchLensIcon size={15} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
+          <MagnifierIcon size={15} style={{ color: "var(--ink-muted)" }} />
           <input
             ref={inputRef}
             aria-label="Command palette search"
@@ -111,7 +112,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                   <span style={{ color: "var(--ink-muted)", marginRight: 8 }}>{item.group}</span>
                   <span>{item.label}</span>
                 </span>
-                {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
+                {item.shortcut && <RuneKeybind shortcut={item.shortcut} />}
               </button>
             ))
           )}

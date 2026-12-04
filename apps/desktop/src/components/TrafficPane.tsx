@@ -1,5 +1,4 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowUpRight, Check, Plus, Trash2, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
@@ -12,14 +11,20 @@ import type {
 } from "../lib/types";
 import { CodeViewer, parseRawHttp } from "./CodeViewer";
 import {
-  CopySheetIcon,
-  ExportDownIcon,
-  PlaySendIcon,
-  ProbeRadarIcon,
-  RoleDiffIcon,
-  SearchLensIcon,
+  AddIcon,
+  ArrowRightUpIcon,
+  CheckIcon,
+  CloseCircleIcon,
+  CopyIcon,
+  DownloadMinimalisticIcon,
+  GitDiffIcon,
+  MagnifierIcon,
+  PlayIcon,
+  Radar2Icon,
+  TrashBinMinimalisticIcon,
 } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
+import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
 interface Props {
   section: "history" | "intercept" | "repeater";
@@ -472,11 +477,7 @@ export function TrafficPane({
       <div className="wb-pane" style={{ flex: 1 }}>
         <div className="wb-toolbar">
           <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 220 }}>
-            <SearchLensIcon
-              size={14}
-              strokeWidth={1.6}
-              style={{ color: "var(--ink-muted)", flexShrink: 0 }}
-            />
+            <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
             <input
               aria-label="Search traffic FTS5"
               value={searchQuery}
@@ -500,7 +501,7 @@ export function TrafficPane({
           </div>
           <div className="wb-toolbar-group">
             <button type="button" className="wb-btn" disabled={!selected} onClick={handleCopyCurl}>
-              {copiedCurl ? <Check size={12} /> : <CopySheetIcon size={13} strokeWidth={1.6} />}
+              {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
               {copiedCurl ? "Copied" : "cURL"}
             </button>
             <button
@@ -513,7 +514,7 @@ export function TrafficPane({
                 }
               }}
             >
-              <ArrowUpRight size={12} />
+              <ArrowRightUpIcon size={14} />
               Repeater
             </button>
             <button
@@ -522,22 +523,15 @@ export function TrafficPane({
               disabled={exchanges.length === 0}
               onClick={() => void handleExportHar()}
             >
-              <ExportDownIcon size={13} strokeWidth={1.6} />
+              <DownloadMinimalisticIcon size={14} />
               HAR
             </button>
           </div>
         </div>
 
         {notice && (
-          <div className="wb-banner">
-            <span>{notice}</span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
-              onClick={() => setNotice(null)}
-            >
-              Dismiss
-            </button>
+          <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
           </div>
         )}
 
@@ -630,9 +624,20 @@ export function TrafficPane({
                   <div className="wb-toolbar-group">
                     <span>Response</span>
                     {selected && (
-                      <span className={`wb-pill mono ${statusClass(selected.statusCode)}`}>
+                      <RuneBadge
+                        variant={
+                          selected.statusCode >= 500
+                            ? "danger"
+                            : selected.statusCode >= 400
+                              ? "warn"
+                              : selected.statusCode >= 300
+                                ? "info"
+                                : "ok"
+                        }
+                        mono
+                      >
                         HTTP {selected.statusCode}
-                      </span>
+                      </RuneBadge>
                     )}
                   </div>
                   <div className="wb-seg">
@@ -698,29 +703,17 @@ export function TrafficPane({
             >
               {interceptEnabled ? "Intercept active" : "Intercept off"}
             </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={interceptEnabled}
-              aria-label="Toggle live request intercept"
-              className={`pro-switch ${interceptEnabled ? "checked" : ""}`}
-              onClick={() => onToggleIntercept(!interceptEnabled)}
-            >
-              <span className="pro-switch-thumb" />
-            </button>
+            <RuneSwitch
+              checked={interceptEnabled}
+              ariaLabel="Toggle live request intercept"
+              onToggle={() => onToggleIntercept(!interceptEnabled)}
+            />
           </div>
         </div>
 
         {notice && (
-          <div className="wb-banner">
-            <span>{notice}</span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
-              onClick={() => setNotice(null)}
-            >
-              Dismiss
-            </button>
+          <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
           </div>
         )}
 
@@ -773,7 +766,7 @@ export function TrafficPane({
                             })
                           }
                         >
-                          <PlaySendIcon size={12} strokeWidth={1.6} />
+                          <PlayIcon size={13} />
                           Modify &amp; forward
                         </button>
                         <button
@@ -785,7 +778,7 @@ export function TrafficPane({
                         </button>
                         <button
                           type="button"
-                          className="wb-btn"
+                          className="wb-btn wb-btn-danger"
                           onClick={() =>
                             onResolveIntercept(item.id, {
                               action: "drop",
@@ -794,7 +787,7 @@ export function TrafficPane({
                             })
                           }
                         >
-                          <XCircle size={11} />
+                          <CloseCircleIcon size={13} />
                           Drop
                         </button>
                       </div>
@@ -880,7 +873,7 @@ export function TrafficPane({
                 placeholder="Value"
               />
               <button type="button" className="wb-btn wb-btn-primary" onClick={handleAddRule}>
-                <Plus size={12} />
+                <AddIcon size={14} />
                 Add
               </button>
             </div>
@@ -918,7 +911,7 @@ export function TrafficPane({
                             aria-label={`Delete rule ${rule.name}`}
                             onClick={() => onDeleteRewriteRule(rule.id)}
                           >
-                            <Trash2 size={12} />
+                            <TrashBinMinimalisticIcon size={13} />
                           </button>
                         </td>
                       </tr>
@@ -1003,7 +996,7 @@ export function TrafficPane({
             title="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
             onClick={() => void handleSendRepeater()}
           >
-            <PlaySendIcon size={12} strokeWidth={1.6} />
+            <PlayIcon size={13} />
             {repBusy ? "Sending…" : "Send"}
           </button>
           <button
@@ -1013,7 +1006,7 @@ export function TrafficPane({
             title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
             onClick={() => void handleQuickProbe()}
           >
-            <ProbeRadarIcon size={13} strokeWidth={1.6} />
+            <Radar2Icon size={14} />
             Probe
           </button>
           <button
@@ -1023,40 +1016,34 @@ export function TrafficPane({
             title="Compare UserB vs UserA Vault credentials for authorization bypass"
             onClick={() => void handleRoleDiff()}
           >
-            <RoleDiffIcon size={13} strokeWidth={1.6} />
+            <GitDiffIcon size={14} />
             Role Diff
           </button>
         </div>
       </div>
 
       {notice && (
-        <div className="wb-banner">
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-ghost"
-            onClick={() => setNotice(null)}
-          >
-            Dismiss
-          </button>
+        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
         </div>
       )}
 
       {roleDiffResult && (
-        <div className={`wb-banner ${roleDiffResult.potential_auth_bypass ? "warn" : ""}`}>
-          <span className="mono">
-            {roleDiffResult.baseline_role} HTTP {roleDiffResult.baseline_status} vs{" "}
-            {roleDiffResult.test_role} HTTP {roleDiffResult.test_status} (similarity{" "}
-            {Math.round(roleDiffResult.similarity_ratio * 100)}%):{" "}
-            {roleDiffResult.potential_auth_bypass ? "Potential IDOR" : "Isolated"}
-          </span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-ghost"
-            onClick={() => setRoleDiffResult(null)}
-          >
-            Dismiss
-          </button>
+        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+          <RuneCallout
+            tone={roleDiffResult.potential_auth_bypass ? "warn" : "ok"}
+            title={
+              roleDiffResult.potential_auth_bypass ? "Potential IDOR detected" : "Roles isolated"
+            }
+            description={
+              <span className="mono">
+                {roleDiffResult.baseline_role} HTTP {roleDiffResult.baseline_status} vs{" "}
+                {roleDiffResult.test_role} HTTP {roleDiffResult.test_status} (similarity{" "}
+                {Math.round(roleDiffResult.similarity_ratio * 100)}%)
+              </span>
+            }
+            onDismiss={() => setRoleDiffResult(null)}
+          />
         </div>
       )}
 
@@ -1141,11 +1128,26 @@ export function TrafficPane({
               <span style={{ whiteSpace: "nowrap" }}>Response</span>
               {repMeta && (
                 <>
-                  <span className={`wb-pill mono ${statusClass(repMeta.statusCode)}`}>
+                  <RuneBadge
+                    variant={
+                      repMeta.statusCode >= 500
+                        ? "danger"
+                        : repMeta.statusCode >= 400
+                          ? "warn"
+                          : repMeta.statusCode >= 300
+                            ? "info"
+                            : "ok"
+                    }
+                    mono
+                  >
                     HTTP {repMeta.statusCode}
-                  </span>
-                  <span className="wb-pill mono">{repMeta.durationMs} ms</span>
-                  <span className="wb-pill mono">{repMeta.bytes} B</span>
+                  </RuneBadge>
+                  <RuneBadge variant="subtle" mono>
+                    {repMeta.durationMs} ms
+                  </RuneBadge>
+                  <RuneBadge variant="subtle" mono>
+                    {repMeta.bytes} B
+                  </RuneBadge>
                 </>
               )}
             </div>

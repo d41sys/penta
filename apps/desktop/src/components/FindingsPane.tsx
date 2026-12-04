@@ -2,7 +2,8 @@ import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { FindingItem } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { CopySheetIcon, ExportDownIcon } from "./PentaIcons";
+import { CopyIcon, DownloadMinimalisticIcon } from "./PentaIcons";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 
 interface Props {
   findings: FindingItem[];
@@ -119,7 +120,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             disabled={findings.length === 0}
             onClick={() => void handleExport("md")}
           >
-            <ExportDownIcon size={13} strokeWidth={1.6} />
+            <DownloadMinimalisticIcon size={14} />
             Markdown
           </button>
           <button
@@ -128,7 +129,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             disabled={findings.length === 0}
             onClick={() => void handleExport("sarif")}
           >
-            <CopySheetIcon size={13} strokeWidth={1.6} />
+            <CopyIcon size={14} />
             SARIF
           </button>
         </div>
@@ -157,15 +158,12 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
       </div>
 
       {exportNotice && (
-        <div className="wb-banner">
-          <span>{exportNotice}</span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-ghost"
-            onClick={() => setExportNotice(null)}
-          >
-            Dismiss
-          </button>
+        <div style={{ padding: "var(--space-xs) var(--space-sm) 0" }}>
+          <RuneCallout
+            tone="ok"
+            description={exportNotice}
+            onDismiss={() => setExportNotice(null)}
+          />
         </div>
       )}
 
@@ -230,12 +228,24 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
                 }}
               >
                 <div className="wb-toolbar-group">
-                  <span className="wb-pill">
+                  <RuneBadge
+                    variant={
+                      selected.severity === "critical"
+                        ? "danger"
+                        : selected.severity === "high" || selected.severity === "medium"
+                          ? "warn"
+                          : "info"
+                    }
+                  >
                     <span className={severityDotClass(selected.severity)} />
                     {selected.severity}
-                  </span>
-                  <span className="wb-pill mono">{selected.vulnClass}</span>
-                  <span className="wb-pill">{selected.status}</span>
+                  </RuneBadge>
+                  <RuneBadge variant="subtle" mono>
+                    {selected.vulnClass}
+                  </RuneBadge>
+                  <RuneBadge variant={selected.status === "verified" ? "ok" : "neutral"}>
+                    {selected.status}
+                  </RuneBadge>
                 </div>
                 <h2 style={{ fontSize: "var(--text-lg)", fontWeight: 600 }}>{selected.title}</h2>
                 <div

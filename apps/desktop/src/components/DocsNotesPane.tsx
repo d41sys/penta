@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { MarkdownView } from "../lib/markdown";
-import { SaveDiskIcon } from "./PentaIcons";
+import { DisketteIcon } from "./PentaIcons";
 
 interface Props {
   notes: string;
@@ -47,7 +47,7 @@ export function DocsNotesPane({
             {notesSavedLabel}
           </span>
           <button type="button" className="wb-btn wb-btn-primary" onClick={onSaveNotes}>
-            <SaveDiskIcon size={13} strokeWidth={1.6} />
+            <DisketteIcon size={14} />
             Save
           </button>
         </div>

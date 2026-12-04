@@ -2,8 +2,9 @@ import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { PlaySendIcon, SendPaperIcon } from "./PentaIcons";
+import { PlayIcon, SendSquareIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 
 interface Props {
   mode: OperatingMode;
@@ -118,9 +119,9 @@ export function MentorPane({
           </button>
         </div>
 
-        <span className="wb-pill mono">
+        <RuneBadge variant="subtle" mono>
           {llmConfig.provider} / {llmConfig.model}
-        </span>
+        </RuneBadge>
       </div>
 
       {(mode === "guided_learn" || mode === "manual_copilot") && (
@@ -144,49 +145,35 @@ export function MentorPane({
               }}
             >
               {cards.map((card) => (
-                <section
-                  key={card.conceptKey}
-                  className="pro-card"
-                  style={{
-                    padding: 16,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  <span className="wb-pill mono" style={{ alignSelf: "flex-start" }}>
-                    {card.asvsRef}
-                  </span>
-                  <h3
-                    style={{
-                      fontSize: "var(--text-md)",
-                      fontWeight: 600,
-                      color: "var(--ink-bright)",
-                    }}
-                  >
-                    {card.title}
-                  </h3>
-                  <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>What:</strong>{" "}
-                    {renderInlineCode(card.what)}
-                  </p>
-                  <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-                      Why now:
-                    </strong>{" "}
-                    {renderInlineCode(card.whyNow)}
-                  </p>
-                  {card.tryInTerminal && (
-                    <div style={{ marginTop: 4 }}>
+                <RuneCallout key={card.conceptKey} tone="info" title={card.title}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                    <div>
+                      <RuneBadge variant="accent" mono>
+                        {card.asvsRef}
+                      </RuneBadge>
+                    </div>
+                    <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                      <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                        What:
+                      </strong>{" "}
+                      {renderInlineCode(card.what)}
+                    </p>
+                    <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                      <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                        Why now:
+                      </strong>{" "}
+                      {renderInlineCode(card.whyNow)}
+                    </p>
+                    {card.tryInTerminal && (
                       <CodeViewer
                         code={card.tryInTerminal}
                         language="bash"
                         label="Try in terminal"
                         onPasteToTerminal={onSendToTerminal}
                       />
-                    </div>
-                  )}
-                </section>
+                    )}
+                  </div>
+                </RuneCallout>
               ))}
             </div>
           )}
@@ -305,11 +292,7 @@ export function MentorPane({
               disabled={busy || !objective.trim()}
               onClick={() => void handleRunAgent()}
             >
-              {busy ? (
-                <PlaySendIcon size={12} strokeWidth={1.6} />
-              ) : (
-                <SendPaperIcon size={13} strokeWidth={1.6} />
-              )}
+              {busy ? <PlayIcon size={13} /> : <SendSquareIcon size={14} />}
               {busy ? "Running…" : "Send"}
             </button>
           </div>

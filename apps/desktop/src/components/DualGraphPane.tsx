@@ -8,10 +8,11 @@ import {
   ReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import type { GraphEdgeData, GraphNodeData } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { RefreshIcon } from "./PentaIcons";
+import { RuneBadge } from "./RunePrimitives";
 
 interface Props {
   assetNodes: GraphNodeData[];
@@ -105,7 +106,7 @@ export function DualGraphPane({
         </div>
 
         <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
-          <RefreshCw size={12} />
+          <RefreshIcon size={14} />
           Refresh
         </button>
       </div>
@@ -173,7 +174,9 @@ export function DualGraphPane({
               }}
             >
               <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
-                <span className="wb-pill accent mono">{selectedNode.kind.toLowerCase()}</span>
+                <RuneBadge variant="accent" mono>
+                  {selectedNode.kind.toLowerCase()}
+                </RuneBadge>
                 <button
                   type="button"
                   className="wb-btn wb-btn-xs wb-btn-ghost"

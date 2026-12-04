@@ -1,6 +1,5 @@
-import { Check } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
-import { CopySheetIcon, ShellBlockIcon } from "./PentaIcons";
+import { CheckIcon, CodeSquareIcon, CopyIcon } from "./PentaIcons";
 
 interface CodeViewerProps {
   code: string;
@@ -275,7 +274,7 @@ export function CodeViewer({
           <span className="pro-code-lang">{label ?? language}</span>
           <div className="wb-toolbar-group">
             <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={handleCopy}>
-              {copied ? <Check size={11} /> : <CopySheetIcon size={12} strokeWidth={1.6} />}
+              {copied ? <CheckIcon size={12} /> : <CopyIcon size={13} />}
               {copied ? "Copied" : "Copy"}
             </button>
             {onPasteToTerminal && (
@@ -284,7 +283,7 @@ export function CodeViewer({
                 className="wb-btn wb-btn-xs"
                 onClick={() => onPasteToTerminal(code)}
               >
-                <ShellBlockIcon size={12} strokeWidth={1.6} />
+                <CodeSquareIcon size={13} />
                 Paste to terminal
               </button>
             )}
@@ -294,7 +293,7 @@ export function CodeViewer({
       <div className="pro-code-body">
         {renderedLines.map((content, idx) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: static line table rendered from immutable text
-          <div key={idx} className="pro-code-line">
+          <div key={idx} className={`pro-code-line ${showLineNumbers ? "" : "no-ln"}`}>
             {showLineNumbers && <span className="pro-code-ln">{idx + 1}</span>}
             <span className="pro-code-txt">{content}</span>
           </div>

@@ -1,6 +1,7 @@
 import type { PendingApproval } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { AlertShieldIcon } from "./PentaIcons";
+import { CloseIcon, ShieldWarningIcon } from "./PentaIcons";
+import { RuneBadge } from "./RunePrimitives";
 
 interface Props {
   approval: PendingApproval | null;
@@ -21,28 +22,45 @@ export function ApprovalModal({ approval, onApprove, onDeny }: Props) {
       aria-labelledby="approval-title"
     >
       <div className="wb-modal">
-        <div className="wb-toolbar-group">
-          <AlertShieldIcon size={17} strokeWidth={1.6} style={{ color: "var(--accent)" }} />
-          <h2 id="approval-title" style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>
-            Operator approval required
-          </h2>
+        <div className="rune-dialog-head">
+          <div className="wb-toolbar-group">
+            <ShieldWarningIcon size={17} style={{ color: "var(--sem-warn)" }} />
+            <h2 id="approval-title" style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>
+              Operator approval required
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="wb-term-icon-btn"
+            aria-label="Close dialog"
+            onClick={onDeny}
+          >
+            <CloseIcon size={14} />
+          </button>
         </div>
 
-        <p style={{ fontSize: "var(--text-sm)", color: "var(--ink-primary)" }}>
-          {approval.actionSummary}
-        </p>
+        <div className="rune-dialog-body">
+          <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+            <p style={{ fontSize: "var(--text-sm)", color: "var(--ink-primary)" }}>
+              {approval.actionSummary}
+            </p>
+            <RuneBadge variant="warn">{approval.risk}</RuneBadge>
+          </div>
 
-        <CodeViewer
-          code={approval.commandPreview}
-          language="bash"
-          label={`Command preview (${approval.risk})`}
-          showLineNumbers={false}
-        />
+          <CodeViewer
+            code={approval.commandPreview}
+            language="bash"
+            label="Command preview"
+            showLineNumbers={false}
+          />
 
-        <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>{approval.reason}</p>
+          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+            {approval.reason}
+          </p>
+        </div>
 
-        <div className="wb-toolbar-group" style={{ justifyContent: "flex-end", marginTop: 4 }}>
-          <button type="button" className="wb-btn" onClick={onDeny}>
+        <div className="rune-dialog-footer">
+          <button type="button" className="wb-btn wb-btn-ghost" onClick={onDeny}>
             Cancel
           </button>
           <button type="button" className="wb-btn wb-btn-primary" onClick={onApprove}>

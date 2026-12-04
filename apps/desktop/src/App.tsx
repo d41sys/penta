@@ -1,4 +1,3 @@
-import { Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
@@ -7,18 +6,21 @@ import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
 import { MentorPane } from "./components/MentorPane";
 import {
+  AddIcon,
+  CloseIcon,
+  Columns2Icon,
+  FlaskIcon,
+  Home2Icon,
+  MagnifierIcon,
+  MoonIcon,
   PANE_ICONS,
-  PlaySendIcon,
-  PracticeLabIcon,
-  ProxyPulseIcon,
-  SearchLensIcon,
-  SplitDownIcon,
-  SplitRightIcon,
-  ThemeMoonIcon,
-  ThemeSunIcon,
-  WorkspaceHomeIcon,
+  PlayIcon,
+  RadioMinimalisticIcon,
+  Rows2Icon,
+  Sun2Icon,
 } from "./components/PentaIcons";
 import { PluginSidebar } from "./components/PluginSidebar";
+import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
 import { SettingsPane } from "./components/SettingsPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
@@ -1003,11 +1005,7 @@ export function App() {
             }
             onClick={() => openBlockInNewTab("settings")}
           >
-            <WorkspaceHomeIcon
-              size={15}
-              strokeWidth={1.6}
-              style={{ color: "var(--ink-secondary)" }}
-            />
+            <Home2Icon size={15} style={{ color: "var(--ink-secondary)" }} />
             <span>{scopeHosts[0] ?? "Default"}</span>
           </button>
 
@@ -1023,13 +1021,19 @@ export function App() {
                 tabIndex={isActive ? 0 : -1}
                 className={`tern-tab ${isActive ? "active" : ""}`}
                 onClick={() => setActiveTabId(tab.id)}
+                onAuxClick={(e) => {
+                  if (e.button === 1 && tabs.length > 1) {
+                    e.preventDefault();
+                    handleCloseTab(tab.id);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     setActiveTabId(tab.id);
                   }
                 }}
               >
-                <span>{tabDisplayTitle(tab.root)}</span>
+                <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
                 {tabs.length > 1 && (
                   <button
                     type="button"
@@ -1040,7 +1044,7 @@ export function App() {
                       handleCloseTab(tab.id);
                     }}
                   >
-                    <X size={11} strokeWidth={1.5} />
+                    <CloseIcon size={11} />
                   </button>
                 )}
               </div>
@@ -1057,19 +1061,19 @@ export function App() {
               onClick={() => {
                 const rect = addBtnRef.current?.getBoundingClientRect();
                 if (rect) {
-                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 296));
+                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 300));
                 }
                 setAddMenuOpen((o) => !o);
               }}
             >
-              <Plus size={15} strokeWidth={1.5} />
+              <AddIcon size={15} />
             </button>
 
             {addMenuOpen && (
               <div className="tern-popover" style={{ left: addMenuLeft }}>
                 <div className="tern-popover-head">
                   <span>Open tab or split</span>
-                  <span>⌘K</span>
+                  <RuneKeybind shortcut="⌘K" variant="ghost" />
                 </div>
                 {PANE_CATALOG.map((item) => {
                   const Icon = PANE_ICONS[item.kind];
@@ -1081,10 +1085,10 @@ export function App() {
                         onClick={() => openBlockInNewTab(item.kind)}
                       >
                         <span className="wb-toolbar-group">
-                          {Icon && <Icon size={14} strokeWidth={1.6} className="tern-pane-icon" />}
+                          {Icon && <Icon size={15} className="tern-pane-icon" />}
                           <span>{item.title}</span>
                         </span>
-                        {item.shortcut && <span className="wb-kbd">{item.shortcut}</span>}
+                        {item.shortcut && <RuneKeybind shortcut={item.shortcut} />}
                       </button>
                       <button
                         type="button"
@@ -1093,7 +1097,7 @@ export function App() {
                         title={`Split ${item.title} right`}
                         onClick={() => splitFocusedWith(item.kind, "horizontal")}
                       >
-                        <SplitRightIcon size={13} strokeWidth={1.6} />
+                        <Columns2Icon size={14} />
                       </button>
                       <button
                         type="button"
@@ -1102,7 +1106,7 @@ export function App() {
                         title={`Split ${item.title} down`}
                         onClick={() => splitFocusedWith(item.kind, "vertical")}
                       >
-                        <SplitDownIcon size={13} strokeWidth={1.6} />
+                        <Rows2Icon size={14} />
                       </button>
                     </div>
                   );
@@ -1112,7 +1116,6 @@ export function App() {
           </div>
         </div>
 
-        {/* Exact Tern Right Toolbar: Thin-Stroke Monochrome Icons (Zero Chunky Boxes) */}
         <div className="tern-tabbar-right">
           <button
             type="button"
@@ -1121,7 +1124,7 @@ export function App() {
             title="Split right (⌘D)"
             onClick={() => splitFocusedWith("terminal", "horizontal")}
           >
-            <SplitRightIcon size={15} strokeWidth={1.55} />
+            <Columns2Icon size={16} />
           </button>
 
           <button
@@ -1131,7 +1134,7 @@ export function App() {
             title="Split down (⌘⇧D)"
             onClick={() => splitFocusedWith("terminal", "vertical")}
           >
-            <SplitDownIcon size={15} strokeWidth={1.55} />
+            <Rows2Icon size={16} />
           </button>
 
           <button
@@ -1141,7 +1144,7 @@ export function App() {
             title="Command palette (⌘K)"
             onClick={() => setPaletteOpen(true)}
           >
-            <SearchLensIcon size={15} strokeWidth={1.55} />
+            <MagnifierIcon size={16} />
           </button>
 
           <button
@@ -1151,8 +1154,8 @@ export function App() {
             title={proxyAddr ? `Stop MITM Proxy (${proxyAddr})` : "Start MITM Proxy (:8788)"}
             onClick={() => void handleToggleProxy()}
           >
-            <ProxyPulseIcon size={15} strokeWidth={1.55} />
-            {proxyAddr && <span>:{proxyAddr.split(":")[1] ?? proxyAddr}</span>}
+            <RadioMinimalisticIcon size={16} />
+            {proxyAddr && <span className="mono">:{proxyAddr.split(":")[1] ?? proxyAddr}</span>}
           </button>
 
           {labBaseUrl ? (
@@ -1164,7 +1167,7 @@ export function App() {
               title={`Run assessment on Practice Lab (${labBaseUrl})`}
               onClick={() => void handleRunAssessment()}
             >
-              <PlaySendIcon size={14} strokeWidth={1.6} />
+              <PlayIcon size={14} />
               <span>{assessmentBusy ? "Scanning…" : "Assess"}</span>
             </button>
           ) : (
@@ -1175,7 +1178,7 @@ export function App() {
               title="Start Practice Lab"
               onClick={() => void handleStartLab()}
             >
-              <PracticeLabIcon size={15} strokeWidth={1.55} />
+              <FlaskIcon size={16} />
             </button>
           )}
 
@@ -1186,11 +1189,7 @@ export function App() {
             title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
-            {theme === "dark" ? (
-              <ThemeSunIcon size={15} strokeWidth={1.55} />
-            ) : (
-              <ThemeMoonIcon size={15} strokeWidth={1.55} />
-            )}
+            {theme === "dark" ? <Sun2Icon size={16} /> : <MoonIcon size={16} />}
           </button>
         </div>
       </header>
@@ -1234,15 +1233,7 @@ export function App() {
         })}
       </main>
 
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`tern-toast ${toast.tone === "error" ? "error" : ""}`}
-        >
-          <span>{toast.text}</span>
-        </div>
-      )}
+      {toast && <RuneToast text={toast.text} tone={toast.tone} onClose={() => setToast(null)} />}
 
       <CommandPalette
         open={paletteOpen}
