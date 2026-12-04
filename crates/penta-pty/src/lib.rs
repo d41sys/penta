@@ -236,9 +236,17 @@ mod tests {
         let bus = EventBus::new();
         let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
         let (session, mut rx) = PtySession::spawn(&cfg, bus)?;
-        session.write_input(b"echo PENTA_PTY_OK\nexit\n")?;
+        #[cfg(windows)]
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            session.write_input(b"echo PENTA_PTY_OK\r\nexit\r\n")?;
+        }
+        #[cfg(not(windows))]
+        {
+            session.write_input(b"echo PENTA_PTY_OK\nexit\n")?;
+        }
         let mut captured = String::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
                 Ok(Some(chunk)) => {
@@ -251,7 +259,10 @@ mod tests {
                 Err(_) => continue,
             }
         }
-        assert!(captured.contains("PENTA_PTY_OK"));
+        assert!(
+            captured.contains("PENTA_PTY_OK"),
+            "expected PENTA_PTY_OK in PTY output, got: {captured:?}"
+        );
         Ok(())
     }
 }
