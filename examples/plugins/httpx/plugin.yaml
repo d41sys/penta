@@ -1,0 +1,56 @@
+apiVersion: penta/v1
+id: httpx
+name: httpx
+version: 1.6.10
+summary: Fast HTTP prober for status codes, titles, TLS info, and tech detection.
+license: MIT
+
+capabilities:
+  - http-probe
+  - tech-detect
+
+suggest_when:
+  asset_types:
+    - domain
+    - host
+    - http_origin
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: httpx
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_macOS_arm64.zip
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+      linux-amd64:
+        url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_linux_amd64.zip
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+
+actions:
+  - name: probe_origin
+    description: Probe a scoped URL for HTTP status, page title, headers, and detected tech stack.
+    risk: passive
+    args_template:
+      - "-silent"
+      - "-json"
+      - "-title"
+      - "-tech-detect"
+      - "-status-code"
+      - "-u"
+      - "{{target_url}}"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+    output:
+      format: jsonl
+      ingest_as: asset_fingerprint
+
+guide: GUIDE.md

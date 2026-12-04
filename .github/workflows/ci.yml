@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Smoke test penta CLI
+        run: |
+          cargo run -p penta-cli -- version
+          cargo run -p penta-cli -- lab list
+
+  desktop-ui:
+    name: Desktop UI (Lint · Typecheck · Test · Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint (Biome)
+        run: npm run lint
+      - name: Typecheck (tsc)
+        run: npm run typecheck
+      - name: Unit tests (Vitest)
+        run: npm run test
+      - name: Production build (Vite)
+        run: npm run build
+
+  security-audit:
+    name: Security & Spec Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify reference plugin manifests and beginner guides exist
+        run: |
+          for dir in examples/plugins/*; do
+            test -f "$dir/plugin.yaml"
+            test -f "$dir/GUIDE.md"
+          done
+      - name: Verify diagrams are self-contained HTML with accessible SVG titles
+        run: |
+          for html in docs/diagrams/*.html; do
+            grep -q 'role="img"' "$html"
+            grep -q 'aria-labelledby=' "$html"
+          done

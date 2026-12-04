@@ -1,0 +1,13 @@
+[package]
+name = "penta-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MCP, Luau, and Tier 0/1/2 runtimes."
+
+[dependencies]
+penta-policy = { path = "../penta-policy" }
+
+[lints]
+workspace = true

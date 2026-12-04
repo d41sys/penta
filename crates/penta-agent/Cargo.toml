@@ -1,0 +1,14 @@
+[package]
+name = "penta-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "2-phase LLM orchestration, Minimal Mentor Lens, PoC Verifier, and ACP client for Penta."
+
+[dependencies]
+penta-core = { path = "../penta-core" }
+penta-policy = { path = "../penta-policy" }
+
+[lints]
+workspace = true

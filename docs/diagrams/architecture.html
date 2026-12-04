@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Penta System Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:      #f8fafc;
+      --color-paper-2:    #f1f5f9;
+      --color-surface:    #ffffff;
+      --color-ink:        #1e293b;
+      --color-muted:      #475569;
+      --color-soft:       #526071;
+      --color-rule:       rgba(30, 41, 59, 0.12);
+      --color-accent:     #1d4ed8;
+      --color-link:       #2563eb;
+      --font-sans:        'Geist', system-ui, sans-serif;
+      --font-serif:       'Instrument Serif', Georgia, serif;
+      --font-mono:        'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1120px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 0.4rem;
+    }
+
+    .subtitle {
+      font-size: 0.9rem;
+      color: var(--color-muted);
+      margin-bottom: 1.5rem;
+      max-width: 68ch;
+      line-height: 1.5;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+
+    .cards {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr 0.85fr;
+      gap: 1rem;
+      margin-top: 1.75rem;
+    }
+
+    .card {
+      background: var(--color-surface);
+      border: 1px solid var(--color-rule);
+      border-radius: 6px;
+      padding: 1.1rem 1.25rem;
+    }
+
+    .card .eyebrow { margin-bottom: 0.4rem; font-size: 0.62rem; }
+    .card-header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; }
+    .card-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--color-ink); }
+    .card-dot.accent { background: var(--color-accent); }
+    .card-dot.muted { background: var(--color-muted); }
+    .card h3 { font-size: 0.88rem; font-weight: 600; color: var(--color-ink); }
+    .card p { font-size: 0.8rem; color: var(--color-muted); line-height: 1.5; }
+
+    footer {
+      margin-top: 1.75rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--color-rule);
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: var(--color-soft);
+      display: flex;
+      justify-content: space-between;
+    }
+
+    @media (max-width: 780px) {
+      .cards { grid-template-columns: 1fr; }
+    }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · Penta v0.1</p>
+    <h1>Workspace Runtime First, LLM Orchestration Second</h1>
+    <p class="subtitle">Manual terminal runs, on-demand plugins, and AI agents all traverse one event bus and policy gate—keeping local workspaces fast, auditable, and zero-bloat.</p>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 512" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="penta-arch-title penta-arch-desc">
+        <title id="penta-arch-title">Penta System Architecture</title>
+        <desc id="penta-arch-desc">System architecture showing the Tauri v2 desktop app, CLI, and bundled local practice lab connecting over native IPC to a unified pure-Rust workspace runtime with an event bus, policy and MITM proxy gate, SQLite WAL storage, optional LLM/ACP and mentor lens, and on-demand JIT plugin host reaching scoped targets.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+          </marker>
+        </defs>
+
+        <!-- Clean minimalist canvas -->
+        <rect width="100%" height="100%" fill="#f8fafc"/>
+
+        <!-- ZONES (drawn first) -->
+        <!-- Zone 1: Operator Surface -->
+        <rect x="24" y="24" width="212" height="396" rx="8" fill="rgba(30,41,59,0.02)" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+        <rect x="36" y="28" width="124" height="12" rx="2" fill="#f8fafc"/>
+        <text x="98" y="37" fill="#526071" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">OPERATOR SURFACE</text>
+
+        <!-- Zone 2: Workspace Runtime Core -->
+        <rect x="300" y="24" width="280" height="396" rx="8" fill="rgba(30,41,59,0.02)" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+        <rect x="312" y="28" width="152" height="12" rx="2" fill="#f8fafc"/>
+        <text x="388" y="37" fill="#526071" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">WORKSPACE RUNTIME CORE</text>
+
+        <!-- Zone 3: Intelligence & Execution -->
+        <rect x="660" y="24" width="276" height="396" rx="8" fill="rgba(30,41,59,0.02)" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+        <rect x="672" y="28" width="148" height="12" rx="2" fill="#f8fafc"/>
+        <text x="746" y="37" fill="#526071" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">INTELLIGENCE &amp; PLUGINS</text>
+
+        <!-- CONNECTORS (drawn before nodes, all orthogonal, fanned ports, 8px label gap) -->
+        <!-- 1. Desktop Workspace -> Event Bus & Runtime -->
+        <line x1="220" y1="96" x2="320" y2="96" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="238" y="76" width="64" height="12" rx="2" fill="#f8fafc"/>
+        <text x="270" y="85" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">NATIVE IPC</text>
+
+        <!-- 2. Penta CLI -> Event Bus & Runtime (elbow right+up) -->
+        <path d="M 220,236 H 260 Q 268,236 268,228 V 136 Q 268,128 276,128 H 320" fill="none" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="232" y="176" width="28" height="12" rx="2" fill="#f8fafc"/>
+        <text x="246" y="185" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">CLI</text>
+
+        <!-- 3. Event Bus -> Policy & Proxy Gate -->
+        <line x1="440" y1="152" x2="440" y2="200" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="448" y="170" width="44" height="12" rx="2" fill="#f8fafc"/>
+        <text x="470" y="179" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ENFORCE</text>
+
+        <!-- 4. Policy & Proxy Gate -> SQLite WAL & Blobs -->
+        <line x1="440" y1="280" x2="440" y2="320" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="448" y="294" width="40" height="12" rx="2" fill="#f8fafc"/>
+        <text x="468" y="303" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">RECORD</text>
+
+        <!-- 5. Event Bus -> LLM & Mentor Lens (passive stream, dashed) -->
+        <line x1="560" y1="96" x2="680" y2="96" stroke="#475569" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <rect x="594" y="76" width="52" height="12" rx="2" fill="#f8fafc"/>
+        <text x="620" y="85" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">EVENTS</text>
+
+        <!-- 6. LLM & Mentor Lens -> Event Bus (proposed actions) -->
+        <line x1="680" y1="128" x2="560" y2="128" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="590" y="136" width="60" height="12" rx="2" fill="#f8fafc"/>
+        <text x="620" y="145" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ACTIONS</text>
+
+        <!-- 7. Policy & Proxy Gate -> JIT Plugin Host -->
+        <line x1="560" y1="240" x2="680" y2="240" stroke="#475569" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="590" y="220" width="60" height="12" rx="2" fill="#f8fafc"/>
+        <text x="620" y="229" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SANDBOX</text>
+
+        <!-- 8. LLM & Mentor Lens -> JIT Plugin Host (JIT suggestion) -->
+        <line x1="798" y1="152" x2="798" y2="200" stroke="#475569" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <rect x="806" y="170" width="52" height="12" rx="2" fill="#f8fafc"/>
+        <text x="832" y="179" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">JIT REQ</text>
+
+        <!-- 9. JIT Plugin Host -> Scoped Target -->
+        <line x1="798" y1="280" x2="798" y2="320" stroke="#2563eb" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="806" y="294" width="52" height="12" rx="2" fill="#f8fafc"/>
+        <text x="832" y="303" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">PROXIED</text>
+
+        <!-- 10. Policy & Proxy Gate -> Local Practice Lab (elbow left+down, optional dashed) -->
+        <path d="M 320,260 H 284 Q 276,260 276,268 V 348 Q 276,356 268,356 H 220" fill="none" stroke="#2563eb" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow-link)"/>
+        <rect x="284" y="300" width="28" height="12" rx="2" fill="#f8fafc"/>
+        <text x="298" y="309" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">LAB</text>
+
+        <!-- NODES (9 total, drawn after connectors) -->
+
+        <!-- Node 1: Desktop Workspace -->
+        <rect x="40" y="72" width="180" height="80" rx="6" fill="#f8fafc"/>
+        <rect x="40" y="72" width="180" height="80" rx="6" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+        <rect x="48" y="78" width="28" height="12" rx="2" fill="transparent" stroke="rgba(30,41,59,0.35)" stroke-width="0.8"/>
+        <text x="62" y="87" fill="#475569" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+        <text x="130" y="116" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Desktop Workspace</text>
+        <text x="130" y="134" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">tauri · webgl · xyflow</text>
+
+        <!-- Node 2: Penta CLI -->
+        <rect x="40" y="200" width="180" height="72" rx="6" fill="#f8fafc"/>
+        <rect x="40" y="200" width="180" height="72" rx="6" fill="rgba(71,85,105,0.07)" stroke="#526071" stroke-width="1"/>
+        <rect x="48" y="206" width="28" height="12" rx="2" fill="transparent" stroke="rgba(82,96,113,0.45)" stroke-width="0.8"/>
+        <text x="62" y="215" fill="#475569" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CLI</text>
+        <text x="130" y="240" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Penta CLI</text>
+        <text x="130" y="256" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">penta init · run · lab</text>
+
+        <!-- Node 3: Local Practice Lab (optional) -->
+        <rect x="40" y="320" width="180" height="72" rx="6" fill="#f8fafc"/>
+        <rect x="40" y="320" width="180" height="72" rx="6" fill="rgba(30,41,59,0.02)" stroke="rgba(30,41,59,0.28)" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="48" y="326" width="28" height="12" rx="2" fill="transparent" stroke="rgba(30,41,59,0.30)" stroke-width="0.8"/>
+        <text x="62" y="335" fill="#526071" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">LAB</text>
+        <text x="130" y="360" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Local Practice Lab</text>
+        <text x="130" y="376" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">127.0.0.1 · safe target</text>
+
+        <!-- Node 4: Event Bus & Runtime (FOCAL 1) -->
+        <rect x="320" y="72" width="240" height="80" rx="6" fill="#f8fafc"/>
+        <rect x="320" y="72" width="240" height="80" rx="6" fill="rgba(29,78,216,0.06)" stroke="#1d4ed8" stroke-width="1.2"/>
+        <rect x="328" y="78" width="36" height="12" rx="2" fill="transparent" stroke="rgba(29,78,216,0.45)" stroke-width="0.8"/>
+        <text x="346" y="87" fill="#1d4ed8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CORE</text>
+        <text x="440" y="116" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Event Bus &amp; Runtime</text>
+        <text x="440" y="134" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">rust core · pty · events</text>
+
+        <!-- Node 5: Policy & Proxy Gate (FOCAL 2) -->
+        <rect x="320" y="200" width="240" height="80" rx="6" fill="#f8fafc"/>
+        <rect x="320" y="200" width="240" height="80" rx="6" fill="rgba(29,78,216,0.06)" stroke="#1d4ed8" stroke-width="1.2"/>
+        <rect x="328" y="206" width="36" height="12" rx="2" fill="transparent" stroke="rgba(29,78,216,0.45)" stroke-width="0.8"/>
+        <text x="346" y="215" fill="#1d4ed8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">GATE</text>
+        <text x="440" y="244" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Policy &amp; Proxy Gate</text>
+        <text x="440" y="262" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">scope · dns pin · ast · tls</text>
+
+        <!-- Node 6: SQLite WAL & Blobs (store) -->
+        <rect x="320" y="320" width="240" height="72" rx="6" fill="#f8fafc"/>
+        <rect x="320" y="320" width="240" height="72" rx="6" fill="rgba(30,41,59,0.04)" stroke="#475569" stroke-width="1"/>
+        <rect x="328" y="326" width="40" height="12" rx="2" fill="transparent" stroke="rgba(71,85,105,0.45)" stroke-width="0.8"/>
+        <text x="348" y="335" fill="#475569" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
+        <text x="440" y="360" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">SQLite WAL &amp; Blobs</text>
+        <text x="440" y="376" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">dual graphs · traffic · md</text>
+
+        <!-- Node 7: LLM & Mentor Lens -->
+        <rect x="680" y="72" width="236" height="80" rx="6" fill="#f8fafc"/>
+        <rect x="680" y="72" width="236" height="80" rx="6" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+        <rect x="688" y="78" width="24" height="12" rx="2" fill="transparent" stroke="rgba(30,41,59,0.35)" stroke-width="0.8"/>
+        <text x="700" y="87" fill="#475569" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AI</text>
+        <text x="798" y="116" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">LLM &amp; Mentor Lens</text>
+        <text x="798" y="134" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">planner · acp · mentor</text>
+
+        <!-- Node 8: JIT Plugin Host -->
+        <rect x="680" y="200" width="236" height="80" rx="6" fill="#f8fafc"/>
+        <rect x="680" y="200" width="236" height="80" rx="6" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+        <rect x="688" y="206" width="48" height="12" rx="2" fill="transparent" stroke="rgba(30,41,59,0.35)" stroke-width="0.8"/>
+        <text x="712" y="215" fill="#475569" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PLUGINS</text>
+        <text x="798" y="244" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">JIT Plugin Host</text>
+        <text x="798" y="262" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">mcp · luau · oci/ssh</text>
+
+        <!-- Node 9: Scoped Target (external) -->
+        <rect x="680" y="320" width="236" height="72" rx="6" fill="#f8fafc"/>
+        <rect x="680" y="320" width="236" height="72" rx="6" fill="rgba(30,41,59,0.03)" stroke="rgba(30,41,59,0.32)" stroke-width="1"/>
+        <rect x="688" y="326" width="28" height="12" rx="2" fill="transparent" stroke="rgba(30,41,59,0.32)" stroke-width="0.8"/>
+        <text x="702" y="335" fill="#526071" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="798" y="360" fill="#1e293b" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Scoped Target</text>
+        <text x="798" y="376" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">authorized host · api</text>
+
+        <!-- LEGEND STRIP (horizontal at bottom) -->
+        <line x1="24" y1="452" x2="936" y2="452" stroke="rgba(30,41,59,0.12)" stroke-width="0.8"/>
+        <text x="24" y="472" fill="#526071" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <!-- Legend item 1: Focal Core -->
+        <rect x="108" y="463" width="14" height="10" rx="2" fill="rgba(29,78,216,0.06)" stroke="#1d4ed8" stroke-width="1.2"/>
+        <text x="128" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Focal Core / Choke Point</text>
+
+        <!-- Legend item 2: Standard Component -->
+        <rect x="296" y="463" width="14" height="10" rx="2" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+        <text x="316" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Runtime Service</text>
+
+        <!-- Legend item 3: Optional / Passive -->
+        <rect x="444" y="463" width="14" height="10" rx="2" fill="rgba(30,41,59,0.02)" stroke="rgba(30,41,59,0.32)" stroke-width="1" stroke-dasharray="3,2"/>
+        <text x="464" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Optional Lab</text>
+
+        <!-- Legend item 4: Primary Flow -->
+        <line x1="572" y1="468" x2="600" y2="468" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <text x="608" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Primary Path</text>
+
+        <!-- Legend item 5: Proxied Network -->
+        <line x1="712" y1="468" x2="740" y2="468" stroke="#2563eb" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="748" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Scoped Network</text>
+
+        <!-- Legend item 6: Async Event -->
+        <line x1="856" y1="468" x2="884" y2="468" stroke="#475569" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="892" y="472" fill="#475569" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">Async</text>
+      </svg>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <p class="eyebrow">SHARED BRAIN</p>
+        <div class="card-header">
+          <span class="card-dot accent"></span>
+          <h3>Manual + Auto Unified</h3>
+        </div>
+        <p>Commands run in the built-in terminal and probes run by AI emit the same typed events into SQLite, keeping notes, traffic, and graphs synchronized.</p>
+      </div>
+      <div class="card">
+        <p class="eyebrow">SINGLE CHOKE POINT</p>
+        <div class="card-header">
+          <span class="card-dot"></span>
+          <h3>Policy Before Execution</h3>
+        </div>
+        <p>Every tool—Tier 0 HTTP, Tier 1 binary/MCP, or Tier 2 container—passes through one scope allowlist, dial-time DNS pin, and Bash AST check.</p>
+      </div>
+      <div class="card">
+        <p class="eyebrow">ZERO BLOAT</p>
+        <div class="card-header">
+          <span class="card-dot muted"></span>
+          <h3>Offline-Ready Core</h3>
+        </div>
+        <p>Starts with zero installed scanners and no PostgreSQL dependency. Works manually even without an LLM key.</p>
+      </div>
+    </div>
+
+    <footer>
+      <span>PENTA · MVP ARCHITECTURE SPEC</span>
+      <span>MINIMALIST BLUE / GRAY / WHITE</span>
+    </footer>
+  </div>
+</body>
+</html>

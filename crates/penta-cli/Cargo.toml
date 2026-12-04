@@ -1,0 +1,19 @@
+[package]
+name = "penta-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native cross-OS CLI for the Penta zero-bloat AI red-team workspace."
+
+[[bin]]
+name = "penta"
+path = "src/main.rs"
+
+[dependencies]
+penta-core = { path = "../penta-core" }
+penta-lab = { path = "../penta-lab" }
+penta-policy = { path = "../penta-policy" }
+
+[lints]
+workspace = true

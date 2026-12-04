@@ -1,0 +1,10 @@
+[package]
+name = "penta-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-OS PTY terminal session bridge for Penta (Unix PTY + Windows ConPTY)."
+
+[lints]
+workspace = true

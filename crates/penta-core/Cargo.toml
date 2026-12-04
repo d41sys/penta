@@ -1,0 +1,10 @@
+[package]
+name = "penta-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core workspace runtime, event bus, dual graphs, and local engagement ledger for Penta."
+
+[lints]
+workspace = true

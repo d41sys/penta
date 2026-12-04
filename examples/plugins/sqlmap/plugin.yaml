@@ -1,0 +1,56 @@
+apiVersion: penta/v1
+id: sqlmap
+name: sqlmap
+version: 1.8.12
+summary: Automated SQL injection detection and proof-of-concept extraction tool.
+license: GPL-2.0
+
+capabilities:
+  - sqli-test
+
+suggest_when:
+  asset_types:
+    - parameterized_endpoint
+  tech:
+    - sql
+    - mysql
+    - postgres
+    - sqlite
+
+risk: intrusive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/sqlmap@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    entrypoint: ["sqlmap"]
+
+actions:
+  - name: detect_sqli
+    description: Non-destructive SQL injection check on a single scoped parameter (banner/current-db only).
+    risk: intrusive
+    args_template:
+      - "--batch"
+      - "--level=1"
+      - "--risk=1"
+      - "--banner"
+      - "-u"
+      - "{{target_url}}"
+      - "-p"
+      - "{{param}}"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      param:
+        type: string
+        required: true
+    output:
+      format: text
+      ingest_as: finding_candidate
+
+guide: GUIDE.md

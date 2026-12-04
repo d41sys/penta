@@ -1,0 +1,10 @@
+[package]
+name = "penta-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified security choke point: fail-closed scope gate, SSRF IP guard, risk policy, and nonce prompt framing."
+
+[lints]
+workspace = true

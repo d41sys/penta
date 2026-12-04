@@ -1,0 +1,23 @@
+name: Feature / Spec Task
+description: Propose or track a Penta feature or subsystem
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the capability and why it belongs in Penta.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete testable outcomes.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security Considerations
+      description: Scope gate, SSRF, sandboxing, or prompt-injection impact.
