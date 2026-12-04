@@ -1,6 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowUpRight,
+  Check,
+  Copy,
   Download,
   GitCompare,
   Play,
@@ -20,6 +22,7 @@ import type {
   TrafficExchangeItem,
   WsFrameItem,
 } from "../lib/types";
+import { CodeViewer, parseRawHttp } from "./CodeViewer";
 
 interface Props {
   section: "history" | "intercept" | "repeater";
@@ -44,6 +47,9 @@ interface Props {
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
 }
+
+type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
+type InspectorMode = "pretty" | "headers" | "raw";
 
 function methodClass(method: string): string {
   switch (method.toUpperCase()) {
@@ -77,6 +83,81 @@ function statusClass(code: number): string {
   return "";
 }
 
+function buildCurlCommand(item: TrafficExchangeItem): string {
+  const parsed = parseRawHttp(item.requestRaw);
+  const parts = [`curl -i -X ${item.method} 'http://${item.host}${item.path}'`];
+  for (const [k, v] of parsed.headers) {
+    if (k.toLowerCase() === "host" || k.toLowerCase() === "content-length") {
+      continue;
+    }
+    const safeVal = v.replace(/'/g, "'\\''");
+    parts.push(`  -H '${k}: ${safeVal}'`);
+  }
+  if (parsed.body.trim()) {
+    const safeBody = parsed.body.replace(/'/g, "'\\''");
+    parts.push(`  --data '${safeBody}'`);
+  }
+  return parts.join(" \\\n");
+}
+
+function HttpMessageView({
+  raw,
+  mode,
+  emptyText,
+}: {
+  raw: string | null | undefined;
+  mode: InspectorMode;
+  emptyText: string;
+}) {
+  if (!raw) {
+    return (
+      <div className="wb-empty">
+        <span>{emptyText}</span>
+      </div>
+    );
+  }
+  if (mode === "headers") {
+    const parsed = parseRawHttp(raw);
+    return (
+      <div className="wb-scroll">
+        <table className="wb-table">
+          <thead>
+            <tr>
+              <th style={{ width: "36%" }}>Header</th>
+              <th>Value</th>
+            </tr>
+          </thead>
+          <tbody>
+            {parsed.startLine && (
+              <tr>
+                <td className="mono syn-kw">Start line</td>
+                <td className="mono">{parsed.startLine}</td>
+              </tr>
+            )}
+            {parsed.headers.map(([k, v], i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: HTTP headers may repeat the same key
+              <tr key={`${k}-${i}`}>
+                <td className="mono syn-key">{k}</td>
+                <td className="mono" style={{ wordBreak: "break-all" }}>
+                  {v}
+                </td>
+              </tr>
+            ))}
+            {parsed.headers.length === 0 && (
+              <tr>
+                <td colSpan={2} style={{ color: "var(--ink-muted)" }}>
+                  No headers parsed.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  return <CodeViewer code={raw} language={mode === "pretty" ? "http" : "plain"} flush />;
+}
+
 export function TrafficPane({
   section,
   exchanges,
@@ -96,8 +177,12 @@ export function TrafficPane({
 }: Props) {
   const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws">("queue");
   const [searchQuery, setSearchQuery] = useState("");
+  const [statusChip, setStatusChip] = useState<StatusChip>("all");
   const [ftsIds, setFtsIds] = useState<Set<number> | null>(null);
   const [selectedId, setSelectedId] = useState<number>(0);
+  const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
+  const [resMode, setResMode] = useState<InspectorMode>("pretty");
+  const [copiedCurl, setCopiedCurl] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [editBodies, setEditBodies] = useState<Record<number, string>>({});
@@ -107,8 +192,16 @@ export function TrafficPane({
   const [repUrl, setRepUrl] = useState(`${defaultTargetUrl}/api/invoices/101`);
   const [repAuthHeader, setRepAuthHeader] = useState("");
   const [repBody, setRepBody] = useState("");
+  const [repEditTab, setRepEditTab] = useState<"headers" | "body">("headers");
+  const [repResMode, setRepResMode] = useState<InspectorMode>("pretty");
   const [repBusy, setRepBusy] = useState(false);
   const [repResponse, setRepResponse] = useState<string>("");
+  const [repMeta, setRepMeta] = useState<{
+    statusCode: number;
+    durationMs: number;
+    bytes: number;
+    trafficId: number;
+  } | null>(null);
   const [roleDiffResult, setRoleDiffResult] = useState<RoleDiffResponseItem | null>(null);
 
   const [ruleName, setRuleName] = useState("Add audit header");
@@ -138,22 +231,38 @@ export function TrafficPane({
   }, [defaultTargetUrl]);
 
   const filtered = useMemo(() => {
+    let base = exchanges;
     if (ftsIds) {
-      return exchanges.filter((e) => ftsIds.has(e.id));
+      base = base.filter((e) => ftsIds.has(e.id));
+    } else {
+      const q = searchQuery.trim().toLowerCase();
+      if (q) {
+        base = base.filter(
+          (e) =>
+            e.path.toLowerCase().includes(q) ||
+            e.host.toLowerCase().includes(q) ||
+            e.method.toLowerCase().includes(q) ||
+            e.requestRaw.toLowerCase().includes(q) ||
+            e.responseRaw.toLowerCase().includes(q),
+        );
+      }
     }
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) {
-      return exchanges;
+    if (statusChip === "2xx") {
+      return base.filter((e) => e.statusCode >= 200 && e.statusCode < 300);
     }
-    return exchanges.filter(
-      (e) =>
-        e.path.toLowerCase().includes(q) ||
-        e.host.toLowerCase().includes(q) ||
-        e.method.toLowerCase().includes(q) ||
-        e.requestRaw.toLowerCase().includes(q) ||
-        e.responseRaw.toLowerCase().includes(q),
-    );
-  }, [exchanges, searchQuery, ftsIds]);
+    if (statusChip === "4xx") {
+      return base.filter((e) => e.statusCode >= 400 && e.statusCode < 500);
+    }
+    if (statusChip === "5xx") {
+      return base.filter((e) => e.statusCode >= 500);
+    }
+    if (statusChip === "write") {
+      return base.filter((e) =>
+        ["POST", "PUT", "PATCH", "DELETE"].includes(e.method.toUpperCase()),
+      );
+    }
+    return base;
+  }, [exchanges, searchQuery, ftsIds, statusChip]);
 
   const parentRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
@@ -164,6 +273,43 @@ export function TrafficPane({
   });
 
   const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
+
+  useEffect(() => {
+    if (section !== "history" || filtered.length === 0) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const idx = filtered.findIndex((item) => item.id === selected?.id);
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
+        if (next) {
+          setSelectedId(next.id);
+        }
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const prev = filtered[Math.max(0, idx - 1)];
+        if (prev) {
+          setSelectedId(prev.id);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r" && selected) {
+        e.preventDefault();
+        onOpenInRepeater(selected.method, `http://${selected.host}${selected.path}`);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [section, filtered, selected, onOpenInRepeater]);
 
   const handleFtsSearch = async (query: string) => {
     setSearchQuery(query);
@@ -180,6 +326,15 @@ export function TrafficPane({
     } else {
       setFtsIds(null);
     }
+  };
+
+  const handleCopyCurl = () => {
+    if (!selected || typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
+    }
+    void navigator.clipboard.writeText(buildCurlCommand(selected));
+    setCopiedCurl(true);
+    window.setTimeout(() => setCopiedCurl(false), 1500);
   };
 
   const handleSendRepeater = async () => {
@@ -200,14 +355,22 @@ export function TrafficPane({
         const hdrLines = Object.entries(res.headers)
           .map(([k, v]) => `${k}: ${v}`)
           .join("\n");
-        setRepResponse(
-          `HTTP ${res.status_code} (${res.duration_ms} ms, #${res.traffic_id})\n${hdrLines}\n\n${res.body_utf8}`,
-        );
+        setRepMeta({
+          statusCode: res.status_code,
+          durationMs: res.duration_ms,
+          bytes: new TextEncoder().encode(res.body_utf8).length,
+          trafficId: res.traffic_id,
+        });
+        setRepResponse(`HTTP/1.1 ${res.status_code}\n${hdrLines}\n\n${res.body_utf8}`);
         onRefreshTraffic();
       } else {
-        setRepResponse("DNS-pinned HTTP replay runs inside Penta.app.");
+        setRepMeta(null);
+        setRepResponse(
+          "HTTP/1.1 501 Desktop Runtime Required\n\nDNS-pinned HTTP replay runs inside Penta.app.",
+        );
       }
     } catch (err) {
+      setRepMeta(null);
       setRepResponse(`Request blocked: ${String(err)}`);
     } finally {
       setRepBusy(false);
@@ -300,24 +463,45 @@ export function TrafficPane({
   };
 
   if (section === "history") {
+    const chips: Array<{ id: StatusChip; label: string }> = [
+      { id: "all", label: "All" },
+      { id: "2xx", label: "2xx" },
+      { id: "4xx", label: "4xx" },
+      { id: "5xx", label: "5xx" },
+      { id: "write", label: "POST/PUT" },
+    ];
+
     return (
       <div className="wb-pane" style={{ flex: 1 }}>
         <div className="wb-toolbar">
-          <div className="wb-toolbar-group" style={{ flex: 1, maxWidth: 520 }}>
-            <span className="wb-page-title" style={{ marginRight: 8 }}>
-              HTTP History
-            </span>
-            <Search size={13} style={{ color: "var(--ink-muted)" }} />
+          <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 220 }}>
+            <Search size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
             <input
               aria-label="Search traffic FTS5"
               value={searchQuery}
               onChange={(e) => void handleFtsSearch(e.target.value)}
-              placeholder="Filter captured HTTP traffic (URL, headers, body)..."
+              placeholder="Filter traffic (FTS5 URL, headers, body)..."
               className="wb-input mono"
-              style={{ flex: 1 }}
+              style={{ flex: 1, maxWidth: 320 }}
             />
+            <div className="wb-toolbar-group" style={{ gap: 2 }}>
+              {chips.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`pro-chip ${statusChip === c.id ? "active" : ""}`}
+                  onClick={() => setStatusChip(c.id)}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="wb-toolbar-group">
+            <button type="button" className="wb-btn" disabled={!selected} onClick={handleCopyCurl}>
+              {copiedCurl ? <Check size={12} /> : <Copy size={12} />}
+              {copiedCurl ? "Copied" : "cURL"}
+            </button>
             <button
               type="button"
               className="wb-btn"
@@ -329,7 +513,7 @@ export function TrafficPane({
               }}
             >
               <ArrowUpRight size={12} />
-              Send to Repeater
+              Repeater
             </button>
             <button
               type="button"
@@ -338,7 +522,7 @@ export function TrafficPane({
               onClick={() => void handleExportHar()}
             >
               <Download size={12} />
-              Export HAR
+              HAR
             </button>
           </div>
         </div>
@@ -360,13 +544,19 @@ export function TrafficPane({
           <div className="wb-empty">
             <strong>No HTTP traffic captured yet</strong>
             <span>
-              Start the MITM Proxy from the sidebar, send requests via Repeater, or route curl
-              through <code>HTTP_PROXY=http://127.0.0.1:8788</code>.
+              Click the Proxy toggle in the top bar, send requests via Repeater, or route curl
+              through <code className="penta-inline-code">HTTP_PROXY=http://127.0.0.1:8788</code>.
             </span>
           </div>
         ) : (
           <div className="wb-split-v">
             <div className="wb-pane wb-pane-bottom-border">
+              <div className="wb-http-head">
+                <span>#</span>
+                <span>Method</span>
+                <span>Status</span>
+                <span>Host &amp; Path</span>
+              </div>
               <div ref={parentRef} className="wb-scroll">
                 <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
                   {virtualizer.getVirtualItems().map((row) => {
@@ -406,25 +596,62 @@ export function TrafficPane({
             <div className="wb-split-h">
               <div className="wb-pane wb-pane-right-border">
                 <div className="wb-pane-header">
-                  <span>Request</span>
-                  {selected && <span className="mono">#{selected.id}</span>}
+                  <div className="wb-toolbar-group">
+                    <span>Request</span>
+                    {selected && (
+                      <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        #{selected.id}
+                      </span>
+                    )}
+                  </div>
+                  <div className="wb-seg">
+                    {(["pretty", "headers", "raw"] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`wb-seg-btn ${reqMode === m ? "active" : ""}`}
+                        onClick={() => setReqMode(m)}
+                      >
+                        {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <pre className="wb-code-pre">
-                  {selected?.requestRaw ?? "Select an exchange to inspect its request."}
-                </pre>
+                <HttpMessageView
+                  raw={selected?.requestRaw}
+                  mode={reqMode}
+                  emptyText="Select an exchange to inspect its request."
+                />
               </div>
+
               <div className="wb-pane">
                 <div className="wb-pane-header">
-                  <span>Response</span>
-                  {selected && (
-                    <span className={`mono ${statusClass(selected.statusCode)}`}>
-                      HTTP {selected.statusCode}
-                    </span>
-                  )}
+                  <div className="wb-toolbar-group">
+                    <span>Response</span>
+                    {selected && (
+                      <span className={`wb-pill mono ${statusClass(selected.statusCode)}`}>
+                        HTTP {selected.statusCode}
+                      </span>
+                    )}
+                  </div>
+                  <div className="wb-seg">
+                    {(["pretty", "headers", "raw"] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`wb-seg-btn ${resMode === m ? "active" : ""}`}
+                        onClick={() => setResMode(m)}
+                      >
+                        {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <pre className="wb-code-pre">
-                  {selected?.responseRaw ?? "Select an exchange to inspect its response."}
-                </pre>
+                <HttpMessageView
+                  raw={selected?.responseRaw}
+                  mode={resMode}
+                  emptyText="Select an exchange to inspect its response."
+                />
               </div>
             </div>
           </div>
@@ -461,13 +688,26 @@ export function TrafficPane({
             </button>
           </div>
 
-          <button
-            type="button"
-            className={`wb-btn ${interceptEnabled ? "wb-btn-primary" : ""}`}
-            onClick={() => onToggleIntercept(!interceptEnabled)}
-          >
-            {interceptEnabled ? "Intercept active" : "Enable intercept"}
-          </button>
+          <div className="wb-toolbar-group">
+            <span
+              style={{
+                fontSize: 12,
+                color: interceptEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
+              }}
+            >
+              {interceptEnabled ? "Intercept active" : "Intercept off"}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={interceptEnabled}
+              aria-label="Toggle live request intercept"
+              className={`pro-switch ${interceptEnabled ? "checked" : ""}`}
+              onClick={() => onToggleIntercept(!interceptEnabled)}
+            >
+              <span className="pro-switch-thumb" />
+            </button>
+          </div>
         </div>
 
         {notice && (
@@ -492,7 +732,7 @@ export function TrafficPane({
               <span>
                 {interceptEnabled
                   ? "Proxied requests pause here so you can inspect, modify, forward, or drop them."
-                  : "Start the MITM Proxy in the sidebar and enable intercept to hold live traffic."}
+                  : "Enable the Proxy toggle in the top bar and switch Intercept on to hold live traffic."}
               </span>
             </div>
           ) : (
@@ -503,10 +743,10 @@ export function TrafficPane({
                 return (
                   <div
                     key={item.id}
+                    className="pro-card"
                     style={{
-                      paddingBottom: "var(--space-md)",
-                      marginBottom: "var(--space-md)",
-                      borderBottom: "1px solid var(--border-subtle)",
+                      marginBottom: 12,
+                      padding: 12,
                       display: "flex",
                       flexDirection: "column",
                       gap: 8,
@@ -533,7 +773,7 @@ export function TrafficPane({
                           }
                         >
                           <Play size={11} />
-                          Modify & forward
+                          Modify &amp; forward
                         </button>
                         <button
                           type="button"
@@ -585,11 +825,10 @@ export function TrafficPane({
           <div className="wb-pane" style={{ flex: 1 }}>
             <div
               style={{
-                padding: "var(--space-sm)",
+                padding: "var(--space-sm) var(--space-md)",
                 borderBottom: "1px solid var(--border-subtle)",
-                background: "var(--bg-sidebar)",
                 display: "grid",
-                gridTemplateColumns: "1fr 100px 1fr 140px 1fr 1fr auto",
+                gridTemplateColumns: "1fr 104px 1fr 132px 1fr 1fr auto",
                 gap: 6,
               }}
             >
@@ -724,14 +963,14 @@ export function TrafficPane({
     );
   }
 
-  // Repeater section (includes DNS-pinned replay, role diff, and Tier-0 HTTP probe)
+  // Repeater section — Bruno/HTTPie unified URL bar + syntax-highlighted inspector
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
-      <div className="wb-toolbar">
-        <div className="wb-toolbar-group" style={{ flex: 1 }}>
+      <div className="wb-toolbar" style={{ gap: 8 }}>
+        <div className="pro-urlbar">
           <select
             aria-label="Replay HTTP method"
-            className="wb-select mono"
+            className={`pro-urlbar-method ${methodClass(repMethod)}`}
             value={repMethod}
             onChange={(e) => setRepMethod(e.target.value)}
           >
@@ -743,25 +982,34 @@ export function TrafficPane({
           </select>
           <input
             aria-label="Replay target URL"
-            className="wb-input mono"
-            style={{ flex: 1 }}
+            className="pro-urlbar-input"
             value={repUrl}
             onChange={(e) => setRepUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
+                e.preventDefault();
+                void handleSendRepeater();
+              }
+            }}
           />
+        </div>
+
+        <div className="wb-toolbar-group">
           <button
             type="button"
             className="wb-btn wb-btn-primary"
             disabled={repBusy}
+            title="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
             onClick={() => void handleSendRepeater()}
           >
             <Play size={11} />
-            Send
+            {repBusy ? "Sending..." : "Send"}
           </button>
           <button
             type="button"
             className="wb-btn"
             disabled={repBusy}
-            title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Asset Graph"
+            title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
             onClick={() => void handleQuickProbe()}
           >
             <Radar size={12} />
@@ -812,47 +1060,106 @@ export function TrafficPane({
       )}
 
       <div className="wb-split-h">
-        <div
-          className="wb-pane wb-pane-right-border"
-          style={{ padding: "var(--space-sm)", gap: 8 }}
-        >
-          <label className="wb-field">
-            <span>Authorization header</span>
-            <input
-              aria-label="Authorization header"
-              className="wb-input mono"
-              value={repAuthHeader}
-              onChange={(e) => setRepAuthHeader(e.target.value)}
-              placeholder="Bearer ..."
-            />
-          </label>
-          <label className="wb-field" style={{ flex: 1 }}>
-            <span>Request body</span>
-            <textarea
-              aria-label="Replay request body"
-              className="wb-textarea"
-              style={{ flex: 1 }}
-              value={repBody}
-              onChange={(e) => setRepBody(e.target.value)}
-              placeholder="Optional HTTP body..."
-            />
-          </label>
+        <div className="wb-pane wb-pane-right-border">
+          <div className="wb-pane-header">
+            <span>Request</span>
+            <div className="wb-seg">
+              <button
+                type="button"
+                className={`wb-seg-btn ${repEditTab === "headers" ? "active" : ""}`}
+                onClick={() => setRepEditTab("headers")}
+              >
+                Auth &amp; Headers
+              </button>
+              <button
+                type="button"
+                className={`wb-seg-btn ${repEditTab === "body" ? "active" : ""}`}
+                onClick={() => setRepEditTab("body")}
+              >
+                Body{repBody.trim() ? " •" : ""}
+              </button>
+            </div>
+          </div>
+
+          {repEditTab === "headers" ? (
+            <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+              <label className="wb-field">
+                <span>Authorization header</span>
+                <input
+                  aria-label="Authorization header"
+                  className="wb-input mono"
+                  value={repAuthHeader}
+                  onChange={(e) => setRepAuthHeader(e.target.value)}
+                  placeholder="Bearer eyJ..."
+                />
+              </label>
+              <span className="pro-row-hint">
+                DNS-pinned and scope-gated in Rust. Sealed Vault identities can be compared directly
+                with{" "}
+                <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>Role diff</strong>.
+              </span>
+            </div>
+          ) : (
+            <div
+              style={{
+                padding: 12,
+                flex: 1,
+                display: "flex",
+                flexDirection: "column",
+                minHeight: 0,
+              }}
+            >
+              <textarea
+                aria-label="Replay request body"
+                className="wb-textarea"
+                style={{ flex: 1 }}
+                value={repBody}
+                onChange={(e) => setRepBody(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
+                    e.preventDefault();
+                    void handleSendRepeater();
+                  }
+                }}
+                placeholder='{"amount": 100}'
+              />
+            </div>
+          )}
         </div>
 
         <div className="wb-pane">
           <div className="wb-pane-header">
-            <span>Response</span>
-            <span className="mono" style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-              DNS-pinned · Scope-gated
-            </span>
-          </div>
-          {repResponse ? (
-            <pre className="wb-code-pre">{repResponse}</pre>
-          ) : (
-            <div className="wb-empty">
-              <span>Send a scoped request to inspect raw headers, latency, and body.</span>
+            <div className="wb-toolbar-group" style={{ overflow: "hidden" }}>
+              <span style={{ whiteSpace: "nowrap" }}>Response</span>
+              {repMeta && (
+                <>
+                  <span className={`wb-pill mono ${statusClass(repMeta.statusCode)}`}>
+                    HTTP {repMeta.statusCode}
+                  </span>
+                  <span className="wb-pill mono">{repMeta.durationMs} ms</span>
+                  <span className="wb-pill mono">{repMeta.bytes} B</span>
+                </>
+              )}
             </div>
-          )}
+            <div className="wb-seg" style={{ flexShrink: 0 }}>
+              {(["pretty", "headers", "raw"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`wb-seg-btn ${repResMode === m ? "active" : ""}`}
+                  onClick={() => setRepResMode(m)}
+                >
+                  {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <HttpMessageView
+            raw={repResponse || null}
+            mode={repResMode}
+            emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+          />
         </div>
       </div>
     </div>

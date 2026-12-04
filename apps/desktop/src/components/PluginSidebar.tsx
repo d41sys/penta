@@ -11,6 +11,8 @@ interface Props {
   onPasteToTerminal: (cmd: string) => void;
 }
 
+type ToolFilter = "all" | "installed" | "tier1";
+
 export function PluginSidebar({
   plugins,
   activeGuide,
@@ -19,15 +21,25 @@ export function PluginSidebar({
   onPasteToTerminal,
 }: Props) {
   const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<ToolFilter>("all");
   const q = query.trim().toLowerCase();
-  const visible = q
-    ? plugins.filter(
-        (p) =>
-          p.id.toLowerCase().includes(q) ||
-          p.summary.toLowerCase().includes(q) ||
-          p.capabilities.some((c) => c.toLowerCase().includes(q)),
-      )
-    : plugins;
+
+  const visible = plugins.filter((p) => {
+    if (filter === "installed" && !p.installed) {
+      return false;
+    }
+    if (filter === "tier1" && p.tier !== 1) {
+      return false;
+    }
+    if (!q) {
+      return true;
+    }
+    return (
+      p.id.toLowerCase().includes(q) ||
+      p.summary.toLowerCase().includes(q) ||
+      p.capabilities.some((c) => c.toLowerCase().includes(q))
+    );
+  });
 
   const detectedCount = plugins.filter((p) => p.installed).length;
   const selected = visible.find((p) => p.id === activeGuide?.id) ?? visible[0] ?? null;
@@ -35,23 +47,38 @@ export function PluginSidebar({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <span className="wb-page-title">Tools & Guides</span>
-          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            {detectedCount} detected on PATH
-          </span>
-        </div>
-        <div className="wb-toolbar-group" style={{ width: "min(300px, 45%)" }}>
-          <Search size={13} style={{ color: "var(--ink-muted)" }} />
+        <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 200 }}>
+          <Search size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
           <input
             aria-label="Filter plugins"
             className="wb-input"
-            style={{ flex: 1 }}
+            style={{ flex: 1, maxWidth: 280 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter tools or capabilities..."
           />
+          <div className="wb-toolbar-group" style={{ gap: 2 }}>
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "installed", label: `On PATH (${detectedCount})` },
+                { id: "tier1", label: "Tier 1" },
+              ] as const
+            ).map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                className={`pro-chip ${filter === chip.id ? "active" : ""}`}
+                onClick={() => setFilter(chip.id)}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
         </div>
+        <span className="wb-pill mono">
+          {detectedCount}/{plugins.length} installed
+        </span>
       </div>
 
       <div className="wb-split-master">
@@ -76,14 +103,19 @@ export function PluginSidebar({
                       onClick={() => onSelectGuide(p)}
                     >
                       <td>
-                        <div className="mono" style={{ fontWeight: 600 }}>
+                        <div
+                          className="mono"
+                          style={{ fontWeight: 600, color: "var(--ink-bright)" }}
+                        >
                           {p.id}
                         </div>
                         <div style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
                           {p.summary}
                         </div>
                       </td>
-                      <td style={{ whiteSpace: "nowrap" }}>{p.risk}</td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <span className="wb-pill">{p.risk}</span>
+                      </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                           <span className={`wb-dot ${p.installed ? "ok" : ""}`} />
@@ -115,7 +147,7 @@ export function PluginSidebar({
           <div className="wb-pane-header">
             <span>{selected ? `${selected.name} — Usage guide` : "Tool guide"}</span>
             {selected && (
-              <span className="mono" style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
+              <span className="wb-pill mono">
                 Tier {selected.tier} · v{selected.version}
               </span>
             )}

@@ -1,13 +1,16 @@
-import { Copy, Download, Terminal } from "lucide-react";
+import { Copy, Download } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { FindingItem } from "../lib/types";
+import { CodeViewer } from "./CodeViewer";
 
 interface Props {
   findings: FindingItem[];
   onSendToTerminal: (cmd: string) => void;
   onStartLab: () => void;
 }
+
+type SevLevel = "all" | "critical" | "high" | "medium" | "low";
 
 function severityDotClass(sev: FindingItem["severity"]): string {
   switch (sev) {
@@ -23,12 +26,12 @@ function severityDotClass(sev: FindingItem["severity"]): string {
 }
 
 export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) {
-  const [sevFilter, setSevFilter] = useState<"all" | "critical" | "high" | "medium" | "low">("all");
+  const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const counts = {
-    total: findings.length,
+    all: findings.length,
     critical: findings.filter((f) => f.severity === "critical").length,
     high: findings.filter((f) => f.severity === "high").length,
     medium: findings.filter((f) => f.severity === "medium").length,
@@ -65,23 +68,48 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
     );
   };
 
+  const statItems: Array<{
+    key: SevLevel;
+    label: string;
+    dot?: string;
+    valueColor?: string;
+  }> = [
+    { key: "all", label: "Total" },
+    {
+      key: "critical",
+      label: "Critical",
+      dot: "wb-dot err",
+      valueColor: counts.critical > 0 ? "var(--sem-err)" : undefined,
+    },
+    {
+      key: "high",
+      label: "High",
+      dot: "wb-dot high",
+      valueColor: counts.high > 0 ? "var(--sem-high)" : undefined,
+    },
+    {
+      key: "medium",
+      label: "Medium",
+      dot: "wb-dot warn",
+      valueColor: counts.medium > 0 ? "var(--sem-warn)" : undefined,
+    },
+    { key: "low", label: "Low", dot: "wb-dot accent" },
+  ];
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <span className="wb-page-title">Findings</span>
-          <div className="wb-seg">
-            {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
-              <button
-                key={level}
-                type="button"
-                className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
-                onClick={() => setSevFilter(level)}
-              >
-                {level === "all" ? "All" : level[0]?.toUpperCase() + level.slice(1)}
-              </button>
-            ))}
-          </div>
+        <div className="wb-seg">
+          {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
+            <button
+              key={level}
+              type="button"
+              className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
+              onClick={() => setSevFilter(level)}
+            >
+              {level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`}
+            </button>
+          ))}
         </div>
 
         <div className="wb-toolbar-group">
@@ -92,7 +120,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             onClick={() => void handleExport("md")}
           >
             <Download size={12} />
-            Export Markdown
+            Markdown
           </button>
           <button
             type="button"
@@ -101,71 +129,31 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             onClick={() => void handleExport("sarif")}
           >
             <Copy size={12} />
-            Export SARIF
+            SARIF
           </button>
         </div>
       </div>
 
       <div className="wb-stat-strip">
-        <div className="wb-stat-card">
-          <span className="wb-stat-label">Total</span>
-          <span className="wb-stat-value">{counts.total}</span>
-        </div>
-        <div className="wb-stat-card">
-          <span
-            className="wb-stat-label"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+        {statItems.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            className={`wb-stat-card ${sevFilter === item.key ? "active" : ""}`}
+            onClick={() => setSevFilter(item.key)}
           >
-            <span className="wb-dot err" />
-            Critical
-          </span>
-          <span
-            className="wb-stat-value"
-            style={{ color: counts.critical > 0 ? "var(--sem-err)" : undefined }}
-          >
-            {counts.critical}
-          </span>
-        </div>
-        <div className="wb-stat-card">
-          <span
-            className="wb-stat-label"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-          >
-            <span className="wb-dot high" />
-            High
-          </span>
-          <span
-            className="wb-stat-value"
-            style={{ color: counts.high > 0 ? "var(--sem-high)" : undefined }}
-          >
-            {counts.high}
-          </span>
-        </div>
-        <div className="wb-stat-card">
-          <span
-            className="wb-stat-label"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-          >
-            <span className="wb-dot warn" />
-            Medium
-          </span>
-          <span
-            className="wb-stat-value"
-            style={{ color: counts.medium > 0 ? "var(--sem-warn)" : undefined }}
-          >
-            {counts.medium}
-          </span>
-        </div>
-        <div className="wb-stat-card">
-          <span
-            className="wb-stat-label"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-          >
-            <span className="wb-dot accent" />
-            Low
-          </span>
-          <span className="wb-stat-value">{counts.low}</span>
-        </div>
+            <span
+              className="wb-stat-label"
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+            >
+              {item.dot && <span className={item.dot} />}
+              {item.label}
+            </span>
+            <span className="wb-stat-value" style={{ color: item.valueColor }}>
+              {counts[item.key]}
+            </span>
+          </button>
+        ))}
       </div>
 
       {exportNotice && (
@@ -188,7 +176,7 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
             Findings appear here only after concrete proof-of-concept verification by the scanner or
             autonomous agent.
           </span>
-          <button type="button" className="wb-btn" onClick={onStartLab}>
+          <button type="button" className="wb-btn wb-btn-primary" onClick={onStartLab}>
             Start local practice lab
           </button>
         </div>
@@ -271,20 +259,12 @@ export function FindingsPane({ findings, onSendToTerminal, onStartLab }: Props) 
                 </p>
 
                 {selected.pocCurl && (
-                  <div className="penta-code-block" style={{ margin: 0 }}>
-                    <div className="penta-code-bar">
-                      <span>Replayable PoC</span>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs"
-                        onClick={() => onSendToTerminal(selected.pocCurl)}
-                      >
-                        <Terminal size={11} />
-                        Paste to terminal
-                      </button>
-                    </div>
-                    <pre>{selected.pocCurl}</pre>
-                  </div>
+                  <CodeViewer
+                    code={selected.pocCurl}
+                    language="bash"
+                    label="Replayable PoC"
+                    onPasteToTerminal={onSendToTerminal}
+                  />
                 )}
               </div>
             ) : (

@@ -19,23 +19,27 @@ export function DocsNotesPane({
 }: Props) {
   const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
 
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      onSaveNotes();
+    }
+  };
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <span className="wb-page-title">Engagement notes</span>
-          <div className="wb-seg">
-            {(["edit", "split", "preview"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                className={`wb-seg-btn ${viewMode === m ? "active" : ""}`}
-                onClick={() => setViewMode(m)}
-              >
-                {`${m[0]?.toUpperCase() ?? ""}${m.slice(1)}`}
-              </button>
-            ))}
-          </div>
+        <div className="wb-seg">
+          {(["edit", "split", "preview"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              className={`wb-seg-btn ${viewMode === m ? "active" : ""}`}
+              onClick={() => setViewMode(m)}
+            >
+              {`${m[0]?.toUpperCase() ?? ""}${m.slice(1)}`}
+            </button>
+          ))}
         </div>
 
         <div className="wb-toolbar-group">
@@ -56,6 +60,7 @@ export function DocsNotesPane({
               aria-label="Engagement notes markdown"
               value={notes}
               onChange={(e) => onChangeNotes(e.target.value)}
+              onKeyDown={handleEditorKeyDown}
               className="wb-textarea"
               style={{ flex: 1, border: "none", borderRadius: 0, padding: "var(--space-md)" }}
             />
@@ -71,6 +76,7 @@ export function DocsNotesPane({
           aria-label="Engagement notes markdown"
           value={notes}
           onChange={(e) => onChangeNotes(e.target.value)}
+          onKeyDown={handleEditorKeyDown}
           className="wb-textarea"
           style={{ flex: 1, border: "none", borderRadius: 0, padding: "var(--space-md)" }}
         />

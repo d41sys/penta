@@ -42,10 +42,28 @@
   --border-focus: rgba(27, 166, 224, 0.55);
 
   /* Exact Tern ink hierarchy */
-  --ink-bright: #eef0f3;
-  --ink-primary: #c8cad0;
-  --ink-secondary: #979ca7;
-  --ink-muted: #5f646e;
+  --ink-bright: #eceef2;
+  --ink-primary: #d0d4dc;
+  --ink-secondary: #98a0ae;
+  --ink-muted: #676f7e;
+
+  /* Tactile monochrome primary CTA (Linear / Raycast / Vercel craft — never neon cyan plastic) */
+  --cta-bg: #eceef2;
+  --cta-hover: #ffffff;
+  --cta-ink: #0e1118;
+  --input-bg: rgba(0, 0, 0, 0.28);
+
+  /* Syntax highlighting tokens (Tern / One Dark calibrated) */
+  --syn-key: #7dd3fc;
+  --syn-val: #d8dce4;
+  --syn-str: #86efac;
+  --syn-num: #fbbf24;
+  --syn-kw: #c4b5fd;
+  --syn-cmd: #38bdf8;
+  --syn-flag: #fdba74;
+  --syn-url: #93c5fd;
+  --syn-punct: #6b7280;
+  --syn-comment: #646c7b;
 
   /* Exact Tern cyan-blue accent (#1ba6e0) */
   --accent: #1ba6e0;
@@ -119,6 +137,22 @@
   --ink-primary: #1f2430;
   --ink-secondary: #525969;
   --ink-muted: #7c8291;
+
+  --cta-bg: #181c24;
+  --cta-hover: #262c38;
+  --cta-ink: #ffffff;
+  --input-bg: #ffffff;
+
+  --syn-key: #0369a1;
+  --syn-val: #1f2430;
+  --syn-str: #15803d;
+  --syn-num: #b45309;
+  --syn-kw: #6d28d9;
+  --syn-cmd: #0284c7;
+  --syn-flag: #c2410c;
+  --syn-url: #1d4ed8;
+  --syn-punct: #9ca3af;
+  --syn-comment: #8b92a1;
 
   --accent: #0e85b8;
   --accent-hover: #0a6d98;

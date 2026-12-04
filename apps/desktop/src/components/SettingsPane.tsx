@@ -1,4 +1,4 @@
-import { CheckCircle2 } from "lucide-react";
+import { CheckCircle2, Lock, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
@@ -34,6 +34,7 @@ export function SettingsPane({
   const [vaultHeader, setVaultHeader] = useState("Authorization");
   const [vaultSecret, setVaultSecret] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [integrityStatus, setIntegrityStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setAllowText(scopeHosts.join(", "));
@@ -68,207 +69,335 @@ export function SettingsPane({
       "verify_workspace_integrity",
     );
     if (res) {
+      const msg =
+        res.missing_or_corrupt.length === 0
+          ? `Verified ${res.checked_blobs} blobs · OK`
+          : `${res.missing_or_corrupt.length} blob mismatch`;
+      setIntegrityStatus(msg);
       setStatusMessage(
         res.missing_or_corrupt.length === 0
           ? `BLAKE3 integrity check passed (${res.checked_blobs} blobs verified).`
           : `Integrity mismatch on ${res.missing_or_corrupt.length} blob(s).`,
       );
     } else {
+      setIntegrityStatus("Desktop runtime required");
       setStatusMessage("BLAKE3 workspace integrity check runs inside Penta.app.");
     }
   };
 
   return (
-    <div className="wb-pane" style={{ flex: 1 }}>
-      <div className="wb-toolbar">
-        <span className="wb-page-title">Settings</span>
-        <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
-          <CheckCircle2 size={12} />
-          Verify BLAKE3 integrity
-        </button>
-      </div>
-
-      {statusMessage && (
-        <div className="wb-banner">
-          <span>{statusMessage}</span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-ghost"
-            onClick={() => setStatusMessage(null)}
+    <div className="pro-settings-wrap">
+      <div className="pro-settings-inner">
+        {statusMessage && (
+          <div
+            className="wb-banner"
+            style={{ borderRadius: 8, border: "1px solid var(--border-subtle)" }}
           >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      <div className="wb-settings-grid">
-        <section className="wb-settings-cell">
-          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Scope allowlist</h2>
-          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            Empty allowlists fail closed. Private and cloud metadata IP ranges stay blocked.
-          </p>
-          <label className="wb-field">
-            <span>Allowed hosts</span>
-            <input
-              className="wb-input mono"
-              value={allowText}
-              onChange={(e) => setAllowText(e.target.value)}
-              placeholder="127.0.0.1:3000, *.target.local"
-            />
-          </label>
-          <label className="wb-field">
-            <span>Denied hosts</span>
-            <input
-              className="wb-input mono"
-              value={denyText}
-              onChange={(e) => setDenyText(e.target.value)}
-              placeholder="prod.example.com"
-            />
-          </label>
-          <label
-            className="wb-toolbar-group"
-            style={{ cursor: "pointer", fontSize: "var(--text-xs)" }}
-          >
-            <input
-              type="checkbox"
-              checked={loopback}
-              onChange={(e) => setLoopback(e.target.checked)}
-            />
-            <span>
-              Allow loopback target (<code className="penta-inline-code">127.0.0.1</code>)
-            </span>
-          </label>
-          <div>
-            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSaveScopeClick}>
-              Save scope
-            </button>
-          </div>
-        </section>
-
-        <section className="wb-settings-cell">
-          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Credential vault</h2>
-          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            Sealed in Rust with AES-256-GCM per-row AAD and injected at dial-time for Role Diff.
-          </p>
-          <div className="wb-toolbar-group">
-            <select
-              aria-label="Vault role"
-              className="wb-select"
-              value={vaultRole}
-              onChange={(e) => setVaultRole(e.target.value)}
+            <span>{statusMessage}</span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs wb-btn-ghost"
+              onClick={() => setStatusMessage(null)}
             >
-              <option value="user_a">UserA</option>
-              <option value="user_b">UserB</option>
-              <option value="admin">Admin</option>
-              <option value="anon">Anon</option>
-            </select>
-            <input
-              aria-label="Vault header name"
-              className="wb-input mono"
-              style={{ flex: 1 }}
-              value={vaultHeader}
-              onChange={(e) => setVaultHeader(e.target.value)}
-              placeholder="Authorization"
-            />
-          </div>
-          <div className="wb-toolbar-group">
-            <input
-              aria-label="Vault secret token"
-              type="password"
-              className="wb-input mono"
-              style={{ flex: 1 }}
-              value={vaultSecret}
-              onChange={(e) => setVaultSecret(e.target.value)}
-              placeholder="Bearer token or Cookie value"
-            />
-            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSealCredential}>
-              Seal role
+              Dismiss
             </button>
           </div>
-          <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
-            {vaultRoles.length === 0 ? (
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-                No roles sealed in this workspace.
-              </span>
-            ) : (
-              vaultRoles.map((r) => (
-                <span key={r.id} className="wb-pill accent mono">
-                  {r.role} ({r.header_name})
+        )}
+
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Target Scope</h2>
+            <p className="pro-section-desc">
+              Empty allowlists fail closed. Private RFC-1918 and cloud metadata ranges stay blocked
+              at DNS resolution time.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <label htmlFor="penta-scope-allow" className="pro-row-label">
+                  Allowed hosts
+                </label>
+                <span className="pro-row-hint">
+                  Comma-separated hosts, ports, or wildcards authorized for active testing.
                 </span>
-              ))
-            )}
+              </div>
+              <input
+                id="penta-scope-allow"
+                className="wb-input mono"
+                value={allowText}
+                onChange={(e) => setAllowText(e.target.value)}
+                placeholder="127.0.0.1:3000, *.target.local"
+              />
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <label htmlFor="penta-scope-deny" className="pro-row-label">
+                  Denied hosts
+                </label>
+                <span className="pro-row-hint">
+                  Explicit exclusions that always override allowlist rules.
+                </span>
+              </div>
+              <input
+                id="penta-scope-deny"
+                className="wb-input mono"
+                value={denyText}
+                onChange={(e) => setDenyText(e.target.value)}
+                placeholder="prod.example.com, billing.target.local"
+              />
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Allow loopback target</span>
+                <span className="pro-row-hint">
+                  Permit requests to <code className="penta-inline-code">127.0.0.1</code> for local
+                  targets and the Practice Lab.
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={loopback}
+                aria-label="Allow loopback target"
+                className={`pro-switch ${loopback ? "checked" : ""}`}
+                onClick={() => setLoopback((prev) => !prev)}
+              >
+                <span className="pro-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="pro-row-footer">
+              <span className="pro-row-hint mono">
+                <ShieldCheck
+                  size={12}
+                  style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }}
+                />
+                {scopeHosts.length} allowed · {denyHosts.length} denied
+              </span>
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                onClick={handleSaveScopeClick}
+              >
+                Save scope
+              </button>
+            </div>
           </div>
         </section>
 
-        <section className="wb-settings-cell">
-          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>LLM provider</h2>
-          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            Used by the Autonomous Agent tool loop (Ollama local or OpenAI/Anthropic compatible).
-          </p>
-          <div className="wb-toolbar-group">
-            <select
-              aria-label="LLM Provider"
-              className="wb-select"
-              value={llmConfig.provider}
-              onChange={(e) => {
-                const p = e.target.value as LlmConfig["provider"];
-                const defaults =
-                  p === "anthropic"
-                    ? {
-                        baseUrl: "https://api.anthropic.com/v1/messages",
-                        model: "claude-sonnet-4-20250514",
-                      }
-                    : p === "ollama"
-                      ? {
-                          baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-                          model: "llama3.1",
-                        }
-                      : {
-                          baseUrl: "https://api.openai.com/v1/chat/completions",
-                          model: "gpt-4o",
-                        };
-                onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
-              }}
-            >
-              <option value="ollama">Ollama (local)</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI compatible</option>
-            </select>
-            <input
-              aria-label="LLM Model"
-              className="wb-input mono"
-              style={{ flex: 1 }}
-              value={llmConfig.model}
-              onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
-            />
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Credential Vault</h2>
+            <p className="pro-section-desc">
+              Sealed in Rust with AES-256-GCM per-row AAD and injected at dial time for Role Diff.
+            </p>
           </div>
-          <input
-            aria-label="LLM Base URL"
-            className="wb-input mono"
-            value={llmConfig.baseUrl}
-            onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
-          />
-          <input
-            aria-label="LLM API Key"
-            type="password"
-            className="wb-input mono"
-            value={llmConfig.apiKey}
-            onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-            placeholder="API key (blank for local Ollama)"
-          />
+          <div className="pro-card">
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Role &amp; header</span>
+                <span className="pro-row-hint">Identity slot and HTTP header name to inject.</span>
+              </div>
+              <div className="pro-row-control">
+                <select
+                  aria-label="Vault role"
+                  className="wb-select"
+                  value={vaultRole}
+                  onChange={(e) => setVaultRole(e.target.value)}
+                >
+                  <option value="user_a">UserA</option>
+                  <option value="user_b">UserB</option>
+                  <option value="admin">Admin</option>
+                  <option value="anon">Anon</option>
+                </select>
+                <input
+                  aria-label="Vault header name"
+                  className="wb-input mono"
+                  style={{ width: 168 }}
+                  value={vaultHeader}
+                  onChange={(e) => setVaultHeader(e.target.value)}
+                  placeholder="Authorization"
+                />
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Secret token</span>
+                <span className="pro-row-hint">
+                  Bearer token or Cookie value (never stored plaintext).
+                </span>
+              </div>
+              <div className="pro-row-control">
+                <input
+                  aria-label="Vault secret token"
+                  type="password"
+                  className="wb-input mono"
+                  style={{ width: 210 }}
+                  value={vaultSecret}
+                  onChange={(e) => setVaultSecret(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      handleSealCredential();
+                    }
+                  }}
+                  placeholder="Bearer eyJ..."
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!vaultSecret.trim()}
+                  onClick={handleSealCredential}
+                >
+                  <Lock size={11} />
+                  Seal role
+                </button>
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <span className="pro-row-label">Sealed roles</span>
+              <div
+                className="pro-row-control"
+                style={{ flexWrap: "wrap", justifyContent: "flex-end" }}
+              >
+                {vaultRoles.length === 0 ? (
+                  <span className="pro-row-hint">No roles sealed in this workspace</span>
+                ) : (
+                  vaultRoles.map((r) => (
+                    <span key={r.id} className="wb-pill accent mono">
+                      {r.role} ({r.header_name})
+                    </span>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
         </section>
 
-        <section className="wb-settings-cell">
-          <h2 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>Workspace storage</h2>
-          <p style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed blobs are
-            stored locally on disk.
-          </p>
-          <div className="wb-field">
-            <span>Workspace directory</span>
-            <code className="penta-inline-code" style={{ padding: "5px 8px", display: "block" }}>
-              {workspaceDir}
-            </code>
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Autonomous Agent</h2>
+            <p className="pro-section-desc">
+              LLM backend for the scoped tool-calling loop. Supports local Ollama or any
+              OpenAI/Anthropic-compatible endpoint.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Provider &amp; model</span>
+                <span className="pro-row-hint">Select runtime preset and model identifier.</span>
+              </div>
+              <div className="pro-row-control">
+                <select
+                  aria-label="LLM Provider"
+                  className="wb-select"
+                  value={llmConfig.provider}
+                  onChange={(e) => {
+                    const p = e.target.value as LlmConfig["provider"];
+                    const defaults =
+                      p === "anthropic"
+                        ? {
+                            baseUrl: "https://api.anthropic.com/v1/messages",
+                            model: "claude-sonnet-4-20250514",
+                          }
+                        : p === "ollama"
+                          ? {
+                              baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
+                              model: "llama3.1",
+                            }
+                          : {
+                              baseUrl: "https://api.openai.com/v1/chat/completions",
+                              model: "gpt-4o",
+                            };
+                    onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
+                  }}
+                >
+                  <option value="ollama">Ollama (local)</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="openai">OpenAI compatible</option>
+                </select>
+                <input
+                  aria-label="LLM Model"
+                  className="wb-input mono"
+                  style={{ width: 185 }}
+                  value={llmConfig.model}
+                  onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Endpoint URL</span>
+                <span className="pro-row-hint">Chat completions or messages API endpoint.</span>
+              </div>
+              <input
+                aria-label="LLM Base URL"
+                className="wb-input mono"
+                style={{ width: 320, maxWidth: "56%" }}
+                value={llmConfig.baseUrl}
+                onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
+              />
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">API key</span>
+                <span className="pro-row-hint">Optional for local Ollama instances.</span>
+              </div>
+              <input
+                aria-label="LLM API Key"
+                type="password"
+                className="wb-input mono"
+                style={{ width: 320, maxWidth: "56%" }}
+                value={llmConfig.apiKey}
+                onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
+                placeholder="Blank for local Ollama"
+              />
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Workspace Storage</h2>
+            <p className="pro-section-desc">
+              SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed capture
+              blobs stored on disk.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Directory</span>
+                <span className="pro-row-hint">Local engagement workspace path.</span>
+              </div>
+              <code
+                className="penta-inline-code"
+                style={{ maxWidth: "60%", overflow: "hidden", textOverflow: "ellipsis" }}
+              >
+                {workspaceDir}
+              </code>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">BLAKE3 blob integrity</span>
+                <span className="pro-row-hint">
+                  {integrityStatus ??
+                    "Verify all captured blobs against their cryptographic digests."}
+                </span>
+              </div>
+              <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
+                <CheckCircle2 size={12} />
+                Verify integrity
+              </button>
+            </div>
           </div>
         </section>
       </div>

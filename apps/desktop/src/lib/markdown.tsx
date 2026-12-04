@@ -1,12 +1,12 @@
-import { Terminal } from "lucide-react";
 import type { ReactNode } from "react";
+import { CodeViewer } from "../components/CodeViewer";
 
 interface Props {
   markdown: string;
   onPasteCode?: (code: string) => void;
 }
 
-/** Lightweight, zero-XSS Markdown renderer for plugin guides and notes preview. */
+/** Lightweight, zero-XSS Markdown renderer with syntax-highlighted code blocks. */
 export function MarkdownView({ markdown, onPasteCode }: Props) {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -16,7 +16,7 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
     const line = lines[i] ?? "";
 
     if (line.trimStart().startsWith("```")) {
-      const lang = line.trimStart().slice(3).trim() || "bash";
+      const lang = line.trimStart().slice(3).trim().toLowerCase() || "bash";
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !(lines[i] ?? "").trimStart().startsWith("```")) {
@@ -24,18 +24,22 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
         i += 1;
       }
       const code = codeLines.join("\n").trim();
+      const mappedLang =
+        lang === "json"
+          ? "json"
+          : lang === "http"
+            ? "http"
+            : lang === "sh" || lang === "bash"
+              ? "bash"
+              : "plain";
       blocks.push(
-        <div key={`code-${i}`} className="penta-code-block">
-          <div className="penta-code-bar">
-            <span>{lang}</span>
-            {onPasteCode && code && (
-              <button type="button" className="wb-btn wb-btn-xs" onClick={() => onPasteCode(code)}>
-                <Terminal size={11} />
-                Paste to terminal
-              </button>
-            )}
-          </div>
-          <pre>{code}</pre>
+        <div key={`code-${i}`} style={{ marginBlock: 12 }}>
+          <CodeViewer
+            code={code}
+            language={mappedLang}
+            label={lang}
+            onPasteToTerminal={onPasteCode && code ? onPasteCode : undefined}
+          />
         </div>,
       );
       i += 1;

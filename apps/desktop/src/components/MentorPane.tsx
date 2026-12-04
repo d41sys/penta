@@ -1,7 +1,8 @@
-import { Play, Send, Terminal } from "lucide-react";
+import { Play, Send } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
+import { CodeViewer } from "./CodeViewer";
 
 interface Props {
   mode: OperatingMode;
@@ -92,34 +93,31 @@ export function MentorPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <span className="wb-page-title">Agent</span>
-          <div className="wb-seg">
-            <button
-              type="button"
-              className={`wb-seg-btn ${mode === "guided_learn" || mode === "manual_copilot" ? "active" : ""}`}
-              onClick={() => onChangeMode("guided_learn")}
-            >
-              Mentor
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${mode === "autonomous" ? "active" : ""}`}
-              onClick={() => onChangeMode("autonomous")}
-            >
-              Autonomous
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${mode === "acp_agent" ? "active" : ""}`}
-              onClick={() => onChangeMode("acp_agent")}
-            >
-              ACP Bridge
-            </button>
-          </div>
+        <div className="wb-seg">
+          <button
+            type="button"
+            className={`wb-seg-btn ${mode === "guided_learn" || mode === "manual_copilot" ? "active" : ""}`}
+            onClick={() => onChangeMode("guided_learn")}
+          >
+            Mentor
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${mode === "autonomous" ? "active" : ""}`}
+            onClick={() => onChangeMode("autonomous")}
+          >
+            Autonomous
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${mode === "acp_agent" ? "active" : ""}`}
+            onClick={() => onChangeMode("acp_agent")}
+          >
+            ACP Bridge
+          </button>
         </div>
 
-        <span className="mono" style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
+        <span className="wb-pill mono">
           {llmConfig.provider} · {llmConfig.model}
         </span>
       </div>
@@ -135,38 +133,56 @@ export function MentorPane({
               </span>
             </div>
           ) : (
-            <div style={{ maxWidth: 740, display: "flex", flexDirection: "column", gap: 16 }}>
+            <div
+              style={{
+                maxWidth: 740,
+                margin: "0 auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 14,
+              }}
+            >
               {cards.map((card) => (
                 <section
                   key={card.conceptKey}
+                  className="pro-card"
                   style={{
-                    paddingBottom: 16,
-                    borderBottom: "1px solid var(--border-subtle)",
+                    padding: 16,
                     display: "flex",
                     flexDirection: "column",
-                    gap: 6,
+                    gap: 8,
                   }}
                 >
                   <span className="wb-pill mono" style={{ alignSelf: "flex-start" }}>
                     {card.asvsRef}
                   </span>
-                  <h3 style={{ fontSize: "var(--text-md)", fontWeight: 600 }}>{card.title}</h3>
-                  <p style={{ color: "var(--ink-secondary)" }}>
-                    <strong>What:</strong> {renderInlineCode(card.what)}
+                  <h3
+                    style={{
+                      fontSize: "var(--text-md)",
+                      fontWeight: 600,
+                      color: "var(--ink-bright)",
+                    }}
+                  >
+                    {card.title}
+                  </h3>
+                  <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                    <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>What:</strong>{" "}
+                    {renderInlineCode(card.what)}
                   </p>
-                  <p style={{ color: "var(--ink-secondary)" }}>
-                    <strong>Why now:</strong> {renderInlineCode(card.whyNow)}
+                  <p style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                    <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                      Why now:
+                    </strong>{" "}
+                    {renderInlineCode(card.whyNow)}
                   </p>
                   {card.tryInTerminal && (
                     <div style={{ marginTop: 4 }}>
-                      <button
-                        type="button"
-                        className="wb-btn"
-                        onClick={() => onSendToTerminal(card.tryInTerminal ?? "")}
-                      >
-                        <Terminal size={12} />
-                        Paste to terminal
-                      </button>
+                      <CodeViewer
+                        code={card.tryInTerminal}
+                        language="bash"
+                        label="Try in terminal"
+                        onPasteToTerminal={onSendToTerminal}
+                      />
                     </div>
                   )}
                 </section>
@@ -183,7 +199,6 @@ export function MentorPane({
               style={{
                 padding: "8px var(--space-md)",
                 borderBottom: "1px solid var(--border-subtle)",
-                background: "var(--bg-sidebar)",
                 display: "flex",
                 alignItems: "center",
                 gap: 10,
@@ -232,12 +247,13 @@ export function MentorPane({
                   style={{
                     alignSelf: entry.role === "user" ? "flex-end" : "flex-start",
                     maxWidth: "82%",
-                    padding: "8px 12px",
-                    borderRadius: "var(--radius-md)",
-                    background: entry.role === "user" ? "var(--accent-tint)" : "var(--bg-surface)",
+                    padding: "9px 13px",
+                    borderRadius: 9,
+                    background:
+                      entry.role === "user" ? "var(--bg-active)" : "rgba(255, 255, 255, 0.025)",
                     border:
                       entry.role === "user"
-                        ? "1px solid var(--accent-border)"
+                        ? "1px solid var(--border-strong)"
                         : "1px solid var(--border-subtle)",
                     fontSize: "var(--text-xs)",
                     whiteSpace: "pre-wrap",
@@ -246,7 +262,12 @@ export function MentorPane({
                 >
                   <div
                     className="mono"
-                    style={{ fontWeight: 600, marginBottom: 4, color: "var(--ink-muted)" }}
+                    style={{
+                      fontWeight: 600,
+                      marginBottom: 4,
+                      color: "var(--ink-muted)",
+                      fontSize: 10.5,
+                    }}
                   >
                     {entry.role}
                   </div>
@@ -260,7 +281,6 @@ export function MentorPane({
             style={{
               padding: "10px var(--space-md)",
               borderTop: "1px solid var(--border-subtle)",
-              background: "var(--bg-sidebar)",
               display: "flex",
               alignItems: "center",
               gap: 8,
