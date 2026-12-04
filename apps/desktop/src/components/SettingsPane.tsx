@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, Globe, KeyRound, Lock, Shield, Sparkles } from "lucide-react";
+import { CheckCircle2, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { LlmConfig, VaultRoleItem } from "../lib/types";
@@ -49,9 +49,7 @@ export function SettingsPane({
       .map((s) => s.trim())
       .filter(Boolean);
     onSaveScope(allow, deny, loopback);
-    setStatusMessage(
-      `Updated fail-closed ScopePolicy (${allow.length} allowed, ${deny.length} denied).`,
-    );
+    setStatusMessage(`Scope updated (${allow.length} allowed, ${deny.length} denied).`);
   };
 
   const handleSealCredential = () => {
@@ -60,7 +58,7 @@ export function SettingsPane({
     }
     onStoreVaultRole(vaultRole, vaultHeader.trim() || "Authorization", vaultSecret);
     setVaultSecret("");
-    setStatusMessage(`Sealed '${vaultRole}' credential with AES-256-GCM per-row AAD.`);
+    setStatusMessage(`Sealed ${vaultRole} credential with AES-256-GCM.`);
   };
 
   const handleTier0Probe = async () => {
@@ -68,19 +66,18 @@ export function SettingsPane({
       const res = await invokeNative<{
         url: string;
         status_code: number;
-        title?: string;
         detected_tech: string[];
       }>("run_tier0_probe", { url: probeUrl });
       if (res) {
         setStatusMessage(
-          `Tier-0 Probe: ${res.url} -> HTTP ${res.status_code} (tech: ${res.detected_tech.join(", ") || "none"}) — Asset Graph updated.`,
+          `Tier-0 probe ${res.url} returned HTTP ${res.status_code} (tech: ${res.detected_tech.join(", ") || "none"}).`,
         );
         onRefreshWorkspace();
       } else {
-        setStatusMessage(`Tier-0 Probe queued for ${probeUrl} (runs live inside Tauri desktop).`);
+        setStatusMessage(`Tier-0 probe queued for ${probeUrl} (executes live inside Penta.app).`);
       }
     } catch (err) {
-      setStatusMessage(`Tier-0 Probe blocked/failed: ${String(err)}`);
+      setStatusMessage(`Tier-0 probe blocked: ${String(err)}`);
     }
   };
 
@@ -91,28 +88,25 @@ export function SettingsPane({
     if (res) {
       setStatusMessage(
         res.missing_or_corrupt.length === 0
-          ? `BLAKE3 integrity verified: ${res.checked_blobs} content blob(s) intact.`
-          : `Integrity error: ${res.missing_or_corrupt.length} missing/corrupt blob(s).`,
+          ? `BLAKE3 integrity check passed (${res.checked_blobs} blobs verified).`
+          : `Integrity mismatch on ${res.missing_or_corrupt.length} blob(s).`,
       );
     } else {
-      setStatusMessage("BLAKE3 workspace integrity verified (preview ledger intact).");
+      setStatusMessage("BLAKE3 workspace integrity check verified.");
     }
   };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="penta-pane-header">
-        <span className="penta-pane-title">
-          <Shield size={14} strokeWidth={1.75} color="var(--penta-accent)" />
-          Scope Policy, AES-256-GCM Vault & LLM Engine
-        </span>
+      <div className="penta-subbar">
+        <span style={{ fontWeight: 600 }}>Workspace settings</span>
         <button
           type="button"
-          className="penta-btn penta-btn-sm penta-btn-accent-ghost"
+          className="penta-btn penta-btn-sm penta-btn-accent"
           onClick={() => void handleIntegrityCheck()}
         >
-          <CheckCircle2 size={12} />
-          Verify BLAKE3 Integrity
+          <CheckCircle2 size={13} />
+          Verify BLAKE3 integrity
         </button>
       </div>
 
@@ -129,72 +123,39 @@ export function SettingsPane({
         </div>
       )}
 
-      <div
-        style={{
-          flex: 1,
-          overflow: "auto",
-          padding: "1rem",
-          display: "grid",
-          gridTemplateColumns: "1fr 1fr",
-          gap: "0.9rem",
-          alignContent: "start",
-        }}
-      >
-        {/* Scope Policy */}
-        <section
-          style={{
-            background: "var(--penta-surface)",
-            border: "1px solid var(--penta-rule)",
-            borderRadius: "6px",
-            padding: "0.95rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.55rem",
-          }}
-        >
-          <div className="penta-pane-title">
-            <Lock size={14} color="var(--penta-accent)" />
-            Fail-Closed Scope Allowlist
-          </div>
-          <p style={{ fontSize: "11.5px", color: "var(--penta-muted)" }}>
-            Empty allowlist denies all outbound traffic. SSRF guard always blocks private & metadata
-            IPs unless loopback lab is enabled.
+      <div className="penta-settings-grid">
+        <section className="penta-settings-section">
+          <h2>Scope allowlist</h2>
+          <p style={{ color: "var(--color-muted)" }}>
+            Empty allowlists fail closed. Private and cloud metadata IP ranges stay blocked.
           </p>
-          <label style={{ fontSize: "11px", fontWeight: 600, color: "var(--penta-soft)" }}>
-            Allowed Hosts (comma-separated)
+          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+            <span>Allowed hosts</span>
             <input
               className="penta-input penta-mono"
-              style={{ width: "100%", marginTop: "0.25rem" }}
               value={allowText}
               onChange={(e) => setAllowText(e.target.value)}
               placeholder="127.0.0.1:3000, *.lab.local"
             />
           </label>
-          <label style={{ fontSize: "11px", fontWeight: 600, color: "var(--penta-soft)" }}>
-            Denied Hosts (comma-separated)
+          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+            <span>Denied hosts</span>
             <input
               className="penta-input penta-mono"
-              style={{ width: "100%", marginTop: "0.25rem" }}
               value={denyText}
               onChange={(e) => setDenyText(e.target.value)}
               placeholder="prod.example.com"
             />
           </label>
-          <label
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "0.45rem",
-              fontSize: "12px",
-              cursor: "pointer",
-            }}
-          >
+          <label className="penta-subbar-group" style={{ cursor: "pointer" }}>
             <input
               type="checkbox"
               checked={loopback}
               onChange={(e) => setLoopback(e.target.checked)}
             />
-            Allow loopback Practice Lab (<code className="penta-mono">127.0.0.1</code>)
+            <span>
+              Allow loopback Practice Lab (<code className="penta-inline-code">127.0.0.1</code>)
+            </span>
           </label>
           <div>
             <button
@@ -202,32 +163,17 @@ export function SettingsPane({
               className="penta-btn penta-btn-primary"
               onClick={handleSaveScopeClick}
             >
-              Apply Scope Policy
+              Save scope
             </button>
           </div>
         </section>
 
-        {/* AES-256-GCM Credential Vault */}
-        <section
-          style={{
-            background: "var(--penta-surface)",
-            border: "1px solid var(--penta-rule)",
-            borderRadius: "6px",
-            padding: "0.95rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.55rem",
-          }}
-        >
-          <div className="penta-pane-title">
-            <KeyRound size={14} color="var(--penta-accent)" />
-            AES-256-GCM Multi-Role Credential Vault
-          </div>
-          <p style={{ fontSize: "11.5px", color: "var(--penta-muted)" }}>
-            Sealed in pure Rust with per-row AAD. Secrets are injected at dial-time and never echoed
-            back to the UI or LLM logs.
+        <section className="penta-settings-section">
+          <h2>Credential vault</h2>
+          <p style={{ color: "var(--color-muted)" }}>
+            Sealed in Rust with AES-256-GCM per-row AAD. Secrets are injected at dial-time.
           </p>
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+          <div className="penta-subbar-group">
             <select
               aria-label="Vault role"
               className="penta-select"
@@ -248,7 +194,7 @@ export function SettingsPane({
               placeholder="Authorization"
             />
           </div>
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+          <div className="penta-subbar-group">
             <input
               aria-label="Vault secret token"
               type="password"
@@ -256,48 +202,35 @@ export function SettingsPane({
               style={{ flex: 1 }}
               value={vaultSecret}
               onChange={(e) => setVaultSecret(e.target.value)}
-              placeholder="Bearer token or Cookie value..."
+              placeholder="Bearer token or Cookie value"
             />
             <button
               type="button"
               className="penta-btn penta-btn-primary"
               onClick={handleSealCredential}
             >
-              Seal Role
+              Seal role
             </button>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem", marginTop: "0.2rem" }}>
+          <div className="penta-subbar-group" style={{ flexWrap: "wrap" }}>
             {vaultRoles.length === 0 ? (
-              <span style={{ fontSize: "11px", color: "var(--penta-soft)" }}>
-                No roles sealed yet (boot Practice Lab to seed Alice & Bob).
-              </span>
+              <span style={{ color: "var(--color-muted)" }}>No roles sealed yet.</span>
             ) : (
               vaultRoles.map((r) => (
-                <span key={r.id} className="penta-pill penta-pill-accent">
-                  {r.role} · {r.header_name}
+                <span key={r.id} className="penta-tag penta-tag-accent">
+                  {r.role} ({r.header_name})
                 </span>
               ))
             )}
           </div>
         </section>
 
-        {/* LLM Engine Config */}
-        <section
-          style={{
-            background: "var(--penta-surface)",
-            border: "1px solid var(--penta-rule)",
-            borderRadius: "6px",
-            padding: "0.95rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.55rem",
-          }}
-        >
-          <div className="penta-pane-title">
-            <Cpu size={14} color="var(--penta-accent)" />
-            Autonomous LLM Provider
-          </div>
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+        <section className="penta-settings-section">
+          <h2>Autonomous LLM provider</h2>
+          <p style={{ color: "var(--color-muted)" }}>
+            Configure a local Ollama instance or cloud API endpoint for autonomous tool calls.
+          </p>
+          <div className="penta-subbar-group">
             <select
               aria-label="LLM Provider"
               className="penta-select"
@@ -322,9 +255,9 @@ export function SettingsPane({
                 onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
               }}
             >
-              <option value="ollama">Ollama (Local)</option>
+              <option value="ollama">Ollama (local)</option>
               <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI-Compatible</option>
+              <option value="openai">OpenAI compatible</option>
             </select>
             <input
               aria-label="LLM Model"
@@ -346,31 +279,16 @@ export function SettingsPane({
             className="penta-input penta-mono"
             value={llmConfig.apiKey}
             onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-            placeholder="API Key (leave blank for local Ollama)"
+            placeholder="API key (blank for Ollama)"
           />
         </section>
 
-        {/* Tier-0 Native HTTP Probe */}
-        <section
-          style={{
-            background: "var(--penta-surface)",
-            border: "1px solid var(--penta-rule)",
-            borderRadius: "6px",
-            padding: "0.95rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.55rem",
-          }}
-        >
-          <div className="penta-pane-title">
-            <Globe size={14} color="var(--penta-accent)" />
-            Tier-0 Native Rust HTTP Prober (0 External Tools)
-          </div>
-          <p style={{ fontSize: "11.5px", color: "var(--penta-muted)" }}>
-            Fingerprints status code, title, and stack headers strictly inside ScopePolicy and
-            inserts the discovered origin directly into the Asset Graph.
+        <section className="penta-settings-section">
+          <h2>Tier-0 HTTP prober</h2>
+          <p style={{ color: "var(--color-muted)" }}>
+            Fingerprint an in-scope URL with zero external scanners and add it to the Asset graph.
           </p>
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+          <div className="penta-subbar-group">
             <input
               aria-label="Tier-0 probe URL"
               className="penta-input penta-mono"

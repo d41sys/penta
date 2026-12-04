@@ -54,7 +54,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `httpx`\n\n**Tier 1 · Single Go Binary (~15 MB) · Passive**\n\nProbes live web origins for status codes, titles, and tech fingerprints.\n\n```bash\nhttpx -u http://127.0.0.1:3000 -status-code -title -tech-detect\n```",
+      "# Plugin guide: `httpx`\n\n**Tier 1 single binary (passive)**\n\nProbes live web origins for status codes, titles, and tech fingerprints.\n\n```bash\nhttpx -u http://127.0.0.1:3000 -status-code -title -tech-detect\n```",
   },
   {
     id: "ffuf",
@@ -67,7 +67,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `ffuf`\n\n**Tier 1 · Single Go Binary (~10 MB) · Active**\n\nReplaces `FUZZ` with wordlist entries to discover undocumented endpoints.\n\n```bash\nffuf -u http://127.0.0.1:3000/api/FUZZ -w wordlist.txt -mc 200,401,403\n```",
+      "# Plugin guide: `ffuf`\n\n**Tier 1 single binary (active)**\n\nReplaces `FUZZ` with wordlist entries to discover undocumented endpoints.\n\n```bash\nffuf -u http://127.0.0.1:3000/api/FUZZ -w wordlist.txt -mc 200,401,403\n```",
   },
   {
     id: "jwt-tool",
@@ -80,7 +80,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `jwt-tool`\n\n**Tier 1 · Lightweight CLI · Active**\n\nInspect `Authorization: Bearer eyJ...` headers for missing algorithm pinning (`alg: none`).\n\n```bash\ncurl -s http://127.0.0.1:3000/api/auth/token\n```",
+      "# Plugin guide: `jwt-tool`\n\n**Tier 1 lightweight CLI (active)**\n\nInspect `Authorization: Bearer eyJ...` headers for missing algorithm pinning (`alg: none`).\n\n```bash\ncurl -s http://127.0.0.1:3000/api/auth/token\n```",
   },
   {
     id: "nuclei",
@@ -93,7 +93,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `nuclei`\n\n**Tier 1 · Single Go Binary (~25 MB) · Active**\n\nAlways filter with `-tags` matching the detected stack instead of running every template.\n\n```bash\nnuclei -u http://127.0.0.1:3000 -tags misconfig -jsonl\n```",
+      "# Plugin guide: `nuclei`\n\n**Tier 1 single binary (active)**\n\nFilter with `-tags` matching the detected stack instead of running every template.\n\n```bash\nnuclei -u http://127.0.0.1:3000 -tags misconfig -jsonl\n```",
   },
   {
     id: "opengrep",
@@ -106,7 +106,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `opengrep`\n\n**Tier 1 · Offline Binary · Passive**\n\nScans a read-only target repo to correlate source sinks with live HTTP traffic.\n\n```bash\nopengrep scan --json ./target-repo\n```",
+      "# Plugin guide: `opengrep`\n\n**Tier 1 offline binary (passive)**\n\nScans a read-only target repo to correlate source sinks with live HTTP traffic.\n\n```bash\nopengrep scan --json ./target-repo\n```",
   },
   {
     id: "sqlmap",
@@ -119,7 +119,7 @@ export const STARTER_PLUGINS: PluginItem[] = [
     installed: false,
     ephemeralSupported: true,
     guideMarkdown:
-      "# Plugin Guide: `sqlmap`\n\n**Tier 2 · Ephemeral Container · Intrusive (Approval Required)**\n\nUse only after spotting a concrete SQL error signal on one specific parameter (`-p`).\n\n```bash\nsqlmap -u 'http://127.0.0.1:3000/api/products/search?q=apple' -p q --level=1 --risk=1 --banner --batch\n```",
+      "# Plugin guide: `sqlmap`\n\n**Tier 2 ephemeral container (intrusive, approval required)**\n\nUse only after spotting a concrete SQL error signal on one specific parameter (`-p`).\n\n```bash\nsqlmap -u 'http://127.0.0.1:3000/api/products/search?q=apple' -p q --level=1 --risk=1 --banner --batch\n```",
   },
 ];
 
@@ -163,7 +163,7 @@ export const LAB_SAMPLE_FINDINGS: FindingItem[] = [
     id: "F-001",
     title: "Broken Object Level Authorization (IDOR) on /api/invoices/{id}",
     severity: "high",
-    vulnClass: "CWE-639 · OWASP API1",
+    vulnClass: "CWE-639 (OWASP API1)",
     status: "verified",
     assetId: "endpoint:/api/invoices/102",
     summary:
@@ -189,7 +189,7 @@ export const LAB_SAMPLE_MENTOR: MentorCardItem[] = [
   {
     conceptKey: "idor",
     title: "Broken Object Level Authorization (IDOR)",
-    asvsRef: "OWASP ASVS V4.2.1 · API1",
+    asvsRef: "OWASP ASVS V4.2.1",
     what: "The API checks that you are logged in, but forgets to verify whether your account owns the requested invoice ID.",
     whyNow:
       "Traffic #1 showed `/api/invoices/101` owned by `alice`. Test incrementing the ID to `102` using the same Bearer token.",
@@ -198,11 +198,11 @@ export const LAB_SAMPLE_MENTOR: MentorCardItem[] = [
   },
   {
     conceptKey: "sqli",
-    title: "SQL Error Signal & Parameterized Queries",
-    asvsRef: "OWASP ASVS V5.3.4 · CWE-89",
-    what: "A single quote `'` returning HTTP 500 with a SQL syntax error indicates user input is being concatenated into a query string.",
+    title: "SQL error signal and parameterized queries",
+    asvsRef: "OWASP ASVS V5.3.4",
+    what: "A single quote `'` returning HTTP 500 with a SQL syntax error indicates user input is concatenated into a query string.",
     whyNow:
-      "Traffic #3 returned a SQLite syntax error on `?q=apple'`. Either run a manual UNION probe or approve Tier-2 `sqlmap`.",
+      "Traffic #3 returned a SQLite syntax error on `?q=apple'`. Run a manual UNION probe or approve Tier-2 `sqlmap`.",
     tryInTerminal: "curl -s 'http://127.0.0.1:3000/api/products/search?q=apple%27'",
   },
 ];
@@ -216,21 +216,21 @@ export const INITIAL_ASSET_NODES: GraphNodeData[] = [
 ];
 
 export const INITIAL_ASSET_EDGES: GraphEdgeData[] = [
-  { id: "e1", source: "origin", target: "ep-inv", label: "EXPOSES" },
-  { id: "e2", source: "origin", target: "ep-sqli", label: "EXPOSES" },
-  { id: "e3", source: "origin", target: "ep-jwt", label: "EXPOSES" },
-  { id: "e4", source: "origin", target: "ep-xss", label: "EXPOSES" },
+  { id: "e1", source: "origin", target: "ep-inv", label: "exposes" },
+  { id: "e2", source: "origin", target: "ep-sqli", label: "exposes" },
+  { id: "e3", source: "origin", target: "ep-jwt", label: "exposes" },
+  { id: "e4", source: "origin", target: "ep-xss", label: "exposes" },
 ];
 
 export const INITIAL_EXPLORATION_NODES: GraphNodeData[] = [
-  { id: "goal-1", label: "Audit Local Practice Lab", kind: "GOAL", focal: true },
-  { id: "intent-1", label: "Tier-0 HTTP Fingerprint", kind: "INTENT" },
-  { id: "intent-2", label: "Cross-Role IDOR Replay", kind: "INTENT" },
-  { id: "finding-1", label: "Verified: IDOR #102", kind: "FINDING", focal: true },
+  { id: "goal-1", label: "Audit local practice lab", kind: "GOAL", focal: true },
+  { id: "intent-1", label: "Tier-0 HTTP fingerprint", kind: "INTENT" },
+  { id: "intent-2", label: "Cross-role IDOR replay", kind: "INTENT" },
+  { id: "finding-1", label: "Verified IDOR #102", kind: "FINDING", focal: true },
 ];
 
 export const INITIAL_EXPLORATION_EDGES: GraphEdgeData[] = [
-  { id: "ex1", source: "goal-1", target: "intent-1", label: "DECOMPOSE" },
-  { id: "ex2", source: "goal-1", target: "intent-2", label: "DECOMPOSE" },
-  { id: "ex3", source: "intent-2", target: "finding-1", label: "VERIFIED" },
+  { id: "ex1", source: "goal-1", target: "intent-1", label: "decompose" },
+  { id: "ex2", source: "goal-1", target: "intent-2", label: "decompose" },
+  { id: "ex3", source: "intent-2", target: "finding-1", label: "verified" },
 ];

@@ -1,4 +1,15 @@
-import { FlaskConical, PanelRightClose, PanelRightOpen, Play, Radio, Shield } from "lucide-react";
+import {
+  Activity,
+  FlaskConical,
+  GitBranch,
+  Package,
+  Play,
+  Radio,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { DocsNotesPane } from "./components/DocsNotesPane";
@@ -111,15 +122,17 @@ export function App() {
   const [denyHosts, setDenyHosts] = useState<string[]>([]);
   const [allowLoopbackLab, setAllowLoopbackLab] = useState(true);
   const [labBaseUrl, setLabBaseUrl] = useState<string>("http://127.0.0.1:3000");
+  const [labStarted, setLabStarted] = useState(false);
+
   const [mode, setMode] = useState<OperatingMode>("guided_learn");
   const [acpProvider, setAcpProvider] = useState<AcpProvider>("claude_code");
   const [activeTab, setActiveTab] = useState<CenterTab>("split");
-  const [mentorOpen, setMentorOpen] = useState(true);
+  const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [plugins, setPlugins] = useState<PluginItem[]>(STARTER_PLUGINS);
   const [activeGuide, setActiveGuide] = useState<PluginItem | null>(STARTER_PLUGINS[0] ?? null);
   const [notes, setNotes] = useState(
-    "# lab-01 — Engagement Notes\n\n- Target: `http://127.0.0.1:3000` (bundled local Practice Lab)\n- Test `/api/invoices/101` vs `/api/invoices/102` with Alice's token to verify **IDOR (CWE-639)**.\n",
+    "# Engagement notes\n\n- Target: `http://127.0.0.1:3000` (local practice lab)\n- Compare `/api/invoices/101` and `/api/invoices/102` with Alice's token to verify IDOR.\n",
   );
   const [notesSavedLabel, setNotesSavedLabel] = useState("Saved");
   const [pastedCommand, setPastedCommand] = useState<string | null>(null);
@@ -154,8 +167,8 @@ export function App() {
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const [statusNote, setStatusNote] = useState<string>(
     native
-      ? "Native Rust runtime ready — click 1-Click Practice Lab to begin"
-      : "Browser Preview mode — run npm run tauri:dev for full native Rust PTY & Proxy",
+      ? "Native Rust runtime ready"
+      : "Browser preview (launch Penta.app for live OS shell and proxy)",
   );
 
   const refreshLiveWorkspace = useCallback(async () => {
@@ -266,7 +279,6 @@ export function App() {
     }
   }, []);
 
-  // Bootstrap workspace state + registry plugins + live event subscription on mount
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
@@ -319,10 +331,10 @@ export function App() {
     if (!plugin.installed && requiresApprovalForPlugin(plugin)) {
       setApproval({
         pluginId: plugin.id,
-        actionSummary: `Enable intrusive Tier-${plugin.tier} plugin '${plugin.name}'`,
+        actionSummary: `Enable intrusive Tier ${plugin.tier} plugin ${plugin.name}`,
         commandPreview: `penta plugin add ${plugin.id} --verify-sha256`,
         risk: plugin.risk,
-        reason: "Intrusive offensive plugins always require explicit operator confirmation.",
+        reason: "Intrusive offensive plugins always require explicit operator approval.",
       });
       return;
     }
@@ -331,50 +343,29 @@ export function App() {
     );
   };
 
-  const handleStartPracticeLab = async () => {
-    const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
-    if (res) {
-      setScopeHosts([res.scope_host]);
-      setAllowLoopbackLab(true);
-      setLabBaseUrl(res.base_url);
-      setStatusNote(`Practice Lab live at ${res.base_url} (loopback only, Alice & Bob vaulted)`);
-      const roles = await invokeNative<VaultRoleItem[]>("list_vault_roles");
-      if (roles) {
-        setVaultRoles(roles);
+  const handlePrimaryLabOrAssess = async () => {
+    if (!labStarted) {
+      const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
+      if (res) {
+        setScopeHosts([res.scope_host]);
+        setAllowLoopbackLab(true);
+        setLabBaseUrl(res.base_url);
+        setLabStarted(true);
+        setStatusNote(`Practice lab running at ${res.base_url}`);
+        const roles = await invokeNative<VaultRoleItem[]>("list_vault_roles");
+        if (roles) {
+          setVaultRoles(roles);
+        }
+        await refreshLiveWorkspace();
+      } else {
+        setScopeHosts(["127.0.0.1:3000"]);
+        setLabBaseUrl("http://127.0.0.1:3000");
+        setLabStarted(true);
+        setStatusNote("Practice lab ready in browser preview at http://127.0.0.1:3000");
       }
-      await refreshLiveWorkspace();
-    } else {
-      setScopeHosts(["127.0.0.1:3000"]);
-      setLabBaseUrl("http://127.0.0.1:3000");
-      setStatusNote("Practice Lab active in Browser Preview at http://127.0.0.1:3000");
-    }
-  };
-
-  const handleToggleProxy = async () => {
-    if (proxyAddr) {
-      await invokeNative("stop_proxy_session");
-      setProxyAddr(null);
-      setInterceptEnabled(false);
-      setStatusNote("MITM Proxy stopped");
       return;
     }
-    try {
-      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
-        listenAddr: "127.0.0.1:8788",
-      });
-      if (res) {
-        setProxyAddr(res.listen_addr);
-        setStatusNote(`MITM Proxy listening on http://${res.listen_addr}`);
-      } else {
-        setProxyAddr("127.0.0.1:8788");
-        setStatusNote("MITM Proxy preview active on 127.0.0.1:8788");
-      }
-    } catch (err) {
-      setStatusNote(`Proxy start error: ${String(err)}`);
-    }
-  };
 
-  const handleRunAssessment = async () => {
     setAssessmentBusy(true);
     try {
       const scopeHost = scopeHosts[0] ?? "127.0.0.1:3000";
@@ -383,19 +374,41 @@ export function App() {
         scopeHost,
       });
       if (res) {
-        setStatusNote(
-          `2-phase assessment complete: ${res.verified_findings.length} verified finding(s) passed PoC Verifier Gate`,
-        );
+        setStatusNote(`Assessment complete: ${res.verified_findings.length} verified findings`);
         await refreshLiveWorkspace();
         setActiveTab("findings");
       } else {
-        setStatusNote("Preview assessment complete: 2 verified lab findings ready");
+        setStatusNote("Preview assessment complete: 2 verified findings ready");
         setActiveTab("findings");
       }
     } catch (err) {
       setStatusNote(`Assessment error: ${String(err)}`);
     } finally {
       setAssessmentBusy(false);
+    }
+  };
+
+  const handleToggleProxy = async () => {
+    if (proxyAddr) {
+      await invokeNative("stop_proxy_session");
+      setProxyAddr(null);
+      setInterceptEnabled(false);
+      setStatusNote("MITM proxy stopped");
+      return;
+    }
+    try {
+      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
+        listenAddr: "127.0.0.1:8788",
+      });
+      if (res) {
+        setProxyAddr(res.listen_addr);
+        setStatusNote(`MITM proxy listening on http://${res.listen_addr}`);
+      } else {
+        setProxyAddr("127.0.0.1:8788");
+        setStatusNote("MITM proxy preview active on 127.0.0.1:8788");
+      }
+    } catch (err) {
+      setStatusNote(`Proxy error: ${String(err)}`);
     }
   };
 
@@ -462,232 +475,228 @@ export function App() {
     setRewriteRules((prev) => prev.filter((r) => r.id !== id));
   };
 
+  const installedPluginsCount = plugins.filter((p) => p.installed).length;
+
   return (
     <div className="penta-shell">
       <header className="penta-topbar">
         <div className="penta-topbar-left">
           <span className="penta-brand">
             <span className="penta-brand-mark">P</span>
-            PENTA
+            Penta
           </span>
-          <span className="penta-divider-v" />
-          <span className="penta-pill">
-            <Shield size={11} />
-            {formatScopeBadge(scopeHosts)}
-          </span>
-          {proxyAddr && (
-            <span className="penta-pill penta-pill-accent">
-              <Radio size={11} />
-              {proxyAddr}
-            </span>
-          )}
+
+          <nav className="penta-nav" aria-label="Primary navigation">
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "split" ? "active" : ""}`}
+              onClick={() => setActiveTab("split")}
+            >
+              <Terminal size={14} />
+              Terminal
+            </button>
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "traffic" ? "active" : ""}`}
+              onClick={() => setActiveTab("traffic")}
+            >
+              <Activity size={14} />
+              Traffic
+              <span className="penta-nav-count">
+                {pendingIntercepts.length > 0 ? pendingIntercepts.length : exchanges.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "graph" ? "active" : ""}`}
+              onClick={() => setActiveTab("graph")}
+            >
+              <GitBranch size={14} />
+              Graph
+            </button>
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "findings" ? "active" : ""}`}
+              onClick={() => setActiveTab("findings")}
+            >
+              <ShieldCheck size={14} />
+              Findings
+              <span className="penta-nav-count">{findings.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "plugins" ? "active" : ""}`}
+              onClick={() => setActiveTab("plugins")}
+            >
+              <Package size={14} />
+              Plugins
+              <span className="penta-nav-count">{installedPluginsCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`penta-nav-link ${activeTab === "settings" ? "active" : ""}`}
+              onClick={() => setActiveTab("settings")}
+            >
+              <Settings size={14} />
+              Settings
+            </button>
+          </nav>
         </div>
 
         <div className="penta-topbar-right">
-          <select
-            aria-label="Operating Mode"
-            className="penta-select"
-            value={mode}
-            onChange={(e) => setMode(e.target.value as OperatingMode)}
-          >
-            <option value="manual_copilot">Manual + Copilot</option>
-            <option value="guided_learn">Guided Learn</option>
-            <option value="autonomous">Autonomous Agent</option>
-            <option value="acp_agent">ACP Agent Block</option>
-          </select>
-
           <button
             type="button"
-            className={`penta-btn ${proxyAddr ? "penta-btn-accent-ghost" : ""}`}
+            className={`penta-btn ${proxyAddr ? "penta-btn-accent" : ""}`}
             onClick={() => void handleToggleProxy()}
           >
             <Radio size={13} />
-            {proxyAddr ? "Stop Proxy" : "Start Proxy"}
-          </button>
-
-          <button
-            type="button"
-            className="penta-btn"
-            disabled={assessmentBusy}
-            onClick={() => void handleRunAssessment()}
-          >
-            <Play size={13} />
-            {assessmentBusy ? "Assessing..." : "Run Assessment"}
+            {proxyAddr ? `Proxy ${proxyAddr}` : "Start proxy"}
           </button>
 
           <button
             type="button"
             className="penta-btn penta-btn-primary"
-            onClick={() => void handleStartPracticeLab()}
+            disabled={assessmentBusy}
+            onClick={() => void handlePrimaryLabOrAssess()}
           >
-            <FlaskConical size={13} />
-            1-Click Practice Lab
+            {labStarted ? <Play size={13} /> : <FlaskConical size={13} />}
+            {assessmentBusy ? "Assessing..." : labStarted ? "Run assessment" : "Start practice lab"}
           </button>
 
-          <button
-            type="button"
-            className="penta-btn penta-btn-ghost"
-            title={mentorOpen ? "Hide Mentor / Agent rail" : "Show Mentor / Agent rail"}
-            onClick={() => setMentorOpen((v) => !v)}
-          >
-            {mentorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+          <button type="button" className="penta-btn" onClick={() => setAssistantOpen(true)}>
+            <Sparkles size={13} />
+            Assistant
           </button>
         </div>
       </header>
 
-      <div className={`penta-workspace ${mentorOpen ? "" : "mentor-collapsed"}`}>
-        <PaneErrorBoundary paneName="Plugin Sidebar">
-          <PluginSidebar
-            activeTab={activeTab}
-            onSelectTab={setActiveTab}
-            plugins={plugins}
-            findingsCount={findings.length}
-            trafficCount={exchanges.length}
-            interceptCount={pendingIntercepts.length}
-            onSelectGuide={(p) => {
-              setActiveGuide(p);
-              setActiveTab("split");
-            }}
-            onToggleInstall={handleToggleInstall}
-          />
-        </PaneErrorBoundary>
-
-        <main className="penta-center">
-          <PaneErrorBoundary paneName="Workspace Center">
-            {activeTab === "split" && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateRows: "minmax(260px, 1fr) minmax(220px, 1fr)",
-                  gridTemplateColumns: "minmax(0, 1fr)",
-                  height: "100%",
-                  width: "100%",
-                  minWidth: 0,
-                  minHeight: 0,
-                  overflow: "hidden",
-                }}
-              >
-                <TerminalPane
-                  pastedCommand={pastedCommand}
-                  proxyAddr={proxyAddr}
-                  labBaseUrl={labBaseUrl}
-                  onConsumePaste={() => setPastedCommand(null)}
-                  onCommandEvaluated={(cmd, decision) => {
-                    if (decision?.decision === "require_approval") {
-                      setApproval({
-                        pluginId: "terminal",
-                        actionSummary: "Approve intrusive terminal command",
-                        commandPreview: cmd,
-                        risk: "intrusive",
-                        reason: decision.reason ?? "Intrusive tool detected by Bash AST guard.",
-                      });
-                    }
-                  }}
-                />
-                <DocsNotesPane
-                  notes={notes}
-                  onChangeNotes={(next) => {
-                    setNotes(next);
-                    setNotesSavedLabel("Unsaved");
-                  }}
-                  onSaveNotes={() => void handleSaveNotes()}
-                  notesSavedLabel={notesSavedLabel}
-                  activeGuidePlugin={activeGuide}
-                  onPasteToTerminal={(cmd) => {
-                    setPastedCommand(cmd);
-                  }}
-                />
-              </div>
-            )}
-
-            {activeTab === "graph" && (
-              <DualGraphPane
-                assetNodes={assetNodes}
-                assetEdges={assetEdges}
-                explorationNodes={explorationNodes}
-                explorationEdges={explorationEdges}
-                onRefreshGraphs={() => void refreshLiveWorkspace()}
-              />
-            )}
-
-            {activeTab === "traffic" && (
-              <TrafficPane
-                exchanges={exchanges}
-                pendingIntercepts={pendingIntercepts}
-                rewriteRules={rewriteRules}
-                wsFrames={wsFrames}
-                interceptEnabled={interceptEnabled}
+      <main className="penta-main">
+        <PaneErrorBoundary paneName="Workspace">
+          {activeTab === "split" && (
+            <div className="penta-split-two">
+              <TerminalPane
+                pastedCommand={pastedCommand}
+                proxyAddr={proxyAddr}
                 labBaseUrl={labBaseUrl}
-                onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
-                onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
-                onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
-                onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
-                onRefreshTraffic={() => void refreshLiveWorkspace()}
-              />
-            )}
-
-            {activeTab === "findings" && (
-              <FindingsPane
-                findings={findings}
-                onSendToTerminal={(cmd) => {
-                  setPastedCommand(cmd);
-                  setActiveTab("split");
+                onConsumePaste={() => setPastedCommand(null)}
+                onCommandEvaluated={(cmd, decision) => {
+                  if (decision?.decision === "require_approval") {
+                    setApproval({
+                      pluginId: "terminal",
+                      actionSummary: "Approve intrusive terminal command",
+                      commandPreview: cmd,
+                      risk: "intrusive",
+                      reason: decision.reason ?? "Intrusive tool detected by Bash AST guard.",
+                    });
+                  }
                 }}
               />
-            )}
-
-            {activeTab === "settings" && (
-              <SettingsPane
-                scopeHosts={scopeHosts}
-                denyHosts={denyHosts}
-                allowLoopbackLab={allowLoopbackLab}
-                vaultRoles={vaultRoles}
-                llmConfig={llmConfig}
-                labBaseUrl={labBaseUrl}
-                onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
-                onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
-                onChangeLlmConfig={setLlmConfig}
-                onRefreshWorkspace={() => void refreshLiveWorkspace()}
+              <DocsNotesPane
+                notes={notes}
+                onChangeNotes={(next) => {
+                  setNotes(next);
+                  setNotesSavedLabel("Unsaved");
+                }}
+                onSaveNotes={() => void handleSaveNotes()}
+                notesSavedLabel={notesSavedLabel}
+                activeGuidePlugin={activeGuide}
+                onPasteToTerminal={(cmd) => setPastedCommand(cmd)}
               />
-            )}
-          </PaneErrorBoundary>
-        </main>
+            </div>
+          )}
 
-        {mentorOpen && (
-          <PaneErrorBoundary paneName="Mentor & Agent">
-            <MentorPane
-              mode={mode}
-              acpProvider={acpProvider}
-              llmConfig={llmConfig}
-              cards={mentorCards}
-              onChangeAcpProvider={setAcpProvider}
+          {activeTab === "traffic" && (
+            <TrafficPane
+              exchanges={exchanges}
+              pendingIntercepts={pendingIntercepts}
+              rewriteRules={rewriteRules}
+              wsFrames={wsFrames}
+              interceptEnabled={interceptEnabled}
+              labBaseUrl={labBaseUrl}
+              onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
+              onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
+              onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
+              onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
+              onRefreshTraffic={() => void refreshLiveWorkspace()}
+            />
+          )}
+
+          {activeTab === "graph" && (
+            <DualGraphPane
+              assetNodes={assetNodes}
+              assetEdges={assetEdges}
+              explorationNodes={explorationNodes}
+              explorationEdges={explorationEdges}
+              onRefreshGraphs={() => void refreshLiveWorkspace()}
+            />
+          )}
+
+          {activeTab === "findings" && (
+            <FindingsPane
+              findings={findings}
               onSendToTerminal={(cmd) => {
                 setPastedCommand(cmd);
                 setActiveTab("split");
               }}
+            />
+          )}
+
+          {activeTab === "plugins" && (
+            <PluginSidebar
+              plugins={plugins}
+              activeGuide={activeGuide}
+              onSelectGuide={setActiveGuide}
+              onToggleInstall={handleToggleInstall}
+              onPasteToTerminal={(cmd) => {
+                setPastedCommand(cmd);
+                setActiveTab("split");
+              }}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsPane
+              scopeHosts={scopeHosts}
+              denyHosts={denyHosts}
+              allowLoopbackLab={allowLoopbackLab}
+              vaultRoles={vaultRoles}
+              llmConfig={llmConfig}
+              labBaseUrl={labBaseUrl}
+              onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
+              onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
+              onChangeLlmConfig={setLlmConfig}
               onRefreshWorkspace={() => void refreshLiveWorkspace()}
             />
-          </PaneErrorBoundary>
-        )}
-      </div>
+          )}
+        </PaneErrorBoundary>
+      </main>
 
       <footer className="penta-statusbar">
         <div className="penta-statusbar-group">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
-            <span className={`penta-status-dot ${native ? "live" : ""}`} />
-            {native ? "Tauri v2 Native IPC" : "Browser Preview"}
-          </span>
-          <span>Target: {labBaseUrl}</span>
-          <span>Proxy: {proxyAddr ?? "off"}</span>
-          <span>Intercept: {interceptEnabled ? "ON" : "off"}</span>
+          <span>{native ? "Tauri native IPC" : "Browser preview"}</span>
+          <span>{formatScopeBadge(scopeHosts)}</span>
+          <span>Proxy {proxyAddr ?? "off"}</span>
         </div>
-        <div
-          className="penta-statusbar-group"
-          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-        >
+        <div className="penta-statusbar-group">
           <span>{statusNote}</span>
         </div>
       </footer>
+
+      <MentorPane
+        open={assistantOpen}
+        mode={mode}
+        acpProvider={acpProvider}
+        llmConfig={llmConfig}
+        cards={mentorCards}
+        onClose={() => setAssistantOpen(false)}
+        onChangeMode={setMode}
+        onChangeAcpProvider={setAcpProvider}
+        onSendToTerminal={(cmd) => {
+          setPastedCommand(cmd);
+          setActiveTab("split");
+        }}
+        onRefreshWorkspace={() => void refreshLiveWorkspace()}
+      />
 
       <ApprovalModal
         approval={approval}

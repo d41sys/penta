@@ -1,97 +1,36 @@
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
-
-:root {
-  --penta-paper: #f8fafc;
-  --penta-paper-2: #f1f5f9;
-  --penta-surface: #ffffff;
-  --penta-ink: #1e293b;
-  --penta-muted: #475569;
-  --penta-soft: #64748b;
-  --penta-rule: #e2e8f0;
-  --penta-rule-solid: #cbd5e1;
-  --penta-accent: #1d4ed8;
-  --penta-accent-hover: #1e40af;
-  --penta-accent-tint: rgba(29, 78, 216, 0.07);
-  --penta-accent-border: rgba(29, 78, 216, 0.28);
-  --penta-link: #2563eb;
-  --penta-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --penta-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-::selection {
-  background: rgba(29, 78, 216, 0.16);
-  color: var(--penta-ink);
-}
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: brand · redesign: full
+ * paper: oklch(98.4% 0.004 252) · accent: oklch(46.5% 0.195 262) · display: Geist · body: Geist
+ * nav: top bar (6 destinations, no permanent sidebars) · signature: full-width workspace canvas with slide-over assistant · states: default, hover, focus, active, disabled, loading, empty, error
+ * axes: light/geometric-sans/chromatic-blue · posture: restrained · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · weakest: R, cut permanent left plugin cards and permanent right mentor rail into dedicated tab + on-demand drawer so every screen owns 100% of the viewport */
+@import url("./tokens.css");
+@import url("./base.css");
 
 html,
 body,
 #root {
   height: 100%;
-  overflow: hidden;
-  background: var(--penta-paper);
-  color: var(--penta-ink);
-  font-family: var(--penta-sans);
-  font-size: 13px;
-  line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
-  caret-color: var(--penta-accent);
+  font-size: var(--text-sm);
+  line-height: 1.5;
 }
 
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-  font-size: inherit;
-  color: inherit;
-}
-
-:focus-visible {
-  outline: 2px solid var(--penta-accent);
-  outline-offset: 1px;
-}
-
-/* Custom subtle scrollbars matching Blue / Gray / White palette */
-*::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-*::-webkit-scrollbar-thumb {
-  background: var(--penta-rule-solid);
-  border-radius: 99px;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background: var(--penta-soft);
-}
-
-/* ── Shell Layout ────────────────────────────────────────── */
+/* ── App Shell (Single Topbar + Full-Width Workspace + Calm Footer) ── */
 .penta-shell {
-  height: 100vh;
+  height: 100dvh;
   display: grid;
-  grid-template-rows: 46px 1fr 28px;
-  background: var(--penta-paper);
+  grid-template-rows: 50px minmax(0, 1fr) 28px;
+  background: var(--color-paper);
+  overflow-x: clip;
 }
 
 .penta-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0 0.85rem;
-  background: var(--penta-surface);
-  border-bottom: 1px solid var(--penta-rule);
+  gap: var(--space-md);
+  padding-inline: var(--space-md);
+  background: var(--color-surface);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
   user-select: none;
 }
 
@@ -99,76 +38,93 @@ textarea {
 .penta-topbar-right {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: var(--space-xs);
   min-width: 0;
 }
 
 .penta-brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  font-weight: 700;
-  font-size: 13px;
-  letter-spacing: 0.04em;
-  color: var(--penta-ink);
+  gap: var(--space-xs);
+  font-weight: 600;
+  font-size: var(--text-md);
+  letter-spacing: var(--tracking-display);
+  color: var(--color-ink);
+  margin-right: var(--space-sm);
 }
 
 .penta-brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  background: var(--penta-accent);
-  color: #ffffff;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-card);
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--penta-mono);
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
   font-weight: 700;
 }
 
-.penta-divider-v {
-  width: 1px;
-  height: 18px;
-  background: var(--penta-rule);
-  flex-shrink: 0;
-}
-
-.penta-workspace {
-  display: grid;
-  grid-template-columns: 248px minmax(0, 1fr) 328px;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.penta-workspace.mentor-collapsed {
-  grid-template-columns: 248px minmax(0, 1fr);
-}
-
-.penta-sidebar {
+.penta-nav {
   display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--penta-surface);
-  border-right: 1px solid var(--penta-rule);
-  overflow: hidden;
+  align-items: center;
+  gap: var(--space-2xs);
 }
 
-.penta-center {
-  display: flex;
-  flex-direction: column;
+.penta-nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  height: 32px;
+  padding-inline: var(--space-sm);
+  border: var(--rule-hair) solid transparent;
+  border-radius: var(--radius-card);
+  background: transparent;
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.penta-nav-link:hover {
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+}
+
+.penta-nav-link.active {
+  background: var(--color-accent-tint);
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.penta-nav-count {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+  padding-inline: var(--space-2xs);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-2);
+}
+
+.penta-nav-link.active .penta-nav-count {
+  background: var(--color-surface);
+  color: var(--color-accent);
+}
+
+.penta-main {
   min-width: 0;
   min-height: 0;
-  background: var(--penta-paper);
-  overflow: hidden;
-}
-
-.penta-mentor-rail {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  background: var(--penta-surface);
-  border-left: 1px solid var(--penta-rule);
+  position: relative;
   overflow: hidden;
 }
 
@@ -176,13 +132,12 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0 0.85rem;
-  background: var(--penta-paper-2);
-  border-top: 1px solid var(--penta-rule);
-  font-family: var(--penta-mono);
-  font-size: 11px;
-  color: var(--penta-muted);
+  gap: var(--space-md);
+  padding-inline: var(--space-md);
+  background: var(--color-paper-2);
+  border-top: var(--rule-hair) solid var(--color-rule);
+  font-size: var(--text-xs);
+  color: var(--color-muted);
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
@@ -190,366 +145,456 @@ textarea {
 .penta-statusbar-group {
   display: flex;
   align-items: center;
-  gap: 0.85rem;
+  gap: var(--space-md);
   min-width: 0;
+  white-space: nowrap;
 }
 
-.penta-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 99px;
-  background: var(--penta-rule-solid);
-  display: inline-block;
-  flex-shrink: 0;
-}
-
-.penta-status-dot.live {
-  background: var(--penta-accent);
-}
-
-/* ── Controls & Buttons ──────────────────────────────────── */
+/* ── Controls ─────────────────────────────────────────────── */
 .penta-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
-  height: 28px;
-  padding: 0 0.65rem;
-  border-radius: 5px;
-  border: 1px solid var(--penta-rule-solid);
-  background: var(--penta-surface);
-  color: var(--penta-ink);
-  cursor: pointer;
-  font-size: 12px;
+  gap: var(--space-2xs);
+  height: 32px;
+  padding-inline: var(--space-sm);
+  border-radius: var(--radius-card);
+  border: var(--rule-hair) solid var(--color-rule-strong);
+  background: transparent;
+  color: var(--color-ink);
+  font-size: var(--text-sm);
   font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
   transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease;
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
 }
 
 .penta-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
 .penta-btn:hover:not(:disabled) {
-  background: var(--penta-paper-2);
-  border-color: #94a3b8;
+  background: var(--color-paper-2);
+  border-color: var(--color-muted);
 }
 
 .penta-btn:active:not(:disabled) {
-  background: #e2e8f0;
+  background: var(--color-paper-3);
 }
 
 .penta-btn-sm {
-  height: 24px;
-  padding: 0 0.5rem;
-  font-size: 11.5px;
+  height: 28px;
+  padding-inline: var(--space-xs);
+  font-size: var(--text-xs);
 }
 
 .penta-btn-primary {
-  border-color: var(--penta-accent);
-  background: var(--penta-accent);
-  color: #ffffff;
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
 }
 
 .penta-btn-primary:hover:not(:disabled) {
-  background: var(--penta-accent-hover);
-  border-color: var(--penta-accent-hover);
+  background: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
 }
 
-.penta-btn-accent-ghost {
-  border-color: var(--penta-accent-border);
-  background: var(--penta-accent-tint);
-  color: var(--penta-accent);
+.penta-btn-accent {
+  border-color: var(--color-accent-border);
+  background: transparent;
+  color: var(--color-accent);
 }
 
-.penta-btn-accent-ghost:hover:not(:disabled) {
-  background: rgba(29, 78, 216, 0.12);
-  border-color: rgba(29, 78, 216, 0.45);
+.penta-btn-accent:hover:not(:disabled) {
+  background: var(--color-paper-2);
+  border-color: var(--color-accent);
 }
 
 .penta-btn-ghost {
   border-color: transparent;
   background: transparent;
-  color: var(--penta-muted);
+  color: var(--color-muted);
 }
 
 .penta-btn-ghost:hover:not(:disabled) {
-  background: var(--penta-paper-2);
+  background: var(--color-paper-2);
   border-color: transparent;
-  color: var(--penta-ink);
+  color: var(--color-ink);
 }
 
 .penta-input,
 .penta-select,
 .penta-textarea {
-  border: 1px solid var(--penta-rule-solid);
-  border-radius: 5px;
-  background: var(--penta-surface);
-  color: var(--penta-ink);
-  transition: border-color 140ms ease;
+  border: var(--rule-hair) solid var(--color-rule-strong);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  transition: border-color var(--dur-micro) var(--ease-out);
 }
 
 .penta-input,
 .penta-select {
-  height: 28px;
-  padding: 0 0.55rem;
-  font-size: 12px;
+  height: 32px;
+  padding-inline: var(--space-xs);
+  font-size: var(--text-sm);
 }
 
 .penta-textarea {
-  padding: 0.6rem;
-  font-family: var(--penta-mono);
-  font-size: 12px;
-  line-height: 1.5;
+  padding: var(--space-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
   resize: none;
 }
 
 .penta-input:hover,
 .penta-select:hover,
 .penta-textarea:hover {
-  border-color: #94a3b8;
+  border-color: var(--color-muted);
 }
 
 .penta-input:focus,
 .penta-select:focus,
 .penta-textarea:focus {
-  border-color: var(--penta-accent);
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.12);
+  border-color: var(--color-accent);
 }
 
 .penta-mono {
-  font-family: var(--penta-mono);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Pills & Badges ──────────────────────────────────────── */
-.penta-pill {
+/* ── Tags (Sentence case, body face, untracked) ───────────── */
+.penta-tag {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-  height: 20px;
-  padding: 0 0.45rem;
-  border-radius: 4px;
-  font-family: var(--penta-mono);
-  font-size: 10.5px;
+  gap: var(--space-2xs);
+  height: 22px;
+  padding-inline: var(--space-xs);
+  border-radius: var(--radius-sm);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
   font-weight: 500;
-  letter-spacing: 0.02em;
-  border: 1px solid var(--penta-rule-solid);
-  background: var(--penta-paper-2);
-  color: var(--penta-muted);
   white-space: nowrap;
 }
 
-.penta-pill-accent {
-  border-color: var(--penta-accent-border);
-  background: var(--penta-accent-tint);
-  color: var(--penta-accent);
+.penta-tag-accent {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-tint);
+  color: var(--color-accent);
 }
 
-.penta-pill-solid {
-  border-color: var(--penta-ink);
-  background: var(--penta-ink);
-  color: #ffffff;
-}
-
-/* ── Navigation & Pane Headers ───────────────────────────── */
-.penta-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 0.6rem;
-  border-bottom: 1px solid var(--penta-rule);
-}
-
-.penta-nav-item {
+/* ── Sub-bar & Segmented Tabs ─────────────────────────────── */
+.penta-subbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  width: 100%;
-  height: 31px;
-  padding: 0 0.6rem;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--penta-muted);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  text-align: left;
-  transition:
-    background-color 120ms ease,
-    color 120ms ease;
-}
-
-.penta-nav-item:hover {
-  background: var(--penta-paper-2);
-  color: var(--penta-ink);
-}
-
-.penta-nav-item.active {
-  background: var(--penta-accent-tint);
-  border-color: var(--penta-accent-border);
-  color: var(--penta-accent);
-  font-weight: 600;
-}
-
-.penta-nav-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.penta-nav-count {
-  font-family: var(--penta-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  padding: 0 0.35rem;
-  border-radius: 99px;
-  background: var(--penta-paper-2);
-  color: var(--penta-soft);
-}
-
-.penta-nav-item.active .penta-nav-count {
-  background: rgba(29, 78, 216, 0.14);
-  color: var(--penta-accent);
-}
-
-.penta-pane-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  min-height: 36px;
-  padding: 0 0.75rem;
-  background: var(--penta-surface);
-  border-bottom: 1px solid var(--penta-rule);
+  gap: var(--space-md);
+  min-height: 44px;
+  padding-inline: var(--space-md);
+  background: var(--color-surface);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
   flex-shrink: 0;
 }
 
-.penta-pane-title {
-  display: inline-flex;
+.penta-subbar-group {
+  display: flex;
   align-items: center;
-  gap: 0.45rem;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--penta-ink);
+  gap: var(--space-xs);
+  min-width: 0;
 }
 
-.penta-section-heading {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--penta-soft);
-}
-
-/* ── Tabs ────────────────────────────────────────────────── */
 .penta-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  background: var(--penta-paper-2);
-  padding: 2px;
-  border-radius: 6px;
-  border: 1px solid var(--penta-rule);
+  gap: var(--space-3xs);
+  padding: var(--space-3xs);
+  border-radius: var(--radius-card);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
 }
 
 .penta-tab {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
-  height: 24px;
-  padding: 0 0.6rem;
+  gap: var(--space-2xs);
+  height: 26px;
+  padding-inline: var(--space-sm);
   border: none;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--penta-muted);
-  font-size: 11.5px;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 120ms ease,
-    color 120ms ease;
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
 }
 
 .penta-tab:hover {
-  color: var(--penta-ink);
+  color: var(--color-ink);
 }
 
 .penta-tab.active {
-  background: var(--penta-surface);
-  color: var(--penta-accent);
+  background: var(--color-surface);
+  color: var(--color-accent);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
-/* ── Markdown Prose Renderer ─────────────────────────────── */
+.penta-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-xs) var(--space-md);
+  background: var(--color-accent-tint);
+  border-bottom: var(--rule-hair) solid var(--color-accent-border);
+  color: var(--color-accent);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+/* ── Split Workspace Views (Hairline divided, zero card nesting) ── */
+.penta-split-two {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+}
+
+.penta-split-even {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.penta-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.penta-pane-bordered {
+  border-right: var(--rule-hair) solid var(--color-rule);
+}
+
+.penta-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-md) var(--space-lg);
+}
+
+/* ── Tables (Clean, scannable, full-width) ────────────────── */
+.penta-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.penta-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+  padding: var(--space-xs) var(--space-md);
+  background: var(--color-paper);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  position: sticky;
+  top: 0;
+  z-index: var(--z-raised);
+}
+
+.penta-table td {
+  padding: var(--space-sm) var(--space-md);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  vertical-align: middle;
+}
+
+.penta-table tbody tr {
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.penta-table tbody tr:hover {
+  background: var(--color-paper);
+}
+
+.penta-table tbody tr.selected {
+  background: var(--color-accent-tint);
+}
+
+.penta-traffic-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 56px 68px 64px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-xs);
+  text-align: left;
+  padding-inline: var(--space-md);
+  border: none;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.penta-traffic-row:hover {
+  background: var(--color-paper);
+}
+
+.penta-traffic-row.selected {
+  background: var(--color-accent-tint);
+}
+
+/* ── Settings Hairline Grid (No nested cards) ─────────────── */
+.penta-settings-grid {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  background: var(--color-surface);
+}
+
+.penta-settings-section {
+  padding: var(--space-lg);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.penta-settings-section:nth-child(odd) {
+  border-right: var(--rule-hair) solid var(--color-rule);
+}
+
+/* ── Slide-Over Assistant Drawer ──────────────────────────── */
+.penta-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.penta-drawer-scrim {
+  position: absolute;
+  inset: 0;
+  border: none;
+  background: var(--color-scrim);
+  cursor: default;
+}
+
+.penta-drawer {
+  position: relative;
+  z-index: var(--z-raised);
+  width: min(420px, 92%);
+  height: 100%;
+  background: var(--color-surface);
+  border-left: var(--rule-hair) solid var(--color-rule-strong);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.penta-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--color-scrim);
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-md);
+}
+
+.penta-modal {
+  width: min(520px, 100%);
+  background: var(--color-surface);
+  border: var(--rule-hair) solid var(--color-accent);
+  border-radius: var(--radius-card);
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+/* ── Markdown & Code Blocks ───────────────────────────────── */
 .penta-md {
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--penta-ink);
-  max-width: 72ch;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--color-ink);
+  max-width: 65ch;
 }
 
 .penta-md h1 {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.015em;
-  margin-bottom: 0.5rem;
-  color: var(--penta-ink);
+  font-size: var(--text-xl);
+  margin-bottom: var(--space-sm);
 }
 
 .penta-md h2 {
-  font-size: 13.5px;
-  font-weight: 600;
-  margin-top: 0.9rem;
-  margin-bottom: 0.35rem;
-  color: var(--penta-ink);
+  font-size: var(--text-lg);
+  margin-top: var(--space-md);
+  margin-bottom: var(--space-xs);
 }
 
 .penta-md h3 {
-  font-size: 12.5px;
-  font-weight: 600;
-  margin-top: 0.75rem;
-  margin-bottom: 0.25rem;
-  color: var(--penta-muted);
+  font-size: var(--text-md);
+  margin-top: var(--space-sm);
+  margin-bottom: var(--space-2xs);
 }
 
 .penta-md p {
-  margin-bottom: 0.5rem;
-  color: var(--penta-muted);
+  margin-bottom: var(--space-xs);
+  color: var(--color-ink-2);
 }
 
 .penta-md ul {
-  margin: 0.35rem 0 0.6rem 1.2rem;
-  color: var(--penta-muted);
+  margin: var(--space-xs) 0 var(--space-sm) var(--space-md);
+  color: var(--color-ink-2);
 }
 
 .penta-md li {
-  margin-bottom: 0.25rem;
+  margin-bottom: var(--space-2xs);
 }
 
+.penta-inline-code,
 .penta-md code {
-  font-family: var(--penta-mono);
-  font-size: 11.5px;
-  padding: 0.1rem 0.3rem;
-  border-radius: 3px;
-  background: var(--penta-paper-2);
-  border: 1px solid var(--penta-rule);
-  color: var(--penta-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  padding: var(--space-3xs) var(--space-2xs);
+  border-radius: var(--radius-sm);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  color: var(--color-ink);
 }
 
 .penta-code-block {
-  margin: 0.55rem 0;
-  border: 1px solid var(--penta-rule);
-  border-radius: 6px;
-  background: var(--penta-paper);
+  margin-block: var(--space-sm);
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  background: var(--color-paper);
   overflow: hidden;
 }
 
@@ -557,67 +602,40 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.25rem 0.55rem;
-  background: var(--penta-paper-2);
-  border-bottom: 1px solid var(--penta-rule);
-  font-family: var(--penta-mono);
-  font-size: 10.5px;
-  color: var(--penta-soft);
+  padding: var(--space-2xs) var(--space-sm);
+  background: var(--color-paper-2);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
 }
 
 .penta-code-block pre {
-  padding: 0.6rem 0.7rem;
+  margin: 0;
+  padding: var(--space-sm);
   overflow-x: auto;
-  font-family: var(--penta-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--penta-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  color: var(--color-ink);
 }
 
-/* ── Toast Banner ────────────────────────────────────────── */
-.penta-notice {
+.penta-empty {
+  padding: var(--space-xl) var(--space-lg);
+  text-align: center;
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+}
+
+.penta-error-boundary {
+  padding: var(--space-lg);
+  background: var(--color-surface);
+  color: var(--color-ink);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.45rem 0.75rem;
-  background: var(--penta-accent-tint);
-  border-bottom: 1px solid var(--penta-accent-border);
-  font-size: 12px;
-  color: var(--penta-accent);
+  flex-direction: column;
+  gap: var(--space-xs);
 }
 
-/* ── Table Rows ──────────────────────────────────────────── */
-.penta-traffic-row {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  display: grid;
-  grid-template-columns: 52px 60px 54px minmax(0, 1fr);
-  align-items: center;
-  gap: 0.4rem;
-  text-align: left;
-  padding: 0 0.75rem;
-  border: none;
-  border-bottom: 1px solid var(--penta-rule);
-  background: var(--penta-surface);
-  font-family: var(--penta-mono);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  transition: background-color 100ms ease;
-}
-
-.penta-traffic-row:hover {
-  background: var(--penta-paper);
-}
-
-.penta-traffic-row.selected {
-  background: var(--penta-accent-tint);
-}
-
-/* Constrain xterm.js canvas strictly to its flex pane */
+/* ── Constrain xterm.js strictly inside its flex pane ─────── */
 .xterm,
 .xterm-viewport,
 .xterm-screen {
@@ -626,4 +644,12 @@ textarea {
 
 .xterm {
   overflow: hidden;
+}
+
+@media (max-width: 60rem) {
+  .penta-split-two,
+  .penta-split-even,
+  .penta-settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

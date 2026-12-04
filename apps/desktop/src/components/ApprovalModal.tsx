@@ -16,78 +16,34 @@ export function ApprovalModal({ approval, onDeny, onApprove }: Props) {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Intrusive Action Approval"
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(15, 23, 42, 0.36)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "1rem",
-        zIndex: 50,
-      }}
+      aria-label="Intrusive action approval"
+      className="penta-modal-backdrop"
     >
-      <div
-        style={{
-          width: "100%",
-          maxWidth: "520px",
-          background: "var(--penta-surface)",
-          border: "1px solid var(--penta-accent)",
-          borderRadius: "8px",
-          padding: "1.2rem 1.3rem",
-          boxShadow: "0 14px 36px rgba(15, 23, 42, 0.16)",
-          display: "flex",
-          flexDirection: "column",
-          gap: "0.7rem",
-        }}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div className="penta-modal">
+        <div className="penta-subbar-group" style={{ justifyContent: "space-between" }}>
           <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.45rem",
-              color: "var(--penta-accent)",
-              fontWeight: 600,
-              fontSize: "13.5px",
-            }}
+            className="penta-subbar-group"
+            style={{ fontWeight: 600, color: "var(--color-accent)" }}
           >
             <ShieldAlert size={16} />
-            Operator Approval Required
+            Operator approval required
           </span>
-          <span className="penta-pill penta-pill-accent">{approval.risk}</span>
+          <span className="penta-tag penta-tag-accent">{approval.risk}</span>
         </div>
-        <p style={{ fontSize: "12.5px", color: "var(--penta-ink)", fontWeight: 500 }}>
-          {approval.actionSummary}
-        </p>
-        <p style={{ fontSize: "12px", color: "var(--penta-muted)" }}>{approval.reason}</p>
-        <pre
-          className="penta-mono"
-          style={{
-            padding: "0.65rem",
-            borderRadius: "5px",
-            background: "var(--penta-paper)",
-            border: "1px solid var(--penta-rule)",
-            fontSize: "11.5px",
-            overflowX: "auto",
-          }}
-        >
-          {approval.commandPreview}
-        </pre>
+        <p style={{ fontWeight: 500, color: "var(--color-ink)" }}>{approval.actionSummary}</p>
+        <p style={{ color: "var(--color-muted)" }}>{approval.reason}</p>
+        <div className="penta-code-block" style={{ marginBlock: 0 }}>
+          <pre>{approval.commandPreview}</pre>
+        </div>
         <div
-          style={{
-            display: "flex",
-            justifyContent: "flex-end",
-            gap: "0.5rem",
-            marginTop: "0.2rem",
-          }}
+          className="penta-subbar-group"
+          style={{ justifyContent: "flex-end", marginTop: "var(--space-xs)" }}
         >
           <button type="button" className="penta-btn" onClick={onDeny}>
             Deny
           </button>
           <button type="button" className="penta-btn penta-btn-primary" onClick={onApprove}>
-            Approve Once
+            Approve once
           </button>
         </div>
       </div>

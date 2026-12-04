@@ -1,7 +1,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Play, ShieldAlert, Terminal as TerminalIcon, Trash2 } from "lucide-react";
+import { Play, ShieldAlert, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
 import type { PolicyDecisionResult } from "../lib/types";
@@ -12,6 +12,22 @@ interface Props {
   labBaseUrl: string;
   onConsumePaste: () => void;
   onCommandEvaluated: (cmd: string, decision: PolicyDecisionResult | null) => void;
+}
+
+function resolveTerminalTheme() {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  const styles = getComputedStyle(document.documentElement);
+  const read = (name: string) => styles.getPropertyValue(name).trim();
+  return {
+    background: read("--color-surface"),
+    foreground: read("--color-ink"),
+    cursor: read("--color-accent"),
+    selectionBackground: read("--color-accent-tint"),
+    blue: read("--color-accent"),
+    brightBlack: read("--color-muted"),
+  };
 }
 
 export function TerminalPane({
@@ -32,22 +48,18 @@ export function TerminalPane({
     if (!el) {
       return;
     }
+    const rootStyles = getComputedStyle(document.documentElement);
+    const monoFont = rootStyles.getPropertyValue("--font-mono").trim();
+
     const term = new Terminal({
       cols: 80,
-      rows: 12,
+      rows: 16,
       convertEol: true,
       cursorBlink: true,
-      fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace",
-      fontSize: 12,
-      lineHeight: 1.35,
-      theme: {
-        background: "#ffffff",
-        foreground: "#1e293b",
-        cursor: "#1d4ed8",
-        selectionBackground: "rgba(29, 78, 216, 0.16)",
-        blue: "#1d4ed8",
-        brightBlack: "#64748b",
-      },
+      fontFamily: monoFont,
+      fontSize: 13,
+      lineHeight: 1.4,
+      theme: resolveTerminalTheme(),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -70,7 +82,7 @@ export function TerminalPane({
           }
         }
       } catch {
-        // Ignore fit during StrictMode unmount/remount or detached DOM
+        // Ignore fit during StrictMode remount
       }
     };
 
@@ -84,12 +96,9 @@ export function TerminalPane({
     scheduleFit();
 
     const resizeObserver =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => {
-            scheduleFit();
-          })
-        : null;
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleFit) : null;
     resizeObserver?.observe(el);
+
     let unlisten: (() => void) | null = null;
     const dataSub = term.onData((data) => {
       if (isTauriRuntime()) {
@@ -110,10 +119,8 @@ export function TerminalPane({
         }
       })();
     } else {
-      term.writeln("\x1b[34m[penta-pty]\x1b[0m Workspace terminal ready (Browser Preview)");
-      term.writeln(
-        "\x1b[90mLaunch native shell with `npm run tauri:dev`. Type `help` or click any GUIDE.md snippet.\x1b[0m",
-      );
+      term.writeln("[penta] Shell ready in browser preview. Run npm run tauri:dev for native PTY.");
+      term.writeln("Type help, status, clear, or paste any command from a plugin guide.");
     }
 
     return () => {
@@ -136,9 +143,7 @@ export function TerminalPane({
       if (isTauriRuntime() && ptyLive) {
         void invokeNative("pty_paste_for_review", { command: pastedCommand });
       } else {
-        termRef.current?.writeln(
-          `\x1b[34m# Pasted for review (press Run to execute):\x1b[0m ${pastedCommand}`,
-        );
+        termRef.current?.writeln(`# Pasted for review (press Run): ${pastedCommand}`);
       }
       onConsumePaste();
     }
@@ -151,21 +156,20 @@ export function TerminalPane({
     }
     setPolicyAlert(null);
 
-    // Check Bash AST Policy Gate first!
     const decision = await invokeNative<PolicyDecisionResult>("evaluate_terminal_command", {
       command: trimmed,
     });
     if (decision && decision.decision === "deny") {
-      const msg = `Blocked by Bash AST Policy Gate: ${decision.reason ?? "destructive command"}`;
+      const msg = `Blocked by Bash AST guard: ${decision.reason ?? "destructive command"}`;
       setPolicyAlert(msg);
-      termRef.current?.writeln(`\x1b[34m[penta-policy]\x1b[0m DENIED: ${msg}`);
+      termRef.current?.writeln(`[policy] ${msg}`);
       onCommandEvaluated(trimmed, decision);
       return;
     }
     if (decision && decision.decision === "require_approval") {
       const msg = `Approval required: ${decision.reason ?? "intrusive tool"}`;
       setPolicyAlert(msg);
-      termRef.current?.writeln(`\x1b[34m[penta-policy]\x1b[0m APPROVAL REQUIRED: ${msg}`);
+      termRef.current?.writeln(`[policy] ${msg}`);
       onCommandEvaluated(trimmed, decision);
       return;
     }
@@ -173,30 +177,21 @@ export function TerminalPane({
     if (isTauriRuntime() && ptyLive) {
       void invokeNative("pty_write", { data: `${trimmed}\r` });
     } else {
-      // Helpful local preview interpreter so browser users can test flows cleanly
       termRef.current?.writeln(`$ ${trimmed}`);
       if (trimmed === "clear") {
         termRef.current?.clear();
       } else if (trimmed === "help") {
-        termRef.current?.writeln(
-          "\x1b[90mCommands in preview: help, status, clear, curl ... (use `npm run tauri:dev` for real OS PTY)\x1b[0m",
-        );
+        termRef.current?.writeln("Preview commands: help, status, clear, curl ...");
       } else if (trimmed === "status") {
         termRef.current?.writeln(
-          `Target Lab: ${labBaseUrl} | Proxy: ${proxyAddr ?? "stopped"} | Mode: Browser Preview`,
+          `Target ${labBaseUrl}, proxy ${proxyAddr ?? "off"}, runtime browser preview`,
         );
       } else if (trimmed.includes("rm -rf")) {
-        setPolicyAlert("Blocked by Bash AST Policy Gate: destructive filesystem operation");
-        termRef.current?.writeln(
-          "\x1b[34m[penta-policy]\x1b[0m DENIED: destructive rm -rf blocked",
-        );
-      } else if (trimmed.startsWith("curl")) {
-        termRef.current?.writeln(
-          `\x1b[90m[preview] Queued scoped HTTP probe against ${labBaseUrl} (live wire capture runs in Tauri Desktop)\x1b[0m`,
-        );
+        setPolicyAlert("Blocked by Bash AST guard: destructive rm -rf command");
+        termRef.current?.writeln("[policy] Denied destructive rm -rf");
       } else {
         termRef.current?.writeln(
-          `\x1b[90m[preview] Command checked by policy. Launch \`npm run tauri:dev\` to execute inside portable-pty.\x1b[0m`,
+          `Queued command against ${labBaseUrl} (native shell execution runs inside Penta.app).`,
         );
       }
     }
@@ -205,43 +200,29 @@ export function TerminalPane({
   };
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        width: "100%",
-        minWidth: 0,
-        minHeight: 0,
-        overflow: "hidden",
-        background: "var(--penta-surface)",
-        borderBottom: "1px solid var(--penta-rule)",
-      }}
-    >
-      <div className="penta-pane-header">
-        <span className="penta-pane-title">
-          <TerminalIcon size={14} strokeWidth={1.75} color="var(--penta-accent)" />
-          Workspace Terminal
-        </span>
-        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
-          <span className={ptyLive ? "penta-pill penta-pill-accent" : "penta-pill"}>
-            {ptyLive ? "Native PTY" : "Preview PTY"}
+    <div className="penta-pane penta-pane-bordered">
+      <div className="penta-subbar">
+        <div className="penta-subbar-group">
+          <span style={{ fontWeight: 600 }}>Shell</span>
+          <span className={ptyLive ? "penta-tag penta-tag-accent" : "penta-tag"}>
+            {ptyLive ? "Native PTY" : "Preview"}
           </span>
-          {proxyAddr && <span className="penta-pill">HTTP_PROXY={proxyAddr}</span>}
-          <button
-            type="button"
-            className="penta-btn penta-btn-sm penta-btn-ghost"
-            title="Clear terminal"
-            onClick={() => termRef.current?.clear()}
-          >
-            <Trash2 size={12} />
-          </button>
+          {proxyAddr && <span className="penta-tag">Proxy {proxyAddr}</span>}
         </div>
+        <button
+          type="button"
+          className="penta-btn penta-btn-sm penta-btn-ghost"
+          aria-label="Clear terminal"
+          onClick={() => termRef.current?.clear()}
+        >
+          <Trash2 size={13} />
+          Clear
+        </button>
       </div>
 
       {policyAlert && (
         <div className="penta-notice">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+          <span className="penta-subbar-group">
             <ShieldAlert size={14} />
             {policyAlert}
           </span>
@@ -260,20 +241,20 @@ export function TerminalPane({
         style={{
           flex: 1,
           minWidth: 0,
-          minHeight: "140px",
+          minHeight: 0,
           width: "100%",
           overflow: "hidden",
-          padding: "0.45rem 0.65rem",
+          padding: "var(--space-sm) var(--space-md)",
         }}
       />
 
       <div
         style={{
           display: "flex",
-          gap: "0.45rem",
-          padding: "0.45rem 0.65rem",
-          borderTop: "1px solid var(--penta-rule)",
-          background: "var(--penta-paper)",
+          gap: "var(--space-xs)",
+          padding: "var(--space-xs) var(--space-md)",
+          borderTop: "var(--rule-hair) solid var(--color-rule)",
+          background: "var(--color-paper)",
         }}
       >
         <input
@@ -285,7 +266,7 @@ export function TerminalPane({
               void handleRun();
             }
           }}
-          placeholder={`Command checked by Bash AST guard (e.g. curl -i ${labBaseUrl}/api/invoices/101)`}
+          placeholder={`Enter command (example: curl -i ${labBaseUrl}/api/invoices/101)`}
           className="penta-input penta-mono"
           style={{ flex: 1 }}
         />

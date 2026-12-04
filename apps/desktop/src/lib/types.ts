@@ -1,5 +1,5 @@
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
-export type CenterTab = "split" | "graph" | "traffic" | "findings" | "settings";
+export type CenterTab = "split" | "traffic" | "graph" | "findings" | "plugins" | "settings";
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 export type ActionRisk = "passive" | "active" | "intrusive";
 

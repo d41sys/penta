@@ -6,7 +6,7 @@ interface Props {
   onPasteCode?: (code: string) => void;
 }
 
-/** Lightweight, zero-XSS Markdown renderer for `GUIDE.md` learning cards and notes preview. */
+/** Lightweight, zero-XSS Markdown renderer for plugin guides and notes preview. */
 export function MarkdownView({ markdown, onPasteCode }: Props) {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -15,7 +15,6 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
   while (i < lines.length) {
     const line = lines[i] ?? "";
 
-    // Fenced code block
     if (line.trimStart().startsWith("```")) {
       const lang = line.trimStart().slice(3).trim() || "bash";
       const codeLines: string[] = [];
@@ -32,11 +31,11 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
             {onPasteCode && code && (
               <button
                 type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent-ghost"
+                className="penta-btn penta-btn-sm penta-btn-accent"
                 onClick={() => onPasteCode(code)}
               >
                 <Terminal size={12} />
-                Paste to Terminal
+                Paste to terminal
               </button>
             )}
           </div>
@@ -47,7 +46,6 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
       continue;
     }
 
-    // Headings
     if (line.startsWith("### ")) {
       blocks.push(<h3 key={`h3-${i}`}>{renderInline(line.slice(4))}</h3>);
       i += 1;
@@ -64,7 +62,6 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
       continue;
     }
 
-    // Unordered list
     if (line.trimStart().startsWith("- ")) {
       const items: ReactNode[] = [];
       while (i < lines.length && (lines[i] ?? "").trimStart().startsWith("- ")) {

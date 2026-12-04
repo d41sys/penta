@@ -11,31 +11,22 @@ interface State {
 }
 
 export class PaneErrorBoundary extends Component<Props, State> {
-  override state: State = { hasError: false, message: "" };
+  public override state: State = { hasError: false, message: "" };
 
-  static getDerivedStateFromError(error: Error): State {
+  public static getDerivedStateFromError(error: Error): State {
     return { hasError: true, message: error.message };
   }
 
-  override componentDidCatch(error: Error, info: ErrorInfo): void {
+  public override componentDidCatch(error: Error, info: ErrorInfo) {
     console.error(`[Penta:${this.props.paneName}]`, error, info.componentStack);
   }
 
-  override render(): ReactNode {
+  public override render() {
     if (this.state.hasError) {
       return (
-        <div
-          role="alert"
-          style={{
-            padding: "1rem",
-            border: "1px solid rgba(30,41,59,0.16)",
-            borderRadius: "6px",
-            background: "#ffffff",
-            color: "#1e293b",
-          }}
-        >
-          <strong>{this.props.paneName} recovered from an error</strong>
-          <p style={{ color: "#475569", marginTop: "0.5rem" }}>{this.state.message}</p>
+        <div className="penta-error-boundary">
+          <strong>{this.props.paneName} encountered an error</strong>
+          <p>{this.state.message}</p>
         </div>
       );
     }

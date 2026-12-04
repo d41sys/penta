@@ -1,4 +1,4 @@
-import { BookOpen, Eye, FileText, Pencil, Save } from "lucide-react";
+import { Eye, Pencil, Save } from "lucide-react";
 import { useState } from "react";
 import { MarkdownView } from "../lib/markdown";
 import type { PluginItem } from "../lib/types";
@@ -20,43 +20,33 @@ export function DocsNotesPane({
   activeGuidePlugin,
   onPasteToTerminal,
 }: Props) {
-  const [tab, setTab] = useState<"notes" | "guide">(activeGuidePlugin ? "guide" : "notes");
+  const [tab, setTab] = useState<"notes" | "guide">("notes");
   const [previewNotes, setPreviewNotes] = useState(false);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        minHeight: 0,
-        background: "var(--penta-surface)",
-      }}
-    >
-      <div className="penta-pane-header">
+    <div className="penta-pane">
+      <div className="penta-subbar">
         <div className="penta-tabs">
           <button
             type="button"
             className={`penta-tab ${tab === "notes" ? "active" : ""}`}
             onClick={() => setTab("notes")}
           >
-            <FileText size={12} />
-            notes.md
+            Notes
           </button>
           <button
             type="button"
             className={`penta-tab ${tab === "guide" ? "active" : ""}`}
             onClick={() => setTab("guide")}
           >
-            <BookOpen size={12} />
-            {activeGuidePlugin ? `GUIDE.md · ${activeGuidePlugin.id}` : "GUIDE.md"}
+            {activeGuidePlugin ? `${activeGuidePlugin.id} guide` : "Guide"}
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+        <div className="penta-subbar-group">
           {tab === "notes" && (
             <>
-              <span style={{ fontSize: "11px", color: "var(--penta-soft)" }}>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--color-muted)" }}>
                 {notesSavedLabel}
               </span>
               <button
@@ -69,7 +59,7 @@ export function DocsNotesPane({
               </button>
               <button
                 type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent-ghost"
+                className="penta-btn penta-btn-sm penta-btn-accent"
                 onClick={onSaveNotes}
               >
                 <Save size={12} />
@@ -77,13 +67,12 @@ export function DocsNotesPane({
               </button>
             </>
           )}
-          {tab === "guide" && <span className="penta-pill">Zero-Install Learning Card</span>}
         </div>
       </div>
 
       {tab === "notes" ? (
         previewNotes ? (
-          <div style={{ flex: 1, overflow: "auto", padding: "0.85rem 1rem" }}>
+          <div className="penta-pane-scroll">
             <MarkdownView markdown={notes} onPasteCode={onPasteToTerminal} />
           </div>
         ) : (
@@ -91,27 +80,23 @@ export function DocsNotesPane({
             aria-label="Engagement notes markdown"
             value={notes}
             onChange={(e) => onChangeNotes(e.target.value)}
+            className="penta-textarea"
             style={{
               flex: 1,
               width: "100%",
               border: "none",
-              padding: "0.85rem 1rem",
-              resize: "none",
-              fontFamily: "var(--penta-mono)",
-              fontSize: "12px",
-              lineHeight: 1.6,
-              background: "var(--penta-surface)",
-              outline: "none",
+              borderRadius: 0,
+              padding: "var(--space-md) var(--space-lg)",
             }}
           />
         )
       ) : (
-        <div style={{ flex: 1, overflow: "auto", padding: "0.85rem 1rem" }}>
+        <div className="penta-pane-scroll">
           <MarkdownView
             markdown={
               activeGuidePlugin
                 ? activeGuidePlugin.guideMarkdown
-                : "# Plugin Learning Guides\n\nSelect **Guide** on any plugin in the left sidebar to inspect its beginner documentation and copy example commands without installing anything."
+                : "# Plugin guides\n\nOpen the Plugins tab to browse tools and read their guides without installing them."
             }
             onPasteCode={onPasteToTerminal}
           />

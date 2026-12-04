@@ -31,6 +31,7 @@ Penta is an open-source (**Apache-2.0**) **native desktop app (macOS · Windows 
 
 ## Documentation & Specifications
 
+- **[Current Progress & Competitive Benchmark (`docs/PROGRESS-AND-BENCHMARK.md`)](docs/PROGRESS-AND-BENCHMARK.md)** — Verified implementation status across all 8 crates + Desktop app, compared side-by-side against ARTEX, Caido/Burp, PentestGPT/HexStrike, and Kali Linux.
 - **[MVP Specification (`docs/MVP.md`)](docs/MVP.md)** — v0.1 scope, non-goals, 1-click legal practice labs, and milestone plan.
 - **[System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Pure-Rust Cargo workspace (`penta-core`, `penta-policy`, `penta-proxy`, `penta-pty`, `penta-plugins`, `penta-agent`, `penta-cli`) + Tauri v2 / React / `tauri-specta` / WebGL UI.
 - **[Plugin Specification (`docs/PLUGIN-SPEC.md`)](docs/PLUGIN-SPEC.md)** — `plugin.yaml` contract, Tier 0/1/2 runtimes, dual-direction MCP (`rmcp`), sandboxed Luau (`mlua`) parsers/rules, SSH/`iroh` optional remote Tier-2 runner, and `GUIDE.md` learning cards.

@@ -1,16 +1,11 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Activity,
   ArrowRight,
   Download,
   GitCompare,
-  PauseCircle,
   Play,
   Plus,
-  Radio,
-  Repeat,
   Search,
-  SlidersHorizontal,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -66,11 +61,9 @@ export function TrafficPane({
   const [selectedId, setSelectedId] = useState<number>(exchanges[0]?.id ?? 0);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Intercept inline edits keyed by intercept ID
   const [editBodies, setEditBodies] = useState<Record<number, string>>({});
   const [editPaths, setEditPaths] = useState<Record<number, string>>({});
 
-  // Repeater + Role Diff state
   const [repMethod, setRepMethod] = useState("GET");
   const [repUrl, setRepUrl] = useState(`${labBaseUrl}/api/invoices/102`);
   const [repAuthHeader, setRepAuthHeader] = useState("Bearer demo-token-alice");
@@ -81,8 +74,7 @@ export function TrafficPane({
   );
   const [roleDiffResult, setRoleDiffResult] = useState<RoleDiffResponseItem | null>(null);
 
-  // Rewrite Rule builder state
-  const [ruleName, setRuleName] = useState("Inject X-Audit-Trace Header");
+  const [ruleName, setRuleName] = useState("Add audit header");
   const [rulePhase, setRulePhase] = useState<"request" | "response">("request");
   const [rulePathRegex, setRulePathRegex] = useState("/api/.*");
   const [ruleActionKind, setRuleActionKind] = useState<"set_header" | "replace_body_regex">(
@@ -113,7 +105,7 @@ export function TrafficPane({
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 33,
+    estimateSize: () => 36,
     overscan: 6,
   });
 
@@ -155,16 +147,16 @@ export function TrafficPane({
           .map(([k, v]) => `${k}: ${v}`)
           .join("\n");
         setRepResponse(
-          `HTTP ${res.status_code} · ${res.duration_ms}ms · traffic #${res.traffic_id}\n${hdrLines}\n\n${res.body_utf8}`,
+          `HTTP ${res.status_code} (${res.duration_ms}ms, exchange #${res.traffic_id})\n${hdrLines}\n\n${res.body_utf8}`,
         );
         onRefreshTraffic();
       } else {
         setRepResponse(
-          `[Preview Replay] ${repMethod} ${repUrl}\nHTTP 200 · 4ms (simulated)\n\nLaunch native desktop via \`npm run tauri:dev\` to send live DNS-pinned requests.`,
+          `Preview replay: ${repMethod} ${repUrl}\nLaunch Penta.app to execute live DNS-pinned requests.`,
         );
       }
     } catch (err) {
-      setRepResponse(`Replay blocked/failed: ${String(err)}`);
+      setRepResponse(`Replay blocked: ${String(err)}`);
     } finally {
       setRepBusy(false);
     }
@@ -210,10 +202,10 @@ export function TrafficPane({
       if (typeof navigator !== "undefined" && navigator.clipboard) {
         void navigator.clipboard.writeText(har);
       }
-      setNotice(`Exported HAR 1.2 (${har.length} bytes) and copied to clipboard.`);
+      setNotice(`Copied HAR 1.2 (${har.length} bytes) to clipboard.`);
     } else {
       setNotice(
-        `HAR 1.2 ready (${exchanges.length} exchanges). Use CLI \`penta export --format har\` or Tauri desktop.`,
+        `HAR 1.2 export ready (${exchanges.length} exchanges). Run inside Penta.app or CLI.`,
       );
     }
   };
@@ -242,19 +234,18 @@ export function TrafficPane({
       },
       actions: [action],
     });
-    setNotice(`Saved compiled rewrite rule "${ruleName.trim()}".`);
+    setNotice(`Saved rewrite rule "${ruleName.trim()}".`);
   };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="penta-pane-header" style={{ flexWrap: "nowrap", overflowX: "auto" }}>
-        <div className="penta-tabs" style={{ flexWrap: "nowrap", flexShrink: 0 }}>
+      <div className="penta-subbar">
+        <div className="penta-tabs">
           <button
             type="button"
             className={`penta-tab ${subTab === "history" ? "active" : ""}`}
             onClick={() => setSubTab("history")}
           >
-            <Activity size={12} />
             History ({filtered.length})
           </button>
           <button
@@ -262,7 +253,6 @@ export function TrafficPane({
             className={`penta-tab ${subTab === "intercept" ? "active" : ""}`}
             onClick={() => setSubTab("intercept")}
           >
-            <PauseCircle size={12} />
             Intercept ({pendingIntercepts.length})
           </button>
           <button
@@ -270,7 +260,6 @@ export function TrafficPane({
             className={`penta-tab ${subTab === "repeater" ? "active" : ""}`}
             onClick={() => setSubTab("repeater")}
           >
-            <Repeat size={12} />
             Repeater
           </button>
           <button
@@ -278,7 +267,6 @@ export function TrafficPane({
             className={`penta-tab ${subTab === "rewrite" ? "active" : ""}`}
             onClick={() => setSubTab("rewrite")}
           >
-            <SlidersHorizontal size={12} />
             Rewrite ({rewriteRules.length})
           </button>
           <button
@@ -286,18 +274,17 @@ export function TrafficPane({
             className={`penta-tab ${subTab === "ws" ? "active" : ""}`}
             onClick={() => setSubTab("ws")}
           >
-            <Radio size={12} />
-            WS ({wsFrames.length})
+            WebSockets ({wsFrames.length})
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", flexShrink: 0 }}>
+        <div className="penta-subbar-group">
           <button
             type="button"
             className={`penta-btn penta-btn-sm ${interceptEnabled ? "penta-btn-primary" : ""}`}
             onClick={() => onToggleIntercept(!interceptEnabled)}
           >
-            {interceptEnabled ? "Intercept: ON" : "Intercept: OFF"}
+            {interceptEnabled ? "Intercept on" : "Intercept off"}
           </button>
           <button
             type="button"
@@ -305,7 +292,7 @@ export function TrafficPane({
             onClick={() => void handleExportHar()}
           >
             <Download size={12} />
-            HAR
+            Export HAR
           </button>
         </div>
       </div>
@@ -329,40 +316,35 @@ export function TrafficPane({
             flex: 1,
             minHeight: 0,
             display: "grid",
-            gridTemplateRows: "235px minmax(0, 1fr)",
+            gridTemplateRows: "260px minmax(0, 1fr)",
           }}
         >
           <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              background: "var(--penta-surface)",
-              borderBottom: "1px solid var(--penta-rule)",
-              minHeight: 0,
-            }}
+            className="penta-pane"
+            style={{ borderBottom: "var(--rule-hair) solid var(--color-rule)" }}
           >
             <div
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: "0.5rem",
-                padding: "0.4rem 0.75rem",
-                background: "var(--penta-paper)",
-                borderBottom: "1px solid var(--penta-rule)",
+                gap: "var(--space-xs)",
+                padding: "var(--space-xs) var(--space-md)",
+                background: "var(--color-paper)",
+                borderBottom: "var(--rule-hair) solid var(--color-rule)",
               }}
             >
-              <Search size={13} color="var(--penta-soft)" />
+              <Search size={14} />
               <input
                 aria-label="Search traffic FTS5"
                 value={searchQuery}
                 onChange={(e) => void handleFtsSearch(e.target.value)}
-                placeholder="SQLite FTS5 full-text search across URLs, headers, and bodies..."
+                placeholder="Search captured traffic (URLs, headers, bodies)..."
                 className="penta-input penta-mono"
-                style={{ flex: 1, height: "25px", fontSize: "11.5px" }}
+                style={{ flex: 1 }}
               />
               <button
                 type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent-ghost"
+                className="penta-btn penta-btn-sm penta-btn-accent"
                 disabled={!selected}
                 onClick={() => {
                   if (!selected) {
@@ -374,7 +356,7 @@ export function TrafficPane({
                 }}
               >
                 <ArrowRight size={12} />
-                Send to Repeater
+                Open in Repeater
               </button>
             </div>
             <div ref={parentRef} style={{ flex: 1, overflow: "auto" }}>
@@ -393,8 +375,8 @@ export function TrafficPane({
                       style={{ height: `${row.size}px`, transform: `translateY(${row.start}px)` }}
                       onClick={() => setSelectedId(item.id)}
                     >
-                      <span style={{ color: "var(--penta-soft)" }}>#{item.id}</span>
-                      <span style={{ color: "var(--penta-accent)", fontWeight: 600 }}>
+                      <span style={{ color: "var(--color-muted)" }}>#{item.id}</span>
+                      <span style={{ color: "var(--color-accent)", fontWeight: 600 }}>
                         {item.method}
                       </span>
                       <span style={{ fontWeight: item.statusCode >= 500 ? 700 : 500 }}>
@@ -417,44 +399,30 @@ export function TrafficPane({
             </div>
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              minHeight: 0,
-              background: "var(--penta-surface)",
-            }}
-          >
-            <div
-              style={{
-                borderRight: "1px solid var(--penta-rule)",
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0,
-              }}
-            >
-              <div className="penta-pane-header" style={{ background: "var(--penta-paper)" }}>
-                <span className="penta-section-heading">Raw Request</span>
-                {selected && <span className="penta-pill">#{selected.id}</span>}
+          <div className="penta-split-even">
+            <div className="penta-pane penta-pane-bordered">
+              <div className="penta-subbar" style={{ background: "var(--color-paper)" }}>
+                <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>Request</span>
+                {selected && <span className="penta-tag">#{selected.id}</span>}
               </div>
               <pre
                 className="penta-mono"
                 style={{
                   flex: 1,
                   overflow: "auto",
-                  padding: "0.75rem",
-                  fontSize: "11.5px",
+                  padding: "var(--space-md)",
+                  fontSize: "var(--text-xs)",
                   whiteSpace: "pre-wrap",
                 }}
               >
-                {selected?.requestRaw ?? "No traffic exchange selected."}
+                {selected?.requestRaw ?? "Select an exchange to inspect its request."}
               </pre>
             </div>
-            <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-              <div className="penta-pane-header" style={{ background: "var(--penta-paper)" }}>
-                <span className="penta-section-heading">Raw Response</span>
+            <div className="penta-pane">
+              <div className="penta-subbar" style={{ background: "var(--color-paper)" }}>
+                <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>Response</span>
                 {selected && (
-                  <span className="penta-pill penta-pill-accent">HTTP {selected.statusCode}</span>
+                  <span className="penta-tag penta-tag-accent">HTTP {selected.statusCode}</span>
                 )}
               </div>
               <pre
@@ -462,12 +430,12 @@ export function TrafficPane({
                 style={{
                   flex: 1,
                   overflow: "auto",
-                  padding: "0.75rem",
-                  fontSize: "11.5px",
+                  padding: "var(--space-md)",
+                  fontSize: "var(--text-xs)",
                   whiteSpace: "pre-wrap",
                 }}
               >
-                {selected?.responseRaw ?? "No traffic exchange selected."}
+                {selected?.responseRaw ?? "Select an exchange to inspect its response."}
               </pre>
             </div>
           </div>
@@ -475,147 +443,107 @@ export function TrafficPane({
       )}
 
       {subTab === "intercept" && (
-        <div
-          style={{
-            flex: 1,
-            overflow: "auto",
-            padding: "0.85rem 1rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.75rem",
-          }}
-        >
-          <div style={{ fontSize: "12px", color: "var(--penta-muted)" }}>
-            {interceptEnabled
-              ? "Intercept breakpoint queue is live. Edit path/body inline and release or drop held requests."
-              : "Intercept is currently off. Start the MITM proxy and click 'Intercept: ON' to pause matching live HTTP/HTTPS traffic."}
-          </div>
+        <div className="penta-pane" style={{ flex: 1 }}>
           {pendingIntercepts.length === 0 ? (
-            <div
-              style={{
-                padding: "1.5rem",
-                background: "var(--penta-surface)",
-                border: "1px dashed var(--penta-rule-solid)",
-                borderRadius: "6px",
-                textAlign: "center",
-                color: "var(--penta-soft)",
-                fontSize: "12px",
-              }}
-            >
-              No requests currently paused in the breakpoint queue.
+            <div className="penta-empty">
+              {interceptEnabled
+                ? "Intercept is active. Matching proxied requests pause here for review."
+                : "Intercept is off. Start the proxy and turn Intercept on to pause live requests."}
             </div>
           ) : (
-            pendingIntercepts.map((item) => {
-              const curPath = editPaths[item.id] ?? item.path;
-              const curBody = editBodies[item.id] ?? item.body_utf8;
-              return (
-                <div
-                  key={item.id}
-                  style={{
-                    background: "var(--penta-surface)",
-                    border: "1px solid var(--penta-accent-border)",
-                    borderRadius: "6px",
-                    padding: "0.8rem",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "0.55rem",
-                  }}
-                >
+            <div
+              className="penta-pane-scroll"
+              style={{ display: "flex", flexDirection: "column", gap: "var(--space-md)" }}
+            >
+              {pendingIntercepts.map((item) => {
+                const curPath = editPaths[item.id] ?? item.path;
+                const curBody = editBodies[item.id] ?? item.body_utf8;
+                return (
                   <div
+                    key={item.id}
                     style={{
+                      borderBottom: "var(--rule-hair) solid var(--color-rule)",
+                      paddingBottom: "var(--space-md)",
                       display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "0.5rem",
+                      flexDirection: "column",
+                      gap: "var(--space-xs)",
                     }}
                   >
-                    <span className="penta-mono" style={{ fontSize: "12px", fontWeight: 600 }}>
-                      #{item.id} [{item.phase.toUpperCase()}] {item.method} {item.host}
-                    </span>
-                    <div style={{ display: "flex", gap: "0.35rem" }}>
-                      <button
-                        type="button"
-                        className="penta-btn penta-btn-sm penta-btn-primary"
-                        onClick={() =>
-                          onResolveIntercept(item.id, {
-                            action: "modify",
-                            path: curPath,
-                            headers: item.headers,
-                            body_utf8: curBody,
-                          })
-                        }
-                      >
-                        <Play size={11} />
-                        Modify & Forward
-                      </button>
-                      <button
-                        type="button"
-                        className="penta-btn penta-btn-sm"
-                        onClick={() => onResolveIntercept(item.id, { action: "forward" })}
-                      >
-                        Forward Original
-                      </button>
-                      <button
-                        type="button"
-                        className="penta-btn penta-btn-sm"
-                        onClick={() =>
-                          onResolveIntercept(item.id, {
-                            action: "drop",
-                            status_code: 499,
-                            reason: "Dropped by Penta operator",
-                          })
-                        }
-                      >
-                        <XCircle size={11} />
-                        Drop
-                      </button>
+                    <div className="penta-subbar-group" style={{ justifyContent: "space-between" }}>
+                      <span className="penta-mono" style={{ fontWeight: 600 }}>
+                        #{item.id} ({item.phase}) {item.method} {item.host}
+                      </span>
+                      <div className="penta-subbar-group">
+                        <button
+                          type="button"
+                          className="penta-btn penta-btn-sm penta-btn-primary"
+                          onClick={() =>
+                            onResolveIntercept(item.id, {
+                              action: "modify",
+                              path: curPath,
+                              headers: item.headers,
+                              body_utf8: curBody,
+                            })
+                          }
+                        >
+                          <Play size={12} />
+                          Modify and forward
+                        </button>
+                        <button
+                          type="button"
+                          className="penta-btn penta-btn-sm"
+                          onClick={() => onResolveIntercept(item.id, { action: "forward" })}
+                        >
+                          Forward
+                        </button>
+                        <button
+                          type="button"
+                          className="penta-btn penta-btn-sm"
+                          onClick={() =>
+                            onResolveIntercept(item.id, {
+                              action: "drop",
+                              status_code: 499,
+                              reason: "Dropped by operator",
+                            })
+                          }
+                        >
+                          <XCircle size={12} />
+                          Drop
+                        </button>
+                      </div>
                     </div>
+                    <input
+                      aria-label={`Intercept path ${item.id}`}
+                      className="penta-input penta-mono"
+                      value={curPath}
+                      onChange={(e) =>
+                        setEditPaths((prev) => ({ ...prev, [item.id]: e.target.value }))
+                      }
+                    />
+                    <textarea
+                      aria-label={`Intercept body ${item.id}`}
+                      className="penta-textarea"
+                      rows={4}
+                      value={curBody}
+                      onChange={(e) =>
+                        setEditBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
+                      }
+                    />
                   </div>
-                  <input
-                    aria-label={`Intercept path ${item.id}`}
-                    className="penta-input penta-mono"
-                    value={curPath}
-                    onChange={(e) =>
-                      setEditPaths((prev) => ({ ...prev, [item.id]: e.target.value }))
-                    }
-                  />
-                  <textarea
-                    aria-label={`Intercept body ${item.id}`}
-                    className="penta-textarea"
-                    rows={4}
-                    value={curBody}
-                    onChange={(e) =>
-                      setEditBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
-                    }
-                  />
-                </div>
-              );
-            })
+                );
+              })}
+            </div>
           )}
         </div>
       )}
 
       {subTab === "repeater" && (
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            background: "var(--penta-surface)",
-          }}
-        >
+        <div className="penta-split-even">
           <div
-            style={{
-              borderRight: "1px solid var(--penta-rule)",
-              padding: "0.85rem",
-              display: "flex",
-              flexDirection: "column",
-              gap: "0.55rem",
-              minHeight: 0,
-            }}
+            className="penta-pane penta-pane-bordered"
+            style={{ padding: "var(--space-md)", gap: "var(--space-sm)" }}
           >
-            <div style={{ display: "flex", gap: "0.4rem" }}>
+            <div className="penta-subbar-group">
               <select
                 aria-label="Replay HTTP method"
                 className="penta-select penta-mono"
@@ -650,7 +578,7 @@ export function TrafficPane({
               className="penta-input penta-mono"
               value={repAuthHeader}
               onChange={(e) => setRepAuthHeader(e.target.value)}
-              placeholder="Authorization header (e.g. Bearer demo-token-alice)"
+              placeholder="Authorization header"
             />
             <textarea
               aria-label="Replay request body"
@@ -658,56 +586,44 @@ export function TrafficPane({
               style={{ flex: 1 }}
               value={repBody}
               onChange={(e) => setRepBody(e.target.value)}
-              placeholder="Optional JSON / form payload..."
+              placeholder="Optional request body..."
             />
             <div
+              className="penta-subbar-group"
               style={{
-                display: "flex",
                 justifyContent: "space-between",
-                alignItems: "center",
-                paddingTop: "0.45rem",
-                borderTop: "1px solid var(--penta-rule)",
+                paddingTop: "var(--space-sm)",
+                borderTop: "var(--rule-hair) solid var(--color-rule)",
               }}
             >
-              <span style={{ fontSize: "11.5px", color: "var(--penta-muted)" }}>
-                Cross-Role BOLA / IDOR Check (Vault UserB vs UserA)
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--color-muted)" }}>
+                Compare Vault UserB against UserA for authorization bypass
               </span>
               <button
                 type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent-ghost"
+                className="penta-btn penta-btn-sm penta-btn-accent"
                 disabled={repBusy}
                 onClick={() => void handleRoleDiff()}
               >
                 <GitCompare size={12} />
-                Run Role Diff
+                Run role diff
               </button>
             </div>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-            <div className="penta-pane-header" style={{ background: "var(--penta-paper)" }}>
-              <span className="penta-section-heading">Scoped DNS-Pinned Response</span>
-              <span className="penta-pill">Recorded to SQLite + FTS5</span>
+          <div className="penta-pane">
+            <div className="penta-subbar" style={{ background: "var(--color-paper)" }}>
+              <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>Response</span>
+              <span className="penta-tag">DNS-pinned</span>
             </div>
             {roleDiffResult && (
-              <div
-                style={{
-                  padding: "0.65rem 0.85rem",
-                  background: "var(--penta-accent-tint)",
-                  borderBottom: "1px solid var(--penta-accent-border)",
-                  fontSize: "11.5px",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                }}
-              >
+              <div className="penta-notice">
                 <span className="penta-mono">
-                  {roleDiffResult.baseline_role} (HTTP {roleDiffResult.baseline_status},{" "}
-                  {roleDiffResult.baseline_len}B) vs {roleDiffResult.test_role} (HTTP{" "}
-                  {roleDiffResult.test_status}, {roleDiffResult.test_len}B) · Similarity{" "}
-                  {Math.round(roleDiffResult.similarity_ratio * 100)}%
+                  {roleDiffResult.baseline_role} HTTP {roleDiffResult.baseline_status} vs{" "}
+                  {roleDiffResult.test_role} HTTP {roleDiffResult.test_status} (similarity{" "}
+                  {Math.round(roleDiffResult.similarity_ratio * 100)}%)
                 </span>
-                <span className="penta-pill penta-pill-accent">
+                <span className="penta-tag penta-tag-accent">
                   {roleDiffResult.potential_auth_bypass ? "Potential IDOR" : "Isolated"}
                 </span>
               </div>
@@ -717,8 +633,8 @@ export function TrafficPane({
               style={{
                 flex: 1,
                 overflow: "auto",
-                padding: "0.85rem",
-                fontSize: "11.5px",
+                padding: "var(--space-md)",
+                fontSize: "var(--text-xs)",
                 whiteSpace: "pre-wrap",
               }}
             >
@@ -729,25 +645,15 @@ export function TrafficPane({
       )}
 
       {subTab === "rewrite" && (
-        <div
-          style={{
-            flex: 1,
-            overflow: "auto",
-            padding: "0.85rem 1rem",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.85rem",
-          }}
-        >
+        <div className="penta-pane" style={{ flex: 1 }}>
           <div
             style={{
-              background: "var(--penta-surface)",
-              border: "1px solid var(--penta-rule)",
-              borderRadius: "6px",
-              padding: "0.85rem",
+              padding: "var(--space-md)",
+              borderBottom: "var(--rule-hair) solid var(--color-rule)",
+              background: "var(--color-paper)",
               display: "grid",
-              gridTemplateColumns: "1fr 120px 1fr",
-              gap: "0.55rem",
+              gridTemplateColumns: "1fr 120px 1fr 160px 1fr 1fr auto",
+              gap: "var(--space-xs)",
             }}
           >
             <input
@@ -771,7 +677,7 @@ export function TrafficPane({
               className="penta-input penta-mono"
               value={rulePathRegex}
               onChange={(e) => setRulePathRegex(e.target.value)}
-              placeholder="Path regex (e.g. /api/.*)"
+              placeholder="/api/.*"
             />
             <select
               aria-label="Rewrite action kind"
@@ -781,121 +687,107 @@ export function TrafficPane({
                 setRuleActionKind(e.target.value as "set_header" | "replace_body_regex")
               }
             >
-              <option value="set_header">Set Header</option>
-              <option value="replace_body_regex">Replace Body Regex</option>
+              <option value="set_header">Set header</option>
+              <option value="replace_body_regex">Replace body regex</option>
             </select>
             <input
               aria-label="Header name or regex pattern"
               className="penta-input penta-mono"
               value={ruleKeyOrPattern}
               onChange={(e) => setRuleKeyOrPattern(e.target.value)}
-              placeholder={ruleActionKind === "set_header" ? "Header Name" : "Regex Pattern"}
+              placeholder="Name or regex"
             />
-            <div style={{ display: "flex", gap: "0.4rem" }}>
-              <input
-                aria-label="Header value or replacement"
-                className="penta-input penta-mono"
-                style={{ flex: 1 }}
-                value={ruleValOrRepl}
-                onChange={(e) => setRuleValOrRepl(e.target.value)}
-                placeholder="Value / Replacement"
-              />
-              <button type="button" className="penta-btn penta-btn-primary" onClick={handleAddRule}>
-                <Plus size={12} />
-                Add Rule
-              </button>
-            </div>
+            <input
+              aria-label="Header value or replacement"
+              className="penta-input penta-mono"
+              value={ruleValOrRepl}
+              onChange={(e) => setRuleValOrRepl(e.target.value)}
+              placeholder="Value"
+            />
+            <button type="button" className="penta-btn penta-btn-primary" onClick={handleAddRule}>
+              <Plus size={12} />
+              Add rule
+            </button>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-            {rewriteRules.length === 0 ? (
-              <div style={{ fontSize: "12px", color: "var(--penta-soft)" }}>
-                No active rewrite rules yet. Add a compiled match/rewrite rule above to transform
-                proxied headers or bodies in real time.
-              </div>
-            ) : (
-              rewriteRules.map((rule) => (
-                <div
-                  key={rule.id}
-                  style={{
-                    background: "var(--penta-surface)",
-                    border: "1px solid var(--penta-rule)",
-                    borderRadius: "6px",
-                    padding: "0.65rem 0.85rem",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: "0.5rem",
-                  }}
-                >
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
-                      <strong style={{ fontSize: "12.5px" }}>{rule.name}</strong>
-                      <span className="penta-pill penta-pill-accent">{rule.phase}</span>
-                      {rule.matcher.path_regex && (
-                        <span className="penta-pill">{rule.matcher.path_regex}</span>
-                      )}
-                    </div>
-                    <div
-                      className="penta-mono"
-                      style={{ fontSize: "11px", color: "var(--penta-muted)", marginTop: "0.2rem" }}
-                    >
-                      {JSON.stringify(rule.actions)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="penta-btn penta-btn-sm penta-btn-ghost"
-                    onClick={() => onDeleteRewriteRule(rule.id)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
+          {rewriteRules.length === 0 ? (
+            <div className="penta-empty">
+              No rewrite rules configured. Add a rule above to transform headers or bodies in
+              flight.
+            </div>
+          ) : (
+            <div style={{ flex: 1, overflow: "auto" }}>
+              <table className="penta-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Phase</th>
+                    <th>Path match</th>
+                    <th>Actions</th>
+                    <th>Remove</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rewriteRules.map((rule) => (
+                    <tr key={rule.id}>
+                      <td style={{ fontWeight: 500 }}>{rule.name}</td>
+                      <td>
+                        <span className="penta-tag penta-tag-accent">{rule.phase}</span>
+                      </td>
+                      <td className="penta-mono">{rule.matcher.path_regex ?? "any"}</td>
+                      <td className="penta-mono" style={{ fontSize: "var(--text-xs)" }}>
+                        {JSON.stringify(rule.actions)}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="penta-btn penta-btn-sm penta-btn-ghost"
+                          aria-label={`Delete rule ${rule.name}`}
+                          onClick={() => onDeleteRewriteRule(rule.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
       {subTab === "ws" && (
-        <div style={{ flex: 1, overflow: "auto", padding: "0.85rem 1rem" }}>
+        <div className="penta-pane" style={{ flex: 1 }}>
           {wsFrames.length === 0 ? (
-            <div
-              style={{
-                padding: "1.5rem",
-                background: "var(--penta-surface)",
-                border: "1px dashed var(--penta-rule-solid)",
-                borderRadius: "6px",
-                textAlign: "center",
-                color: "var(--penta-soft)",
-                fontSize: "12px",
-              }}
-            >
-              No WebSocket frames captured yet. Proxied <code>Upgrade: websocket</code> connections
-              automatically stream decoded RFC 6455 frames here.
+            <div className="penta-empty">
+              No WebSocket frames captured yet. Proxied WebSocket upgrades stream RFC 6455 frames
+              here.
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
-              {wsFrames.map((f) => (
-                <div
-                  key={f.id}
-                  style={{
-                    background: "var(--penta-surface)",
-                    border: "1px solid var(--penta-rule)",
-                    borderRadius: "5px",
-                    padding: "0.5rem 0.7rem",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "0.6rem",
-                  }}
-                >
-                  <span className="penta-pill penta-pill-accent">{f.direction}</span>
-                  <span className="penta-pill">{f.opcode}</span>
-                  <code className="penta-mono" style={{ fontSize: "11.5px" }}>
-                    {f.payload_preview}
-                  </code>
-                </div>
-              ))}
+            <div style={{ flex: 1, overflow: "auto" }}>
+              <table className="penta-table">
+                <thead>
+                  <tr>
+                    <th>Direction</th>
+                    <th>Opcode</th>
+                    <th>Payload</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {wsFrames.map((f) => (
+                    <tr key={f.id}>
+                      <td>
+                        <span className="penta-tag penta-tag-accent">{f.direction}</span>
+                      </td>
+                      <td>
+                        <span className="penta-tag">{f.opcode}</span>
+                      </td>
+                      <td className="penta-mono">{f.payload_preview}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

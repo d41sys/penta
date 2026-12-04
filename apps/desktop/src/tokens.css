@@ -1,0 +1,90 @@
+:root {
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+  --space-2xl: 64px;
+  --space-3xl: 96px;
+  --space-4xl: 144px;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.84rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.35rem;
+  --text-2xl: 1.62rem;
+  --text-3xl: 1.94rem;
+  --text-display-s: 1.35rem;
+  --text-display: 1.62rem;
+  --text-section: 1.125rem;
+  --text-title: 0.95rem;
+  --text-lead: 0.95rem;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms;
+  --dur-short: 200ms;
+  --dur-long: 380ms;
+
+  /* Penta minimalist Blue, Gray, and White palette in custom OKLCH */
+  --color-paper: oklch(98.4% 0.004 252);
+  --color-paper-2: oklch(95.8% 0.006 252);
+  --color-paper-3: oklch(92.0% 0.009 252);
+  --color-surface: oklch(99.6% 0.002 252);
+
+  --color-ink: oklch(23.5% 0.022 255);
+  --color-ink-2: oklch(39.0% 0.022 255);
+  --color-muted: oklch(46.0% 0.02 255);
+
+  --color-rule: oklch(87.0% 0.012 252);
+  --color-rule-strong: oklch(76.0% 0.016 252);
+
+  --color-accent: oklch(46.5% 0.195 262);
+  --color-accent-hover: oklch(40.0% 0.185 262);
+  --color-accent-tint: oklch(94.8% 0.024 260);
+  --color-accent-border: oklch(76.0% 0.088 260);
+  --color-accent-ink: oklch(99.2% 0.004 255);
+  --color-focus: oklch(46.5% 0.195 262);
+
+  --color-error: oklch(46.5% 0.195 262);
+  --color-success: oklch(46.5% 0.195 262);
+  --color-scrim: oklch(22% 0.02 255 / 0.32);
+  --color-shadow: oklch(22% 0.02 255 / 0.1);
+
+  --font-display:
+    "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-body:
+    "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-outlier: var(--font-mono);
+
+  --radius-sm: 4px;
+  --radius-card: 6px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+  --shadow-card: none;
+  --shadow-drawer: -8px 0 28px var(--color-shadow);
+  --shadow-modal: 0 14px 36px var(--color-shadow);
+  --tracking-display: -0.02em;
+  --display-weight: 600;
+
+  --container: 1440px;
+  --gutter: 32px;
+  --gap-columns: 24px;
+  --section-gap-s: 40px;
+  --section-gap: 64px;
+  --section-gap-l: 96px;
+
+  --z-base: 1;
+  --z-raised: 10;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-sticky-nav: 300;
+  --z-modal: 400;
+  --z-toast: 500;
+  --z-tooltip: 600;
+}

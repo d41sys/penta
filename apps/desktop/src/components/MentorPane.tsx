@@ -1,13 +1,16 @@
-import { Bot, GraduationCap, Play, Send, Terminal } from "lucide-react";
+import { Play, Send, Terminal, X } from "lucide-react";
 import { useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { AcpProvider, LlmConfig, MentorCardItem, OperatingMode } from "../lib/types";
 
 interface Props {
+  open: boolean;
   mode: OperatingMode;
   acpProvider: AcpProvider;
   llmConfig: LlmConfig;
   cards: MentorCardItem[];
+  onClose: () => void;
+  onChangeMode: (m: OperatingMode) => void;
   onChangeAcpProvider: (p: AcpProvider) => void;
   onSendToTerminal: (cmd: string) => void;
   onRefreshWorkspace: () => void;
@@ -20,19 +23,26 @@ interface AgentLogEntry {
 }
 
 export function MentorPane({
+  open,
   mode,
   acpProvider,
   llmConfig,
   cards,
+  onClose,
+  onChangeMode,
   onChangeAcpProvider,
   onSendToTerminal,
   onRefreshWorkspace,
 }: Props) {
   const [objective, setObjective] = useState(
-    "Check /api/invoices/102 for cross-user IDOR and verify any finding with verify_poc.",
+    "Test /api/invoices/102 for cross-user IDOR and verify with verify_poc.",
   );
   const [busy, setBusy] = useState(false);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
+
+  if (!open) {
+    return null;
+  }
 
   const handleRunAgent = async () => {
     const prompt = objective.trim();
@@ -60,7 +70,7 @@ export function MentorPane({
           {
             id: Date.now() + 1,
             role: "agent",
-            text: `Completed ${res.turns_executed} turn(s), ${res.tool_calls_executed} tool call(s), ${res.verified_findings.length} verified finding(s).\n${res.final_answer}`,
+            text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings.\n${res.final_answer}`,
           },
         ]);
         onRefreshWorkspace();
@@ -70,7 +80,7 @@ export function MentorPane({
           {
             id: Date.now() + 1,
             role: "system",
-            text: `Agent request queued (${llmConfig.provider}/${llmConfig.model}). Launch native Tauri app (\`npm run tauri:dev\`) with a reachable LLM endpoint to execute live tool calls.`,
+            text: `Queued for ${llmConfig.provider} (${llmConfig.model}). Launch Penta.app to execute live tool calls.`,
           },
         ]);
       }
@@ -80,7 +90,7 @@ export function MentorPane({
         {
           id: Date.now() + 1,
           role: "system",
-          text: `Agent error: ${String(err)} — verify LLM URL & API key in Scope & Vault.`,
+          text: `Agent error: ${String(err)}. Check provider settings.`,
         },
       ]);
     } finally {
@@ -89,180 +99,169 @@ export function MentorPane({
   };
 
   return (
-    <aside className="penta-mentor-rail">
-      <div className="penta-pane-header">
-        <span className="penta-pane-title">
-          {mode === "autonomous" || mode === "acp_agent" ? (
-            <Bot size={14} strokeWidth={1.75} color="var(--penta-accent)" />
-          ) : (
-            <GraduationCap size={14} strokeWidth={1.75} color="var(--penta-accent)" />
-          )}
-          {mode === "autonomous"
-            ? "Autonomous Agent"
-            : mode === "acp_agent"
-              ? "ACP Agent Block"
-              : "Mentor Lens"}
-        </span>
-        <span className="penta-pill penta-pill-accent">{mode.replace("_", " ")}</span>
-      </div>
-
-      <div
-        style={{
-          flex: 1,
-          overflow: "auto",
-          padding: "0.75rem",
-          display: "flex",
-          flexDirection: "column",
-          gap: "0.7rem",
-        }}
-      >
-        {mode === "acp_agent" && (
-          <div
-            style={{
-              padding: "0.65rem",
-              borderRadius: "6px",
-              background: "var(--penta-paper)",
-              border: "1px solid var(--penta-rule)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "0.45rem",
-            }}
-          >
-            <div className="penta-section-heading">External ACP Adapter</div>
-            <select
-              aria-label="ACP Provider"
-              className="penta-select"
-              value={acpProvider}
-              onChange={(e) => onChangeAcpProvider(e.target.value as AcpProvider)}
-            >
-              <option value="claude_code">
-                Claude Code (@agentclientprotocol/claude-agent-acp)
-              </option>
-              <option value="codex">Codex (@agentclientprotocol/codex-acp)</option>
-              <option value="github_copilot">GitHub Copilot (github-copilot-cli)</option>
-            </select>
-            <p style={{ fontSize: "11px", color: "var(--penta-soft)" }}>
-              All ACP tool calls are redacted and gated by <code>penta-policy</code> + Bash AST.
-            </p>
-          </div>
-        )}
-
-        {(mode === "autonomous" || mode === "acp_agent") && (
-          <div
-            style={{
-              padding: "0.65rem",
-              borderRadius: "6px",
-              background: "var(--penta-paper)",
-              border: "1px solid var(--penta-accent-border)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "0.45rem",
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="penta-section-heading">Objective Prompt</span>
-              <span className="penta-pill">{llmConfig.model}</span>
-            </div>
-            <textarea
-              aria-label="Autonomous agent objective"
-              className="penta-textarea"
-              rows={3}
-              value={objective}
-              onChange={(e) => setObjective(e.target.value)}
-            />
+    <div
+      className="penta-drawer-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Assistant drawer"
+    >
+      <button
+        type="button"
+        className="penta-drawer-scrim"
+        aria-label="Close assistant"
+        onClick={onClose}
+      />
+      <aside className="penta-drawer">
+        <div className="penta-subbar">
+          <div className="penta-tabs">
             <button
               type="button"
-              className="penta-btn penta-btn-primary"
-              disabled={busy}
-              onClick={() => void handleRunAgent()}
+              className={`penta-tab ${mode === "guided_learn" || mode === "manual_copilot" ? "active" : ""}`}
+              onClick={() => onChangeMode("guided_learn")}
             >
-              {busy ? <Play size={12} /> : <Send size={12} />}
-              {busy ? "Running Tool Loop..." : "Run Scoped Agent"}
+              Mentor
             </button>
-
-            {logs.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "0.35rem",
-                  marginTop: "0.25rem",
-                }}
-              >
-                {logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    style={{
-                      padding: "0.45rem 0.55rem",
-                      borderRadius: "5px",
-                      background:
-                        entry.role === "user" ? "var(--penta-accent-tint)" : "var(--penta-surface)",
-                      border: "1px solid var(--penta-rule)",
-                      fontSize: "11.5px",
-                      whiteSpace: "pre-wrap",
-                    }}
-                  >
-                    <strong
-                      style={{
-                        fontSize: "10px",
-                        textTransform: "uppercase",
-                        color: "var(--penta-soft)",
-                      }}
-                    >
-                      {entry.role}
-                    </strong>
-                    <div>{entry.text}</div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <button
+              type="button"
+              className={`penta-tab ${mode === "autonomous" ? "active" : ""}`}
+              onClick={() => onChangeMode("autonomous")}
+            >
+              Agent
+            </button>
+            <button
+              type="button"
+              className={`penta-tab ${mode === "acp_agent" ? "active" : ""}`}
+              onClick={() => onChangeMode("acp_agent")}
+            >
+              ACP
+            </button>
           </div>
-        )}
-
-        <div className="penta-section-heading">Contextual Learning Cards ({cards.length})</div>
-
-        {cards.map((card) => (
-          <article
-            key={card.conceptKey}
-            style={{
-              padding: "0.75rem",
-              borderRadius: "6px",
-              border: "1px solid var(--penta-rule)",
-              background: "var(--penta-paper)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "0.4rem",
-            }}
+          <button
+            type="button"
+            className="penta-btn penta-btn-sm penta-btn-ghost"
+            aria-label="Close assistant"
+            onClick={onClose}
           >
-            <span className="penta-pill" style={{ alignSelf: "flex-start" }}>
-              {card.asvsRef}
-            </span>
-            <h3 style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--penta-ink)" }}>
-              {card.title}
-            </h3>
-            <p style={{ fontSize: "12px", color: "var(--penta-muted)", lineHeight: 1.48 }}>
-              <strong style={{ color: "var(--penta-ink)" }}>What:</strong>{" "}
-              {renderInlineCode(card.what)}
-            </p>
-            <p style={{ fontSize: "12px", color: "var(--penta-muted)", lineHeight: 1.48 }}>
-              <strong style={{ color: "var(--penta-ink)" }}>Why now:</strong>{" "}
-              {renderInlineCode(card.whyNow)}
-            </p>
-            {card.tryInTerminal && (
+            <X size={14} />
+          </button>
+        </div>
+
+        <div
+          className="penta-pane-scroll"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--space-md)" }}
+        >
+          {mode === "acp_agent" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+              <label htmlFor="acp-provider-select" style={{ fontWeight: 600 }}>
+                External ACP adapter
+              </label>
+              <select
+                id="acp-provider-select"
+                aria-label="ACP Provider"
+                className="penta-select"
+                value={acpProvider}
+                onChange={(e) => onChangeAcpProvider(e.target.value as AcpProvider)}
+              >
+                <option value="claude_code">Claude Code (claude-agent-acp)</option>
+                <option value="codex">Codex (codex-acp)</option>
+                <option value="github_copilot">GitHub Copilot (github-copilot-cli)</option>
+              </select>
+              <p style={{ fontSize: "var(--text-xs)", color: "var(--color-muted)" }}>
+                Tool calls are redacted and checked by penta-policy before execution.
+              </p>
+            </div>
+          )}
+
+          {(mode === "autonomous" || mode === "acp_agent") && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+              <div className="penta-subbar-group" style={{ justifyContent: "space-between" }}>
+                <span style={{ fontWeight: 600 }}>Objective</span>
+                <span className="penta-tag">{llmConfig.model}</span>
+              </div>
+              <textarea
+                aria-label="Autonomous agent objective"
+                className="penta-textarea"
+                rows={3}
+                value={objective}
+                onChange={(e) => setObjective(e.target.value)}
+              />
               <button
                 type="button"
-                className="penta-btn penta-btn-sm penta-btn-accent-ghost"
-                style={{ marginTop: "0.2rem" }}
-                onClick={() => onSendToTerminal(card.tryInTerminal ?? "")}
+                className="penta-btn penta-btn-primary"
+                disabled={busy}
+                onClick={() => void handleRunAgent()}
               >
-                <Terminal size={12} />
-                Send to Terminal (Review First)
+                {busy ? <Play size={12} /> : <Send size={12} />}
+                {busy ? "Running loop..." : "Run scoped agent"}
               </button>
-            )}
-          </article>
-        ))}
-      </div>
-    </aside>
+
+              {logs.map((entry) => (
+                <div
+                  key={entry.id}
+                  style={{
+                    padding: "var(--space-xs) var(--space-sm)",
+                    borderRadius: "var(--radius-card)",
+                    background:
+                      entry.role === "user" ? "var(--color-accent-tint)" : "var(--color-paper)",
+                    border: "var(--rule-hair) solid var(--color-rule)",
+                    fontSize: "var(--text-xs)",
+                    whiteSpace: "pre-wrap",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, marginBottom: "var(--space-3xs)" }}>
+                    {entry.role}
+                  </div>
+                  <div>{entry.text}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(mode === "guided_learn" || mode === "manual_copilot") && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-md)" }}>
+              {cards.map((card) => (
+                <section
+                  key={card.conceptKey}
+                  style={{
+                    paddingBottom: "var(--space-md)",
+                    borderBottom: "var(--rule-hair) solid var(--color-rule)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "var(--space-xs)",
+                  }}
+                >
+                  <span className="penta-tag" style={{ alignSelf: "flex-start" }}>
+                    {card.asvsRef}
+                  </span>
+                  <h3>{card.title}</h3>
+                  <p style={{ color: "var(--color-ink-2)" }}>
+                    <strong>What:</strong> {renderInlineCode(card.what)}
+                  </p>
+                  <p style={{ color: "var(--color-ink-2)" }}>
+                    <strong>Why now:</strong> {renderInlineCode(card.whyNow)}
+                  </p>
+                  {card.tryInTerminal && (
+                    <div>
+                      <button
+                        type="button"
+                        className="penta-btn penta-btn-sm penta-btn-accent"
+                        onClick={() => {
+                          onSendToTerminal(card.tryInTerminal ?? "");
+                          onClose();
+                        }}
+                      >
+                        <Terminal size={12} />
+                        Paste to terminal
+                      </button>
+                    </div>
+                  )}
+                </section>
+              ))}
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
   );
 }
 
@@ -271,18 +270,7 @@ function renderInlineCode(text: string) {
     const key = `${idx}-${part.slice(0, 10)}`;
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return (
-        <code
-          key={key}
-          className="penta-mono"
-          style={{
-            fontSize: "11px",
-            padding: "0.08rem 0.28rem",
-            borderRadius: "3px",
-            background: "var(--penta-paper-2)",
-            border: "1px solid var(--penta-rule)",
-            color: "var(--penta-ink)",
-          }}
-        >
+        <code key={key} className="penta-inline-code">
           {part.slice(1, -1)}
         </code>
       );
