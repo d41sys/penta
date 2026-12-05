@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { LoaderStyle } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
+import { MarkdownView } from "../lib/markdown";
 import type {
   AcpProvider,
   AgentToolTrace,
@@ -11,7 +12,15 @@ import type {
 } from "../lib/types";
 import { useDirectionalSlide } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
-import { AltArrowDownIcon, BoltIcon, SendSquareIcon } from "./PentaIcons";
+import {
+  AddIcon,
+  AltArrowDownIcon,
+  ArrowUpIcon,
+  BoltIcon,
+  BotIcon,
+  CheckIcon,
+  CopyIcon,
+} from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
@@ -37,11 +46,58 @@ interface AgentLogEntry {
   id: number;
   role: "user" | "agent" | "system";
   text: string;
+  timestamp: number;
   tools?: AgentToolTrace[];
 }
 
 type AgentSubTab = "mentor" | "autonomous" | "acp_agent" | "approvals";
 type ApprovalFilter = "all" | "approved" | "denied";
+
+const STARTER_PROMPTS: Record<
+  "autonomous" | "acp_agent",
+  Array<{ label: string; prompt: string }>
+> = {
+  autonomous: [
+    {
+      label: "Map attack surface",
+      prompt:
+        "Probe the in-scope target, fingerprint endpoints and tech stack, and summarize likely entry points.",
+    },
+    {
+      label: "Check IDOR across roles",
+      prompt:
+        "Compare responses across configured Vault roles to test for broken object-level authorization (IDOR).",
+    },
+    {
+      label: "Audit auth & headers",
+      prompt:
+        "Inspect captured HTTP traffic for missing security headers, weak cookies, or JWT validation flaws.",
+    },
+  ],
+  acp_agent: [
+    {
+      label: "Run scoped recon plan",
+      prompt:
+        "Draft and execute a passive reconnaissance plan against the allowed scope and log verified observations.",
+    },
+    {
+      label: "Verify latest finding",
+      prompt:
+        "Reproduce the highest-severity candidate finding with a minimal curl PoC and confirm impact.",
+    },
+    {
+      label: "Summarize engagement",
+      prompt:
+        "Synthesize captured traffic, graph assets, and verified findings into a concise triage brief.",
+    },
+  ],
+};
+
+const ACP_LABELS: Record<AcpProvider, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  github_copilot: "GitHub Copilot",
+};
 
 function formatClock(ts: number): string {
   try {
@@ -75,9 +131,13 @@ export function MentorPane({
   const [approvalFilter, setApprovalFilter] = useState<ApprovalFilter>("all");
   const [objective, setObjective] = useState("");
   const [busy, setBusy] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<number | null>(null);
   const subBodyRef = useRef<HTMLDivElement | null>(null);
+  const threadScrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const activeTab: AgentSubTab =
     subTab === "approvals"
@@ -96,6 +156,38 @@ export function MentorPane({
     250,
   );
 
+  // Elapsed timer while agent is reasoning
+  useEffect(() => {
+    if (!busy) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
+  // Auto-scroll conversation thread when new messages arrive
+  useEffect(() => {
+    const el = threadScrollRef.current;
+    if (el && (logs.length > 0 || busy)) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs.length, busy]);
+
+  // Auto-resize multi-line composer textarea cleanly up to 160px
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resize textarea whenever objective text updates
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) {
+      return;
+    }
+    el.style.height = "auto";
+    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
+  }, [objective]);
+
   const handleSelectTab = (next: AgentSubTab) => {
     setSubTab(next);
     if (next === "mentor") {
@@ -107,15 +199,15 @@ export function MentorPane({
     }
   };
 
-  const handleRunAgent = async () => {
-    const prompt = objective.trim();
+  const handleRunAgent = async (overridePrompt?: string) => {
+    const prompt = (overridePrompt ?? objective).trim();
     if (!prompt || busy) {
       return;
     }
     const startTs = Date.now();
     setBusy(true);
     setObjective("");
-    setLogs((prev) => [...prev, { id: startTs, role: "user", text: prompt }]);
+    setLogs((prev) => [...prev, { id: startTs, role: "user", text: prompt, timestamp: startTs }]);
     try {
       const res = await invokeNative<{
         turns_executed: number;
@@ -130,12 +222,14 @@ export function MentorPane({
         apiKey: llmConfig.apiKey || null,
       });
       const relatedTools = toolTraces.filter((t) => t.timestamp >= startTs);
+      const doneTs = Date.now() + 1;
       if (res) {
         setLogs((prev) => [
           ...prev,
           {
-            id: Date.now() + 1,
+            id: doneTs,
             role: "agent",
+            timestamp: doneTs,
             text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
             tools: relatedTools,
           },
@@ -145,18 +239,21 @@ export function MentorPane({
         setLogs((prev) => [
           ...prev,
           {
-            id: Date.now() + 1,
+            id: doneTs,
             role: "system",
+            timestamp: doneTs,
             text: `Autonomous tool loop runs inside Penta.app (${llmConfig.provider} / ${llmConfig.model}).`,
           },
         ]);
       }
     } catch (err) {
+      const errTs = Date.now() + 1;
       setLogs((prev) => [
         ...prev,
         {
-          id: Date.now() + 1,
+          id: errTs,
           role: "system",
+          timestamp: errTs,
           text: `Agent error: ${String(err)}`,
         },
       ]);
@@ -165,8 +262,86 @@ export function MentorPane({
     }
   };
 
+  const handleCopyMessage = (entry: AgentLogEntry) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(entry.text);
+    }
+    setCopiedId(entry.id);
+    window.setTimeout(() => setCopiedId((prev) => (prev === entry.id ? null : prev)), 1500);
+  };
+
   const filteredApprovals = approvalRecords.filter((rec) =>
     approvalFilter === "all" ? true : rec.decision === approvalFilter,
+  );
+
+  const isChatTab = activeTab === "autonomous" || activeTab === "acp_agent";
+  const isChatEmpty = logs.length === 0 && !busy;
+  const agentDisplayName = activeTab === "acp_agent" ? ACP_LABELS[acpProvider] : "Penta Agent";
+  const starterChips =
+    activeTab === "acp_agent" ? STARTER_PROMPTS.acp_agent : STARTER_PROMPTS.autonomous;
+
+  const composerCard = (
+    <div className="codex-composer">
+      <textarea
+        ref={textareaRef}
+        rows={2}
+        aria-label="Autonomous agent objective"
+        className="codex-textarea"
+        value={objective}
+        onChange={(e) => setObjective(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !busy) {
+            e.preventDefault();
+            void handleRunAgent();
+          }
+        }}
+        placeholder={
+          activeTab === "acp_agent"
+            ? `Ask ${ACP_LABELS[acpProvider]} to run scoped checks…`
+            : "Ask Penta to probe endpoints, inspect traffic, or verify a finding…"
+        }
+      />
+      <div className="codex-composer-bar">
+        <div className="codex-composer-meta">
+          {activeTab === "acp_agent" ? (
+            <ProSelect
+              ariaLabel="ACP Provider"
+              value={acpProvider}
+              options={[
+                { value: "claude_code", label: "Claude Code" },
+                { value: "codex", label: "Codex" },
+                { value: "github_copilot", label: "GitHub Copilot" },
+              ]}
+              onChange={onChangeAcpProvider}
+            />
+          ) : (
+            <RuneBadge variant="subtle" mono>
+              {llmConfig.provider} / {llmConfig.model}
+            </RuneBadge>
+          )}
+          <span className="codex-scope-hint">Scope-gated</span>
+        </div>
+
+        <div className="codex-composer-actions">
+          <span className="codex-key-hint">Shift+↵ newline</span>
+          <button
+            type="button"
+            aria-label={busy ? "Agent running" : "Send message"}
+            title="Send (Enter)"
+            className={`codex-send-btn ${busy ? "busy" : ""}`}
+            aria-busy={busy}
+            disabled={!busy && !objective.trim()}
+            onClick={() => void handleRunAgent()}
+          >
+            {busy ? (
+              <PentaSpinner variant={spinnerStyle} size={14} label="Running agent" />
+            ) : (
+              <ArrowUpIcon size={15} />
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 
   return (
@@ -203,17 +378,23 @@ export function MentorPane({
           </button>
         </SlidingSeg>
 
-        {activeTab === "acp_agent" ? (
-          <ProSelect
-            ariaLabel="ACP Provider"
-            value={acpProvider}
-            options={[
-              { value: "claude_code", label: "Claude Code (claude-agent-acp)" },
-              { value: "codex", label: "Codex (codex-acp)" },
-              { value: "github_copilot", label: "GitHub Copilot (github-copilot-cli)" },
-            ]}
-            onChange={onChangeAcpProvider}
-          />
+        {isChatTab ? (
+          <div className="wb-toolbar-group">
+            {logs.length > 0 && (
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs wb-btn-ghost"
+                disabled={busy}
+                onClick={() => setLogs([])}
+              >
+                <AddIcon size={13} />
+                New thread
+              </button>
+            )}
+            <RuneBadge variant="subtle" mono>
+              {activeTab === "acp_agent" ? ACP_LABELS[acpProvider] : llmConfig.model}
+            </RuneBadge>
+          </div>
         ) : activeTab === "approvals" ? (
           <div className="wb-toolbar-group">
             <SlidingChips activeKey={approvalFilter}>
@@ -248,7 +429,7 @@ export function MentorPane({
       <div ref={subBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {activeTab === "mentor" &&
           (cards.length === 0 ? (
-            <div className="wb-empty wb-empty-composer-offset">
+            <div className="wb-empty">
               <strong>No mentor context yet</strong>
               <span>
                 Capture HTTP traffic or run an assessment to get OWASP ASVS explanations and live
@@ -303,122 +484,161 @@ export function MentorPane({
             </div>
           ))}
 
-        {(activeTab === "autonomous" || activeTab === "acp_agent") && (
-          <div className="wb-pane" style={{ flex: 1 }}>
-            {logs.length === 0 && !busy ? (
-              <div className="wb-empty">
-                <strong>
-                  {activeTab === "acp_agent" ? "ACP agent bridge" : "Scoped autonomous agent"}
-                </strong>
-                <span>
-                  {activeTab === "acp_agent"
-                    ? "Send an objective below to run your selected ACP adapter. Tool calls stay scope-gated and redacted."
-                    : "Describe an objective below to run scoped checks and verify proof-of-concept findings within your allowlist."}
-                </span>
-              </div>
-            ) : (
-              <div className="wb-scroll pro-chat-log">
-                {logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className={`pro-chat-msg ${entry.role === "user" ? "user" : ""}`}
-                  >
-                    <div className="pro-chat-role">{entry.role}</div>
-                    <div>{entry.text}</div>
-                    {entry.tools && entry.tools.length > 0 && (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "var(--space-2xs)",
-                          marginTop: "var(--space-2xs)",
+        {isChatTab && (
+          <div className="codex-chat-shell">
+            {isChatEmpty ? (
+              <div className="codex-hero-wrap">
+                <div className="codex-hero">
+                  <div className="codex-hero-head">
+                    <span className="codex-hero-badge" aria-hidden="true">
+                      <BotIcon size={18} />
+                    </span>
+                    <h2 className="codex-hero-title">
+                      {activeTab === "acp_agent"
+                        ? `${ACP_LABELS[acpProvider]} bridge`
+                        : "What should we test?"}
+                    </h2>
+                    <p className="codex-hero-sub">
+                      {activeTab === "acp_agent"
+                        ? "Delegate scoped tasks to your local ACP adapter with redaction and approval gates."
+                        : "Run scoped checks, inspect HTTP flows, and verify proof-of-concept findings inside your allowlist."}
+                    </p>
+                  </div>
+
+                  {composerCard}
+
+                  <div className="codex-starters">
+                    {starterChips.map((item) => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        className="codex-starter-btn"
+                        onClick={() => {
+                          setObjective(item.prompt);
+                          textareaRef.current?.focus();
                         }}
                       >
-                        {entry.tools.map((trace) => {
-                          const open = Boolean(expandedTools[trace.id]);
-                          return (
-                            <div key={trace.id} className="pro-tool-card">
-                              <button
-                                type="button"
-                                className="pro-tool-head"
-                                onClick={() =>
-                                  setExpandedTools((prev) => ({ ...prev, [trace.id]: !open }))
-                                }
-                              >
-                                <span className="wb-toolbar-group">
-                                  <BoltIcon size={13} className="tern-pane-icon" />
-                                  <span className="mono">{trace.kind}</span>
-                                  <span style={{ color: "var(--ink-secondary)" }}>
-                                    {trace.summary}
-                                  </span>
-                                </span>
-                                <AltArrowDownIcon size={12} />
-                              </button>
-                              {open && trace.detail && (
-                                <div className="pro-tool-body">{trace.detail}</div>
+                        <BoltIcon size={13} className="tern-pane-icon" />
+                        <span>{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div ref={threadScrollRef} className="wb-scroll codex-thread-scroll">
+                  <div className="codex-thread-inner">
+                    {logs.map((entry) => {
+                      if (entry.role === "user") {
+                        return (
+                          <div key={entry.id} className="codex-turn codex-turn-user">
+                            <div className="codex-user-bubble">{entry.text}</div>
+                          </div>
+                        );
+                      }
+                      if (entry.role === "system") {
+                        return (
+                          <div key={entry.id} className="codex-turn codex-turn-system">
+                            <span>{entry.text}</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <article key={entry.id} className="codex-turn codex-turn-agent">
+                          <div className="codex-agent-head">
+                            <span className="codex-agent-id">
+                              <BotIcon size={14} className="tern-pane-icon" />
+                              <span>{agentDisplayName}</span>
+                              <span className="codex-turn-time">
+                                {formatClock(entry.timestamp)}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              className="wb-term-icon-btn"
+                              aria-label="Copy response"
+                              title="Copy response"
+                              onClick={() => handleCopyMessage(entry)}
+                            >
+                              {copiedId === entry.id ? (
+                                <CheckIcon size={13} />
+                              ) : (
+                                <CopyIcon size={13} />
                               )}
+                            </button>
+                          </div>
+
+                          {entry.tools && entry.tools.length > 0 && (
+                            <div className="codex-tool-stack">
+                              {entry.tools.map((trace) => {
+                                const open = Boolean(expandedTools[trace.id]);
+                                return (
+                                  <div key={trace.id} className="pro-tool-card">
+                                    <button
+                                      type="button"
+                                      className="pro-tool-head"
+                                      onClick={() =>
+                                        setExpandedTools((prev) => ({
+                                          ...prev,
+                                          [trace.id]: !open,
+                                        }))
+                                      }
+                                    >
+                                      <span className="wb-toolbar-group">
+                                        <BoltIcon size={13} className="tern-pane-icon" />
+                                        <span className="mono">{trace.kind}</span>
+                                        <span style={{ color: "var(--ink-secondary)" }}>
+                                          {trace.summary}
+                                        </span>
+                                      </span>
+                                      <AltArrowDownIcon size={12} />
+                                    </button>
+                                    {open && trace.detail && (
+                                      <div className="pro-tool-body">{trace.detail}</div>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
-                          );
-                        })}
+                          )}
+
+                          <div className="codex-agent-body">
+                            <MarkdownView markdown={entry.text} onPasteCode={onSendToTerminal} />
+                          </div>
+                        </article>
+                      );
+                    })}
+
+                    {busy && (
+                      <div className="codex-turn codex-turn-thinking">
+                        <PentaSpinner
+                          variant={
+                            spinnerStyle === "neural" || spinnerStyle === "matrix"
+                              ? spinnerStyle
+                              : "neural"
+                          }
+                          size={16}
+                          label="Agent reasoning"
+                        />
+                        <span className="codex-thinking-label">
+                          Thinking{elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}
+                        </span>
+                        <span className="codex-thinking-sub">Planning scoped tool calls…</span>
                       </div>
                     )}
                   </div>
-                ))}
-                {busy && (
-                  <div className="pro-chat-msg">
-                    <div className="wb-toolbar-group">
-                      <PentaSpinner
-                        variant={
-                          spinnerStyle === "neural" || spinnerStyle === "matrix"
-                            ? spinnerStyle
-                            : "matrix"
-                        }
-                        size={16}
-                        label="Agent reasoning"
-                      />
-                      <span className="pro-chat-role">
-                        Reasoning &amp; planning scoped tool calls…
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+                </div>
 
-            <div className="pro-chat-composer">
-              <input
-                aria-label="Autonomous agent objective"
-                className="wb-input"
-                style={{ flex: 1 }}
-                value={objective}
-                onChange={(e) => setObjective(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !busy) {
-                    void handleRunAgent();
-                  }
-                }}
-                placeholder="Message the scoped agent (Enter to send)…"
-              />
-              <button
-                type="button"
-                className={`wb-btn wb-btn-primary wb-btn-fixed ${busy ? "busy" : ""}`}
-                disabled={busy || !objective.trim()}
-                onClick={() => void handleRunAgent()}
-              >
-                {busy ? (
-                  <PentaSpinner variant={spinnerStyle} size={14} />
-                ) : (
-                  <SendSquareIcon size={14} />
-                )}
-                <span>Send</span>
-              </button>
-            </div>
+                <div className="codex-composer-dock">{composerCard}</div>
+              </>
+            )}
           </div>
         )}
 
         {activeTab === "approvals" &&
           (filteredApprovals.length === 0 ? (
-            <div className="wb-empty wb-empty-composer-offset">
+            <div className="wb-empty">
               <strong>No approval records yet</strong>
               <span>
                 Allowed and denied intrusive commands or plugin installs are logged here with
