@@ -97,6 +97,19 @@
   gap: var(--space-3xs);
 }
 
+.tern-tab-hover {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  pointer-events: none;
+  z-index: 0;
+  transform-origin: top left;
+  will-change: transform;
+}
+
 .tern-tab-indicator {
   position: absolute;
   top: 0;
@@ -141,7 +154,6 @@
 }
 
 .tern-tab:hover:not(.active) {
-  background: var(--bg-hover);
   color: var(--ink-bright);
 }
 
@@ -991,6 +1003,18 @@
   border: 1px solid var(--border-subtle);
 }
 
+.wb-seg-hover-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: max(1px, calc(var(--radius-sm) - var(--space-3xs)));
+  background: var(--bg-hover);
+  pointer-events: none;
+  z-index: 0;
+  transform-origin: top left;
+  will-change: transform;
+}
+
 .wb-seg-pill {
   position: absolute;
   top: 0;
@@ -1186,6 +1210,17 @@
   position: relative;
 }
 
+.tern-row-hover-slider {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: var(--bg-hover);
+  pointer-events: none;
+  z-index: 0;
+  transform-origin: top left;
+  will-change: transform;
+}
+
 .tern-row-slider {
   position: absolute;
   top: 0;
@@ -1292,6 +1327,10 @@
   z-index: 1;
 }
 
+.tern-table-wrap .wb-table tbody tr:hover {
+  background: transparent;
+}
+
 .tern-table-wrap .wb-table tbody tr.selected {
   background: transparent;
   box-shadow: none;
@@ -1299,6 +1338,10 @@
 
 .tern-table-wrap .wb-http-row {
   z-index: 1;
+}
+
+.tern-table-wrap .wb-http-row:hover {
+  background: transparent;
 }
 
 .tern-table-wrap .wb-http-row.selected {

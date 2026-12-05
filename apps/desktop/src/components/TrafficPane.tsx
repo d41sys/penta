@@ -211,6 +211,7 @@ export function TrafficPane({
   const [hideStatic, setHideStatic] = useState(false);
   const [ftsIds, setFtsIds] = useState<Set<number> | null>(null);
   const [selectedId, setSelectedId] = useState<number>(0);
+  const [hoveredHttpId, setHoveredHttpId] = useState<number | null>(null);
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
   const [copiedCurl, setCopiedCurl] = useState(false);
@@ -358,6 +359,8 @@ export function TrafficPane({
   const parentRef = useRef<HTMLDivElement | null>(null);
   const historyInnerRef = useRef<HTMLDivElement | null>(null);
   const historyRowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const historyRowHoverRef = useRef<HTMLSpanElement | null>(null);
+  const httpRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const interceptBodyRef = useRef<HTMLDivElement | null>(null);
   const repTabsRef = useRef<HTMLDivElement | null>(null);
   const repTabPillRef = useRef<HTMLSpanElement | null>(null);
@@ -376,7 +379,17 @@ export function TrafficPane({
     activeKey:
       section === "history" && selected ? `${statusChip}:${hideStatic}:${selected.id}` : null,
     getTarget: (el) => el.querySelector<HTMLElement>(".wb-http-row.selected"),
-    duration: 220,
+    duration: 250,
+  });
+
+  useFlipIndicator(historyInnerRef, historyRowHoverRef, {
+    activeKey:
+      section === "history" && hoveredHttpId !== null && hoveredHttpId !== selected?.id
+        ? `${statusChip}:${hideStatic}:${hoveredHttpId}`
+        : null,
+    getTarget: () =>
+      hoveredHttpId !== null ? (httpRowRefs.current.get(hoveredHttpId) ?? null) : null,
+    duration: 190,
   });
 
   useFlipIndicator(repTabsRef, repTabPillRef, {
@@ -722,9 +735,17 @@ export function TrafficPane({
               <div ref={parentRef} className="wb-scroll">
                 <div
                   ref={historyInnerRef}
+                  role="listbox"
+                  aria-label="HTTP traffic exchanges"
                   className="tern-table-wrap"
                   style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}
+                  onMouseLeave={() => setHoveredHttpId(null)}
                 >
+                  <span
+                    ref={historyRowHoverRef}
+                    aria-hidden="true"
+                    className="tern-row-hover-slider"
+                  />
                   <span ref={historyRowSliderRef} aria-hidden="true" className="tern-row-slider" />
                   {virtualizer.getVirtualItems().map((row) => {
                     const item = filtered[row.index];
@@ -735,9 +756,19 @@ export function TrafficPane({
                     return (
                       <button
                         key={item.id}
+                        ref={(node) => {
+                          if (node) {
+                            httpRowRefs.current.set(item.id, node);
+                          } else {
+                            httpRowRefs.current.delete(item.id);
+                          }
+                        }}
                         type="button"
+                        role="option"
+                        aria-selected={active}
                         className={`wb-http-row ${active ? "selected" : ""}`}
                         style={{ height: `${row.size}px`, transform: `translateY(${row.start}px)` }}
+                        onMouseEnter={() => setHoveredHttpId(item.id)}
                         onClick={() => setSelectedId(item.id)}
                       >
                         <span style={{ color: "var(--ink-muted)" }}>#{item.id}</span>

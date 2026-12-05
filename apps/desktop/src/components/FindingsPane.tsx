@@ -44,11 +44,14 @@ function severityDotClass(sev: FindingItem["severity"]): string {
 export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onStartLab }: Props) {
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const statStripRef = useRef<HTMLDivElement | null>(null);
   const statSliderRef = useRef<HTMLSpanElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const rowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const rowHoverSliderRef = useRef<HTMLSpanElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const detailPaneRef = useRef<HTMLDivElement | null>(null);
 
   const counts = {
@@ -71,7 +74,13 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
   useFlipIndicator(tableWrapRef, rowSliderRef, {
     activeKey: selected ? `${sevFilter}:${selected.id}` : null,
     getTarget: (el) => el.querySelector<HTMLElement>("tbody tr.selected"),
-    duration: 230,
+    duration: 260,
+  });
+
+  useFlipIndicator(tableWrapRef, rowHoverSliderRef, {
+    activeKey: hoveredId && hoveredId !== selected?.id ? `${sevFilter}:${hoveredId}` : null,
+    getTarget: () => (hoveredId ? (rowRefs.current.get(hoveredId) ?? null) : null),
+    duration: 190,
   });
 
   useDirectionalSlide(
@@ -223,8 +232,9 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
         <div className="wb-split-master">
           <div className="wb-pane wb-pane-right-border">
             <div ref={tableWrapRef} className="wb-scroll tern-table-wrap">
+              <span ref={rowHoverSliderRef} aria-hidden="true" className="tern-row-hover-slider" />
               <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
-              <table className="wb-table">
+              <table className="wb-table" onMouseLeave={() => setHoveredId(null)}>
                 <thead>
                   <tr>
                     <th>ID</th>
@@ -237,7 +247,15 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
                   {visible.map((f) => (
                     <tr
                       key={f.id}
+                      ref={(node) => {
+                        if (node) {
+                          rowRefs.current.set(f.id, node);
+                        } else {
+                          rowRefs.current.delete(f.id);
+                        }
+                      }}
                       className={selected?.id === f.id ? "selected" : ""}
+                      onMouseEnter={() => setHoveredId(f.id)}
                       onClick={() => setSelectedId(f.id)}
                     >
                       <td

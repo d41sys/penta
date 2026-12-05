@@ -25,8 +25,11 @@ export function PluginSidebar({
 }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ToolFilter>("all");
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const rowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const rowHoverSliderRef = useRef<HTMLSpanElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const guideBodyRef = useRef<HTMLDivElement | null>(null);
   const q = query.trim().toLowerCase();
 
@@ -53,7 +56,13 @@ export function PluginSidebar({
   useFlipIndicator(tableWrapRef, rowSliderRef, {
     activeKey: selected ? `${filter}:${query}:${selected.id}` : null,
     getTarget: (el) => el.querySelector<HTMLElement>("tbody tr.selected"),
-    duration: 230,
+    duration: 260,
+  });
+
+  useFlipIndicator(tableWrapRef, rowHoverSliderRef, {
+    activeKey: hoveredId && hoveredId !== selected?.id ? `${filter}:${query}:${hoveredId}` : null,
+    getTarget: () => (hoveredId ? (rowRefs.current.get(hoveredId) ?? null) : null),
+    duration: 190,
   });
 
   useDirectionalSlide(
@@ -104,8 +113,9 @@ export function PluginSidebar({
       <div className="wb-split-master">
         <div className="wb-pane wb-pane-right-border">
           <div ref={tableWrapRef} className="wb-scroll tern-table-wrap">
+            <span ref={rowHoverSliderRef} aria-hidden="true" className="tern-row-hover-slider" />
             <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
-            <table className="wb-table">
+            <table className="wb-table" onMouseLeave={() => setHoveredId(null)}>
               <thead>
                 <tr>
                   <th>Tool</th>
@@ -120,7 +130,15 @@ export function PluginSidebar({
                   return (
                     <tr
                       key={p.id}
+                      ref={(node) => {
+                        if (node) {
+                          rowRefs.current.set(p.id, node);
+                        } else {
+                          rowRefs.current.delete(p.id);
+                        }
+                      }}
                       className={isSelected ? "selected" : ""}
+                      onMouseEnter={() => setHoveredId(p.id)}
                       onClick={() => onSelectGuide(p)}
                     >
                       <td>

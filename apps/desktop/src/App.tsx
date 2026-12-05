@@ -238,7 +238,9 @@ export function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
   const tabIndicatorRef = useRef<HTMLDivElement | null>(null);
+  const tabHoverRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [hoveredTabId, setHoveredTabId] = useState<string | null>(null);
   const tabCanvasRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevActiveTabRef = useRef<{ id: string; index: number }>({ id: "tab-1", index: 0 });
   const addPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -1158,12 +1160,19 @@ export function App() {
     }
   };
 
-  // GPU FLIP gliding tab indicator pill synced with active tab geometry
+  // Spring-physics gliding tab indicator pill synced with active tab geometry
   const tabLayoutKey = `${activeTabId}:${tabs.map((t) => `${t.id}:${tabDisplayTitle(t.root)}`).join("|")}`;
   useFlipIndicator(tabStripRef, tabIndicatorRef, {
     activeKey: tabLayoutKey,
     getTarget: () => tabElsRef.current.get(activeTabId) ?? null,
     duration: 280,
+  });
+
+  // Spring-physics gliding hover pill across tabs
+  useFlipIndicator(tabStripRef, tabHoverRef, {
+    activeKey: hoveredTabId && hoveredTabId !== activeTabId ? hoveredTabId : null,
+    getTarget: () => (hoveredTabId ? (tabElsRef.current.get(hoveredTabId) ?? null) : null),
+    duration: 190,
   });
 
   // GPU FLIP gliding hover highlight inside `+` Add Block popover
@@ -1180,7 +1189,7 @@ export function App() {
     const prev = prevActiveTabRef.current;
     if (prev.id !== activeTabId && nextIdx !== -1) {
       const dir = nextIdx >= prev.index ? "right" : "left";
-      animateSlideEnter(tabCanvasRefs.current.get(activeTabId) ?? null, dir, 48, 300);
+      animateSlideEnter(tabCanvasRefs.current.get(activeTabId) ?? null, dir, 56, 300);
     }
     if (nextIdx !== -1) {
       prevActiveTabRef.current = { id: activeTabId, index: nextIdx };
@@ -1433,7 +1442,7 @@ export function App() {
     <div className="tern-shell">
       {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip (single handler prevents double toggleMaximize) */}
       <header ref={headerRef} className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}>
-        <div className="tern-tabbar-left" role="tablist" aria-label="Workspace tabs">
+        <div className="tern-tabbar-left">
           <button
             type="button"
             className="tern-session-badge"
@@ -1450,7 +1459,14 @@ export function App() {
 
           <span className="tern-vsep" aria-hidden="true" />
 
-          <div ref={tabStripRef} className="tern-tab-strip">
+          <div
+            ref={tabStripRef}
+            role="tablist"
+            aria-label="Workspace tabs"
+            className="tern-tab-strip"
+            onMouseLeave={() => setHoveredTabId(null)}
+          >
+            <div ref={tabHoverRef} aria-hidden="true" className="tern-tab-hover" />
             <div ref={tabIndicatorRef} aria-hidden="true" className="tern-tab-indicator" />
             {tabs.map((tab) => {
               const isActive = tab.id === activeTabId;
@@ -1468,6 +1484,7 @@ export function App() {
                   aria-selected={isActive}
                   tabIndex={isActive ? 0 : -1}
                   className={`tern-tab ${isActive ? "active" : ""}`}
+                  onMouseEnter={() => setHoveredTabId(tab.id)}
                   onClick={() => switchToTab(tab.id)}
                   onContextMenu={(e) => openTabContextMenu(tab.id, e)}
                   onAuxClick={(e) => {
