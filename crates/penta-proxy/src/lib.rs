@@ -5,16 +5,21 @@
 pub mod alerts;
 pub mod api_import;
 pub mod ca;
+pub mod codegen;
 pub mod comparer;
 pub mod decoder;
 pub mod encoding;
 pub mod enrich;
 pub mod intercept;
 pub mod intruder;
+pub mod oast;
 pub mod passive;
 pub mod replay;
 pub mod rewrite;
+pub mod sequencer;
+pub mod session;
 pub mod socks5;
+pub mod templates;
 pub mod websocket;
 
 use std::collections::BTreeMap;
@@ -42,6 +47,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
 pub use ca::{CaError, WorkspaceCa};
+pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
 pub use decoder::{
     DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding, JwtInspectionResult,
@@ -59,6 +65,7 @@ pub use intruder::{
     IntruderConfig, IntruderMode, IntruderRow, IntruderRunResult, MAX_INTRUDER_REQUESTS,
     builtin_intruder_presets, expand_intruder_requests, run_intruder_batch,
 };
+pub use oast::{RunningOastCatcher, start_loopback_oast_catcher};
 pub use passive::{
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
     scan_exchange_passively,
@@ -71,7 +78,16 @@ pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
     RewriteTraceEntry,
 };
+pub use sequencer::{EntropyReport, analyze_token_samples};
+pub use session::{
+    AuthMacroOutcome, build_cookie_header_for_url, execute_auth_macro, extract_macro_token,
+    parse_set_cookie,
+};
 pub use socks5::{RunningSocks5Proxy, start_socks5_proxy};
+pub use templates::{
+    AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
+    parse_yaml_template, sample_audit_template_yaml,
+};
 pub use websocket::{ParsedWsFrame, WsFrameDecoder, persist_ws_frame};
 
 #[derive(Debug, Error)]

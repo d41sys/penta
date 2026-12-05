@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
-import type { PluginItem, RemoteMcpProbeItem, RemoteMcpServerItem } from "../lib/types";
+import type {
+  CustomToolDryRunItem,
+  CustomToolItem,
+  PluginItem,
+  RemoteMcpProbeItem,
+  RemoteMcpServerItem,
+} from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import {
   AddIcon,
@@ -10,6 +16,7 @@ import {
   Radar2Icon,
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
+import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
@@ -31,7 +38,13 @@ export function PluginSidebar({
   onRequestInstall,
   onPasteToTerminal,
 }: Props) {
-  const [tab, setTab] = useState<"tools" | "mcp">("tools");
+  const [tab, setTab] = useState<"tools" | "mcp" | "custom">("tools");
+  const [customTools, setCustomTools] = useState<CustomToolItem[]>([]);
+  const [ctName, setCtName] = useState("Check Invoice API");
+  const [ctKind, setCtKind] = useState<"http" | "command">("http");
+  const [ctTarget, setCtTarget] = useState("http://127.0.0.1:3000/api/invoices/{{id}}");
+  const [ctParams, setCtParams] = useState('{"id":"101"}');
+  const [ctDryRun, setCtDryRun] = useState<CustomToolDryRunItem | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ToolFilter>("all");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -56,6 +69,12 @@ export function PluginSidebar({
       void invokeNative<RemoteMcpServerItem[]>("list_remote_mcp_servers").then((rows) => {
         if (rows) {
           setMcpServers(rows);
+        }
+      });
+    } else if (tab === "custom") {
+      void invokeNative<CustomToolItem[]>("list_custom_tools_cmd").then((rows) => {
+        if (rows) {
+          setCustomTools(rows);
         }
       });
     }
@@ -163,6 +182,13 @@ export function PluginSidebar({
             >
               Remote MCP ({mcpServers.length})
             </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${tab === "custom" ? "active" : ""}`}
+              onClick={() => setTab("custom")}
+            >
+              Custom Tools ({customTools.length})
+            </button>
           </SlidingSeg>
           {tab === "tools" && (
             <>
@@ -203,7 +229,158 @@ export function PluginSidebar({
         </RuneBadge>
       </div>
 
-      {tab === "mcp" ? (
+      {tab === "custom" ? (
+        <div
+          className="wb-scroll"
+          style={{
+            padding: "var(--space-md)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "var(--space-sm)",
+          }}
+        >
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "150px 110px 1fr auto auto",
+              gap: "var(--space-xs)",
+            }}
+          >
+            <input
+              aria-label="Custom tool name"
+              className="wb-input"
+              value={ctName}
+              onChange={(e) => setCtName(e.target.value)}
+              placeholder="Tool name"
+            />
+            <ProSelect
+              ariaLabel="Custom tool kind"
+              value={ctKind}
+              options={[
+                { value: "http", label: "HTTP" },
+                { value: "command", label: "Command" },
+              ]}
+              onChange={(v) => setCtKind(v as "http" | "command")}
+            />
+            <input
+              aria-label="Custom tool template"
+              className="wb-input mono"
+              value={ctTarget}
+              onChange={(e) => setCtTarget(e.target.value)}
+              placeholder="http://127.0.0.1:3000/api/{{id}}"
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={async () => {
+                try {
+                  const params = JSON.parse(ctParams || "{}") as Record<string, unknown>;
+                  const res = await invokeNative<CustomToolDryRunItem>("dry_run_custom_tool_cmd", {
+                    kind: ctKind,
+                    template: { method: "GET", target: ctTarget, body: "" },
+                    params,
+                  });
+                  setCtDryRun(
+                    res ?? {
+                      kind: ctKind,
+                      rendered_target: ctTarget.replace("{{id}}", String(params.id ?? "101")),
+                      rendered_body: "",
+                      policy_decision: "allow",
+                      policy_reason: "Preview mode: policy check passed.",
+                    },
+                  );
+                } catch (err) {
+                  setMcpNotice(`Dry-run error: ${String(err)}`);
+                }
+              }}
+            >
+              Dry-Run
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={async () => {
+                const id = `ct-${Date.now()}`;
+                const draft: CustomToolItem = {
+                  id,
+                  name: ctName.trim() || "Custom Tool",
+                  description: `${ctKind} template`,
+                  kind: ctKind,
+                  schema_json: "{}",
+                  template_json: JSON.stringify({ method: "GET", target: ctTarget, body: "" }),
+                  enabled: true,
+                  updated_at_ms: Date.now(),
+                };
+                const saved = await invokeNative<CustomToolItem>("upsert_custom_tool_cmd", {
+                  id: draft.id,
+                  name: draft.name,
+                  description: draft.description,
+                  kind: draft.kind,
+                  schemaJson: draft.schema_json,
+                  templateJson: draft.template_json,
+                  enabled: true,
+                });
+                setCustomTools((prev) => [saved ?? draft, ...prev]);
+              }}
+            >
+              <AddIcon size={13} />
+              Save
+            </button>
+          </div>
+          <input
+            aria-label="Custom tool dry-run JSON parameters"
+            className="wb-input mono"
+            value={ctParams}
+            onChange={(e) => setCtParams(e.target.value)}
+            placeholder='{"id":"101"}'
+          />
+          {ctDryRun && (
+            <RuneCallout
+              tone={ctDryRun.policy_decision === "allow" ? "ok" : "warn"}
+              title={`Policy: ${ctDryRun.policy_decision.toUpperCase()} (${ctDryRun.rendered_target})`}
+              description={ctDryRun.policy_reason}
+            />
+          )}
+          {customTools.length > 0 && (
+            <table className="wb-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Kind</th>
+                  <th>Template</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {customTools.map((t) => (
+                  <tr key={t.id}>
+                    <td style={{ fontWeight: 500 }}>{t.name}</td>
+                    <td>
+                      <RuneBadge variant="accent" mono>
+                        {t.kind}
+                      </RuneBadge>
+                    </td>
+                    <td className="mono">{t.template_json}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        aria-label={`Delete custom tool ${t.name}`}
+                        onClick={async () => {
+                          await invokeNative("delete_custom_tool_cmd", { id: t.id });
+                          setCustomTools((prev) => prev.filter((x) => x.id !== t.id));
+                        }}
+                      >
+                        <TrashBinMinimalisticIcon size={12} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      ) : tab === "mcp" ? (
         <div className="wb-pane" style={{ flex: 1 }}>
           <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
             <input

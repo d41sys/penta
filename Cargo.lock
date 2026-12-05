@@ -1902,11 +1902,13 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "flate2",
  "petgraph",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -1983,6 +1985,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
  "thiserror 2.0.21",
  "tokio",

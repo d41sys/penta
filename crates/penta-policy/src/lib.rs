@@ -3,6 +3,7 @@
 pub mod approval_rules;
 pub mod dns_pin;
 pub mod fs_root;
+pub mod identity;
 pub mod nonce;
 pub mod pace;
 pub mod risk;
@@ -18,6 +19,7 @@ pub use approval_rules::{
 };
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
+pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PaceConfig};
 pub use risk::{

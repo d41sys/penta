@@ -20,7 +20,7 @@ pub fn scan_and_persist_passive_alerts(
     resp_body_text: &str,
     timestamp_ms: i64,
 ) -> Vec<PassiveAlertRecord> {
-    let alerts = scan_exchange_passively(
+    let mut alerts = scan_exchange_passively(
         Some(traffic_id),
         host,
         path,
@@ -28,6 +28,33 @@ pub fn scan_and_persist_passive_alerts(
         resp_body_text,
         timestamp_ms,
     );
+    // Also evaluate any enabled user-defined declarative YAML audit templates
+    if let Ok(templates) = store.list_audit_templates() {
+        for rec in templates.into_iter().filter(|t| t.enabled) {
+            if let Ok(parsed) = crate::templates::parse_yaml_template(&rec.yaml_text)
+                && let Ok(eval) = crate::templates::evaluate_yaml_template(
+                    &parsed,
+                    200,
+                    resp_headers,
+                    resp_body_text,
+                )
+                && eval.matched
+            {
+                alerts.push(PassiveAlertRecord {
+                    id: 0,
+                    traffic_id: Some(traffic_id),
+                    rule_id: format!("YAML-{}", eval.template_id),
+                    severity: eval.severity,
+                    title: eval.name,
+                    host: host.to_string(),
+                    path: path.to_string(),
+                    evidence: eval.evidence,
+                    promoted_finding_id: None,
+                    created_at_ms: timestamp_ms,
+                });
+            }
+        }
+    }
     for a in &alerts {
         let _ = store.record_passive_alert(a);
     }

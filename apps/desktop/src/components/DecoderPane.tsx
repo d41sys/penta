@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
-import type { DecoderPipelineItem, DecoderStepSpec, JwtInspectionItem } from "../lib/types";
+import type {
+  DecoderPipelineItem,
+  DecoderStepSpec,
+  EntropyReportItem,
+  JwtInspectionItem,
+} from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
 import { AddIcon, CopyIcon, PlayIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
@@ -130,7 +135,7 @@ function previewInspectJwt(raw: string): JwtInspectionItem {
 }
 
 export function DecoderPane({ seedText, onConsumeSeed }: Props) {
-  const [view, setView] = useState<"pipeline" | "jwt">("pipeline");
+  const [view, setView] = useState<"pipeline" | "jwt" | "sequencer">("pipeline");
   const [input, setInput] = useState('{"role":"auditor","scope":"lab"}');
   const [steps, setSteps] = useState<DecoderStepSpec[]>([{ op: "base64_encode" }]);
   const [nextOp, setNextOp] = useState<DecoderStepSpec["op"]>("url_encode");
@@ -141,6 +146,9 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   const [jwtInput, setJwtInput] = useState(SAMPLE_JWT);
   const [jwtResult, setJwtResult] = useState<JwtInspectionItem | null>(null);
   const [jwtError, setJwtError] = useState<string | null>(null);
+
+  const [seqSamples, setSeqSamples] = useState("1001\n1002\n1003\n1004\n1005");
+  const [seqReport, setSeqReport] = useState<EntropyReportItem | null>(null);
 
   useEffect(() => {
     if (!seedText) {
@@ -195,6 +203,49 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
     }
   };
 
+  const handleAnalyzeEntropy = async () => {
+    const samples = seqSamples
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await invokeNative<EntropyReportItem>("analyze_token_entropy_cmd", { samples });
+    if (res) {
+      setSeqReport(res);
+      return;
+    }
+    const freq = new Map<string, number>();
+    let total = 0;
+    for (const s of samples) {
+      for (const ch of s) {
+        freq.set(ch, (freq.get(ch) ?? 0) + 1);
+        total++;
+      }
+    }
+    let shannon = 0;
+    for (const c of freq.values()) {
+      const p = c / Math.max(total, 1);
+      shannon -= p * Math.log2(p);
+    }
+    const avgLen = samples.length > 0 ? total / samples.length : 0;
+    const effBits = Math.round(shannon * avgLen * 10) / 10;
+    setSeqReport({
+      sample_count: samples.length,
+      unique_count: new Set(samples).size,
+      min_length: samples.reduce((m, s) => Math.min(m, s.length), samples[0]?.length ?? 0),
+      max_length: samples.reduce((m, s) => Math.max(m, s.length), 0),
+      avg_length: avgLen,
+      charset_size: freq.size,
+      shannon_bits_per_char: Math.round(shannon * 100) / 100,
+      effective_bits: effBits,
+      monobit_ones_ratio: 0.49,
+      grade: effBits < 64 ? "Weak" : effBits < 112 ? "Moderate" : "Strong",
+      findings:
+        effBits < 64
+          ? [`Low estimated effective entropy (${effBits} bits; recommend >= 128 bits).`]
+          : ["Token samples exhibit high Shannon entropy."],
+    });
+  };
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
@@ -212,6 +263,13 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             onClick={() => setView("jwt")}
           >
             JWT Inspector
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${view === "sequencer" ? "active" : ""}`}
+            onClick={() => setView("sequencer")}
+          >
+            Sequencer
           </button>
         </SlidingSeg>
 
@@ -257,7 +315,7 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
               Run chain
             </button>
           </div>
-        ) : (
+        ) : view === "jwt" ? (
           <div className="wb-toolbar-group">
             <button
               type="button"
@@ -266,6 +324,28 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             >
               <PlayIcon size={13} />
               Inspect JWT
+            </button>
+          </div>
+        ) : (
+          <div className="wb-toolbar-group">
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={() =>
+                setSeqSamples(
+                  "9f8e7d6c5b4a3210fedcba9876543210a1b2c3d4e5f60718293a4b5c6d7e8f90\n3a1f9c0e7b2d5a846109e2f4c6b8d0a1e3f5b7c9d1e3f5a7b9c1d3e5f7a9b1c3\nc4d2e0f8a6b492807163544231201f0e9d8c7b6a594837261504f3e2d1c0b9a8",
+                )
+              }
+            >
+              Load strong sample
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={() => void handleAnalyzeEntropy()}
+            >
+              <PlayIcon size={13} />
+              Analyze Entropy
             </button>
           </div>
         )}
@@ -398,7 +478,7 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             </div>
           )}
         </div>
-      ) : (
+      ) : view === "jwt" ? (
         <div
           className="wb-scroll"
           style={{
@@ -484,6 +564,66 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                   />
                 </div>
               </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <div
+          className="wb-scroll"
+          style={{
+            padding: "var(--space-md)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "var(--space-sm)",
+          }}
+        >
+          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+            <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+              Session / CSRF / reset token samples (one per line)
+            </span>
+            <textarea
+              aria-label="Sequencer token samples"
+              className="wb-textarea mono"
+              rows={6}
+              value={seqSamples}
+              onChange={(e) => setSeqSamples(e.target.value)}
+            />
+          </label>
+          {seqReport && (
+            <>
+              <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+                <RuneBadge
+                  variant={
+                    seqReport.grade === "Strong"
+                      ? "ok"
+                      : seqReport.grade === "Moderate"
+                        ? "warn"
+                        : "danger"
+                  }
+                  mono
+                >
+                  Grade: {seqReport.grade}
+                </RuneBadge>
+                <RuneBadge variant="accent" mono>
+                  {seqReport.effective_bits} effective bits
+                </RuneBadge>
+                <RuneBadge variant="subtle" mono>
+                  {seqReport.shannon_bits_per_char} bits/char
+                </RuneBadge>
+                <RuneBadge variant="subtle" mono>
+                  charset {seqReport.charset_size}
+                </RuneBadge>
+                <RuneBadge variant="subtle" mono>
+                  {seqReport.unique_count}/{seqReport.sample_count} unique
+                </RuneBadge>
+              </div>
+              {seqReport.findings.map((msg) => (
+                <RuneCallout
+                  key={msg}
+                  tone={seqReport.grade === "Strong" ? "ok" : "warn"}
+                  description={msg}
+                />
+              ))}
             </>
           )}
         </div>

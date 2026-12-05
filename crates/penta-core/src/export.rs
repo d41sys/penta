@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::store::{FindingEvidenceRecord, FindingRecord, FindingTriageRecord};
+use crate::store::{
+    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingTriageRecord,
+    PassiveAlertRecord,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichedFinding {
@@ -189,6 +192,151 @@ fn csv_escape(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Generate a standalone, zero-external-asset, print-ready HTML/PDF Executive Security Report
+/// with an inline SVG severity distribution chart, PoE quality badges, coverage summary,
+/// passive alert count, and bound HTTP evidence.
+#[must_use]
+pub fn export_executive_report_html(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+) -> String {
+    let active_findings: Vec<&EnrichedFinding> = items
+        .iter()
+        .filter(|i| {
+            !matches!(
+                i.triage.as_ref().map(|t| t.triage_status.as_str()),
+                Some("false_positive" | "duplicate" | "ignored")
+            )
+        })
+        .collect();
+
+    let count_sev = |sev: &str| {
+        active_findings
+            .iter()
+            .filter(|i| i.finding.severity.eq_ignore_ascii_case(sev))
+            .count()
+    };
+    let c_crit = count_sev("critical");
+    let c_high = count_sev("high");
+    let c_med = count_sev("medium");
+    let c_low = count_sev("low");
+    let max_bar = c_crit.max(c_high).max(c_med).max(c_low).max(1);
+    let bar_w = |c: usize| -> usize { (c * 220) / max_bar };
+
+    let mut finding_rows = String::new();
+    for item in &active_findings {
+        let f = &item.finding;
+        let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
+        let triage = item
+            .triage
+            .as_ref()
+            .map_or("pending", |t| t.triage_status.as_str());
+        let ev_ids: Vec<String> = item
+            .evidence
+            .iter()
+            .map(|e| format!("#{} ({})", e.traffic_id, html_escape(&e.poe_level)))
+            .collect();
+        finding_rows.push_str(&format!(
+            "<article class=\"card\">
+              <div class=\"meta\">
+                <span class=\"badge sev-{sev_lc}\">{sev}</span>
+                <span class=\"badge\">{vuln}</span>
+                <span class=\"badge\">PoE {poe}</span>
+                <span class=\"badge\">{triage}</span>
+              </div>
+              <h3>{title}</h3>
+              <p>{summary}</p>
+              <div class=\"sub\">Asset: <code>{asset}</code> &bull; Bound traffic: {ev}</div>
+            </article>",
+            sev_lc = html_escape(&f.severity.to_ascii_lowercase()),
+            sev = html_escape(&f.severity.to_ascii_uppercase()),
+            vuln = html_escape(&f.vuln_class),
+            poe = html_escape(poe),
+            triage = html_escape(triage),
+            title = html_escape(&f.title),
+            summary = html_escape(&f.summary),
+            asset = html_escape(f.asset_id.as_deref().unwrap_or("workspace")),
+            ev = if ev_ids.is_empty() {
+                "None".to_string()
+            } else {
+                ev_ids.join(", ")
+            },
+        ));
+    }
+
+    format!(
+        "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\" />
+<title>Penta Security Report — {ws}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #16181d; background: #fff; margin: 32px auto; max-width: 900px; line-height: 1.55; }}
+  h1, h2, h3 {{ margin: 0 0 8px; letter-spacing: -0.02em; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 20px 0; }}
+  .kpi {{ border: 1px solid #d9dde5; border-radius: 8px; padding: 12px 14px; }}
+  .kpi-label {{ font-size: 12px; color: #5b6270; }}
+  .kpi-val {{ font-size: 24px; font-weight: 700; margin-top: 4px; }}
+  .card {{ border: 1px solid #d9dde5; border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; break-inside: avoid; }}
+  .meta {{ display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }}
+  .badge {{ font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; border: 1px solid #d9dde5; background: #f5f7fa; }}
+  .sev-critical {{ background: #fee2e2; color: #991b1b; border-color: #fca5a5; }}
+  .sev-high {{ background: #ffedd5; color: #9a3412; border-color: #fdba74; }}
+  .sev-medium {{ background: #fef3c7; color: #92400e; border-color: #fcd34d; }}
+  .sev-low {{ background: #e0f2fe; color: #075985; border-color: #7dd3fc; }}
+  .sub {{ font-size: 12px; color: #5b6270; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }}
+  @media print {{ body {{ margin: 0; max-width: none; }} }}
+</style>
+</head>
+<body>
+  <h1>Penta Executive Security Assessment Report</h1>
+  <div class=\"sub\">Workspace: <strong>{ws}</strong> &bull; Active Findings: {active} (Excluded false positives/duplicates: {excluded})</div>
+  <div class=\"kpi-grid\">
+    <div class=\"kpi\"><div class=\"kpi-label\">Active Findings</div><div class=\"kpi-val\">{active}</div></div>
+    <div class=\"kpi\"><div class=\"kpi-label\">Critical / High</div><div class=\"kpi-val\">{ch}</div></div>
+    <div class=\"kpi\"><div class=\"kpi-label\">Coverage Surfaces</div><div class=\"kpi-val\">{cov}</div></div>
+    <div class=\"kpi\"><div class=\"kpi-label\">Passive Alerts</div><div class=\"kpi-val\">{pas}</div></div>
+  </div>
+  <h2>Severity Distribution</h2>
+  <svg width=\"360\" height=\"112\" viewBox=\"0 0 360 112\" role=\"img\" aria-label=\"Severity bar chart\">
+    <text x=\"0\" y=\"18\" font-size=\"12\" fill=\"#374151\">Critical ({c_crit})</text><rect x=\"95\" y=\"6\" width=\"{bw_c}\" height=\"14\" rx=\"3\" fill=\"#dc2626\" />
+    <text x=\"0\" y=\"44\" font-size=\"12\" fill=\"#374151\">High ({c_high})</text><rect x=\"95\" y=\"32\" width=\"{bw_h}\" height=\"14\" rx=\"3\" fill=\"#ea580c\" />
+    <text x=\"0\" y=\"70\" font-size=\"12\" fill=\"#374151\">Medium ({c_med})</text><rect x=\"95\" y=\"58\" width=\"{bw_m}\" height=\"14\" rx=\"3\" fill=\"#d97706\" />
+    <text x=\"0\" y=\"96\" font-size=\"12\" fill=\"#374151\">Low ({c_low})</text><rect x=\"95\" y=\"84\" width=\"{bw_l}\" height=\"14\" rx=\"3\" fill=\"#0284c7\" />
+  </svg>
+  <h2>Findings Ledger</h2>
+  {rows}
+</body>
+</html>",
+        ws = html_escape(workspace_name),
+        active = active_findings.len(),
+        excluded = items.len().saturating_sub(active_findings.len()),
+        ch = c_crit + c_high,
+        cov = coverage.len(),
+        pas = passive_alerts.len(),
+        bw_c = bar_w(c_crit),
+        bw_h = bar_w(c_high),
+        bw_m = bar_w(c_med),
+        bw_l = bar_w(c_low),
+        rows = if finding_rows.is_empty() {
+            "<p class=\"sub\">No active findings recorded.</p>".to_string()
+        } else {
+            finding_rows
+        },
+    )
 }
 
 #[cfg(test)]

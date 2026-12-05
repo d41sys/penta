@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
+  AuditTemplateItem,
   CoverageEntryItem,
   CoverageOutcome,
   FindingEvidenceItem,
@@ -8,6 +9,7 @@ import type {
   FindingRetestItem,
   FindingTriageItem,
   PassiveAlertItem,
+  TemplateEvalItem,
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
@@ -43,7 +45,19 @@ function extractRequestFromPoc(poc: string): { method: string; url: string } | n
 }
 
 type SevLevel = "all" | "critical" | "high" | "medium" | "low";
-type FindingsView = "findings" | "passive" | "coverage";
+type FindingsView = "findings" | "passive" | "templates" | "coverage";
+
+const DEFAULT_TEMPLATE_YAML = `id: exposed-debug-banner
+name: Debug Mode / Stack Trace Indicator
+severity: medium
+condition: or
+matchers:
+  - type: word
+    part: body
+    words:
+      - "DJANGO_SETTINGS_MODULE"
+      - "Werkzeug Debugger"
+`;
 
 function severityDotClass(sev: FindingItem["severity"]): string {
   switch (sev) {
@@ -79,6 +93,10 @@ export function FindingsPane({
   const [bindTrafficId, setBindTrafficId] = useState("1");
   const [bindPoeLevel, setBindPoeLevel] = useState("L2");
   const [bindNote, setBindNote] = useState("");
+  const [templates, setTemplates] = useState<AuditTemplateItem[]>([]);
+  const [tplYaml, setTplYaml] = useState(DEFAULT_TEMPLATE_YAML);
+  const [tplSampleBody, setTplSampleBody] = useState("HTTP 500: Werkzeug Debugger active");
+  const [tplEvalResult, setTplEvalResult] = useState<TemplateEvalItem | null>(null);
 
   const [coverage, setCoverage] = useState<CoverageEntryItem[]>([]);
   const [covSurface, setCovSurface] = useState("");
@@ -106,7 +124,7 @@ export function FindingsPane({
   const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
   const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
 
-  useDirectionalSlide(viewBodyRef, view, ["findings", "passive", "coverage"], 28, 240);
+  useDirectionalSlide(viewBodyRef, view, ["findings", "passive", "templates", "coverage"], 28, 240);
 
   useFlipIndicator(statStripRef, statSliderRef, {
     activeKey: view === "findings" ? sevFilter : null,
@@ -197,6 +215,12 @@ export function FindingsPane({
           }
         },
       );
+    } else if (view === "templates") {
+      void invokeNative<AuditTemplateItem[]>("list_audit_templates_cmd").then((res) => {
+        if (res) {
+          setTemplates(res);
+        }
+      });
     }
   }, [view]);
 
@@ -258,40 +282,52 @@ export function FindingsPane({
     setCovReason("");
   };
 
-  const handleExport = async (format: "md" | "sarif" | "csv" | "json") => {
+  const handleExport = async (format: "md" | "sarif" | "csv" | "json" | "html") => {
     const out = await invokeNative<string>("export_findings_multi_cmd", { format });
     const content =
       out ??
-      (format === "sarif"
-        ? JSON.stringify(
-            {
-              version: "2.1.0",
-              runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
-            },
-            null,
-            2,
-          )
-        : format === "json"
-          ? JSON.stringify({ schema: "penta.findings.v1", findings }, null, 2)
-          : format === "csv"
-            ? [
-                "id,title,severity,vuln_class,status",
-                ...findings.map(
-                  (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
-                ),
-              ].join("\n")
-            : findings
-                .map(
-                  (f) =>
-                    `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
-                )
-                .join("\n\n"));
+      (format === "html"
+        ? `<!doctype html><html><body><h1>Penta Security Report</h1><p>Findings: ${findings.length}</p></body></html>`
+        : format === "sarif"
+          ? JSON.stringify(
+              {
+                version: "2.1.0",
+                runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
+              },
+              null,
+              2,
+            )
+          : format === "json"
+            ? JSON.stringify({ schema: "penta.findings.v1", findings }, null, 2)
+            : format === "csv"
+              ? [
+                  "id,title,severity,vuln_class,status",
+                  ...findings.map(
+                    (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
+                  ),
+                ].join("\n")
+              : findings
+                  .map(
+                    (f) =>
+                      `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
+                  )
+                  .join("\n\n"));
 
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
+    if (format === "html" && typeof window !== "undefined") {
+      const blob = new Blob([content], { type: "text/html" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "penta-executive-report.html";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } else if (typeof navigator !== "undefined" && navigator.clipboard) {
       void navigator.clipboard.writeText(content);
     }
     setExportNotice(
-      `Copied ${format.toUpperCase()} report (${findings.length} findings, ${content.length} bytes).`,
+      format === "html"
+        ? `Exported print-ready HTML Executive Report (${content.length} bytes).`
+        : `Copied ${format.toUpperCase()} report (${findings.length} findings, ${content.length} bytes).`,
     );
   };
 
@@ -395,14 +431,21 @@ export function FindingsPane({
               className={`wb-seg-btn ${view === "passive" ? "active" : ""}`}
               onClick={() => setView("passive")}
             >
-              Passive Scan ({passiveAlerts.length})
+              Passive ({passiveAlerts.length})
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${view === "templates" ? "active" : ""}`}
+              onClick={() => setView("templates")}
+            >
+              YAML Rules ({templates.length})
             </button>
             <button
               type="button"
               className={`wb-seg-btn ${view === "coverage" ? "active" : ""}`}
               onClick={() => setView("coverage")}
             >
-              Coverage Ledger ({coverage.length})
+              Coverage ({coverage.length})
             </button>
           </SlidingSeg>
 
@@ -423,6 +466,10 @@ export function FindingsPane({
         </div>
 
         <div className="wb-toolbar-group">
+          <button type="button" className="wb-btn" onClick={() => void handleExport("html")}>
+            <DownloadMinimalisticIcon size={14} />
+            HTML
+          </button>
           <button
             type="button"
             className="wb-btn"
@@ -541,6 +588,139 @@ export function FindingsPane({
                   </tbody>
                 </table>
               </div>
+            )}
+          </div>
+        ) : view === "templates" ? (
+          <div
+            className="wb-scroll"
+            style={{
+              padding: "var(--space-md)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "var(--space-sm)",
+            }}
+          >
+            <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+              <strong style={{ fontSize: "var(--text-sm)" }}>
+                Declarative YAML Passive Audit Templates
+              </strong>
+              <div className="wb-toolbar-group">
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={async () => {
+                    try {
+                      const res = await invokeNative<TemplateEvalItem>("test_audit_template_cmd", {
+                        yamlText: tplYaml,
+                        statusCode: 500,
+                        respHeaders: {},
+                        respBody: tplSampleBody,
+                      });
+                      setTplEvalResult(
+                        res ?? {
+                          template_id: "exposed-debug-banner",
+                          name: "Debug Mode Indicator",
+                          severity: "medium",
+                          matched: tplSampleBody.includes("Werkzeug"),
+                          evidence: "Matched word Werkzeug Debugger",
+                        },
+                      );
+                    } catch (err) {
+                      setExportNotice(`Template error: ${String(err)}`);
+                    }
+                  }}
+                >
+                  Test Template
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  onClick={async () => {
+                    try {
+                      const saved = await invokeNative<AuditTemplateItem>(
+                        "upsert_audit_template_cmd",
+                        { yamlText: tplYaml, enabled: true },
+                      );
+                      const rec: AuditTemplateItem = saved ?? {
+                        id: `tpl-${Date.now()}`,
+                        name: "Custom YAML Template",
+                        severity: "medium",
+                        enabled: true,
+                        yaml_text: tplYaml,
+                        updated_at_ms: Date.now(),
+                      };
+                      setTemplates((prev) => [rec, ...prev.filter((t) => t.id !== rec.id)]);
+                      setExportNotice(`Saved active YAML template ${rec.name}.`);
+                    } catch (err) {
+                      setExportNotice(`Invalid YAML: ${String(err)}`);
+                    }
+                  }}
+                >
+                  <AddIcon size={13} />
+                  Save Template
+                </button>
+              </div>
+            </div>
+            <div
+              style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "var(--space-sm)" }}
+            >
+              <textarea
+                aria-label="YAML audit template editor"
+                className="wb-textarea mono"
+                rows={11}
+                value={tplYaml}
+                onChange={(e) => setTplYaml(e.target.value)}
+              />
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                <textarea
+                  aria-label="Sample HTTP response body for template test"
+                  className="wb-textarea mono"
+                  rows={5}
+                  value={tplSampleBody}
+                  onChange={(e) => setTplSampleBody(e.target.value)}
+                />
+                {tplEvalResult && (
+                  <RuneCallout
+                    tone={tplEvalResult.matched ? "warn" : "info"}
+                    title={`${tplEvalResult.template_id}: ${tplEvalResult.matched ? "MATCHED" : "NO MATCH"}`}
+                    description={tplEvalResult.evidence}
+                  />
+                )}
+              </div>
+            </div>
+            {templates.length > 0 && (
+              <table className="wb-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Name</th>
+                    <th>Severity</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {templates.map((t) => (
+                    <tr key={t.id}>
+                      <td className="mono">{t.id}</td>
+                      <td>{t.name}</td>
+                      <td>
+                        <RuneBadge variant="warn" mono>
+                          {t.severity}
+                        </RuneBadge>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          onClick={() => setTplYaml(t.yaml_text)}
+                        >
+                          Edit
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
           </div>
         ) : view === "coverage" ? (

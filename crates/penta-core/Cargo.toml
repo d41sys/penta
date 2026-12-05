@@ -9,11 +9,13 @@ description = "Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bu
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+flate2.workspace = true
 petgraph.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

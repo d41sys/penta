@@ -617,3 +617,143 @@ export interface RsiLessonItem {
   withdrawn: boolean;
   updated_at_ms: number;
 }
+
+export interface TrafficAnnotationItem {
+  traffic_id: number;
+  color: string;
+  bookmarked: boolean;
+  tags: string[];
+  note: string;
+  updated_at_ms: number;
+}
+
+export interface EntropyReportItem {
+  sample_count: number;
+  unique_count: number;
+  min_length: number;
+  max_length: number;
+  avg_length: number;
+  charset_size: number;
+  shannon_bits_per_char: number;
+  effective_bits: number;
+  monobit_ones_ratio: number;
+  grade: string;
+  findings: string[];
+}
+
+export interface OastStatusItem {
+  running: boolean;
+  listen_addr?: string | null;
+  sample_url?: string | null;
+  hits_total: number;
+}
+
+export interface OastCallbackItem {
+  id: number;
+  token: string;
+  label: string;
+  method: string;
+  path: string;
+  headers_json: string;
+  body_preview: string;
+  remote_addr: string;
+  timestamp_ms: number;
+}
+
+export type SnippetLang = "curl" | "python_requests" | "js_fetch" | "go_net_http" | "httpie";
+
+export interface AuditTemplateItem {
+  id: string;
+  name: string;
+  severity: string;
+  enabled: boolean;
+  yaml_text: string;
+  updated_at_ms: number;
+}
+
+export interface TemplateEvalItem {
+  template_id: string;
+  name: string;
+  severity: string;
+  matched: boolean;
+  evidence: string;
+}
+
+export interface SessionCookieItem {
+  id: string;
+  domain: string;
+  path: string;
+  name: string;
+  value: string;
+  secure: boolean;
+  http_only: boolean;
+  updated_at_ms: number;
+}
+
+export interface AuthMacroItem {
+  id: string;
+  name: string;
+  login_method: string;
+  login_url: string;
+  login_body: string;
+  extract_kind: string;
+  extract_pattern: string;
+  inject_header: string;
+  inject_prefix: string;
+  enabled: boolean;
+  updated_at_ms: number;
+}
+
+export interface CustomToolItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: "http" | "command";
+  schema_json: string;
+  template_json: string;
+  enabled: boolean;
+  updated_at_ms: number;
+}
+
+export interface CustomToolDryRunItem {
+  kind: string;
+  rendered_target: string;
+  rendered_body: string;
+  policy_decision: string;
+  policy_reason: string;
+}
+
+export interface ArchiveSummaryItem {
+  archive_path: string;
+  file_count: number;
+  total_bytes: number;
+  archive_blake3: string;
+}
+
+export interface ProxyPoolItem {
+  id: string;
+  label: string;
+  scheme: string;
+  address: string;
+  enabled: boolean;
+  active: boolean;
+  last_check_ok: boolean;
+  egress_ip: string;
+  updated_at_ms: number;
+}
+
+export interface AssessmentIdentityItem {
+  enabled: boolean;
+  engagement_ref: string;
+  allowed_origins: string[];
+}
+
+export interface StorageGcSummaryItem {
+  vacuumed: boolean;
+  blob_gc: {
+    files_removed: number;
+    bytes_freed: number;
+    files_retained: number;
+    bytes_retained: number;
+  };
+}

@@ -1,5 +1,6 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -329,6 +330,87 @@ CREATE TABLE IF NOT EXISTS rsi_lessons (
 );
 "#;
 
+const MIGRATION_0006_NAME: &str = "0006_round3_workbench";
+const MIGRATION_0006_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS traffic_annotations (
+    traffic_id INTEGER PRIMARY KEY,
+    color TEXT NOT NULL DEFAULT '',
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oast_callbacks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    body_preview TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    timestamp_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    yaml_text TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_cookies (
+    id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '/',
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    secure INTEGER NOT NULL DEFAULT 0,
+    http_only INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_macros (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    login_method TEXT NOT NULL DEFAULT 'POST',
+    login_url TEXT NOT NULL,
+    login_body TEXT NOT NULL DEFAULT '',
+    extract_kind TEXT NOT NULL DEFAULT 'json_key',
+    extract_pattern TEXT NOT NULL,
+    inject_header TEXT NOT NULL DEFAULT 'Authorization',
+    inject_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_tools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'http',
+    schema_json TEXT NOT NULL DEFAULT '{}',
+    template_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxy_pool (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    scheme TEXT NOT NULL,
+    address TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 0,
+    last_check_ok INTEGER NOT NULL DEFAULT 0,
+    egress_ip TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -519,6 +601,7 @@ impl WorkspaceStore {
         apply_migration(&conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
         apply_migration(&conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
         apply_migration(&conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
+        apply_migration(&conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2146,6 +2229,603 @@ impl WorkspaceStore {
         }
         Ok(out)
     }
+
+    pub fn upsert_traffic_annotation(
+        &self,
+        ann: &TrafficAnnotationRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tags_json = serde_json::to_string(&ann.tags)?;
+        conn.execute(
+            "INSERT INTO traffic_annotations (traffic_id, color, bookmarked, tags_json, note, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(traffic_id) DO UPDATE SET
+               color = excluded.color,
+               bookmarked = excluded.bookmarked,
+               tags_json = excluded.tags_json,
+               note = excluded.note,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                ann.traffic_id,
+                ann.color,
+                i32::from(ann.bookmarked),
+                tags_json,
+                ann.note,
+                ann.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_traffic_annotations(
+        &self,
+    ) -> Result<HashMap<i64, TrafficAnnotationRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT traffic_id, color, bookmarked, tags_json, note, updated_at_ms FROM traffic_annotations",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tags_raw: String = row.get(3)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            Ok(TrafficAnnotationRecord {
+                traffic_id: row.get(0)?,
+                color: row.get(1)?,
+                bookmarked: row.get::<_, i32>(2)? != 0,
+                tags,
+                note: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let rec = r?;
+            out.insert(rec.traffic_id, rec);
+        }
+        Ok(out)
+    }
+
+    pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO oast_callbacks (token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                cb.token,
+                cb.label,
+                cb.method,
+                cb.path,
+                cb.headers_json,
+                cb.body_preview,
+                cb.remote_addr,
+                cb.timestamp_ms
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
+             FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(OastCallbackRecord {
+                id: row.get(0)?,
+                token: row.get(1)?,
+                label: row.get(2)?,
+                method: row.get(3)?,
+                path: row.get(4)?,
+                headers_json: row.get(5)?,
+                body_preview: row.get(6)?,
+                remote_addr: row.get(7)?,
+                timestamp_ms: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_audit_template(&self, tpl: &AuditTemplateRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO audit_templates (id, name, severity, enabled, yaml_text, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               severity = excluded.severity,
+               enabled = excluded.enabled,
+               yaml_text = excluded.yaml_text,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                tpl.id,
+                tpl.name,
+                tpl.severity,
+                i32::from(tpl.enabled),
+                tpl.yaml_text,
+                tpl.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit_templates(&self) -> Result<Vec<AuditTemplateRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, severity, enabled, yaml_text, updated_at_ms
+             FROM audit_templates ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuditTemplateRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                severity: row.get(2)?,
+                enabled: row.get::<_, i32>(3)? != 0,
+                yaml_text: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_audit_template(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM audit_templates WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_session_cookie(&self, c: &SessionCookieRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO session_cookies (id, domain, path, name, value, secure, http_only, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               value = excluded.value,
+               secure = excluded.secure,
+               http_only = excluded.http_only,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                c.id,
+                c.domain,
+                c.path,
+                c.name,
+                c.value,
+                i32::from(c.secure),
+                i32::from(c.http_only),
+                c.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_session_cookies(&self) -> Result<Vec<SessionCookieRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, domain, path, name, value, secure, http_only, updated_at_ms
+             FROM session_cookies ORDER BY domain ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SessionCookieRecord {
+                id: row.get(0)?,
+                domain: row.get(1)?,
+                path: row.get(2)?,
+                name: row.get(3)?,
+                value: row.get(4)?,
+                secure: row.get::<_, i32>(5)? != 0,
+                http_only: row.get::<_, i32>(6)? != 0,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_session_cookie(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM session_cookies WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_auth_macro(&self, m: &AuthMacroRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO auth_macros (id, name, login_method, login_url, login_body, extract_kind, extract_pattern, inject_header, inject_prefix, enabled, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               login_method = excluded.login_method,
+               login_url = excluded.login_url,
+               login_body = excluded.login_body,
+               extract_kind = excluded.extract_kind,
+               extract_pattern = excluded.extract_pattern,
+               inject_header = excluded.inject_header,
+               inject_prefix = excluded.inject_prefix,
+               enabled = excluded.enabled,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                m.id,
+                m.name,
+                m.login_method,
+                m.login_url,
+                m.login_body,
+                m.extract_kind,
+                m.extract_pattern,
+                m.inject_header,
+                m.inject_prefix,
+                i32::from(m.enabled),
+                m.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, login_method, login_url, login_body, extract_kind, extract_pattern, inject_header, inject_prefix, enabled, updated_at_ms
+             FROM auth_macros ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuthMacroRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                login_method: row.get(2)?,
+                login_url: row.get(3)?,
+                login_body: row.get(4)?,
+                extract_kind: row.get(5)?,
+                extract_pattern: row.get(6)?,
+                inject_header: row.get(7)?,
+                inject_prefix: row.get(8)?,
+                enabled: row.get::<_, i32>(9)? != 0,
+                updated_at_ms: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_auth_macro(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM auth_macros WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_custom_tool(&self, t: &CustomToolRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO custom_tools (id, name, description, kind, schema_json, template_json, enabled, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               kind = excluded.kind,
+               schema_json = excluded.schema_json,
+               template_json = excluded.template_json,
+               enabled = excluded.enabled,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                t.id,
+                t.name,
+                t.description,
+                t.kind,
+                t.schema_json,
+                t.template_json,
+                i32::from(t.enabled),
+                t.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, kind, schema_json, template_json, enabled, updated_at_ms
+             FROM custom_tools ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CustomToolRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                kind: row.get(3)?,
+                schema_json: row.get(4)?,
+                template_json: row.get(5)?,
+                enabled: row.get::<_, i32>(6)? != 0,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_custom_tool(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM custom_tools WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_proxy_pool_entry(&self, p: &ProxyPoolRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.active {
+            let _ = conn.execute("UPDATE proxy_pool SET active = 0", []);
+        }
+        conn.execute(
+            "INSERT INTO proxy_pool (id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               label = excluded.label,
+               scheme = excluded.scheme,
+               address = excluded.address,
+               enabled = excluded.enabled,
+               active = excluded.active,
+               last_check_ok = excluded.last_check_ok,
+               egress_ip = excluded.egress_ip,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                p.id,
+                p.label,
+                p.scheme,
+                p.address,
+                i32::from(p.enabled),
+                i32::from(p.active),
+                i32::from(p.last_check_ok),
+                p.egress_ip,
+                p.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_proxy_pool(&self) -> Result<Vec<ProxyPoolRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms
+             FROM proxy_pool ORDER BY active DESC, updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ProxyPoolRecord {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                scheme: row.get(2)?,
+                address: row.get(3)?,
+                enabled: row.get::<_, i32>(4)? != 0,
+                active: row.get::<_, i32>(5)? != 0,
+                last_check_ok: row.get::<_, i32>(6)? != 0,
+                egress_ip: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_proxy_pool_entry(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn purge_traffic_by_host(&self, host: &str) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute(
+            "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
+            params![host],
+        );
+        let deleted = conn.execute(
+            "DELETE FROM traffic_exchanges WHERE host = ?1",
+            params![host],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn purge_all_traffic(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute("DELETE FROM traffic_fts", []);
+        let _ = conn.execute("DELETE FROM traffic_annotations", []);
+        let deleted = conn.execute("DELETE FROM traffic_exchanges", [])?;
+        Ok(deleted)
+    }
+
+    pub fn referenced_blob_hashes(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut set = HashSet::new();
+        for sql in [
+            "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
+            "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
+            "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
+            "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
+            "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for h in rows.flatten() {
+                    set.insert(h);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn compact_storage(&self) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute(
+            "INSERT INTO traffic_fts(traffic_fts) VALUES('optimize')",
+            [],
+        );
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficAnnotationRecord {
+    pub traffic_id: i64,
+    pub color: String,
+    pub bookmarked: bool,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OastCallbackRecord {
+    pub id: i64,
+    pub token: String,
+    pub label: String,
+    pub method: String,
+    pub path: String,
+    pub headers_json: String,
+    pub body_preview: String,
+    pub remote_addr: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditTemplateRecord {
+    pub id: String,
+    pub name: String,
+    pub severity: String,
+    pub enabled: bool,
+    pub yaml_text: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCookieRecord {
+    pub id: String,
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+    pub value: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMacroRecord {
+    pub id: String,
+    pub name: String,
+    pub login_method: String,
+    pub login_url: String,
+    pub login_body: String,
+    pub extract_kind: String,
+    pub extract_pattern: String,
+    pub inject_header: String,
+    pub inject_prefix: String,
+    pub enabled: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomToolRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub schema_json: String,
+    pub template_json: String,
+    pub enabled: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPoolRecord {
+    pub id: String,
+    pub label: String,
+    pub scheme: String,
+    pub address: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub last_check_ok: bool,
+    pub egress_ip: String,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

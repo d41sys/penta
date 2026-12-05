@@ -16,6 +16,8 @@ import type {
   AlertChannelItem,
   AlertDeliveryItem,
   ApprovalRuleItem,
+  ArchiveSummaryItem,
+  AssessmentIdentityItem,
   AssetInterceptRuleItem,
   BreakerStatusItem,
   HostPaceStatsItem,
@@ -23,7 +25,9 @@ import type {
   LlmPoolProfileItem,
   NoiseProfileName,
   NoiseProfileSpecItem,
+  ProxyPoolItem,
   Socks5StatusItem,
+  StorageGcSummaryItem,
   VaultRoleItem,
 } from "../lib/types";
 import {
@@ -119,6 +123,15 @@ export function SettingsPane({
   const [assetRuleAction, setAssetRuleAction] = useState<AssetInterceptRuleItem["action"]>("ask");
   const [assetRulePattern, setAssetRulePattern] = useState("");
   const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>([]);
+  const [proxyPool, setProxyPool] = useState<ProxyPoolItem[]>([]);
+  const [proxyLabel, setProxyLabel] = useState("");
+  const [proxyAddr, setProxyAddr] = useState("socks5://127.0.0.1:9050");
+  const [identity, setIdentity] = useState<AssessmentIdentityItem>({
+    enabled: false,
+    engagement_ref: "ENG-2026-01",
+    allowed_origins: ["http://127.0.0.1:3000"],
+  });
+  const [identityOriginsText, setIdentityOriginsText] = useState("http://127.0.0.1:3000");
 
   useEffect(() => {
     void invokeNative<NoiseProfileSpecItem>("get_noise_profile").then((spec) => {
@@ -169,6 +182,17 @@ export function SettingsPane({
     void invokeNative<HostPaceStatsItem[]>("get_noise_host_stats").then((s) => {
       if (s) {
         setPaceStats(s);
+      }
+    });
+    void invokeNative<ProxyPoolItem[]>("list_proxy_pool_cmd").then((rows) => {
+      if (rows) {
+        setProxyPool(rows);
+      }
+    });
+    void invokeNative<AssessmentIdentityItem>("get_assessment_identity_cmd").then((id) => {
+      if (id) {
+        setIdentity(id);
+        setIdentityOriginsText(id.allowed_origins.join(", "));
       }
     });
   }, []);
@@ -1497,10 +1521,199 @@ export function SettingsPane({
                     "Verify all captured blobs against their cryptographic digests."}
                 </span>
               </div>
-              <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
-                <VerifiedCheckIcon size={14} />
-                Verify integrity
-              </button>
+              <div className="wb-toolbar-group">
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={() => void handleIntegrityCheck()}
+                >
+                  <VerifiedCheckIcon size={14} />
+                  Verify integrity
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={async () => {
+                    const res = await invokeNative<ArchiveSummaryItem>(
+                      "export_workspace_archive_cmd",
+                    );
+                    setStatusMessage(
+                      res
+                        ? `Exported archive (${res.file_count} files, ${res.total_bytes} bytes) to ${res.archive_path}`
+                        : "Preview mode: exported checksum-verified .tar.gz workspace archive.",
+                    );
+                  }}
+                >
+                  Export Archive
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={async () => {
+                    const res = await invokeNative<StorageGcSummaryItem>(
+                      "compact_and_gc_storage_cmd",
+                    );
+                    setStatusMessage(
+                      res
+                        ? `Compacted SQLite + FTS5 and freed ${res.blob_gc.files_removed} orphan blob(s) (${res.blob_gc.bytes_freed} bytes).`
+                        : "Preview mode: ran FTS5 optimize, SQLite VACUUM, and orphan blob GC.",
+                    );
+                  }}
+                >
+                  Compact &amp; GC
+                </button>
+              </div>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Upstream Proxy Pool</span>
+                <span className="pro-row-hint">
+                  Register canonical http://, https://, or socks5:// upstream proxies with masked
+                  credentials.
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <input
+                  aria-label="Upstream proxy label"
+                  className="wb-input"
+                  style={{ width: 140 }}
+                  value={proxyLabel}
+                  onChange={(e) => setProxyLabel(e.target.value)}
+                  placeholder="Corp / Tor"
+                />
+                <input
+                  aria-label="Upstream proxy URL"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 200 }}
+                  value={proxyAddr}
+                  onChange={(e) => setProxyAddr(e.target.value)}
+                  placeholder="socks5://127.0.0.1:9050"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!proxyAddr.trim()}
+                  onClick={async () => {
+                    try {
+                      const id = `px-${Date.now()}`;
+                      const saved = await invokeNative<ProxyPoolItem>("upsert_proxy_pool_cmd", {
+                        id,
+                        label: proxyLabel.trim() || "Upstream",
+                        address: proxyAddr.trim(),
+                        active: true,
+                      });
+                      const rec: ProxyPoolItem = saved ?? {
+                        id,
+                        label: proxyLabel.trim() || "Upstream",
+                        scheme: proxyAddr.split("://")[0] ?? "http",
+                        address: proxyAddr.trim(),
+                        enabled: true,
+                        active: true,
+                        last_check_ok: false,
+                        egress_ip: "",
+                        updated_at_ms: Date.now(),
+                      };
+                      setProxyPool((prev) => [rec, ...prev.map((p) => ({ ...p, active: false }))]);
+                      setProxyLabel("");
+                      setStatusMessage(`Saved upstream proxy ${rec.label} (${rec.address}).`);
+                    } catch (err) {
+                      setStatusMessage(`Invalid upstream proxy URL: ${String(err)}`);
+                    }
+                  }}
+                >
+                  <AddIcon size={13} />
+                  Add proxy
+                </button>
+              </div>
+              {proxyPool.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {proxyPool.map((p) => (
+                    <div
+                      key={p.id}
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between" }}
+                    >
+                      <div className="wb-toolbar-group">
+                        <RuneBadge variant={p.active ? "ok" : "subtle"} mono>
+                          {p.active ? "active" : p.scheme}
+                        </RuneBadge>
+                        <span style={{ fontWeight: 500 }}>{p.label}</span>
+                        <code className="penta-inline-code">{p.address}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Delete proxy ${p.label}`}
+                        onClick={async () => {
+                          await invokeNative("delete_proxy_pool_cmd", { id: p.id });
+                          setProxyPool((prev) => prev.filter((x) => x.id !== p.id));
+                        }}
+                      >
+                        <TrashBinMinimalisticIcon size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Assessment Identification User-Agent</span>
+                <span className="pro-row-hint">
+                  Sends Penta-Assessment/1.0 (engagement=REF) strictly to the exact origins below.
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <RuneSwitch
+                  checked={identity.enabled}
+                  ariaLabel="Toggle assessment User-Agent"
+                  onToggle={() => setIdentity((prev) => ({ ...prev, enabled: !prev.enabled }))}
+                />
+                <input
+                  aria-label="Engagement reference"
+                  className="wb-input mono"
+                  style={{ width: 150 }}
+                  value={identity.engagement_ref}
+                  onChange={(e) =>
+                    setIdentity((prev) => ({ ...prev, engagement_ref: e.target.value }))
+                  }
+                  placeholder="ENG-2026-01"
+                />
+                <input
+                  aria-label="Allowed origins for assessment UA"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={identityOriginsText}
+                  onChange={(e) => setIdentityOriginsText(e.target.value)}
+                  placeholder="http://127.0.0.1:3000"
+                />
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={async () => {
+                    const next: AssessmentIdentityItem = {
+                      ...identity,
+                      allowed_origins: identityOriginsText
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    };
+                    setIdentity(next);
+                    await invokeNative("save_assessment_identity_cmd", { identity: next });
+                    setStatusMessage("Saved origin-scoped Assessment Identification User-Agent.");
+                  }}
+                >
+                  Save UA
+                </button>
+              </div>
             </div>
           </div>
         </section>
