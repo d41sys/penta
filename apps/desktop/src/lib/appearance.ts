@@ -8,6 +8,16 @@ export type CornerStyle = "sharp" | "soft" | "round";
 export type CursorShape = "block" | "bar" | "underline";
 export type LoaderStyle = Exclude<SpinnerVariant, "pulse">;
 
+export const LOADER_STYLES: Array<{ value: LoaderStyle; label: string }> = [
+  { value: "orbit", label: "Orbit 3D" },
+  { value: "dual-orbit", label: "Dual Orbit" },
+  { value: "triad", label: "Triad 3D" },
+  { value: "helix", label: "Helix Wave" },
+  { value: "radar", label: "Radar Sweep" },
+  { value: "neural", label: "Neural Core" },
+  { value: "matrix", label: "Quantum Matrix" },
+];
+
 export interface AppearanceConfig {
   theme: ThemeMode;
   accent: AccentPresetId;
@@ -83,10 +93,9 @@ export function loadAppearance(): AppearanceConfig {
             ? parsed.cursorStyle
             : "block",
         cursorBlink: typeof parsed.cursorBlink === "boolean" ? parsed.cursorBlink : true,
-        spinnerStyle:
-          parsed.spinnerStyle === "dual-orbit" || parsed.spinnerStyle === "triad"
-            ? parsed.spinnerStyle
-            : "orbit",
+        spinnerStyle: LOADER_STYLES.some((s) => s.value === parsed.spinnerStyle)
+          ? (parsed.spinnerStyle as LoaderStyle)
+          : "orbit",
         glassBackdrop: typeof parsed.glassBackdrop === "boolean" ? parsed.glassBackdrop : true,
         privacyBlur: typeof parsed.privacyBlur === "boolean" ? parsed.privacyBlur : false,
       };

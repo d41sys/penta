@@ -30,27 +30,27 @@ const TERN_DARK_XTERM: ITheme = {
 };
 
 const TERN_LIGHT_XTERM: ITheme = {
-  background: "#faf9f5",
-  foreground: "#1f2430",
-  cursor: "#0e85b8",
-  cursorAccent: "#faf9f5",
-  selectionBackground: "rgba(14, 133, 184, 0.16)",
-  black: "#1f2430",
-  red: "#c9333a",
-  green: "#1f8a4c",
-  yellow: "#b37010",
-  blue: "#0e85b8",
+  background: "#ffffff",
+  foreground: "#1e293b",
+  cursor: "#0284c7",
+  cursorAccent: "#ffffff",
+  selectionBackground: "rgba(2, 132, 199, 0.16)",
+  black: "#0f172a",
+  red: "#dc2626",
+  green: "#15803d",
+  yellow: "#b45309",
+  blue: "#0284c7",
   magenta: "#7c3aed",
-  cyan: "#0e85b8",
-  white: "#6b7280",
-  brightBlack: "#525969",
-  brightRed: "#dc2626",
+  cyan: "#0e7490",
+  white: "#475569",
+  brightBlack: "#64748b",
+  brightRed: "#ef4444",
   brightGreen: "#16a34a",
-  brightYellow: "#ca8a04",
-  brightBlue: "#0284c7",
+  brightYellow: "#d97706",
+  brightBlue: "#0ea5e9",
   brightMagenta: "#9333ea",
   brightCyan: "#0891b2",
-  brightWhite: "#11141a",
+  brightWhite: "#0f172a",
 };
 
 interface PooledTerminal {
@@ -72,20 +72,26 @@ const RE_OSC = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g")
 const RE_CSI = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 
 /**
- * Strip the leading blank line zsh/starship/oh-my-zsh emits right after PROMPT_SP
- * (`\x1b[J\r\n`) on a brand-new terminal so the first prompt starts flush on row 0.
- * Subsequent prompts keep their normal spacing untouched.
+ * Guarantee fresh terminals start at exact (row 0, col 0):
+ * - Suppress zsh PROMPT_SP partial-line padding (`%   ...\r \r`) that wraps to row 1 on font load.
+ * - Strip any leading blank line emitted before the very first prompt and home cursor (`\x1b[H\x1b[2J`).
+ * - Once the first visible prompt has printed, all subsequent output passes through untouched.
  */
 function stripInitialLeadingBlankLine(data: string): { out: string; sawContent: boolean } {
   let out = data.replace(RE_CLEAR_THEN_NL, "$1");
   out = out.replace(/^(?:\r?\n)+/, "");
-  // Strip zsh PROMPT_SP partial-line flush (`%   \r \r`) before checking for visible prompt text
   const stripped = out
     .replace(RE_OSC, "")
     .replace(RE_CSI, "")
     .replace(/% +\r ?\r/g, "")
     .trim();
-  return { out, sawContent: stripped.length > 0 };
+  if (stripped.length === 0) {
+    // Keep invisible OSC metadata (title/cwd) but drop PROMPT_SP spaces that can wrap row 0
+    const oscOnly = (out.match(RE_OSC) ?? []).join("");
+    return { out: oscOnly, sawContent: false };
+  }
+  // Home cursor to row 0 col 0 right before the first prompt content
+  return { out: `${ESC}[H${ESC}[2J${out}`, sawContent: true };
 }
 
 const pool = new Map<string, PooledTerminal>();
@@ -265,7 +271,9 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
             if (cleaned.sawContent) {
               entry.sawFirstPrompt = true;
             }
-            term.write(cleaned.out);
+            if (cleaned.out) {
+              term.write(cleaned.out);
+            }
           } else {
             term.write(payload.data);
           }

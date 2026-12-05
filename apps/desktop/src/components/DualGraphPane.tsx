@@ -16,6 +16,7 @@ import type { GraphEdgeData, GraphNodeData } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
 import { AddIcon, RefreshIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   assetNodes: GraphNodeData[];
@@ -172,7 +173,7 @@ export function DualGraphPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-seg">
+        <SlidingSeg activeKey={graphView}>
           <button
             type="button"
             className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
@@ -193,7 +194,7 @@ export function DualGraphPane({
           >
             Exploration graph ({explorationTotal})
           </button>
-        </div>
+        </SlidingSeg>
 
         <div className="wb-toolbar-group">
           <button type="button" className="wb-btn" onClick={handleAddNode}>

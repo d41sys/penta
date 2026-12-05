@@ -46,6 +46,9 @@
   --layer-04: #242936;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: rgba(255, 255, 255, 0.095);
+  --tab-active-bg: rgba(255, 255, 255, 0.095);
+  --tab-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.075);
+  --shadow-tile: none;
 
   /* Semantic surface tints */
   --surface-subtle: rgba(255, 255, 255, 0.015);
@@ -72,6 +75,7 @@
   --cta-fg: #0e1118;
   --cta-sheen: rgba(255, 255, 255, 0.28);
   --input-bg: rgba(0, 0, 0, 0.28);
+  --switch-thumb: #eceef2;
   --switch-thumb-active: #f7f8fa;
 
   /* Rune SyntaxTheme (crates/rune-kit/src/syntax/theme.rs — OKLCH matched perceptual lightness) */
@@ -146,99 +150,103 @@
   --z-modal: 400;
 }
 
-/* Kami Light Theme (warm porcelain glass + Rune light OKLCH ladder) */
+/* Kami Light Theme (crisp architectural porcelain + pure white elevated cards/controls) */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --w-glass-base: #e7e5df;
+  --w-glass-base: #eceef2;
   --w-glass:
-    radial-gradient(60% 54% at 88% 8%, rgba(27, 166, 224, 0.1), transparent 72%),
-    radial-gradient(50% 48% at 12% 92%, rgba(14, 133, 184, 0.06), transparent 70%), #e7e5df;
+    radial-gradient(62% 54% at 88% 8%, rgba(2, 132, 199, 0.08), transparent 72%),
+    radial-gradient(50% 48% at 12% 92%, rgba(14, 116, 144, 0.05), transparent 70%), #eceef2;
 
-  --bg-canvas-frame: #e7e5df;
-  --bg-app: #f3f1ec;
-  --bg-sidebar: #f8f7f3;
-  --bg-surface: #faf9f5;
-  --bg-elevated: #eeece5;
-  --layer-01: #faf9f5;
-  --layer-02: rgba(15, 23, 42, 0.05);
-  --layer-03: rgba(15, 23, 42, 0.08);
-  --layer-04: #e4e1d8;
-  --bg-hover: rgba(15, 23, 42, 0.055);
-  --bg-active: rgba(15, 23, 42, 0.09);
+  --bg-canvas-frame: #eceef2;
+  --bg-app: #f4f5f8;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --layer-01: #ffffff;
+  --layer-02: #f1f3f7;
+  --layer-03: #d6dbe6;
+  --layer-04: #cbd1de;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(15, 23, 42, 0.085);
+  --tab-active-bg: #ffffff;
+  --tab-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.09), inset 0 0 0 1px rgba(15, 23, 42, 0.07);
+  --shadow-tile: 0 1px 2px rgba(15, 23, 42, 0.05);
 
-  --surface-subtle: rgba(15, 23, 42, 0.02);
-  --surface-tint: #faf9f5;
+  --surface-subtle: #f8f9fb;
+  --surface-tint: #fafbfd;
   --surface-seg: var(--layer-02);
-  --surface-kbd: var(--layer-03);
-  --surface-code: rgba(15, 23, 42, 0.065);
+  --surface-kbd: #ffffff;
+  --surface-code: #f1f3f7;
 
   --border-subtle: rgba(15, 23, 42, 0.085);
-  --border-tile: rgba(15, 23, 42, 0.095);
+  --border-tile: rgba(15, 23, 42, 0.11);
   --border-strong: rgba(15, 23, 42, 0.16);
-  --border-hover: rgba(15, 23, 42, 0.25);
-  --border-focus: rgba(14, 133, 184, 0.58);
+  --border-hover: rgba(15, 23, 42, 0.26);
+  --border-focus: rgba(2, 132, 199, 0.55);
 
-  --ink-bright: #11141a;
-  --ink-primary: #1f2430;
-  --ink-secondary: #4b5262;
-  --ink-muted: #646c7b;
+  --ink-bright: #111622;
+  --ink-primary: #1c2433;
+  --ink-secondary: #495467;
+  --ink-muted: #626e82;
 
-  --cta-bg: #181c24;
-  --cta-hover: #262c38;
-  --cta-fg: #f8f9fb;
-  --cta-sheen: rgba(255, 255, 255, 0.16);
-  --input-bg: #fdfcfa;
-  --switch-thumb-active: #fdfcfa;
+  --cta-bg: #111622;
+  --cta-hover: #1c2433;
+  --cta-fg: #ffffff;
+  --cta-sheen: rgba(255, 255, 255, 0.14);
+  --input-bg: #ffffff;
+  --switch-thumb: #ffffff;
+  --switch-thumb-active: #ffffff;
 
-  /* Rune light OKLCH muted syntax theme */
-  --syn-key: oklch(0.45 0.12 195);
-  --syn-val: #1f2430;
-  --syn-str: oklch(0.45 0.12 145);
-  --syn-num: oklch(0.48 0.12 60);
-  --syn-kw: oklch(0.46 0.12 305);
-  --syn-cmd: oklch(0.46 0.12 255);
-  --syn-flag: oklch(0.48 0.12 40);
-  --syn-url: oklch(0.46 0.12 225);
-  --syn-punct: #646c7b;
-  --syn-comment: #6e7584;
+  /* Rune light OKLCH high-contrast syntax theme */
+  --syn-key: oklch(0.44 0.13 210);
+  --syn-val: #1c2433;
+  --syn-str: oklch(0.44 0.14 148);
+  --syn-num: oklch(0.48 0.14 55);
+  --syn-kw: oklch(0.45 0.14 300);
+  --syn-cmd: oklch(0.45 0.14 250);
+  --syn-flag: oklch(0.48 0.14 38);
+  --syn-url: oklch(0.45 0.14 225);
+  --syn-punct: #626e82;
+  --syn-comment: #626e82;
 
-  --accent: #0e85b8;
-  --accent-hover: #0a6d98;
-  --accent-teal: #0e85b8;
-  --accent-tint: rgba(14, 133, 184, 0.1);
-  --accent-border: rgba(14, 133, 184, 0.34);
-  --accent-fg: #f8f9fb;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-teal: #0284c7;
+  --accent-tint: rgba(2, 132, 199, 0.1);
+  --accent-border: rgba(2, 132, 199, 0.34);
+  --accent-fg: #ffffff;
 
-  --sem-ok: oklch(0.48 0.14 150);
-  --sem-ok-bg: oklch(0.95 0.035 150);
-  --sem-ok-border: oklch(0.84 0.07 150);
-  --sem-warn: oklch(0.5 0.14 78);
-  --sem-warn-bg: oklch(0.96 0.035 80);
-  --sem-warn-border: oklch(0.85 0.08 80);
-  --sem-high: oklch(0.52 0.15 48);
-  --sem-high-bg: oklch(0.95 0.035 48);
-  --sem-err: oklch(0.5 0.16 25);
-  --sem-err-bg: oklch(0.95 0.035 25);
-  --sem-err-border: oklch(0.84 0.08 25);
-  --sem-info: oklch(0.48 0.13 245);
-  --sem-info-bg: oklch(0.95 0.03 245);
-  --sem-info-border: oklch(0.84 0.07 245);
+  --sem-ok: oklch(0.46 0.15 150);
+  --sem-ok-bg: oklch(0.96 0.03 150);
+  --sem-ok-border: oklch(0.84 0.08 150);
+  --sem-warn: oklch(0.5 0.15 76);
+  --sem-warn-bg: oklch(0.97 0.035 80);
+  --sem-warn-border: oklch(0.85 0.09 80);
+  --sem-high: oklch(0.52 0.16 46);
+  --sem-high-bg: oklch(0.96 0.035 48);
+  --sem-err: oklch(0.49 0.17 25);
+  --sem-err-bg: oklch(0.96 0.03 25);
+  --sem-err-border: oklch(0.84 0.09 25);
+  --sem-info: oklch(0.47 0.14 245);
+  --sem-info-bg: oklch(0.96 0.03 245);
+  --sem-info-border: oklch(0.84 0.08 245);
 
-  --term-bg: #faf9f5;
-  --term-chrome: #faf9f5;
+  --term-bg: #ffffff;
+  --term-chrome: #ffffff;
   --term-scroll-thumb: rgba(15, 23, 42, 0.14);
   --term-scroll-thumb-hover: rgba(15, 23, 42, 0.28);
   --term-scroll-thumb-active: rgba(15, 23, 42, 0.42);
 
-  --scrim: rgba(15, 23, 42, 0.32);
-  --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.5);
-  --shadow-btn: 0 1px 1.5px rgba(15, 23, 42, 0.08);
-  --shadow-seg-active: 0 1px 2px rgba(15, 23, 42, 0.1), inset 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.18);
-  --shadow-knob: 0 1px 2.5px rgba(15, 23, 42, 0.24);
-  --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.14);
-  --shadow-float: 0 12px 24px -6px rgba(15, 23, 42, 0.18);
+  --scrim: rgba(15, 23, 42, 0.28);
+  --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.72);
+  --shadow-btn: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px rgba(255, 255, 255, 0.9);
+  --shadow-seg-active: 0 1px 3px rgba(15, 23, 42, 0.11), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.2);
+  --shadow-knob: 0 1px 3px rgba(15, 23, 42, 0.22);
+  --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.13), 0 2px 5px rgba(15, 23, 42, 0.06);
+  --shadow-float: 0 12px 24px -6px rgba(15, 23, 42, 0.16), 0 3px 8px rgba(15, 23, 42, 0.07);
 }
 
 /* Swatch tokens (always live in tokens.css for Hallmark Gate 48) */

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { MarkdownView } from "../lib/markdown";
 import { DisketteIcon } from "./PentaIcons";
+import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   notes: string;
@@ -29,7 +30,7 @@ export function DocsNotesPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-seg">
+        <SlidingSeg activeKey={viewMode}>
           {(["edit", "split", "preview"] as const).map((m) => (
             <button
               key={m}
@@ -40,7 +41,7 @@ export function DocsNotesPane({
               {`${m[0]?.toUpperCase() ?? ""}${m.slice(1)}`}
             </button>
           ))}
-        </div>
+        </SlidingSeg>
 
         <div className="wb-toolbar-group">
           <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>

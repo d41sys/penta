@@ -14,6 +14,7 @@ import { AltArrowDownIcon, BoltIcon, SendSquareIcon } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   mode: OperatingMode;
@@ -160,7 +161,7 @@ export function MentorPane({
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-seg">
+        <SlidingSeg activeKey={activeTab}>
           <button
             type="button"
             className={`wb-seg-btn ${activeTab === "mentor" ? "active" : ""}`}
@@ -189,7 +190,7 @@ export function MentorPane({
           >
             Approvals{approvalRecords.length > 0 ? ` (${approvalRecords.length})` : ""}
           </button>
-        </div>
+        </SlidingSeg>
 
         {activeTab === "acp_agent" ? (
           <ProSelect
@@ -350,8 +351,18 @@ export function MentorPane({
               {busy && (
                 <div className="pro-chat-msg">
                   <div className="wb-toolbar-group">
-                    <PentaSpinner variant={spinnerStyle} size={15} label="Agent executing" />
-                    <span className="pro-chat-role">Executing scoped tool loop…</span>
+                    <PentaSpinner
+                      variant={
+                        spinnerStyle === "neural" || spinnerStyle === "matrix"
+                          ? spinnerStyle
+                          : "matrix"
+                      }
+                      size={16}
+                      label="Agent reasoning"
+                    />
+                    <span className="pro-chat-role">
+                      Reasoning &amp; planning scoped tool calls…
+                    </span>
                   </div>
                 </div>
               )}

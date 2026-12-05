@@ -4,6 +4,7 @@ import type { FindingItem } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
 import { ArrowRightUpIcon, CopyIcon, DownloadMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   findings: FindingItem[];
@@ -113,7 +114,7 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
-        <div className="wb-seg">
+        <SlidingSeg activeKey={sevFilter}>
           {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
             <button
               key={level}
@@ -124,7 +125,7 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
               {level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`}
             </button>
           ))}
-        </div>
+        </SlidingSeg>
 
         <div className="wb-toolbar-group">
           <button

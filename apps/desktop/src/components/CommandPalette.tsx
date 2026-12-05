@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MagnifierIcon } from "./PentaIcons";
 import { RuneBadge, RuneKeybind } from "./RunePrimitives";
 
@@ -80,7 +80,13 @@ export function CommandPalette({ open, actions, onClose }: Props) {
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const [slider, setSlider] = useState<{ top: number; height: number; ready: boolean }>({
+    top: 0,
+    height: 0,
+    ready: false,
+  });
 
   useEffect(() => {
     if (open) {
@@ -120,13 +126,24 @@ export function CommandPalette({ open, actions, onClose }: Props) {
 
   const clampedCursor = Math.min(cursor, Math.max(0, filtered.length - 1));
 
-  useEffect(() => {
-    if (!open) {
+  useLayoutEffect(() => {
+    if (!open || filtered.length === 0) {
+      setSlider({ top: 0, height: 0, ready: false });
       return;
     }
     const el = itemRefs.current.get(clampedCursor);
-    el?.scrollIntoView({ block: "nearest" });
-  }, [open, clampedCursor]);
+    const list = listRef.current;
+    if (!el || !list) {
+      setSlider((prev) => ({ ...prev, height: 0 }));
+      return;
+    }
+    el.scrollIntoView({ block: "nearest" });
+    setSlider((prev) => ({
+      top: el.offsetTop,
+      height: el.offsetHeight,
+      ready: prev.height > 0,
+    }));
+  }, [open, clampedCursor, filtered.length]);
 
   if (!open) {
     return null;
@@ -189,7 +206,17 @@ export function CommandPalette({ open, actions, onClose }: Props) {
           </button>
         </div>
 
-        <div className="wb-palette-list">
+        <div ref={listRef} className="wb-palette-list">
+          {slider.height > 0 && (
+            <span
+              aria-hidden="true"
+              className={`tern-list-slider ${slider.ready ? "animated" : ""}`}
+              style={{
+                transform: `translate3d(0, ${slider.top}px, 0)`,
+                height: slider.height,
+              }}
+            />
+          )}
           {grouped.length === 0 ? (
             <div
               style={{ padding: "var(--space-md)", textAlign: "center", color: "var(--ink-muted)" }}

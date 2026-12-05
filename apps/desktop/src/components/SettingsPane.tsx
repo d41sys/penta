@@ -6,7 +6,7 @@ import {
   type CursorShape,
   DEFAULT_APPEARANCE,
   type LayoutStyle,
-  type LoaderStyle,
+  LOADER_STYLES,
   type UiDensity,
 } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
@@ -15,6 +15,7 @@ import { LockKeyholeIcon, RefreshIcon, ShieldCheckIcon, VerifiedCheckIcon } from
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
 const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
   { value: "block", label: "Block" },
@@ -133,7 +134,7 @@ export function SettingsPane({
                 <span className="pro-row-label">Theme</span>
                 <span className="pro-row-hint">Dark Glass or warm Kami light surfaces.</span>
               </div>
-              <div className="wb-seg">
+              <SlidingSeg activeKey={appearance.theme}>
                 {(
                   [
                     { id: "dark", label: "Dark Glass" },
@@ -149,7 +150,7 @@ export function SettingsPane({
                     {t.label}
                   </button>
                 ))}
-              </div>
+              </SlidingSeg>
             </div>
 
             <div className="pro-row">
@@ -179,7 +180,7 @@ export function SettingsPane({
                   Floating rounded islands or edge-to-edge flush panes.
                 </span>
               </div>
-              <div className="wb-seg">
+              <SlidingSeg activeKey={appearance.layout}>
                 {(
                   [
                     { id: "islands", label: "Islands" },
@@ -195,7 +196,7 @@ export function SettingsPane({
                     {item.label}
                   </button>
                 ))}
-              </div>
+              </SlidingSeg>
             </div>
 
             <div className="pro-row">
@@ -203,7 +204,7 @@ export function SettingsPane({
                 <span className="pro-row-label">Density</span>
                 <span className="pro-row-hint">Controls toolbar height and panel spacing.</span>
               </div>
-              <div className="wb-seg">
+              <SlidingSeg activeKey={appearance.density}>
                 {(
                   [
                     { id: "compact", label: "Compact" },
@@ -220,7 +221,7 @@ export function SettingsPane({
                     {item.label}
                   </button>
                 ))}
-              </div>
+              </SlidingSeg>
             </div>
 
             <div className="pro-row">
@@ -228,7 +229,7 @@ export function SettingsPane({
                 <span className="pro-row-label">Corners</span>
                 <span className="pro-row-hint">Corner radius for tiles, cards, and controls.</span>
               </div>
-              <div className="wb-seg">
+              <SlidingSeg activeKey={appearance.corners}>
                 {(
                   [
                     { id: "sharp", label: "Sharp" },
@@ -245,7 +246,7 @@ export function SettingsPane({
                     {item.label}
                   </button>
                 ))}
-              </div>
+              </SlidingSeg>
             </div>
 
             <div className="pro-row">
@@ -315,33 +316,22 @@ export function SettingsPane({
 
             <div className="pro-row">
               <div className="pro-row-meta">
-                <span className="pro-row-label">Activity spinner</span>
+                <span className="pro-row-label">Activity &amp; reasoning spinner</span>
                 <span className="pro-row-hint">
-                  3D orbital loader used across Repeater, Agent, and live scans.
+                  3D orbital loaders and cognitive reasoning indicators across Repeater, Scans, and
+                  Agent.
                 </span>
               </div>
               <div className="pro-row-control">
-                <span className="pro-spinner-preview">
-                  <PentaSpinner variant={appearance.spinnerStyle} size={18} />
+                <span className="pro-spinner-preview" title="Live spinner preview">
+                  <PentaSpinner variant={appearance.spinnerStyle} size={20} />
                 </span>
-                <div className="wb-seg">
-                  {(
-                    [
-                      { id: "orbit", label: "Orbit 3D" },
-                      { id: "dual-orbit", label: "Dual" },
-                      { id: "triad", label: "Triad" },
-                    ] as Array<{ id: LoaderStyle; label: string }>
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`wb-seg-btn ${appearance.spinnerStyle === item.id ? "active" : ""}`}
-                      onClick={() => onChangeAppearance({ ...appearance, spinnerStyle: item.id })}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
+                <ProSelect
+                  ariaLabel="Activity spinner style"
+                  value={appearance.spinnerStyle}
+                  options={LOADER_STYLES}
+                  onChange={(spinnerStyle) => onChangeAppearance({ ...appearance, spinnerStyle })}
+                />
               </div>
             </div>
 

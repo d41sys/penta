@@ -1385,41 +1385,58 @@ export function App() {
     if (!el || !isTauriRuntime()) {
       return;
     }
+    let cachedWin: {
+      startDragging: () => Promise<void>;
+      toggleMaximize: () => Promise<void>;
+    } | null = null;
+    void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
+      cachedWin = getCurrentWindow();
+    });
+
+    const isInteractive = (target: HTMLElement | null) =>
+      Boolean(
+        target?.closest(
+          'button, a, input, [role="tab"], .tern-popover, .tern-notif-popover, .tern-ctx-menu',
+        ),
+      );
+
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button !== 0) {
+      if (e.button !== 0 || isInteractive(e.target as HTMLElement | null)) {
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a, input, [role="tab"], .tern-popover')) {
-        return;
-      }
-      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
-        const win = getCurrentWindow();
-        if (e.detail === 2) {
-          void win.toggleMaximize();
+      if (e.detail === 2) {
+        e.preventDefault();
+        if (cachedWin) {
+          void cachedWin.toggleMaximize();
         } else {
-          void win.startDragging();
+          void import("@tauri-apps/api/window").then(({ getCurrentWindow }) =>
+            getCurrentWindow().toggleMaximize(),
+          );
         }
-      });
+        return;
+      }
+      if (e.detail === 1) {
+        if (cachedWin) {
+          void cachedWin.startDragging();
+        } else {
+          void import("@tauri-apps/api/window").then(({ getCurrentWindow }) =>
+            getCurrentWindow().startDragging(),
+          );
+        }
+      }
     };
+
     el.addEventListener("mousedown", onMouseDown);
-    return () => el.removeEventListener("mousedown", onMouseDown);
+    return () => {
+      el.removeEventListener("mousedown", onMouseDown);
+    };
   }, []);
 
   return (
     <div className="tern-shell">
-      {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip */}
-      <header
-        ref={headerRef}
-        data-tauri-drag-region
-        className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}
-      >
-        <div
-          data-tauri-drag-region
-          className="tern-tabbar-left"
-          role="tablist"
-          aria-label="Workspace tabs"
-        >
+      {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip (single handler prevents double toggleMaximize) */}
+      <header ref={headerRef} className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}>
+        <div className="tern-tabbar-left" role="tablist" aria-label="Workspace tabs">
           <button
             type="button"
             className="tern-session-badge"
@@ -1559,7 +1576,7 @@ export function App() {
               </div>
             )}
           </div>
-          <div className="tern-drag-spacer" data-tauri-drag-region />
+          <div className="tern-drag-spacer" />
         </div>
 
         <div className="tern-tabbar-right">

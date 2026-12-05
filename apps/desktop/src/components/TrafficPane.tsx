@@ -28,6 +28,7 @@ import {
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   section: "history" | "intercept" | "repeater";
@@ -731,7 +732,7 @@ export function TrafficPane({
                       </span>
                     )}
                   </div>
-                  <div className="wb-seg">
+                  <SlidingSeg activeKey={reqMode}>
                     {(["pretty", "headers", "raw"] as const).map((m) => (
                       <button
                         key={m}
@@ -742,7 +743,7 @@ export function TrafficPane({
                         {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
                       </button>
                     ))}
-                  </div>
+                  </SlidingSeg>
                 </div>
                 <HttpMessageView
                   raw={selected?.requestRaw}
@@ -772,7 +773,7 @@ export function TrafficPane({
                       </RuneBadge>
                     )}
                   </div>
-                  <div className="wb-seg">
+                  <SlidingSeg activeKey={resMode}>
                     {(["pretty", "headers", "raw"] as const).map((m) => (
                       <button
                         key={m}
@@ -783,7 +784,7 @@ export function TrafficPane({
                         {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
                       </button>
                     ))}
-                  </div>
+                  </SlidingSeg>
                 </div>
                 <HttpMessageView
                   raw={selected?.responseRaw}
@@ -802,7 +803,7 @@ export function TrafficPane({
     return (
       <div className="wb-pane" style={{ flex: 1 }}>
         <div className="wb-toolbar">
-          <div className="wb-seg">
+          <SlidingSeg activeKey={interceptTab}>
             <button
               type="button"
               className={`wb-seg-btn ${interceptTab === "queue" ? "active" : ""}`}
@@ -824,7 +825,7 @@ export function TrafficPane({
             >
               WebSockets ({wsFrames.length})
             </button>
-          </div>
+          </SlidingSeg>
 
           <div className="wb-toolbar-group">
             <span
@@ -1259,7 +1260,7 @@ export function TrafficPane({
         <div className="wb-pane wb-pane-right-border">
           <div className="wb-pane-header">
             <span>Request</span>
-            <div className="wb-seg">
+            <SlidingSeg activeKey={repEditTab}>
               <button
                 type="button"
                 className={`wb-seg-btn ${repEditTab === "headers" ? "active" : ""}`}
@@ -1274,7 +1275,7 @@ export function TrafficPane({
               >
                 Body{repBody.trim() ? " •" : ""}
               </button>
-            </div>
+            </SlidingSeg>
           </div>
 
           {repEditTab === "headers" ? (
@@ -1359,7 +1360,7 @@ export function TrafficPane({
                 </>
               )}
             </div>
-            <div className="wb-seg" style={{ flexShrink: 0 }}>
+            <SlidingSeg activeKey={repResMode} style={{ flexShrink: 0 }}>
               {(roleDiffResult
                 ? (["pretty", "headers", "raw", "diff"] as const)
                 : (["pretty", "headers", "raw"] as const)
@@ -1379,7 +1380,7 @@ export function TrafficPane({
                         : "Diff"}
                 </button>
               ))}
-            </div>
+            </SlidingSeg>
           </div>
 
           {repResMode === "diff" && roleDiffResult ? (
