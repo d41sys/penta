@@ -227,3 +227,78 @@ export interface WorkspaceInfoPayload {
   intercept_enabled: boolean;
   vault_roles: VaultRoleItem[];
 }
+
+export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
+
+export interface NoiseProfileSpecItem {
+  profile: NoiseProfileName;
+  requests_per_second: number;
+  burst: number;
+  max_concurrency: number;
+  jitter_ms: number;
+  backoff_on_429_ms: number;
+  prompt_guidance: string;
+}
+
+export interface ApprovalRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_kind: "string" | "regex" | "argv_prefix";
+  pattern: string;
+  action: "allow" | "ask" | "deny";
+  created_at_ms: number;
+}
+
+export type CoverageOutcome =
+  | "reported"
+  | "no_issue_found"
+  | "ruled_out"
+  | "not_applicable"
+  | "needs_followup";
+
+export interface CoverageEntryItem {
+  id: string;
+  surface: string;
+  risk_area: string;
+  outcome: CoverageOutcome;
+  evidence: string;
+  reason: string;
+  updated_at_ms: number;
+}
+
+export interface FindingRetestItem {
+  id: number;
+  finding_id: string;
+  timestamp_ms: number;
+  verdict: "reproduced" | "fixed" | "inconclusive";
+  status_code?: number | null;
+  summary: string;
+}
+
+export interface KnowledgeEntryItem {
+  id: string;
+  framework: string;
+  title: string;
+  summary: string;
+  verification_focus: string;
+  remediation: string;
+  tags: string[];
+}
+
+export interface PlaybookSkillItem {
+  id: string;
+  name: string;
+  summary: string;
+  category: string;
+  builtin: boolean;
+  markdown: string;
+}
+
+export interface SideQuestionAnswer {
+  answer: string;
+  used_llm: boolean;
+  findings_count: number;
+  traffic_count: number;
+  coverage_count: number;
+}

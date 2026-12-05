@@ -8,6 +8,7 @@ description = "Built-in MITM HTTP/HTTPS recording proxy and traffic evidence sto
 
 [dependencies]
 bytes.workspace = true
+flate2.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

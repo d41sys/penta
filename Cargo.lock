@@ -1838,6 +1838,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "hex",
  "penta-core",
  "penta-lab",
  "penta-plugins",
@@ -1847,8 +1848,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1926,6 +1929,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "rand 0.9.5",
+ "regex",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -1937,6 +1941,7 @@ name = "penta-proxy"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",

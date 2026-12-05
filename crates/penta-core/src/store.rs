@@ -166,6 +166,47 @@ CREATE TABLE IF NOT EXISTS llm_sessions (
 CREATE INDEX IF NOT EXISTS idx_llm_sessions_sid ON llm_sessions(session_id, turn_index);
 "#;
 
+const MIGRATION_0003_NAME: &str = "0003_artex_parity_ledgers";
+const MIGRATION_0003_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS approval_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    match_kind TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coverage_entries (
+    id TEXT PRIMARY KEY,
+    surface TEXT NOT NULL,
+    risk_area TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS finding_retests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    status_code INTEGER,
+    summary TEXT NOT NULL,
+    evidence_blob_hash TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_retests_fid ON finding_retests(finding_id, id);
+
+CREATE TABLE IF NOT EXISTS workspace_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -251,6 +292,42 @@ pub struct LlmTurnRecord {
     pub completion_tokens: u64,
 }
 
+/// Persisted command/tool approval rule (`string`, `regex`, or AST `argv_prefix`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRuleRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_kind: String,
+    pub pattern: String,
+    pub action: String,
+    pub created_at_ms: i64,
+}
+
+/// Persisted assessment coverage ledger row (`reported`, `no_issue_found`, `ruled_out`, `not_applicable`, `needs_followup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageEntryRecord {
+    pub id: String,
+    pub surface: String,
+    pub risk_area: String,
+    pub outcome: String,
+    pub evidence: String,
+    pub reason: String,
+    pub updated_at_ms: i64,
+}
+
+/// Persisted verification retest verdict for an existing finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingRetestRecord {
+    pub id: i64,
+    pub finding_id: String,
+    pub timestamp_ms: i64,
+    pub verdict: String,
+    pub status_code: Option<u16>,
+    pub summary: String,
+    pub evidence_blob_hash: Option<String>,
+}
+
 /// Persisted PoC replay execution receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocReplayRecord {
@@ -304,6 +381,7 @@ impl WorkspaceStore {
 
         apply_migration(&conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
         apply_migration(&conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
+        apply_migration(&conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1038,6 +1116,236 @@ impl WorkspaceStore {
         )?;
         Ok(conn.last_insert_rowid())
     }
+
+    pub fn upsert_approval_rule(&self, rule: &ApprovalRuleRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO approval_rules (id, name, enabled, match_kind, pattern, action, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               enabled = excluded.enabled,
+               match_kind = excluded.match_kind,
+               pattern = excluded.pattern,
+               action = excluded.action",
+            params![
+                rule.id,
+                rule.name,
+                i32::from(rule.enabled),
+                rule.match_kind,
+                rule.pattern,
+                rule.action,
+                rule.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, match_kind, pattern, action, created_at_ms
+             FROM approval_rules ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled_i: i32 = row.get(2)?;
+            Ok(ApprovalRuleRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                enabled: enabled_i != 0,
+                match_kind: row.get(3)?,
+                pattern: row.get(4)?,
+                action: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_approval_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let affected = conn.execute("DELETE FROM approval_rules WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_coverage_entry(&self, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               surface = excluded.surface,
+               risk_area = excluded.risk_area,
+               outcome = excluded.outcome,
+               evidence = excluded.evidence,
+               reason = excluded.reason,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                entry.id,
+                entry.surface,
+                entry.risk_area,
+                entry.outcome,
+                entry.evidence,
+                entry.reason,
+                entry.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_coverage_entries(&self) -> Result<Vec<CoverageEntryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, surface, risk_area, outcome, evidence, reason, updated_at_ms
+             FROM coverage_entries ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CoverageEntryRecord {
+                id: row.get(0)?,
+                surface: row.get(1)?,
+                risk_area: row.get(2)?,
+                outcome: row.get(3)?,
+                evidence: row.get(4)?,
+                reason: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_finding_retest(
+        &self,
+        finding_id: &str,
+        timestamp_ms: i64,
+        verdict: &str,
+        status_code: Option<u16>,
+        summary: &str,
+        evidence_blob_hash: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                finding_id,
+                timestamp_ms,
+                verdict,
+                status_code.map(i64::from),
+                summary,
+                evidence_blob_hash
+            ],
+        )?;
+        if verdict == "fixed" {
+            let _ = conn.execute(
+                "UPDATE findings SET status = 'fixed' WHERE id = ?1",
+                params![finding_id],
+            );
+        }
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_finding_retests(
+        &self,
+        finding_id: Option<&str>,
+    ) -> Result<Vec<FindingRetestRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        if let Some(fid) = finding_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                 FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map(params![fid], map_retest_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                 FROM finding_retests ORDER BY id DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([], map_retest_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO workspace_kv (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at_ms = excluded.updated_at_ms",
+            params![key, value, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = conn.query_row(
+            "SELECT value FROM workspace_kv WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        );
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+}
+
+fn map_retest_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRetestRecord> {
+    let sc: Option<i64> = row.get(4)?;
+    Ok(FindingRetestRecord {
+        id: row.get(0)?,
+        finding_id: row.get(1)?,
+        timestamp_ms: row.get(2)?,
+        verdict: row.get(3)?,
+        status_code: sc.and_then(|v| u16::try_from(v).ok()),
+        summary: row.get(5)?,
+        evidence_blob_hash: row.get(6)?,
+    })
 }
 
 fn apply_migration(conn: &Connection, name: &str, sql: &str) -> Result<(), StoreError> {

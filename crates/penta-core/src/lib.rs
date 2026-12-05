@@ -15,8 +15,9 @@ pub use graph::{
 };
 pub use har::{HarError, export_traffic_har, import_traffic_har};
 pub use store::{
-    FindingRecord, IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord,
-    StoreError, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    ApprovalRuleRecord, CoverageEntryRecord, FindingRecord, FindingRetestRecord, IntegrityReport,
+    LlmTurnRecord, PersistedRewriteRule, PocReplayRecord, StoreError, TrafficRecord,
+    TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -77,7 +78,11 @@ mod tests {
         let store = WorkspaceStore::open(&layout.db_file)?;
         assert_eq!(
             store.applied_migrations()?,
-            vec!["0001_initial_schema", "0002_production_fts_and_ledgers"]
+            vec![
+                "0001_initial_schema",
+                "0002_production_fts_and_ledgers",
+                "0003_artex_parity_ledgers"
+            ]
         );
 
         store.upsert_asset(

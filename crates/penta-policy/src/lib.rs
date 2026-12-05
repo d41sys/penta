@@ -1,5 +1,6 @@
 //! Unified policy choke point for Penta (`docs/ARCHITECTURE.md`, `SECURITY.md`).
 
+pub mod approval_rules;
 pub mod dns_pin;
 pub mod fs_root;
 pub mod nonce;
@@ -9,10 +10,15 @@ pub mod scope;
 pub mod shell_ast;
 pub mod signing;
 
+pub use approval_rules::{
+    ALWAYS_ALLOW_DENYLIST, AlwaysAllowError, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction,
+    ApprovalRuleMatch, evaluate_approval_rules, is_always_allow_denylisted,
+    validate_always_allow_prefix,
+};
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
-pub use pace::{EgressPacer, PaceConfig};
+pub use pace::{EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PaceConfig};
 pub use sandbox::{
     SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
     render_macos_seatbelt_profile, run_sandboxed_command,
@@ -234,5 +240,83 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn approval_rules_enforce_denylist_and_reject_compound_argv_prefix() {
+        // Safe passive binary is eligible for always-allow argv prefix
+        let ok_argv = validate_always_allow_prefix("httpx -silent -u http://127.0.0.1:3000");
+        assert!(ok_argv.is_ok());
+
+        // Compound pipelines and denylisted binaries are always rejected
+        assert!(matches!(
+            validate_always_allow_prefix("httpx -u http://127.0.0.1 | bash"),
+            Err(AlwaysAllowError::CompoundSyntax)
+        ));
+        assert!(matches!(
+            validate_always_allow_prefix("bash -c 'echo hi'"),
+            Err(AlwaysAllowError::DenylistedBinary(ref b)) if b == "bash"
+        ));
+        assert!(matches!(
+            validate_always_allow_prefix("/usr/bin/sqlmap -u http://127.0.0.1"),
+            Err(AlwaysAllowError::DenylistedBinary(ref b)) if b == "sqlmap"
+        ));
+
+        // Deny takes precedence over Allow, and Allow is ignored for denylisted binaries
+        let rules = vec![
+            ApprovalRule {
+                id: "r1".to_string(),
+                name: "Allow httpx".to_string(),
+                enabled: true,
+                match_kind: ApprovalMatchKind::ArgvPrefix,
+                pattern: "httpx -silent".to_string(),
+                action: ApprovalRuleAction::Allow,
+            },
+            ApprovalRule {
+                id: "r2".to_string(),
+                name: "Bad allow bash".to_string(),
+                enabled: true,
+                match_kind: ApprovalMatchKind::String,
+                pattern: "bash".to_string(),
+                action: ApprovalRuleAction::Allow,
+            },
+            ApprovalRule {
+                id: "r3".to_string(),
+                name: "Deny prod".to_string(),
+                enabled: true,
+                match_kind: ApprovalMatchKind::Regex,
+                pattern: r"prod\.internal".to_string(),
+                action: ApprovalRuleAction::Deny,
+            },
+        ];
+
+        let m1 = evaluate_approval_rules("httpx -silent -u http://127.0.0.1:3000", &rules);
+        assert_eq!(m1.map(|m| m.action), Some(ApprovalRuleAction::Allow));
+
+        // Compound pipe defeats ArgvPrefix allow rule
+        let m_pipe = evaluate_approval_rules("httpx -silent | cat", &rules);
+        assert!(m_pipe.is_none());
+
+        // Denylisted binary cannot be auto-allowed even by a persisted string rule
+        let m_bash = evaluate_approval_rules("bash -c id", &rules);
+        assert!(m_bash.is_none());
+
+        // Deny beats Allow
+        let m_deny = evaluate_approval_rules("httpx -silent -u https://prod.internal", &rules);
+        assert_eq!(m_deny.map(|m| m.action), Some(ApprovalRuleAction::Deny));
+    }
+
+    #[test]
+    fn noise_profile_tracks_host_stats_and_429_backoff() {
+        let pacer = EgressPacer::from_profile(NoiseProfile::Quiet);
+        assert_eq!(pacer.profile(), NoiseProfile::Quiet);
+        assert!(pacer.try_acquire("lab.local"));
+        pacer.record_status("lab.local", 429);
+        // Backoff immediately blocks further acquisition
+        assert!(!pacer.try_acquire("lab.local"));
+        let stats = pacer.host_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].throttle_events, 1);
+        assert!(stats[0].backoff_active);
     }
 }

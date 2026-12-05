@@ -3,6 +3,7 @@
 //! and evidence storage into `penta-core` SQLite + FTS5 + BLAKE3 blobs.
 
 pub mod ca;
+pub mod encoding;
 pub mod intercept;
 pub mod replay;
 pub mod rewrite;
@@ -31,6 +32,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 pub use ca::{CaError, WorkspaceCa};
+pub use encoding::{DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_http_body};
 pub use intercept::{
     InterceptController, InterceptFilter, InterceptPhase, InterceptResolution, PendingIntercept,
 };

@@ -10,8 +10,21 @@ import {
   type UiDensity,
 } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
-import type { LlmConfig, VaultRoleItem } from "../lib/types";
-import { LockKeyholeIcon, RefreshIcon, ShieldCheckIcon, VerifiedCheckIcon } from "./PentaIcons";
+import type {
+  ApprovalRuleItem,
+  LlmConfig,
+  NoiseProfileName,
+  NoiseProfileSpecItem,
+  VaultRoleItem,
+} from "../lib/types";
+import {
+  AddIcon,
+  LockKeyholeIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+  TrashBinMinimalisticIcon,
+  VerifiedCheckIcon,
+} from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
@@ -59,6 +72,126 @@ export function SettingsPane({
   const [vaultSecret, setVaultSecret] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [integrityStatus, setIntegrityStatus] = useState<string | null>(null);
+  const [noiseProfile, setNoiseProfile] = useState<NoiseProfileName>("balanced");
+  const [noiseSpec, setNoiseSpec] = useState<NoiseProfileSpecItem>({
+    profile: "balanced",
+    requests_per_second: 10,
+    burst: 20,
+    max_concurrency: 6,
+    jitter_ms: 75,
+    backoff_on_429_ms: 1500,
+    prompt_guidance:
+      "Balanced noise profile: cap concurrency around 6 and back off cleanly on HTTP 429/503.",
+  });
+  const [approvalRules, setApprovalRules] = useState<ApprovalRuleItem[]>([]);
+  const [ruleName, setRuleName] = useState("");
+  const [ruleKind, setRuleKind] = useState<"argv_prefix" | "string" | "regex">("argv_prefix");
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleAction, setRuleAction] = useState<"allow" | "ask" | "deny">("ask");
+
+  useEffect(() => {
+    void invokeNative<NoiseProfileSpecItem>("get_noise_profile").then((spec) => {
+      if (spec) {
+        setNoiseProfile(spec.profile);
+        setNoiseSpec(spec);
+      }
+    });
+    void invokeNative<ApprovalRuleItem[]>("list_approval_rules").then((rules) => {
+      if (rules) {
+        setApprovalRules(rules);
+      }
+    });
+  }, []);
+
+  const handleNoiseProfileChange = async (next: NoiseProfileName) => {
+    setNoiseProfile(next);
+    const spec = await invokeNative<NoiseProfileSpecItem>("set_noise_profile", { profile: next });
+    if (spec) {
+      setNoiseSpec(spec);
+      setStatusMessage(
+        `Noise profile set to ${spec.profile} (${spec.requests_per_second} req/s, max ${spec.max_concurrency} concurrent).`,
+      );
+    } else {
+      const defaults: Record<NoiseProfileName, NoiseProfileSpecItem> = {
+        off: {
+          profile: "off",
+          requests_per_second: 100,
+          burst: 100,
+          max_concurrency: 32,
+          jitter_ms: 0,
+          backoff_on_429_ms: 0,
+          prompt_guidance: "Noise governor disabled; workspace scope still enforced.",
+        },
+        quiet: {
+          profile: "quiet",
+          requests_per_second: 1.5,
+          burst: 3,
+          max_concurrency: 2,
+          jitter_ms: 350,
+          backoff_on_429_ms: 4000,
+          prompt_guidance: "Quiet low-and-slow profile (<=2 concurrent, 4s 429 backoff).",
+        },
+        balanced: {
+          profile: "balanced",
+          requests_per_second: 10,
+          burst: 20,
+          max_concurrency: 6,
+          jitter_ms: 75,
+          backoff_on_429_ms: 1500,
+          prompt_guidance: "Balanced pacing with automatic HTTP 429/503 backoff.",
+        },
+        aggressive: {
+          profile: "aggressive",
+          requests_per_second: 35,
+          burst: 50,
+          max_concurrency: 16,
+          jitter_ms: 15,
+          backoff_on_429_ms: 500,
+          prompt_guidance: "Aggressive lab stress profile with rapid recovery.",
+        },
+      };
+      setNoiseSpec(defaults[next]);
+    }
+  };
+
+  const handleAddApprovalRule = async () => {
+    const pattern = rulePattern.trim();
+    if (!pattern) {
+      return;
+    }
+    const id = `ar-${Date.now()}`;
+    const name = ruleName.trim() || `${ruleAction} ${pattern.slice(0, 24)}`;
+    try {
+      const saved = await invokeNative<ApprovalRuleItem>("upsert_approval_rule", {
+        id,
+        name,
+        enabled: true,
+        matchKind: ruleKind,
+        pattern,
+        action: ruleAction,
+      });
+      const rec: ApprovalRuleItem = saved ?? {
+        id,
+        name,
+        enabled: true,
+        match_kind: ruleKind,
+        pattern,
+        action: ruleAction,
+        created_at_ms: Date.now(),
+      };
+      setApprovalRules((prev) => [rec, ...prev]);
+      setRuleName("");
+      setRulePattern("");
+      setStatusMessage(`Saved approval rule "${rec.name}".`);
+    } catch (err) {
+      setStatusMessage(`Rule blocked by policy: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteApprovalRule = async (id: string) => {
+    await invokeNative<boolean>("delete_approval_rule", { id });
+    setApprovalRules((prev) => prev.filter((r) => r.id !== id));
+  };
 
   useEffect(() => {
     setAllowText(scopeHosts.join(", "));
@@ -629,6 +762,129 @@ export function SettingsPane({
                 onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
                 placeholder="Blank for local Ollama"
               />
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">Noise Governor &amp; Approval Rules</h2>
+            <p className="pro-section-desc">
+              Pace outbound scan traffic per host with automatic 429/503 backoff and configure
+              persisted command approval rules protected by the code-owned Always-Allow Denylist.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Noise profile</span>
+                <span className="pro-row-hint">
+                  {noiseSpec.requests_per_second} req/s, burst {noiseSpec.burst}, max{" "}
+                  {noiseSpec.max_concurrency} concurrent, {noiseSpec.backoff_on_429_ms}ms 429
+                  backoff
+                </span>
+              </div>
+              <SlidingSeg activeKey={noiseProfile}>
+                {(["off", "quiet", "balanced", "aggressive"] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`wb-seg-btn ${noiseProfile === p ? "active" : ""}`}
+                    onClick={() => void handleNoiseProfileChange(p)}
+                  >
+                    {`${p[0]?.toUpperCase() ?? ""}${p.slice(1)}`}
+                  </button>
+                ))}
+              </SlidingSeg>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Persisted approval rules</span>
+                <span className="pro-row-hint">
+                  Interpreters and destructive binaries (bash, python, sudo, sqlmap, nmap) can never
+                  be permanently auto-allowed.
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <ProSelect
+                  ariaLabel="Approval match kind"
+                  value={ruleKind}
+                  options={[
+                    { value: "argv_prefix", label: "argv prefix" },
+                    { value: "string", label: "string" },
+                    { value: "regex", label: "regex" },
+                  ]}
+                  onChange={setRuleKind}
+                />
+                <ProSelect
+                  ariaLabel="Approval action"
+                  value={ruleAction}
+                  options={[
+                    { value: "ask", label: "Ask" },
+                    { value: "deny", label: "Deny" },
+                    { value: "allow", label: "Allow" },
+                  ]}
+                  onChange={setRuleAction}
+                />
+                <input
+                  aria-label="Approval rule pattern"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={rulePattern}
+                  onChange={(e) => setRulePattern(e.target.value)}
+                  placeholder="httpx -silent"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!rulePattern.trim()}
+                  onClick={() => void handleAddApprovalRule()}
+                >
+                  <AddIcon size={13} />
+                  Add rule
+                </button>
+              </div>
+              {approvalRules.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                  {approvalRules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                    >
+                      <div className="wb-toolbar-group">
+                        <RuneBadge
+                          variant={
+                            rule.action === "deny"
+                              ? "danger"
+                              : rule.action === "allow"
+                                ? "ok"
+                                : "warn"
+                          }
+                        >
+                          {rule.action}
+                        </RuneBadge>
+                        <RuneBadge variant="subtle" mono>
+                          {rule.match_kind}
+                        </RuneBadge>
+                        <code className="penta-inline-code">{rule.pattern}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Delete rule ${rule.name}`}
+                        onClick={() => void handleDeleteApprovalRule(rule.id)}
+                      >
+                        <TrashBinMinimalisticIcon size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </section>

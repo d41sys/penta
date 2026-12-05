@@ -11,20 +11,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, CredentialVault,
-    HttpLlmBackend, LlmProviderKind, MentorCard, MentorLens, ModelProfile, run_autonomous_loop,
-    run_two_phase_assessment,
+    HttpLlmBackend, KnowledgeEntry, LlmProviderKind, MentorCard, MentorLens, ModelProfile,
+    PlaybookSkill, SideQuestionResponse, answer_side_question, compute_finding_fingerprint,
+    list_playbook_skills, run_autonomous_loop, run_two_phase_assessment, save_playbook_skill,
+    search_knowledge,
 };
 use penta_core::{
-    Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
-    ExplorationStatus, FindingRecord, GraphSnapshot, IntegrityReport, PersistedRewriteRule,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore, export_traffic_har,
+    Actor, ApprovalRuleRecord, AssetKind, AssetNode, BlobStore, CoverageEntryRecord, EventBus,
+    EventKind, ExplorationKind, ExplorationNode, ExplorationStatus, FindingRecord,
+    FindingRetestRecord, GraphSnapshot, IntegrityReport, PersistedRewriteRule, TrafficRecord,
+    TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore, export_traffic_har,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
     PluginManifest, PluginRegistry, Tier0ProbeResult, run_tier0_http_probe,
 };
 use penta_policy::{
-    PolicyDecision, ScopePolicy, WorkspaceRoot, evaluate_shell_command,
+    ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, NoiseProfile, NoiseProfileSpec,
+    PolicyDecision, ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
+    validate_always_allow_prefix,
 };
 use penta_proxy::{
     InterceptResolution, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
@@ -855,8 +860,42 @@ async fn pty_resize(
 }
 
 #[tauri::command]
-fn evaluate_terminal_command(command: String) -> PolicyDecision {
-    evaluate_shell_command(&command)
+fn evaluate_terminal_command(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    command: String,
+) -> PolicyDecision {
+    let base = evaluate_shell_command(&command);
+    if matches!(base, PolicyDecision::Deny { .. }) {
+        return base;
+    }
+    let persisted = state.store.list_approval_rules().unwrap_or_default();
+    let rules: Vec<ApprovalRule> = persisted
+        .into_iter()
+        .map(|r| ApprovalRule {
+            id: r.id,
+            name: r.name,
+            enabled: r.enabled,
+            match_kind: match r.match_kind.as_str() {
+                "regex" => ApprovalMatchKind::Regex,
+                "argv_prefix" => ApprovalMatchKind::ArgvPrefix,
+                _ => ApprovalMatchKind::String,
+            },
+            pattern: r.pattern,
+            action: match r.action.as_str() {
+                "allow" => ApprovalRuleAction::Allow,
+                "deny" => ApprovalRuleAction::Deny,
+                _ => ApprovalRuleAction::Ask,
+            },
+        })
+        .collect();
+    if let Some(m) = evaluate_approval_rules(&command, &rules) {
+        return match m.action {
+            ApprovalRuleAction::Deny => PolicyDecision::Deny { reason: m.reason },
+            ApprovalRuleAction::Ask => PolicyDecision::RequireApproval { reason: m.reason },
+            ApprovalRuleAction::Allow => PolicyDecision::Allow,
+        };
+    }
+    base
 }
 
 #[tauri::command]
@@ -1029,6 +1068,283 @@ async fn latest_mentor_cards(
     Ok(cards)
 }
 
+#[derive(Debug, Serialize)]
+pub struct AlwaysAllowCheckPayload {
+    pub eligible: bool,
+    pub prefix: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[tauri::command]
+fn check_always_allow_prefix(command: String) -> AlwaysAllowCheckPayload {
+    match validate_always_allow_prefix(&command) {
+        Ok(argv) => {
+            let prefix = argv.into_iter().take(2).collect::<Vec<_>>().join(" ");
+            AlwaysAllowCheckPayload {
+                eligible: true,
+                prefix: Some(prefix),
+                reason: None,
+            }
+        }
+        Err(err) => AlwaysAllowCheckPayload {
+            eligible: false,
+            prefix: None,
+            reason: Some(err.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+fn list_approval_rules(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<ApprovalRuleRecord>, String> {
+    state.store.list_approval_rules().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_approval_rule(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    enabled: bool,
+    match_kind: String,
+    pattern: String,
+    action: String,
+) -> Result<ApprovalRuleRecord, String> {
+    if action == "allow" && match_kind == "argv_prefix" {
+        validate_always_allow_prefix(&pattern).map_err(|e| e.to_string())?;
+    }
+    let rec = ApprovalRuleRecord {
+        id,
+        name,
+        enabled,
+        match_kind,
+        pattern,
+        action,
+        created_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_approval_rule(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_approval_rule(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_approval_rule(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_noise_profile(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<NoiseProfileSpec, String> {
+    let raw = state
+        .store
+        .get_kv("noise_profile")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| "balanced".to_string());
+    Ok(NoiseProfile::from_str_lossy(&raw).spec())
+}
+
+#[tauri::command]
+fn set_noise_profile(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profile: String,
+) -> Result<NoiseProfileSpec, String> {
+    let parsed = NoiseProfile::from_str_lossy(&profile);
+    state
+        .store
+        .set_kv("noise_profile", parsed.as_str(), now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(parsed.spec())
+}
+
+#[tauri::command]
+fn list_coverage_entries(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<CoverageEntryRecord>, String> {
+    state
+        .store
+        .list_coverage_entries()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_coverage_entry(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    surface: String,
+    risk_area: String,
+    outcome: String,
+    evidence: String,
+    reason: String,
+) -> Result<CoverageEntryRecord, String> {
+    let rec = CoverageEntryRecord {
+        id,
+        surface,
+        risk_area,
+        outcome,
+        evidence,
+        reason,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_coverage_entry(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn compute_finding_fingerprint_cmd(
+    vuln_class: String,
+    asset: String,
+    path_or_url: String,
+) -> String {
+    compute_finding_fingerprint(&vuln_class, &asset, &path_or_url)
+}
+
+#[tauri::command]
+async fn retest_finding(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: String,
+    method: String,
+    url: String,
+) -> Result<FindingRetestRecord, String> {
+    let scope = state.scope.lock().await.clone();
+    let req = ReplayRequest {
+        method,
+        url,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    let ts = now_ms();
+    let (verdict, status_code, summary) = match replay_request(
+        &req,
+        &scope,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+    )
+    .await {
+        Ok(resp) => {
+            if resp.status_code >= 400 {
+                (
+                    "fixed".to_string(),
+                    Some(resp.status_code),
+                    format!(
+                        "Retest returned HTTP {} ({} bytes in {} ms) — vulnerability no longer reproduces.",
+                        resp.status_code,
+                        resp.body_utf8.len(),
+                        resp.duration_ms
+                    ),
+                )
+            } else {
+                (
+                    "reproduced".to_string(),
+                    Some(resp.status_code),
+                    format!(
+                        "Retest still succeeded with HTTP {} ({} bytes in {} ms).",
+                        resp.status_code,
+                        resp.body_utf8.len(),
+                        resp.duration_ms
+                    ),
+                )
+            }
+        }
+        Err(err) => (
+            "inconclusive".to_string(),
+            None,
+            format!("Retest inconclusive: {err}"),
+        ),
+    };
+    let row_id = state
+        .store
+        .record_finding_retest(&finding_id, ts, &verdict, status_code, &summary, None)
+        .map_err(|e| e.to_string())?;
+    Ok(FindingRetestRecord {
+        id: row_id,
+        finding_id,
+        timestamp_ms: ts,
+        verdict,
+        status_code,
+        summary,
+        evidence_blob_hash: None,
+    })
+}
+
+#[tauri::command]
+fn list_finding_retests(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: Option<String>,
+) -> Result<Vec<FindingRetestRecord>, String> {
+    state
+        .store
+        .list_finding_retests(finding_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_knowledge_base(
+    query: String,
+    framework: Option<String>,
+    limit: Option<usize>,
+) -> Vec<KnowledgeEntry> {
+    search_knowledge(&query, framework.as_deref(), limit.unwrap_or(20))
+}
+
+#[tauri::command]
+fn list_playbook_skills_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Vec<PlaybookSkill> {
+    list_playbook_skills(Some(&state.workspace_dir))
+}
+
+#[tauri::command]
+fn save_playbook_skill_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    markdown: String,
+) -> Result<PlaybookSkill, String> {
+    save_playbook_skill(&state.workspace_dir, &id, &markdown)
+}
+
+#[tauri::command]
+async fn ask_side_question_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    question: String,
+    provider: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+) -> Result<SideQuestionResponse, String> {
+    let scope = state.scope.lock().await.clone();
+    let profile = match (provider, base_url, model) {
+        (Some(p), Some(url), Some(m)) if !url.trim().is_empty() && !m.trim().is_empty() => {
+            let kind = match p.to_ascii_lowercase().as_str() {
+                "anthropic" => LlmProviderKind::Anthropic,
+                "ollama" => LlmProviderKind::Ollama,
+                _ => LlmProviderKind::OpenAiCompatible,
+            };
+            Some(ModelProfile {
+                id: "side-question".to_string(),
+                provider: kind,
+                base_url: url,
+                model: m,
+            })
+        }
+        _ => None,
+    };
+    Ok(answer_side_question(&question, &state.store, &scope, profile, api_key).await)
+}
+
 fn parse_auth_role(raw: &str) -> Result<AuthRole, String> {
     match raw.to_ascii_lowercase().as_str() {
         "anon" => Ok(AuthRole::Anon),
@@ -1156,6 +1472,21 @@ pub fn run() {
             verify_workspace_integrity,
             list_findings,
             latest_mentor_cards,
+            check_always_allow_prefix,
+            list_approval_rules,
+            upsert_approval_rule,
+            delete_approval_rule,
+            get_noise_profile,
+            set_noise_profile,
+            list_coverage_entries,
+            upsert_coverage_entry,
+            compute_finding_fingerprint_cmd,
+            retest_finding,
+            list_finding_retests,
+            search_knowledge_base,
+            list_playbook_skills_cmd,
+            save_playbook_skill_cmd,
+            ask_side_question_cmd,
         ])
         .run(tauri::generate_context!());
 }

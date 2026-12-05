@@ -3,9 +3,13 @@
 
 pub mod acp;
 pub mod autonomous;
+pub mod fingerprint;
+pub mod knowledge;
 pub mod llm;
 pub mod mentor;
 pub mod planner;
+pub mod side_question;
+pub mod skills;
 pub mod vault;
 pub mod verifier;
 
@@ -18,9 +22,13 @@ pub use autonomous::{
     LlmBackend, LlmTurnResponse, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema,
     agent_tool_schemas, run_autonomous_loop,
 };
+pub use fingerprint::compute_finding_fingerprint;
+pub use knowledge::{KnowledgeEntry, search_knowledge};
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use planner::{AssessmentReport, run_two_phase_assessment};
+pub use side_question::{SideQuestionResponse, answer_side_question, build_side_question_snapshot};
+pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};
 
