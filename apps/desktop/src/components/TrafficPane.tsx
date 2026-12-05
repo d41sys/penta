@@ -10,6 +10,7 @@ import type {
   TrafficExchangeItem,
   WsFrameItem,
 } from "../lib/types";
+import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer, parseRawHttp } from "./CodeViewer";
 import {
   AddIcon,
@@ -28,6 +29,7 @@ import {
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
@@ -354,6 +356,13 @@ export function TrafficPane({
   }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic]);
 
   const parentRef = useRef<HTMLDivElement | null>(null);
+  const historyInnerRef = useRef<HTMLDivElement | null>(null);
+  const historyRowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const interceptBodyRef = useRef<HTMLDivElement | null>(null);
+  const repTabsRef = useRef<HTMLDivElement | null>(null);
+  const repTabPillRef = useRef<HTMLSpanElement | null>(null);
+  const repBodyRef = useRef<HTMLDivElement | null>(null);
+  const repEditBodyRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => parentRef.current,
@@ -362,6 +371,32 @@ export function TrafficPane({
   });
 
   const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
+
+  useFlipIndicator(historyInnerRef, historyRowSliderRef, {
+    activeKey:
+      section === "history" && selected ? `${statusChip}:${hideStatic}:${selected.id}` : null,
+    getTarget: (el) => el.querySelector<HTMLElement>(".wb-http-row.selected"),
+    duration: 220,
+  });
+
+  useFlipIndicator(repTabsRef, repTabPillRef, {
+    activeKey:
+      section === "repeater"
+        ? `${activeRepTabId}:${repTabs.map((t) => `${t.id}:${t.method}:${t.name}`).join("|")}`
+        : null,
+    getTarget: (el) => el.querySelector<HTMLElement>(".pro-rep-tab.active"),
+    duration: 250,
+  });
+
+  useDirectionalSlide(interceptBodyRef, interceptTab, ["queue", "rewrite", "ws"], 30, 250);
+  useDirectionalSlide(
+    repBodyRef,
+    activeRepTabId,
+    repTabs.map((t) => t.id),
+    28,
+    240,
+  );
+  useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body"], 22, 210);
 
   useEffect(() => {
     if (section !== "history" || filtered.length === 0) {
@@ -608,17 +643,19 @@ export function TrafficPane({
               className="wb-input mono"
               style={{ flex: 1, maxWidth: 320 }}
             />
-            <div className="wb-toolbar-group" style={{ gap: "var(--space-2xs)" }}>
-              {chips.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`pro-chip ${statusChip === c.id ? "active" : ""}`}
-                  onClick={() => setStatusChip(c.id)}
-                >
-                  {c.label}
-                </button>
-              ))}
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
+              <SlidingChips activeKey={statusChip}>
+                {chips.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`pro-chip ${statusChip === c.id ? "active" : ""}`}
+                    onClick={() => setStatusChip(c.id)}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </SlidingChips>
               <button
                 type="button"
                 className={`pro-chip ${hideStatic ? "active" : ""}`}
@@ -683,7 +720,12 @@ export function TrafficPane({
                 <span>Host &amp; Path</span>
               </div>
               <div ref={parentRef} className="wb-scroll">
-                <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+                <div
+                  ref={historyInnerRef}
+                  className="tern-table-wrap"
+                  style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}
+                >
+                  <span ref={historyRowSliderRef} aria-hidden="true" className="tern-row-slider" />
                   {virtualizer.getVirtualItems().map((row) => {
                     const item = filtered[row.index];
                     if (!item) {
@@ -850,240 +892,242 @@ export function TrafficPane({
           </div>
         )}
 
-        {interceptTab === "queue" &&
-          (pendingIntercepts.length === 0 ? (
-            <div className="wb-empty">
-              <strong>
-                {interceptEnabled ? "Waiting for matching requests" : "Intercept is off"}
-              </strong>
-              <span>
-                {interceptEnabled
-                  ? "Proxied requests pause here so you can inspect, modify, forward, or drop them."
-                  : "Enable the Proxy toggle in the top bar and switch Intercept on to hold live traffic."}
-              </span>
-            </div>
-          ) : (
-            <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
-              {pendingIntercepts.map((item) => {
-                const curPath = editPaths[item.id] ?? item.path;
-                const curBody = editBodies[item.id] ?? item.body_utf8;
-                return (
-                  <div
-                    key={item.id}
-                    className="pro-card"
-                    style={{
-                      marginBottom: "var(--space-sm)",
-                      padding: "var(--space-sm)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "var(--space-xs)",
-                    }}
-                  >
-                    <div
-                      className="wb-toolbar-group"
-                      style={{ justifyContent: "space-between", width: "100%" }}
-                    >
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        #{item.id} [{item.phase}] {item.method} {item.host}
-                      </span>
-                      <div className="wb-toolbar-group">
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-primary"
-                          onClick={() =>
-                            onResolveIntercept(item.id, {
-                              action: "modify",
-                              path: curPath,
-                              headers: item.headers,
-                              body_utf8: curBody,
-                            })
-                          }
-                        >
-                          <PlayIcon size={13} />
-                          Modify &amp; forward
-                        </button>
-                        <button
-                          type="button"
-                          className="wb-btn"
-                          onClick={() => onResolveIntercept(item.id, { action: "forward" })}
-                        >
-                          Forward
-                        </button>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-danger"
-                          onClick={() =>
-                            onResolveIntercept(item.id, {
-                              action: "drop",
-                              status_code: 499,
-                              reason: "Dropped by operator",
-                            })
-                          }
-                        >
-                          <CloseCircleIcon size={13} />
-                          Drop
-                        </button>
-                      </div>
-                    </div>
-                    <input
-                      aria-label={`Intercept path ${item.id}`}
-                      className="wb-input mono"
-                      value={curPath}
-                      onChange={(e) =>
-                        setEditPaths((prev) => ({ ...prev, [item.id]: e.target.value }))
-                      }
-                    />
-                    <textarea
-                      aria-label={`Intercept body ${item.id}`}
-                      className="wb-textarea"
-                      rows={4}
-                      value={curBody}
-                      onChange={(e) =>
-                        setEditBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
-                      }
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-
-        {interceptTab === "rewrite" && (
-          <div className="wb-pane" style={{ flex: 1 }}>
-            <div
-              style={{
-                padding: "var(--space-sm) var(--space-md)",
-                borderBottom: "1px solid var(--border-subtle)",
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))",
-                gap: "var(--space-xs)",
-              }}
-            >
-              <input
-                aria-label="Rewrite rule name"
-                className="wb-input"
-                value={ruleName}
-                onChange={(e) => setRuleName(e.target.value)}
-                placeholder="Rule name"
-              />
-              <ProSelect
-                ariaLabel="Rewrite phase"
-                value={rulePhase}
-                options={[
-                  { value: "request", label: "Request" },
-                  { value: "response", label: "Response" },
-                ]}
-                onChange={setRulePhase}
-              />
-              <input
-                aria-label="Path regex matcher"
-                className="wb-input mono"
-                value={rulePathRegex}
-                onChange={(e) => setRulePathRegex(e.target.value)}
-                placeholder="/api/.*"
-              />
-              <ProSelect
-                ariaLabel="Rewrite action kind"
-                value={ruleActionKind}
-                options={[
-                  { value: "set_header", label: "Set header" },
-                  { value: "replace_body_regex", label: "Replace body" },
-                ]}
-                onChange={setRuleActionKind}
-              />
-              <input
-                aria-label="Header name or regex pattern"
-                className="wb-input mono"
-                value={ruleKeyOrPattern}
-                onChange={(e) => setRuleKeyOrPattern(e.target.value)}
-                placeholder="Header / regex"
-              />
-              <input
-                aria-label="Header value or replacement"
-                className="wb-input mono"
-                value={ruleValOrRepl}
-                onChange={(e) => setRuleValOrRepl(e.target.value)}
-                placeholder="Value"
-              />
-              <button type="button" className="wb-btn wb-btn-primary" onClick={handleAddRule}>
-                <AddIcon size={14} />
-                Add
-              </button>
-            </div>
-
-            {rewriteRules.length === 0 ? (
+        <div ref={interceptBodyRef} className="wb-pane" style={{ flex: 1 }}>
+          {interceptTab === "queue" &&
+            (pendingIntercepts.length === 0 ? (
               <div className="wb-empty">
-                <strong>No rewrite rules</strong>
+                <strong>
+                  {interceptEnabled ? "Waiting for matching requests" : "Intercept is off"}
+                </strong>
                 <span>
-                  Add a rule above to rewrite headers or bodies in flight through the proxy.
+                  {interceptEnabled
+                    ? "Proxied requests pause here so you can inspect, modify, forward, or drop them."
+                    : "Enable the Proxy toggle in the top bar and switch Intercept on to hold live traffic."}
                 </span>
+              </div>
+            ) : (
+              <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
+                {pendingIntercepts.map((item) => {
+                  const curPath = editPaths[item.id] ?? item.path;
+                  const curBody = editBodies[item.id] ?? item.body_utf8;
+                  return (
+                    <div
+                      key={item.id}
+                      className="pro-card"
+                      style={{
+                        marginBottom: "var(--space-sm)",
+                        padding: "var(--space-sm)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "var(--space-xs)",
+                      }}
+                    >
+                      <div
+                        className="wb-toolbar-group"
+                        style={{ justifyContent: "space-between", width: "100%" }}
+                      >
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          #{item.id} [{item.phase}] {item.method} {item.host}
+                        </span>
+                        <div className="wb-toolbar-group">
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-primary"
+                            onClick={() =>
+                              onResolveIntercept(item.id, {
+                                action: "modify",
+                                path: curPath,
+                                headers: item.headers,
+                                body_utf8: curBody,
+                              })
+                            }
+                          >
+                            <PlayIcon size={13} />
+                            Modify &amp; forward
+                          </button>
+                          <button
+                            type="button"
+                            className="wb-btn"
+                            onClick={() => onResolveIntercept(item.id, { action: "forward" })}
+                          >
+                            Forward
+                          </button>
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-danger"
+                            onClick={() =>
+                              onResolveIntercept(item.id, {
+                                action: "drop",
+                                status_code: 499,
+                                reason: "Dropped by operator",
+                              })
+                            }
+                          >
+                            <CloseCircleIcon size={13} />
+                            Drop
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        aria-label={`Intercept path ${item.id}`}
+                        className="wb-input mono"
+                        value={curPath}
+                        onChange={(e) =>
+                          setEditPaths((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                      />
+                      <textarea
+                        aria-label={`Intercept body ${item.id}`}
+                        className="wb-textarea"
+                        rows={4}
+                        value={curBody}
+                        onChange={(e) =>
+                          setEditBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+
+          {interceptTab === "rewrite" && (
+            <div className="wb-pane" style={{ flex: 1 }}>
+              <div
+                style={{
+                  padding: "var(--space-sm) var(--space-md)",
+                  borderBottom: "1px solid var(--border-subtle)",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))",
+                  gap: "var(--space-xs)",
+                }}
+              >
+                <input
+                  aria-label="Rewrite rule name"
+                  className="wb-input"
+                  value={ruleName}
+                  onChange={(e) => setRuleName(e.target.value)}
+                  placeholder="Rule name"
+                />
+                <ProSelect
+                  ariaLabel="Rewrite phase"
+                  value={rulePhase}
+                  options={[
+                    { value: "request", label: "Request" },
+                    { value: "response", label: "Response" },
+                  ]}
+                  onChange={setRulePhase}
+                />
+                <input
+                  aria-label="Path regex matcher"
+                  className="wb-input mono"
+                  value={rulePathRegex}
+                  onChange={(e) => setRulePathRegex(e.target.value)}
+                  placeholder="/api/.*"
+                />
+                <ProSelect
+                  ariaLabel="Rewrite action kind"
+                  value={ruleActionKind}
+                  options={[
+                    { value: "set_header", label: "Set header" },
+                    { value: "replace_body_regex", label: "Replace body" },
+                  ]}
+                  onChange={setRuleActionKind}
+                />
+                <input
+                  aria-label="Header name or regex pattern"
+                  className="wb-input mono"
+                  value={ruleKeyOrPattern}
+                  onChange={(e) => setRuleKeyOrPattern(e.target.value)}
+                  placeholder="Header / regex"
+                />
+                <input
+                  aria-label="Header value or replacement"
+                  className="wb-input mono"
+                  value={ruleValOrRepl}
+                  onChange={(e) => setRuleValOrRepl(e.target.value)}
+                  placeholder="Value"
+                />
+                <button type="button" className="wb-btn wb-btn-primary" onClick={handleAddRule}>
+                  <AddIcon size={14} />
+                  Add
+                </button>
+              </div>
+
+              {rewriteRules.length === 0 ? (
+                <div className="wb-empty">
+                  <strong>No rewrite rules</strong>
+                  <span>
+                    Add a rule above to rewrite headers or bodies in flight through the proxy.
+                  </span>
+                </div>
+              ) : (
+                <div className="wb-scroll">
+                  <table className="wb-table">
+                    <thead>
+                      <tr>
+                        <th>Rule</th>
+                        <th>Phase</th>
+                        <th>Path match</th>
+                        <th>Action</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rewriteRules.map((rule) => (
+                        <tr key={rule.id}>
+                          <td style={{ fontWeight: 500 }}>{rule.name}</td>
+                          <td>{rule.phase}</td>
+                          <td className="mono">{rule.matcher.path_regex ?? "any"}</td>
+                          <td className="mono">{JSON.stringify(rule.actions)}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-ghost"
+                              aria-label={`Delete rule ${rule.name}`}
+                              onClick={() => onDeleteRewriteRule(rule.id)}
+                            >
+                              <TrashBinMinimalisticIcon size={13} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {interceptTab === "ws" &&
+            (wsFrames.length === 0 ? (
+              <div className="wb-empty">
+                <strong>No WebSocket frames captured</strong>
+                <span>Proxied WebSocket upgrades decode RFC 6455 frames here automatically.</span>
               </div>
             ) : (
               <div className="wb-scroll">
                 <table className="wb-table">
                   <thead>
                     <tr>
-                      <th>Rule</th>
-                      <th>Phase</th>
-                      <th>Path match</th>
-                      <th>Action</th>
-                      <th />
+                      <th>Direction</th>
+                      <th>Opcode</th>
+                      <th>Payload</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {rewriteRules.map((rule) => (
-                      <tr key={rule.id}>
-                        <td style={{ fontWeight: 500 }}>{rule.name}</td>
-                        <td>{rule.phase}</td>
-                        <td className="mono">{rule.matcher.path_regex ?? "any"}</td>
-                        <td className="mono">{JSON.stringify(rule.actions)}</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs wb-btn-ghost"
-                            aria-label={`Delete rule ${rule.name}`}
-                            onClick={() => onDeleteRewriteRule(rule.id)}
-                          >
-                            <TrashBinMinimalisticIcon size={13} />
-                          </button>
-                        </td>
+                    {wsFrames.map((f) => (
+                      <tr key={f.id}>
+                        <td>{f.direction}</td>
+                        <td className="mono">{f.opcode}</td>
+                        <td className="mono">{f.payload_preview}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
-          </div>
-        )}
-
-        {interceptTab === "ws" &&
-          (wsFrames.length === 0 ? (
-            <div className="wb-empty">
-              <strong>No WebSocket frames captured</strong>
-              <span>Proxied WebSocket upgrades decode RFC 6455 frames here automatically.</span>
-            </div>
-          ) : (
-            <div className="wb-scroll">
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Direction</th>
-                    <th>Opcode</th>
-                    <th>Payload</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {wsFrames.map((f) => (
-                    <tr key={f.id}>
-                      <td>{f.direction}</td>
-                      <td className="mono">{f.opcode}</td>
-                      <td className="mono">{f.payload_preview}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ))}
+            ))}
+        </div>
       </div>
     );
   }
@@ -1109,7 +1153,8 @@ export function TrafficPane({
   // Repeater section: saved replay tabs + zero-shift request bar + syntax-highlighted inspector & diff
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
-      <div className="pro-rep-tabs">
+      <div ref={repTabsRef} className="pro-rep-tabs">
+        <span ref={repTabPillRef} aria-hidden="true" className="pro-rep-tab-pill" />
         {repTabs.map((tab) => (
           <div key={tab.id} className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}>
             <button
@@ -1256,7 +1301,7 @@ export function TrafficPane({
         </div>
       )}
 
-      <div className="wb-split-h">
+      <div ref={repBodyRef} className="wb-split-h">
         <div className="wb-pane wb-pane-right-border">
           <div className="wb-pane-header">
             <span>Request</span>
@@ -1278,57 +1323,62 @@ export function TrafficPane({
             </SlidingSeg>
           </div>
 
-          {repEditTab === "headers" ? (
-            <div
-              style={{
-                padding: "var(--space-md)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "var(--space-sm)",
-              }}
-            >
-              <label className="wb-field">
-                <span>Authorization header</span>
-                <input
-                  aria-label="Authorization header"
-                  className="wb-input mono"
-                  value={repAuthHeader}
-                  onChange={(e) => updateActiveRep({ authHeader: e.target.value })}
-                  placeholder="Bearer eyJ…"
-                />
-              </label>
-              <span className="pro-row-hint">
-                DNS-pinned and scope-gated in Rust. Sealed Vault identities can be compared directly
-                with{" "}
-                <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>Role Diff</strong>.
-              </span>
-            </div>
-          ) : (
-            <div
-              style={{
-                padding: "var(--space-md)",
-                flex: 1,
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0,
-              }}
-            >
-              <textarea
-                aria-label="Replay request body"
-                className="wb-textarea"
-                style={{ flex: 1 }}
-                value={repBody}
-                onChange={(e) => updateActiveRep({ body: e.target.value })}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
-                    e.preventDefault();
-                    void handleSendRepeater();
-                  }
+          <div ref={repEditBodyRef} className="wb-pane" style={{ flex: 1 }}>
+            {repEditTab === "headers" ? (
+              <div
+                style={{
+                  padding: "var(--space-md)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-sm)",
                 }}
-                placeholder='{"amount": 100}'
-              />
-            </div>
-          )}
+              >
+                <label className="wb-field">
+                  <span>Authorization header</span>
+                  <input
+                    aria-label="Authorization header"
+                    className="wb-input mono"
+                    value={repAuthHeader}
+                    onChange={(e) => updateActiveRep({ authHeader: e.target.value })}
+                    placeholder="Bearer eyJ…"
+                  />
+                </label>
+                <span className="pro-row-hint">
+                  DNS-pinned and scope-gated in Rust. Sealed Vault identities can be compared
+                  directly with{" "}
+                  <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                    Role Diff
+                  </strong>
+                  .
+                </span>
+              </div>
+            ) : (
+              <div
+                style={{
+                  padding: "var(--space-md)",
+                  flex: 1,
+                  display: "flex",
+                  flexDirection: "column",
+                  minHeight: 0,
+                }}
+              >
+                <textarea
+                  aria-label="Replay request body"
+                  className="wb-textarea"
+                  style={{ flex: 1 }}
+                  value={repBody}
+                  onChange={(e) => updateActiveRep({ body: e.target.value })}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
+                      e.preventDefault();
+                      void handleSendRepeater();
+                    }
+                  }}
+                  placeholder='{"amount": 100}'
+                />
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="wb-pane">

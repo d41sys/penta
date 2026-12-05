@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useFlipIndicator } from "../lib/useFlipSlide";
 import { AltArrowDownIcon, CheckIcon } from "./PentaIcons";
 
 export interface SelectOption<T extends string = string> {
@@ -25,6 +26,7 @@ export function ProSelect<T extends string = string>({
   valueClassName = "",
 }: Props<T>) {
   const [open, setOpen] = useState(false);
+  const [hoveredValue, setHoveredValue] = useState<T | null>(null);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number; minWidth: number }>({
     top: 0,
     left: 0,
@@ -32,11 +34,22 @@ export function ProSelect<T extends string = string>({
   });
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const sliderRef = useRef<HTMLSpanElement | null>(null);
+  const optRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
 
   const selected = options.find((o) => o.value === value) ?? options[0];
+  const activeOptValue = hoveredValue ?? value;
+
+  useFlipIndicator(menuRef, sliderRef, {
+    activeKey: open ? activeOptValue : null,
+    getTarget: () => optRefs.current.get(activeOptValue) ?? null,
+    duration: 190,
+    fullWidthInset: 4,
+  });
 
   useEffect(() => {
     if (!open) {
+      setHoveredValue(null);
       return;
     }
     const onMouseDown = (e: MouseEvent) => {
@@ -111,16 +124,27 @@ export function ProSelect<T extends string = string>({
           aria-label={ariaLabel}
           className="pro-select-menu"
           style={{ top: menuPos.top, left: menuPos.left, minWidth: menuPos.minWidth }}
+          onMouseLeave={() => setHoveredValue(null)}
         >
+          <span ref={sliderRef} aria-hidden="true" className="tern-list-slider" />
           {options.map((opt) => {
             const isSelected = opt.value === value;
+            const isHighlighted = opt.value === activeOptValue;
             return (
               <button
                 key={opt.value}
+                ref={(node) => {
+                  if (node) {
+                    optRefs.current.set(opt.value, node);
+                  } else {
+                    optRefs.current.delete(opt.value);
+                  }
+                }}
                 type="button"
                 role="option"
                 aria-selected={isSelected}
-                className={`pro-select-opt ${isSelected ? "selected" : ""}`}
+                className={`pro-select-opt ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""}`}
+                onMouseEnter={() => setHoveredValue(opt.value)}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);

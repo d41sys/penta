@@ -88,6 +88,7 @@ import type {
   WorkspaceTab,
   WsFrameItem,
 } from "./lib/types";
+import { animateSlideEnter, useFlipIndicator } from "./lib/useFlipSlide";
 import { requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
 
@@ -234,16 +235,16 @@ export function App() {
   const [toolTraces, setToolTraces] = useState<AgentToolTrace[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [tabSwitchDir, setTabSwitchDir] = useState<"left" | "right" | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const tabIndicatorRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const indicatorMountedRef = useRef(false);
-  const [tabIndicator, setTabIndicator] = useState<{
-    left: number;
-    width: number;
-    animated: boolean;
-  }>({ left: 0, width: 0, animated: false });
+  const tabCanvasRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevActiveTabRef = useRef<{ id: string; index: number }>({ id: "tab-1", index: 0 });
+  const addPopoverRef = useRef<HTMLDivElement | null>(null);
+  const addSliderRef = useRef<HTMLSpanElement | null>(null);
+  const addRowRefs = useRef<Map<PaneKind, HTMLDivElement>>(new Map());
+  const [hoveredAddKind, setHoveredAddKind] = useState<PaneKind | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -283,14 +284,9 @@ export function App() {
       if (nextTabId === activeTabId) {
         return;
       }
-      const curIdx = tabs.findIndex((t) => t.id === activeTabId);
-      const nextIdx = tabs.findIndex((t) => t.id === nextTabId);
-      if (curIdx !== -1 && nextIdx !== -1) {
-        setTabSwitchDir(nextIdx > curIdx ? "right" : "left");
-      }
       setActiveTabId(nextTabId);
     },
-    [activeTabId, tabs],
+    [activeTabId],
   );
 
   const recordApprovalDecision = useCallback(
@@ -344,6 +340,7 @@ export function App() {
   // Close `+` popover on outside click / Escape
   useEffect(() => {
     if (!addMenuOpen) {
+      setHoveredAddKind(null);
       return;
     }
     const onDown = (e: MouseEvent) => {
@@ -1161,34 +1158,34 @@ export function App() {
     }
   };
 
-  // Smooth Tern sliding tab indicator pill synced with active tab geometry
-  const updateTabIndicator = useCallback(
-    (animate: boolean) => {
-      const el = tabElsRef.current.get(activeTabId);
-      if (!el) {
-        return;
-      }
-      setTabIndicator({ left: el.offsetLeft, width: el.offsetWidth, animated: animate });
-    },
-    [activeTabId],
-  );
+  // GPU FLIP gliding tab indicator pill synced with active tab geometry
+  const tabLayoutKey = `${activeTabId}:${tabs.map((t) => `${t.id}:${tabDisplayTitle(t.root)}`).join("|")}`;
+  useFlipIndicator(tabStripRef, tabIndicatorRef, {
+    activeKey: tabLayoutKey,
+    getTarget: () => tabElsRef.current.get(activeTabId) ?? null,
+    duration: 280,
+  });
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure indicator whenever tab list or titles change
+  // GPU FLIP gliding hover highlight inside `+` Add Block popover
+  useFlipIndicator(addPopoverRef, addSliderRef, {
+    activeKey: addMenuOpen ? hoveredAddKind : null,
+    getTarget: () => (hoveredAddKind ? (addRowRefs.current.get(hoveredAddKind) ?? null) : null),
+    duration: 190,
+    fullWidthInset: 4,
+  });
+
+  // Directional tab-canvas slide ("trượt") on every tab switch (click, shortcut, palette, + menu, close)
   useLayoutEffect(() => {
-    const shouldAnimate = indicatorMountedRef.current;
-    updateTabIndicator(shouldAnimate);
-    indicatorMountedRef.current = true;
-  }, [updateTabIndicator, tabs]);
-
-  useEffect(() => {
-    const strip = tabStripRef.current;
-    if (!strip || typeof ResizeObserver === "undefined") {
-      return;
+    const nextIdx = tabs.findIndex((t) => t.id === activeTabId);
+    const prev = prevActiveTabRef.current;
+    if (prev.id !== activeTabId && nextIdx !== -1) {
+      const dir = nextIdx >= prev.index ? "right" : "left";
+      animateSlideEnter(tabCanvasRefs.current.get(activeTabId) ?? null, dir, 48, 300);
     }
-    const ro = new ResizeObserver(() => updateTabIndicator(false));
-    ro.observe(strip);
-    return () => ro.disconnect();
-  }, [updateTabIndicator]);
+    if (nextIdx !== -1) {
+      prevActiveTabRef.current = { id: activeTabId, index: nextIdx };
+    }
+  }, [activeTabId, tabs]);
 
   const openTabContextMenu = useCallback(
     (tabId: string, e: React.MouseEvent) => {
@@ -1454,16 +1451,7 @@ export function App() {
           <span className="tern-vsep" aria-hidden="true" />
 
           <div ref={tabStripRef} className="tern-tab-strip">
-            {tabIndicator.width > 0 && (
-              <div
-                aria-hidden="true"
-                className={`tern-tab-indicator ${tabIndicator.animated ? "animated" : ""}`}
-                style={{
-                  transform: `translate3d(${tabIndicator.left}px, 0, 0)`,
-                  width: tabIndicator.width,
-                }}
-              />
-            )}
+            <div ref={tabIndicatorRef} aria-hidden="true" className="tern-tab-indicator" />
             {tabs.map((tab) => {
               const isActive = tab.id === activeTabId;
               return (
@@ -1532,7 +1520,15 @@ export function App() {
             </button>
 
             {addMenuOpen && (
-              <div className="tern-popover" style={{ left: addMenuLeft }}>
+              <div
+                ref={addPopoverRef}
+                role="menu"
+                aria-label="Open tab or split"
+                className="tern-popover"
+                style={{ left: addMenuLeft }}
+                onMouseLeave={() => setHoveredAddKind(null)}
+              >
+                <span ref={addSliderRef} aria-hidden="true" className="tern-list-slider" />
                 <div className="tern-popover-head">
                   <span>Open tab or split</span>
                   <RuneKeybind shortcut="⌘K" variant="ghost" />
@@ -1540,10 +1536,22 @@ export function App() {
                 {PANE_CATALOG.map((item) => {
                   const Icon = PANE_ICONS[item.kind];
                   return (
-                    <div key={item.kind} className="tern-popover-row">
+                    <div
+                      key={item.kind}
+                      ref={(node) => {
+                        if (node) {
+                          addRowRefs.current.set(item.kind, node);
+                        } else {
+                          addRowRefs.current.delete(item.kind);
+                        }
+                      }}
+                      className={`tern-popover-row ${hoveredAddKind === item.kind ? "highlighted" : ""}`}
+                    >
                       <button
                         type="button"
+                        role="menuitem"
                         className="tern-popover-main"
+                        onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => openBlockInNewTab(item.kind)}
                       >
                         <span className="wb-toolbar-group">
@@ -1557,6 +1565,7 @@ export function App() {
                         className="wb-term-icon-btn"
                         aria-label={`Split ${item.title} right`}
                         title={`Split ${item.title} right`}
+                        onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => splitFocusedWith(item.kind, "horizontal")}
                       >
                         <Columns2Icon size={14} />
@@ -1566,6 +1575,7 @@ export function App() {
                         className="wb-term-icon-btn"
                         aria-label={`Split ${item.title} down`}
                         title={`Split ${item.title} down`}
+                        onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => splitFocusedWith(item.kind, "vertical")}
                       >
                         <Rows2Icon size={14} />
@@ -1696,16 +1706,17 @@ export function App() {
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const leavesCount = countLeaves(tab.root);
-          const slideClass =
-            isActive && tabSwitchDir === "right"
-              ? "slide-from-right"
-              : isActive && tabSwitchDir === "left"
-                ? "slide-from-left"
-                : "";
           return (
             <div
               key={tab.id}
-              className={`tern-tab-canvas ${isActive ? slideClass : "hidden"}`}
+              ref={(node) => {
+                if (node) {
+                  tabCanvasRefs.current.set(tab.id, node);
+                } else {
+                  tabCanvasRefs.current.delete(tab.id);
+                }
+              }}
+              className={`tern-tab-canvas ${isActive ? "" : "hidden"}`}
               aria-hidden={!isActive}
             >
               <PaneErrorBoundary paneName={tabDisplayTitle(tab.root)}>

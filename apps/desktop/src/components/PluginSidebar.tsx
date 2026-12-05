@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { MarkdownView } from "../lib/markdown";
 import type { PluginItem } from "../lib/types";
+import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeSquareIcon, MagnifierIcon } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
+import { SlidingChips } from "./SlidingChips";
 
 interface Props {
   plugins: PluginItem[];
@@ -23,6 +25,9 @@ export function PluginSidebar({
 }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ToolFilter>("all");
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const rowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const guideBodyRef = useRef<HTMLDivElement | null>(null);
   const q = query.trim().toLowerCase();
 
   const visible = plugins.filter((p) => {
@@ -45,6 +50,20 @@ export function PluginSidebar({
   const detectedCount = plugins.filter((p) => p.installed).length;
   const selected = visible.find((p) => p.id === activeGuide?.id) ?? visible[0] ?? null;
 
+  useFlipIndicator(tableWrapRef, rowSliderRef, {
+    activeKey: selected ? `${filter}:${query}:${selected.id}` : null,
+    getTarget: (el) => el.querySelector<HTMLElement>("tbody tr.selected"),
+    duration: 230,
+  });
+
+  useDirectionalSlide(
+    guideBodyRef,
+    selected?.id ?? "",
+    visible.map((p) => p.id),
+    22,
+    220,
+  );
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
@@ -58,7 +77,7 @@ export function PluginSidebar({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter tools or capabilities…"
           />
-          <div className="wb-toolbar-group" style={{ gap: "var(--space-2xs)" }}>
+          <SlidingChips activeKey={filter}>
             {(
               [
                 { id: "all", label: "All" },
@@ -75,7 +94,7 @@ export function PluginSidebar({
                 {chip.label}
               </button>
             ))}
-          </div>
+          </SlidingChips>
         </div>
         <RuneBadge variant="subtle" mono>
           {detectedCount}/{plugins.length} installed
@@ -84,7 +103,8 @@ export function PluginSidebar({
 
       <div className="wb-split-master">
         <div className="wb-pane wb-pane-right-border">
-          <div className="wb-scroll">
+          <div ref={tableWrapRef} className="wb-scroll tern-table-wrap">
+            <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
             <table className="wb-table">
               <thead>
                 <tr>
@@ -174,7 +194,11 @@ export function PluginSidebar({
               </div>
             )}
           </div>
-          <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
+          <div
+            ref={guideBodyRef}
+            className="wb-scroll"
+            style={{ padding: "var(--space-md) var(--space-lg)" }}
+          >
             <MarkdownView
               markdown={
                 selected

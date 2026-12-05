@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useFlipIndicator } from "../lib/useFlipSlide";
 import { MagnifierIcon } from "./PentaIcons";
 import { RuneBadge, RuneKeybind } from "./RunePrimitives";
 
@@ -81,12 +82,8 @@ export function CommandPalette({ open, actions, onClose }: Props) {
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const sliderRef = useRef<HTMLSpanElement | null>(null);
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
-  const [slider, setSlider] = useState<{ top: number; height: number; ready: boolean }>({
-    top: 0,
-    height: 0,
-    ready: false,
-  });
 
   useEffect(() => {
     if (open) {
@@ -125,25 +122,22 @@ export function CommandPalette({ open, actions, onClose }: Props) {
   }, [filtered]);
 
   const clampedCursor = Math.min(cursor, Math.max(0, filtered.length - 1));
+  const activeActionId = filtered[clampedCursor]?.id ?? null;
 
   useLayoutEffect(() => {
     if (!open || filtered.length === 0) {
-      setSlider({ top: 0, height: 0, ready: false });
       return;
     }
     const el = itemRefs.current.get(clampedCursor);
-    const list = listRef.current;
-    if (!el || !list) {
-      setSlider((prev) => ({ ...prev, height: 0 }));
-      return;
-    }
-    el.scrollIntoView({ block: "nearest" });
-    setSlider((prev) => ({
-      top: el.offsetTop,
-      height: el.offsetHeight,
-      ready: prev.height > 0,
-    }));
+    el?.scrollIntoView({ block: "nearest" });
   }, [open, clampedCursor, filtered.length]);
+
+  useFlipIndicator(listRef, sliderRef, {
+    activeKey: open && activeActionId ? `${query}:${clampedCursor}:${activeActionId}` : null,
+    getTarget: () => itemRefs.current.get(clampedCursor) ?? null,
+    duration: 200,
+    fullWidthInset: 4,
+  });
 
   if (!open) {
     return null;
@@ -207,16 +201,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
         </div>
 
         <div ref={listRef} className="wb-palette-list">
-          {slider.height > 0 && (
-            <span
-              aria-hidden="true"
-              className={`tern-list-slider ${slider.ready ? "animated" : ""}`}
-              style={{
-                transform: `translate3d(0, ${slider.top}px, 0)`,
-                height: slider.height,
-              }}
-            />
-          )}
+          <span ref={sliderRef} aria-hidden="true" className="tern-list-slider" />
           {grouped.length === 0 ? (
             <div
               style={{ padding: "var(--space-md)", textAlign: "center", color: "var(--ink-muted)" }}

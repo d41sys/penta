@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type { FindingItem } from "../lib/types";
+import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
 import { ArrowRightUpIcon, CopyIcon, DownloadMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
@@ -44,6 +45,11 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const statStripRef = useRef<HTMLDivElement | null>(null);
+  const statSliderRef = useRef<HTMLSpanElement | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const rowSliderRef = useRef<HTMLSpanElement | null>(null);
+  const detailPaneRef = useRef<HTMLDivElement | null>(null);
 
   const counts = {
     all: findings.length,
@@ -55,6 +61,26 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
 
   const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
   const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
+
+  useFlipIndicator(statStripRef, statSliderRef, {
+    activeKey: sevFilter,
+    getTarget: (el) => el.querySelector<HTMLElement>(".wb-stat-card.active"),
+    duration: 260,
+  });
+
+  useFlipIndicator(tableWrapRef, rowSliderRef, {
+    activeKey: selected ? `${sevFilter}:${selected.id}` : null,
+    getTarget: (el) => el.querySelector<HTMLElement>("tbody tr.selected"),
+    duration: 230,
+  });
+
+  useDirectionalSlide(
+    detailPaneRef,
+    selected?.id ?? "",
+    visible.map((f) => f.id),
+    22,
+    220,
+  );
 
   const handleExport = async (format: "md" | "sarif") => {
     const out = await invokeNative<string>("export_findings_report", { format });
@@ -149,7 +175,8 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
         </div>
       </div>
 
-      <div className="wb-stat-strip">
+      <div ref={statStripRef} className="wb-stat-strip">
+        <span ref={statSliderRef} aria-hidden="true" className="wb-stat-slider" />
         {statItems.map((item) => (
           <button
             key={item.key}
@@ -195,7 +222,8 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
       ) : (
         <div className="wb-split-master">
           <div className="wb-pane wb-pane-right-border">
-            <div className="wb-scroll">
+            <div ref={tableWrapRef} className="wb-scroll tern-table-wrap">
+              <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
               <table className="wb-table">
                 <thead>
                   <tr>
@@ -241,7 +269,7 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
             </div>
           </div>
 
-          <div className="wb-pane">
+          <div ref={detailPaneRef} className="wb-pane">
             {selected ? (
               <div
                 className="wb-scroll"

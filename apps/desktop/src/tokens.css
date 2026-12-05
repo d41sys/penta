@@ -26,8 +26,11 @@
   --text-xl: 1.3125rem;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-micro: 120ms;
-  --dur-short: 180ms;
+  --ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-micro: 140ms;
+  --dur-short: 220ms;
+  --dur-glide: 260ms;
+  --dur-panel: 280ms;
 
   /* Window glass + Rune 4-layer neutral surface ladder */
   --w-glass-base: #0b0e16;
