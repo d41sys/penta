@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFlipIndicator } from "../lib/useFlipSlide";
 import { MagnifierIcon } from "./PentaIcons";
-import { RuneBadge, RuneKeybind } from "./RunePrimitives";
+import { RuneKeybind } from "./RunePrimitives";
 
 export interface PaletteAction {
   id: string;
@@ -192,10 +192,8 @@ export function CommandPalette({ open, actions, onClose }: Props) {
             }}
             placeholder="Search views, splits, daemons, or actions…"
           />
-          <RuneBadge variant="subtle" mono>
-            {filtered.length}
-          </RuneBadge>
-          <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onClose}>
+          <span className="wb-palette-count">{filtered.length}</span>
+          <button type="button" className="wb-palette-esc" onClick={onClose}>
             Esc
           </button>
         </div>

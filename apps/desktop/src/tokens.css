@@ -157,25 +157,23 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --w-glass-base: #eceef2;
-  --w-glass:
-    radial-gradient(62% 54% at 88% 8%, rgba(2, 132, 199, 0.08), transparent 72%),
-    radial-gradient(50% 48% at 12% 92%, rgba(14, 116, 144, 0.05), transparent 70%), #eceef2;
+  --w-glass-base: #eef0f4;
+  --w-glass: #eef0f4;
 
-  --bg-canvas-frame: #eceef2;
-  --bg-app: #f4f5f8;
+  --bg-canvas-frame: #eef0f4;
+  --bg-app: #f5f6f9;
   --bg-sidebar: #ffffff;
   --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
   --layer-01: #ffffff;
   --layer-02: #f1f3f7;
-  --layer-03: #d6dbe6;
-  --layer-04: #cbd1de;
-  --bg-hover: rgba(15, 23, 42, 0.05);
+  --layer-03: #e3e6ee;
+  --layer-04: #d5dae5;
+  --bg-hover: rgba(15, 23, 42, 0.048);
   --bg-active: rgba(15, 23, 42, 0.085);
   --tab-active-bg: #ffffff;
-  --tab-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.09), inset 0 0 0 1px rgba(15, 23, 42, 0.07);
-  --shadow-tile: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --tab-active-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.11);
+  --shadow-tile: none;
 
   --surface-subtle: #f8f9fb;
   --surface-tint: #fafbfd;
@@ -183,10 +181,10 @@
   --surface-kbd: #ffffff;
   --surface-code: #f1f3f7;
 
-  --border-subtle: rgba(15, 23, 42, 0.085);
-  --border-tile: rgba(15, 23, 42, 0.11);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-hover: rgba(15, 23, 42, 0.26);
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-tile: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.17);
+  --border-hover: rgba(15, 23, 42, 0.28);
   --border-focus: rgba(2, 132, 199, 0.55);
 
   --ink-bright: #111622;
@@ -242,14 +240,14 @@
   --term-scroll-thumb-hover: rgba(15, 23, 42, 0.28);
   --term-scroll-thumb-active: rgba(15, 23, 42, 0.42);
 
-  --scrim: rgba(15, 23, 42, 0.28);
-  --shadow-shell-inset: inset 0 1px rgba(255, 255, 255, 0.72);
-  --shadow-btn: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px rgba(255, 255, 255, 0.9);
-  --shadow-seg-active: 0 1px 3px rgba(15, 23, 42, 0.11), 0 0 0 1px rgba(15, 23, 42, 0.06);
-  --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.2);
-  --shadow-knob: 0 1px 3px rgba(15, 23, 42, 0.22);
-  --shadow-popover: 0 8px 18px -4px rgba(15, 23, 42, 0.13), 0 2px 5px rgba(15, 23, 42, 0.06);
-  --shadow-float: 0 12px 24px -6px rgba(15, 23, 42, 0.16), 0 3px 8px rgba(15, 23, 42, 0.07);
+  --scrim: rgba(15, 23, 42, 0.22);
+  --shadow-shell-inset: none;
+  --shadow-btn: none;
+  --shadow-seg-active: inset 0 0 0 1px rgba(15, 23, 42, 0.11);
+  --shadow-btn-primary: none;
+  --shadow-knob: inset 0 0 0 1px rgba(15, 23, 42, 0.14);
+  --shadow-popover: none;
+  --shadow-float: none;
 }
 
 /* Swatch tokens (always live in tokens.css for Hallmark Gate 48) */
