@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { ComparerPane } from "./components/ComparerPane";
 import {
   ContextMenu,
   type ContextMenuEntry,
   type ContextMenuState,
 } from "./components/ContextMenu";
+import { DashboardPane } from "./components/DashboardPane";
+import { DecoderPane } from "./components/DecoderPane";
 import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
+import { IntruderPane } from "./components/IntruderPane";
 import { MentorPane } from "./components/MentorPane";
 import { type AppNotification, NotificationCenter } from "./components/NotificationCenter";
 import {
@@ -197,6 +201,9 @@ export function App() {
   );
   const [notesSavedLabel, setNotesSavedLabel] = useState("Saved");
   const [repeaterSeed, setRepeaterSeed] = useState<{ method: string; url: string } | null>(null);
+  const [decoderSeed, setDecoderSeed] = useState<string | null>(null);
+  const [comparerSeed, setComparerSeed] = useState<{ left?: string; right?: string } | null>(null);
+  const [intruderSeed, setIntruderSeed] = useState<{ method: string; url: string } | null>(null);
 
   const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>([]);
   const [findings, setFindings] = useState<FindingItem[]>([]);
@@ -1065,6 +1072,18 @@ export function App() {
               setRepeaterSeed({ method, url });
               splitFocusedWith("repeater", "horizontal", pane.id);
             }}
+            onSendToDecoder={(text) => {
+              setDecoderSeed(text);
+              openBlockInNewTab("decoder");
+            }}
+            onSendToComparer={(left) => {
+              setComparerSeed({ left });
+              openBlockInNewTab("comparer");
+            }}
+            onSendToIntruder={(method, url) => {
+              setIntruderSeed({ method, url });
+              openBlockInNewTab("intruder");
+            }}
             onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
             onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
             onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
@@ -1072,6 +1091,27 @@ export function App() {
             onRefreshTraffic={() => void refreshLiveWorkspace()}
           />
         );
+      case "decoder":
+        return <DecoderPane seedText={decoderSeed} onConsumeSeed={() => setDecoderSeed(null)} />;
+      case "intruder":
+        return (
+          <IntruderPane
+            defaultTargetUrl={defaultTargetUrl}
+            seed={intruderSeed}
+            onConsumeSeed={() => setIntruderSeed(null)}
+            onRefreshTraffic={() => void refreshLiveWorkspace()}
+          />
+        );
+      case "comparer":
+        return (
+          <ComparerPane
+            exchanges={exchanges}
+            seed={comparerSeed}
+            onConsumeSeed={() => setComparerSeed(null)}
+          />
+        );
+      case "dashboard":
+        return <DashboardPane />;
       case "findings":
         return (
           <FindingsPane
@@ -1082,6 +1122,7 @@ export function App() {
               splitFocusedWith("repeater", "horizontal", pane.id);
             }}
             onStartLab={() => void handleStartLab()}
+            onRefreshFindings={() => void refreshLiveWorkspace()}
           />
         );
       case "graph":
@@ -1092,6 +1133,10 @@ export function App() {
             explorationNodes={explorationNodes}
             explorationEdges={explorationEdges}
             onRefreshGraphs={() => void refreshLiveWorkspace()}
+            onOpenInRepeater={(method, url) => {
+              setRepeaterSeed({ method, url });
+              splitFocusedWith("repeater", "horizontal", pane.id);
+            }}
           />
         );
       case "agent":

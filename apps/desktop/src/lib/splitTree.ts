@@ -26,30 +26,55 @@ export const PANE_CATALOG: Array<{
     desc: "DNS-pinned replay, Role Diff, Tier-0 probe",
   },
   {
+    kind: "decoder",
+    title: "Decoder & JWT",
+    desc: "Multi-step encoder/decoder, SHA-256/HMAC, JWT inspector",
+  },
+  {
+    kind: "intruder",
+    title: "Intruder",
+    desc: "Scope-gated parameterized batch replay & anomaly table",
+  },
+  {
+    kind: "comparer",
+    title: "Comparer",
+    desc: "Visual line & payload diff across traffic or text",
+  },
+  {
     kind: "findings",
     title: "Findings",
     shortcut: "⌘4",
-    desc: "Verified vulnerabilities, PoCs, SARIF/MD export",
+    desc: "Verified vulnerabilities, Passive Scan, PoE triage, exports",
   },
   {
     kind: "graph",
     title: "Attack Graph",
     shortcut: "⌘5",
-    desc: "Asset & Exploration dependency graphs",
+    desc: "Asset graph, Site Map, DSL search, API & scan import",
   },
   { kind: "agent", title: "Agent", shortcut: "⌘6", desc: "Mentor, Autonomous loop, ACP bridge" },
+  {
+    kind: "dashboard",
+    title: "Analytics & Logs",
+    desc: "Workspace metrics, LLM telemetry, audit log, goals & RSI",
+  },
   {
     kind: "tools",
     title: "Tools & Guides",
     shortcut: "⌘7",
-    desc: "Local $PATH tools & usage guides",
+    desc: "Local $PATH tools, guides, and Remote MCP runner",
   },
-  { kind: "notes", title: "Notes", shortcut: "⌘8", desc: "Engagement Markdown notes" },
+  {
+    kind: "notes",
+    title: "Notes & Files",
+    shortcut: "⌘8",
+    desc: "Markdown notes, files, security pack & playbooks",
+  },
   {
     kind: "settings",
     title: "Settings",
     shortcut: "⌘,",
-    desc: "Scope allowlist, Vault, LLM, BLAKE3",
+    desc: "Scope, Vault, Noise Governor, LLM pool, Alerts, i18n",
   },
 ];
 

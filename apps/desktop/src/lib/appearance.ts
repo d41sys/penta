@@ -7,6 +7,7 @@ export type UiDensity = "compact" | "default" | "comfortable";
 export type CornerStyle = "sharp" | "soft" | "round";
 export type CursorShape = "block" | "bar" | "underline";
 export type LoaderStyle = Exclude<SpinnerVariant, "pulse">;
+export type UiLocale = "en" | "vi";
 
 export const LOADER_STYLES: Array<{ value: LoaderStyle; label: string }> = [
   { value: "orbit", label: "Orbit 3D" },
@@ -30,6 +31,7 @@ export interface AppearanceConfig {
   spinnerStyle: LoaderStyle;
   glassBackdrop: boolean;
   privacyBlur: boolean;
+  locale: UiLocale;
 }
 
 export interface AccentPreset {
@@ -60,6 +62,7 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   spinnerStyle: "orbit",
   glassBackdrop: true,
   privacyBlur: false,
+  locale: "en",
 };
 
 const STORAGE_KEY = "penta-appearance-v1";
@@ -98,6 +101,7 @@ export function loadAppearance(): AppearanceConfig {
           : "orbit",
         glassBackdrop: typeof parsed.glassBackdrop === "boolean" ? parsed.glassBackdrop : true,
         privacyBlur: typeof parsed.privacyBlur === "boolean" ? parsed.privacyBlur : false,
+        locale: parsed.locale === "vi" ? "vi" : "en",
       };
     }
     const legacyTheme = window.localStorage.getItem("penta-theme");

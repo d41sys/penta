@@ -1,5 +1,6 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -166,6 +167,250 @@ CREATE TABLE IF NOT EXISTS llm_sessions (
 CREATE INDEX IF NOT EXISTS idx_llm_sessions_sid ON llm_sessions(session_id, turn_index);
 "#;
 
+const MIGRATION_0003_NAME: &str = "0003_artex_parity_ledgers";
+const MIGRATION_0003_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS approval_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    match_kind TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coverage_entries (
+    id TEXT PRIMARY KEY,
+    surface TEXT NOT NULL,
+    risk_area TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS finding_retests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    status_code INTEGER,
+    summary TEXT NOT NULL,
+    evidence_blob_hash TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_retests_fid ON finding_retests(finding_id, id);
+
+CREATE TABLE IF NOT EXISTS workspace_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_0004_NAME: &str = "0004_hypotheses_and_extensions";
+const MIGRATION_0004_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS hypotheses (
+    id TEXT PRIMARY KEY,
+    hypothesis TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    close_reason TEXT NOT NULL DEFAULT '',
+    new_evidence TEXT NOT NULL DEFAULT '',
+    reopen_reason TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_0005_NAME: &str = "0005_full_security_workbench";
+const MIGRATION_0005_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS luau_hooks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'request',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    script TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sse_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    traffic_id INTEGER,
+    timestamp_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL DEFAULT 'message',
+    event_id TEXT NOT NULL DEFAULT '',
+    data_preview TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_intercept_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    match_kind TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS command_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    risk_score INTEGER NOT NULL,
+    risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'operator'
+);
+
+CREATE TABLE IF NOT EXISTS alert_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    http_status INTEGER,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error_text TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS finding_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    traffic_id INTEGER NOT NULL,
+    poe_level TEXT NOT NULL DEFAULT 'L2',
+    note TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS finding_triage (
+    finding_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    poe_level TEXT NOT NULL DEFAULT 'L1',
+    triage_status TEXT NOT NULL DEFAULT 'pending',
+    verification_note TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS passive_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    traffic_id INTEGER,
+    rule_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    host TEXT NOT NULL,
+    path TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    promoted_finding_id TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_passive_alerts_dedup ON passive_alerts(host, rule_id, path);
+
+CREATE TABLE IF NOT EXISTS task_goals (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    constraint_rule TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    proof_traffic_id INTEGER,
+    proof_note TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rsi_lessons (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    mode TEXT NOT NULL DEFAULT 'shadow',
+    evidence_count INTEGER NOT NULL DEFAULT 1,
+    withdrawn INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_0006_NAME: &str = "0006_round3_workbench";
+const MIGRATION_0006_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS traffic_annotations (
+    traffic_id INTEGER PRIMARY KEY,
+    color TEXT NOT NULL DEFAULT '',
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oast_callbacks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    body_preview TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    timestamp_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    yaml_text TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_cookies (
+    id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '/',
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    secure INTEGER NOT NULL DEFAULT 0,
+    http_only INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_macros (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    login_method TEXT NOT NULL DEFAULT 'POST',
+    login_url TEXT NOT NULL,
+    login_body TEXT NOT NULL DEFAULT '',
+    extract_kind TEXT NOT NULL DEFAULT 'json_key',
+    extract_pattern TEXT NOT NULL,
+    inject_header TEXT NOT NULL DEFAULT 'Authorization',
+    inject_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_tools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'http',
+    schema_json TEXT NOT NULL DEFAULT '{}',
+    template_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxy_pool (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    scheme TEXT NOT NULL,
+    address TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 0,
+    last_check_ok INTEGER NOT NULL DEFAULT 0,
+    egress_ip TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -251,6 +496,55 @@ pub struct LlmTurnRecord {
     pub completion_tokens: u64,
 }
 
+/// Persisted command/tool approval rule (`string`, `regex`, or AST `argv_prefix`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRuleRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_kind: String,
+    pub pattern: String,
+    pub action: String,
+    pub created_at_ms: i64,
+}
+
+/// Persisted assessment coverage ledger row (`reported`, `no_issue_found`, `ruled_out`, `not_applicable`, `needs_followup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageEntryRecord {
+    pub id: String,
+    pub surface: String,
+    pub risk_area: String,
+    pub outcome: String,
+    pub evidence: String,
+    pub reason: String,
+    pub updated_at_ms: i64,
+}
+
+/// Persisted verification retest verdict for an existing finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingRetestRecord {
+    pub id: i64,
+    pub finding_id: String,
+    pub timestamp_ms: i64,
+    pub verdict: String,
+    pub status_code: Option<u16>,
+    pub summary: String,
+    pub evidence_blob_hash: Option<String>,
+}
+
+/// Persisted planner hypothesis row with explicit close/reopen evidence tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HypothesisRecord {
+    pub id: String,
+    pub hypothesis: String,
+    pub direction: String,
+    pub status: String,
+    pub close_reason: String,
+    pub new_evidence: String,
+    pub reopen_reason: String,
+    pub updated_at_ms: i64,
+}
+
 /// Persisted PoC replay execution receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocReplayRecord {
@@ -304,6 +598,10 @@ impl WorkspaceStore {
 
         apply_migration(&conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
         apply_migration(&conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
+        apply_migration(&conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
+        apply_migration(&conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
+        apply_migration(&conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
+        apply_migration(&conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1038,6 +1336,1633 @@ impl WorkspaceStore {
         )?;
         Ok(conn.last_insert_rowid())
     }
+
+    pub fn upsert_approval_rule(&self, rule: &ApprovalRuleRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO approval_rules (id, name, enabled, match_kind, pattern, action, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               enabled = excluded.enabled,
+               match_kind = excluded.match_kind,
+               pattern = excluded.pattern,
+               action = excluded.action",
+            params![
+                rule.id,
+                rule.name,
+                i32::from(rule.enabled),
+                rule.match_kind,
+                rule.pattern,
+                rule.action,
+                rule.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, match_kind, pattern, action, created_at_ms
+             FROM approval_rules ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled_i: i32 = row.get(2)?;
+            Ok(ApprovalRuleRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                enabled: enabled_i != 0,
+                match_kind: row.get(3)?,
+                pattern: row.get(4)?,
+                action: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_approval_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let affected = conn.execute("DELETE FROM approval_rules WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_coverage_entry(&self, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               surface = excluded.surface,
+               risk_area = excluded.risk_area,
+               outcome = excluded.outcome,
+               evidence = excluded.evidence,
+               reason = excluded.reason,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                entry.id,
+                entry.surface,
+                entry.risk_area,
+                entry.outcome,
+                entry.evidence,
+                entry.reason,
+                entry.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_coverage_entries(&self) -> Result<Vec<CoverageEntryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, surface, risk_area, outcome, evidence, reason, updated_at_ms
+             FROM coverage_entries ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CoverageEntryRecord {
+                id: row.get(0)?,
+                surface: row.get(1)?,
+                risk_area: row.get(2)?,
+                outcome: row.get(3)?,
+                evidence: row.get(4)?,
+                reason: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_finding_retest(
+        &self,
+        finding_id: &str,
+        timestamp_ms: i64,
+        verdict: &str,
+        status_code: Option<u16>,
+        summary: &str,
+        evidence_blob_hash: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                finding_id,
+                timestamp_ms,
+                verdict,
+                status_code.map(i64::from),
+                summary,
+                evidence_blob_hash
+            ],
+        )?;
+        if verdict == "fixed" {
+            let _ = conn.execute(
+                "UPDATE findings SET status = 'fixed' WHERE id = ?1",
+                params![finding_id],
+            );
+        }
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_finding_retests(
+        &self,
+        finding_id: Option<&str>,
+    ) -> Result<Vec<FindingRetestRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        if let Some(fid) = finding_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                 FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map(params![fid], map_retest_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                 FROM finding_retests ORDER BY id DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([], map_retest_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO workspace_kv (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at_ms = excluded.updated_at_ms",
+            params![key, value, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = conn.query_row(
+            "SELECT value FROM workspace_kv WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        );
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
+    pub fn upsert_hypothesis(&self, rec: &HypothesisRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO hypotheses (id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               hypothesis = excluded.hypothesis,
+               direction = excluded.direction,
+               status = excluded.status,
+               close_reason = excluded.close_reason,
+               new_evidence = excluded.new_evidence,
+               reopen_reason = excluded.reopen_reason,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                rec.id,
+                rec.hypothesis,
+                rec.direction,
+                rec.status,
+                rec.close_reason,
+                rec.new_evidence,
+                rec.reopen_reason,
+                rec.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hypotheses(&self) -> Result<Vec<HypothesisRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms
+             FROM hypotheses ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HypothesisRecord {
+                id: row.get(0)?,
+                hypothesis: row.get(1)?,
+                direction: row.get(2)?,
+                status: row.get(3)?,
+                close_reason: row.get(4)?,
+                new_evidence: row.get(5)?,
+                reopen_reason: row.get(6)?,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_luau_hook(&self, hook: &LuauHookRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO luau_hooks (id, name, phase, enabled, version, script, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               phase = excluded.phase,
+               enabled = excluded.enabled,
+               version = luau_hooks.version + 1,
+               script = excluded.script,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                hook.id,
+                hook.name,
+                hook.phase,
+                i32::from(hook.enabled),
+                hook.version,
+                hook.script,
+                hook.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_luau_hooks(&self) -> Result<Vec<LuauHookRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, phase, enabled, version, script, updated_at_ms
+             FROM luau_hooks ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LuauHookRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                phase: row.get(2)?,
+                enabled: row.get::<_, i32>(3)? != 0,
+                version: row.get(4)?,
+                script: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_luau_hook(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let affected = conn.execute("DELETE FROM luau_hooks WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn record_sse_event(&self, ev: &SseEventRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO sse_events (traffic_id, timestamp_ms, event_type, event_id, data_preview)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                ev.traffic_id,
+                ev.timestamp_ms,
+                ev.event_type,
+                ev.event_id,
+                ev.data_preview
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_sse_events(&self, limit: usize) -> Result<Vec<SseEventRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, traffic_id, timestamp_ms, event_type, event_id, data_preview
+             FROM sse_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(SseEventRecord {
+                id: row.get(0)?,
+                traffic_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+                event_type: row.get(3)?,
+                event_id: row.get(4)?,
+                data_preview: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_asset_intercept_rule(
+        &self,
+        rule: &AssetInterceptRuleRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO asset_intercept_rules (id, name, enabled, match_kind, pattern, action, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               enabled = excluded.enabled,
+               match_kind = excluded.match_kind,
+               pattern = excluded.pattern,
+               action = excluded.action",
+            params![
+                rule.id,
+                rule.name,
+                i32::from(rule.enabled),
+                rule.match_kind,
+                rule.pattern,
+                rule.action,
+                rule.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_asset_intercept_rules(&self) -> Result<Vec<AssetInterceptRuleRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, match_kind, pattern, action, created_at_ms
+             FROM asset_intercept_rules ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AssetInterceptRuleRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                enabled: row.get::<_, i32>(2)? != 0,
+                match_kind: row.get(3)?,
+                pattern: row.get(4)?,
+                action: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_asset_intercept_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let affected = conn.execute(
+            "DELETE FROM asset_intercept_rules WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn record_command_audit(&self, rec: &CommandAuditRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reasons_json = serde_json::to_string(&rec.risk_reasons)?;
+        conn.execute(
+            "INSERT INTO command_audit_log (timestamp_ms, command, risk_score, risk_reasons_json, decision, actor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.timestamp_ms,
+                rec.command,
+                i64::from(rec.risk_score),
+                reasons_json,
+                rec.decision,
+                rec.actor
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_command_audits(&self, limit: usize) -> Result<Vec<CommandAuditRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, command, risk_score, risk_reasons_json, decision, actor
+             FROM command_audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            let raw_reasons: String = row.get(4)?;
+            let reasons: Vec<String> = serde_json::from_str(&raw_reasons).unwrap_or_default();
+            let score: i64 = row.get(3)?;
+            Ok(CommandAuditRecord {
+                id: row.get(0)?,
+                timestamp_ms: row.get(1)?,
+                command: row.get(2)?,
+                risk_score: u8::try_from(score.clamp(0, 100)).unwrap_or(0),
+                risk_reasons: reasons,
+                decision: row.get(5)?,
+                actor: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_alert_delivery(&self, rec: &AlertDeliveryRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO alert_deliveries (channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.channel_id,
+                rec.channel_name,
+                rec.timestamp_ms,
+                rec.status,
+                rec.http_status.map(i64::from),
+                rec.latency_ms,
+                rec.error_text,
+                rec.payload_json
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_alert_deliveries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AlertDeliveryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(50);
+        let mut stmt = conn.prepare(
+            "SELECT id, channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json
+             FROM alert_deliveries ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            let status_code: Option<i64> = row.get(5)?;
+            Ok(AlertDeliveryRecord {
+                id: row.get(0)?,
+                channel_id: row.get(1)?,
+                channel_name: row.get(2)?,
+                timestamp_ms: row.get(3)?,
+                status: row.get(4)?,
+                http_status: status_code.and_then(|v| u16::try_from(v).ok()),
+                latency_ms: row.get(6)?,
+                error_text: row.get(7)?,
+                payload_json: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn bind_finding_evidence(&self, rec: &FindingEvidenceRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                rec.finding_id,
+                rec.traffic_id,
+                rec.poe_level,
+                rec.note,
+                rec.created_at_ms
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_finding_evidence(
+        &self,
+        finding_id: Option<&str>,
+    ) -> Result<Vec<FindingEvidenceRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        if let Some(fid) = finding_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
+                 FROM finding_evidence WHERE finding_id = ?1 ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map(params![fid], map_evidence_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
+                 FROM finding_evidence ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map([], map_evidence_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_finding_triage(&self, rec: &FindingTriageRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(finding_id) DO UPDATE SET
+               fingerprint = CASE WHEN excluded.fingerprint != '' THEN excluded.fingerprint ELSE finding_triage.fingerprint END,
+               poe_level = excluded.poe_level,
+               triage_status = excluded.triage_status,
+               verification_note = excluded.verification_note,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                rec.finding_id,
+                rec.fingerprint,
+                rec.poe_level,
+                rec.triage_status,
+                rec.verification_note,
+                rec.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_finding_triages(&self) -> Result<Vec<FindingTriageRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms
+             FROM finding_triage ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FindingTriageRecord {
+                finding_id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                poe_level: row.get(2)?,
+                triage_status: row.get(3)?,
+                verification_note: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_finding_by_fingerprint(&self, fp: &str) -> Result<Option<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = conn
+            .query_row(
+                "SELECT finding_id FROM finding_triage WHERE fingerprint = ?1 LIMIT 1",
+                params![fp],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        Ok(res)
+    }
+
+    pub fn record_passive_alert(&self, alert: &PassiveAlertRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR IGNORE INTO passive_alerts (traffic_id, rule_id, severity, title, host, path, evidence, promoted_finding_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                alert.traffic_id,
+                alert.rule_id,
+                alert.severity,
+                alert.title,
+                alert.host,
+                alert.path,
+                alert.evidence,
+                alert.promoted_finding_id,
+                alert.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_passive_alerts(&self, limit: usize) -> Result<Vec<PassiveAlertRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(200);
+        let mut stmt = conn.prepare(
+            "SELECT id, traffic_id, rule_id, severity, title, host, path, evidence, promoted_finding_id, created_at_ms
+             FROM passive_alerts ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(PassiveAlertRecord {
+                id: row.get(0)?,
+                traffic_id: row.get(1)?,
+                rule_id: row.get(2)?,
+                severity: row.get(3)?,
+                title: row.get(4)?,
+                host: row.get(5)?,
+                path: row.get(6)?,
+                evidence: row.get(7)?,
+                promoted_finding_id: row.get(8)?,
+                created_at_ms: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_passive_alert_promoted(
+        &self,
+        alert_id: i64,
+        finding_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE passive_alerts SET promoted_finding_id = ?1 WHERE id = ?2",
+            params![finding_id, alert_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_task_goal(&self, goal: &TaskGoalRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO task_goals (id, title, constraint_rule, status, proof_traffic_id, proof_note, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               constraint_rule = excluded.constraint_rule,
+               status = excluded.status,
+               proof_traffic_id = excluded.proof_traffic_id,
+               proof_note = excluded.proof_note,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                goal.id,
+                goal.title,
+                goal.constraint_rule,
+                goal.status,
+                goal.proof_traffic_id,
+                goal.proof_note,
+                goal.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_task_goals(&self) -> Result<Vec<TaskGoalRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, title, constraint_rule, status, proof_traffic_id, proof_note, updated_at_ms
+             FROM task_goals ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TaskGoalRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                constraint_rule: row.get(2)?,
+                status: row.get(3)?,
+                proof_traffic_id: row.get(4)?,
+                proof_note: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rsi_lesson(&self, lesson: &RsiLessonRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO rsi_lessons (id, title, lesson, category, mode, evidence_count, withdrawn, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               lesson = excluded.lesson,
+               category = excluded.category,
+               mode = excluded.mode,
+               evidence_count = excluded.evidence_count,
+               withdrawn = excluded.withdrawn,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                lesson.id,
+                lesson.title,
+                lesson.lesson,
+                lesson.category,
+                lesson.mode,
+                lesson.evidence_count,
+                i32::from(lesson.withdrawn),
+                lesson.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rsi_lessons(&self) -> Result<Vec<RsiLessonRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, title, lesson, category, mode, evidence_count, withdrawn, updated_at_ms
+             FROM rsi_lessons ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RsiLessonRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                lesson: row.get(2)?,
+                category: row.get(3)?,
+                mode: row.get(4)?,
+                evidence_count: row.get(5)?,
+                withdrawn: row.get::<_, i32>(6)? != 0,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_llm_turns(&self, limit: usize) -> Result<Vec<LlmTurnRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens
+             FROM llm_sessions ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(LlmTurnRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_index: row.get(2)?,
+                timestamp_ms: row.get(3)?,
+                provider: row.get(4)?,
+                model: row.get(5)?,
+                request_json: row.get(6)?,
+                response_json: row.get(7)?,
+                prompt_tokens: row.get(8)?,
+                completion_tokens: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_traffic_annotation(
+        &self,
+        ann: &TrafficAnnotationRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tags_json = serde_json::to_string(&ann.tags)?;
+        conn.execute(
+            "INSERT INTO traffic_annotations (traffic_id, color, bookmarked, tags_json, note, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(traffic_id) DO UPDATE SET
+               color = excluded.color,
+               bookmarked = excluded.bookmarked,
+               tags_json = excluded.tags_json,
+               note = excluded.note,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                ann.traffic_id,
+                ann.color,
+                i32::from(ann.bookmarked),
+                tags_json,
+                ann.note,
+                ann.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_traffic_annotations(
+        &self,
+    ) -> Result<HashMap<i64, TrafficAnnotationRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT traffic_id, color, bookmarked, tags_json, note, updated_at_ms FROM traffic_annotations",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tags_raw: String = row.get(3)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            Ok(TrafficAnnotationRecord {
+                traffic_id: row.get(0)?,
+                color: row.get(1)?,
+                bookmarked: row.get::<_, i32>(2)? != 0,
+                tags,
+                note: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let rec = r?;
+            out.insert(rec.traffic_id, rec);
+        }
+        Ok(out)
+    }
+
+    pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO oast_callbacks (token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                cb.token,
+                cb.label,
+                cb.method,
+                cb.path,
+                cb.headers_json,
+                cb.body_preview,
+                cb.remote_addr,
+                cb.timestamp_ms
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
+             FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(OastCallbackRecord {
+                id: row.get(0)?,
+                token: row.get(1)?,
+                label: row.get(2)?,
+                method: row.get(3)?,
+                path: row.get(4)?,
+                headers_json: row.get(5)?,
+                body_preview: row.get(6)?,
+                remote_addr: row.get(7)?,
+                timestamp_ms: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_audit_template(&self, tpl: &AuditTemplateRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO audit_templates (id, name, severity, enabled, yaml_text, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               severity = excluded.severity,
+               enabled = excluded.enabled,
+               yaml_text = excluded.yaml_text,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                tpl.id,
+                tpl.name,
+                tpl.severity,
+                i32::from(tpl.enabled),
+                tpl.yaml_text,
+                tpl.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit_templates(&self) -> Result<Vec<AuditTemplateRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, severity, enabled, yaml_text, updated_at_ms
+             FROM audit_templates ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuditTemplateRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                severity: row.get(2)?,
+                enabled: row.get::<_, i32>(3)? != 0,
+                yaml_text: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_audit_template(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM audit_templates WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_session_cookie(&self, c: &SessionCookieRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO session_cookies (id, domain, path, name, value, secure, http_only, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               value = excluded.value,
+               secure = excluded.secure,
+               http_only = excluded.http_only,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                c.id,
+                c.domain,
+                c.path,
+                c.name,
+                c.value,
+                i32::from(c.secure),
+                i32::from(c.http_only),
+                c.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_session_cookies(&self) -> Result<Vec<SessionCookieRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, domain, path, name, value, secure, http_only, updated_at_ms
+             FROM session_cookies ORDER BY domain ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SessionCookieRecord {
+                id: row.get(0)?,
+                domain: row.get(1)?,
+                path: row.get(2)?,
+                name: row.get(3)?,
+                value: row.get(4)?,
+                secure: row.get::<_, i32>(5)? != 0,
+                http_only: row.get::<_, i32>(6)? != 0,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_session_cookie(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM session_cookies WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_auth_macro(&self, m: &AuthMacroRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO auth_macros (id, name, login_method, login_url, login_body, extract_kind, extract_pattern, inject_header, inject_prefix, enabled, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               login_method = excluded.login_method,
+               login_url = excluded.login_url,
+               login_body = excluded.login_body,
+               extract_kind = excluded.extract_kind,
+               extract_pattern = excluded.extract_pattern,
+               inject_header = excluded.inject_header,
+               inject_prefix = excluded.inject_prefix,
+               enabled = excluded.enabled,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                m.id,
+                m.name,
+                m.login_method,
+                m.login_url,
+                m.login_body,
+                m.extract_kind,
+                m.extract_pattern,
+                m.inject_header,
+                m.inject_prefix,
+                i32::from(m.enabled),
+                m.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, login_method, login_url, login_body, extract_kind, extract_pattern, inject_header, inject_prefix, enabled, updated_at_ms
+             FROM auth_macros ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuthMacroRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                login_method: row.get(2)?,
+                login_url: row.get(3)?,
+                login_body: row.get(4)?,
+                extract_kind: row.get(5)?,
+                extract_pattern: row.get(6)?,
+                inject_header: row.get(7)?,
+                inject_prefix: row.get(8)?,
+                enabled: row.get::<_, i32>(9)? != 0,
+                updated_at_ms: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_auth_macro(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM auth_macros WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_custom_tool(&self, t: &CustomToolRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO custom_tools (id, name, description, kind, schema_json, template_json, enabled, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               kind = excluded.kind,
+               schema_json = excluded.schema_json,
+               template_json = excluded.template_json,
+               enabled = excluded.enabled,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                t.id,
+                t.name,
+                t.description,
+                t.kind,
+                t.schema_json,
+                t.template_json,
+                i32::from(t.enabled),
+                t.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, kind, schema_json, template_json, enabled, updated_at_ms
+             FROM custom_tools ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CustomToolRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                kind: row.get(3)?,
+                schema_json: row.get(4)?,
+                template_json: row.get(5)?,
+                enabled: row.get::<_, i32>(6)? != 0,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_custom_tool(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM custom_tools WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn upsert_proxy_pool_entry(&self, p: &ProxyPoolRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.active {
+            let _ = conn.execute("UPDATE proxy_pool SET active = 0", []);
+        }
+        conn.execute(
+            "INSERT INTO proxy_pool (id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               label = excluded.label,
+               scheme = excluded.scheme,
+               address = excluded.address,
+               enabled = excluded.enabled,
+               active = excluded.active,
+               last_check_ok = excluded.last_check_ok,
+               egress_ip = excluded.egress_ip,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                p.id,
+                p.label,
+                p.scheme,
+                p.address,
+                i32::from(p.enabled),
+                i32::from(p.active),
+                i32::from(p.last_check_ok),
+                p.egress_ip,
+                p.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_proxy_pool(&self) -> Result<Vec<ProxyPoolRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms
+             FROM proxy_pool ORDER BY active DESC, updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ProxyPoolRecord {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                scheme: row.get(2)?,
+                address: row.get(3)?,
+                enabled: row.get::<_, i32>(4)? != 0,
+                active: row.get::<_, i32>(5)? != 0,
+                last_check_ok: row.get::<_, i32>(6)? != 0,
+                egress_ip: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_proxy_pool_entry(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn purge_traffic_by_host(&self, host: &str) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute(
+            "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
+            params![host],
+        );
+        let deleted = conn.execute(
+            "DELETE FROM traffic_exchanges WHERE host = ?1",
+            params![host],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn purge_all_traffic(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute("DELETE FROM traffic_fts", []);
+        let _ = conn.execute("DELETE FROM traffic_annotations", []);
+        let deleted = conn.execute("DELETE FROM traffic_exchanges", [])?;
+        Ok(deleted)
+    }
+
+    pub fn referenced_blob_hashes(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut set = HashSet::new();
+        for sql in [
+            "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
+            "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
+            "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
+            "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
+            "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for h in rows.flatten() {
+                    set.insert(h);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn compact_storage(&self) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute(
+            "INSERT INTO traffic_fts(traffic_fts) VALUES('optimize')",
+            [],
+        );
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficAnnotationRecord {
+    pub traffic_id: i64,
+    pub color: String,
+    pub bookmarked: bool,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OastCallbackRecord {
+    pub id: i64,
+    pub token: String,
+    pub label: String,
+    pub method: String,
+    pub path: String,
+    pub headers_json: String,
+    pub body_preview: String,
+    pub remote_addr: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditTemplateRecord {
+    pub id: String,
+    pub name: String,
+    pub severity: String,
+    pub enabled: bool,
+    pub yaml_text: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCookieRecord {
+    pub id: String,
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+    pub value: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMacroRecord {
+    pub id: String,
+    pub name: String,
+    pub login_method: String,
+    pub login_url: String,
+    pub login_body: String,
+    pub extract_kind: String,
+    pub extract_pattern: String,
+    pub inject_header: String,
+    pub inject_prefix: String,
+    pub enabled: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomToolRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub schema_json: String,
+    pub template_json: String,
+    pub enabled: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPoolRecord {
+    pub id: String,
+    pub label: String,
+    pub scheme: String,
+    pub address: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub last_check_ok: bool,
+    pub egress_ip: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LuauHookRecord {
+    pub id: String,
+    pub name: String,
+    pub phase: String,
+    pub enabled: bool,
+    pub version: i64,
+    pub script: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SseEventRecord {
+    pub id: i64,
+    pub traffic_id: Option<i64>,
+    pub timestamp_ms: i64,
+    pub event_type: String,
+    pub event_id: String,
+    pub data_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetInterceptRuleRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_kind: String,
+    pub pattern: String,
+    pub action: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandAuditRecord {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub command: String,
+    pub risk_score: u8,
+    pub risk_reasons: Vec<String>,
+    pub decision: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertDeliveryRecord {
+    pub id: i64,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub timestamp_ms: i64,
+    pub status: String,
+    pub http_status: Option<u16>,
+    pub latency_ms: i64,
+    pub error_text: String,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingEvidenceRecord {
+    pub id: i64,
+    pub finding_id: String,
+    pub traffic_id: i64,
+    pub poe_level: String,
+    pub note: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingTriageRecord {
+    pub finding_id: String,
+    pub fingerprint: String,
+    pub poe_level: String,
+    pub triage_status: String,
+    pub verification_note: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassiveAlertRecord {
+    pub id: i64,
+    pub traffic_id: Option<i64>,
+    pub rule_id: String,
+    pub severity: String,
+    pub title: String,
+    pub host: String,
+    pub path: String,
+    pub evidence: String,
+    pub promoted_finding_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskGoalRecord {
+    pub id: String,
+    pub title: String,
+    pub constraint_rule: String,
+    pub status: String,
+    pub proof_traffic_id: Option<i64>,
+    pub proof_note: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsiLessonRecord {
+    pub id: String,
+    pub title: String,
+    pub lesson: String,
+    pub category: String,
+    pub mode: String,
+    pub evidence_count: i64,
+    pub withdrawn: bool,
+    pub updated_at_ms: i64,
+}
+
+fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingEvidenceRecord> {
+    Ok(FindingEvidenceRecord {
+        id: row.get(0)?,
+        finding_id: row.get(1)?,
+        traffic_id: row.get(2)?,
+        poe_level: row.get(3)?,
+        note: row.get(4)?,
+        created_at_ms: row.get(5)?,
+    })
+}
+
+fn map_retest_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRetestRecord> {
+    let sc: Option<i64> = row.get(4)?;
+    Ok(FindingRetestRecord {
+        id: row.get(0)?,
+        finding_id: row.get(1)?,
+        timestamp_ms: row.get(2)?,
+        verdict: row.get(3)?,
+        status_code: sc.and_then(|v| u16::try_from(v).ok()),
+        summary: row.get(5)?,
+        evidence_blob_hash: row.get(6)?,
+    })
 }
 
 fn apply_migration(conn: &Connection, name: &str, sql: &str) -> Result<(), StoreError> {

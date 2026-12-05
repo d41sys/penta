@@ -66,6 +66,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -319,6 +334,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -1838,6 +1863,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "hex",
  "penta-core",
  "penta-lab",
  "penta-plugins",
@@ -1847,8 +1873,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1874,11 +1902,13 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "flate2",
  "petgraph",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -1900,6 +1930,7 @@ dependencies = [
 name = "penta-plugins"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "hex",
  "mlua",
@@ -1913,6 +1944,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "zip",
 ]
 
@@ -1926,6 +1958,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "rand 0.9.5",
+ "regex",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -1936,7 +1969,11 @@ dependencies = [
 name = "penta-proxy"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
+ "brotli-decompressor",
  "bytes",
+ "flate2",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1944,9 +1981,12 @@ dependencies = [
  "penta-policy",
  "rcgen",
  "regex",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

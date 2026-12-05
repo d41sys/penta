@@ -1,22 +1,48 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
+pub mod archive;
 pub mod blobs;
+pub mod dsl;
 pub mod events;
+pub mod export;
 pub mod graph;
 pub mod har;
+pub mod httpql;
+pub mod notify;
 pub mod store;
 pub mod workspace;
 
-pub use blobs::{BlobError, BlobStore};
+pub use archive::{
+    ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
+    restore_workspace_archive,
+};
+pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use dsl::{
+    DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
+};
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
+pub use export::{
+    EnrichedFinding, enrich_findings, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif,
+};
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
 pub use har::{HarError, export_traffic_har, import_traffic_har};
+pub use httpql::{HttpqlError, filter_traffic_httpql};
+pub use notify::{
+    AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
+    severity_rank, should_dispatch_alert,
+};
 pub use store::{
-    FindingRecord, IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord,
-    StoreError, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
+    AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
+    FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord,
+    HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord, OastCallbackRecord,
+    PassiveAlertRecord, PersistedRewriteRule, PocReplayRecord, ProxyPoolRecord, RsiLessonRecord,
+    SessionCookieRecord, SseEventRecord, StoreError, TaskGoalRecord, TrafficAnnotationRecord,
+    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -77,7 +103,14 @@ mod tests {
         let store = WorkspaceStore::open(&layout.db_file)?;
         assert_eq!(
             store.applied_migrations()?,
-            vec!["0001_initial_schema", "0002_production_fts_and_ledgers"]
+            vec![
+                "0001_initial_schema",
+                "0002_production_fts_and_ledgers",
+                "0003_artex_parity_ledgers",
+                "0004_hypotheses_and_extensions",
+                "0005_full_security_workbench",
+                "0006_round3_workbench"
+            ]
         );
 
         store.upsert_asset(

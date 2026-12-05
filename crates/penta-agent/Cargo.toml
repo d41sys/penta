@@ -9,6 +9,7 @@ description = "2-phase LLM orchestration, model-tier routing, AES-GCM Credential
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
+hex.workspace = true
 penta-core = { path = "../penta-core" }
 penta-plugins = { path = "../penta-plugins" }
 penta-policy = { path = "../penta-policy" }
@@ -17,8 +18,10 @@ rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 penta-lab = { path = "../penta-lab" }

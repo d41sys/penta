@@ -5,9 +5,13 @@ export type PaneKind =
   | "history"
   | "intercept"
   | "repeater"
+  | "decoder"
+  | "intruder"
+  | "comparer"
   | "findings"
   | "graph"
   | "agent"
+  | "dashboard"
   | "tools"
   | "notes"
   | "settings";
@@ -226,4 +230,530 @@ export interface WorkspaceInfoPayload {
   lab_base_url: string | null;
   intercept_enabled: boolean;
   vault_roles: VaultRoleItem[];
+}
+
+export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
+
+export interface NoiseProfileSpecItem {
+  profile: NoiseProfileName;
+  requests_per_second: number;
+  burst: number;
+  max_concurrency: number;
+  jitter_ms: number;
+  backoff_on_429_ms: number;
+  prompt_guidance: string;
+}
+
+export interface ApprovalRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_kind: "string" | "regex" | "argv_prefix";
+  pattern: string;
+  action: "allow" | "ask" | "deny";
+  created_at_ms: number;
+}
+
+export type CoverageOutcome =
+  | "reported"
+  | "no_issue_found"
+  | "ruled_out"
+  | "not_applicable"
+  | "needs_followup";
+
+export interface CoverageEntryItem {
+  id: string;
+  surface: string;
+  risk_area: string;
+  outcome: CoverageOutcome;
+  evidence: string;
+  reason: string;
+  updated_at_ms: number;
+}
+
+export interface FindingRetestItem {
+  id: number;
+  finding_id: string;
+  timestamp_ms: number;
+  verdict: "reproduced" | "fixed" | "inconclusive";
+  status_code?: number | null;
+  summary: string;
+}
+
+export interface KnowledgeEntryItem {
+  id: string;
+  framework: string;
+  title: string;
+  summary: string;
+  verification_focus: string;
+  remediation: string;
+  tags: string[];
+}
+
+export interface PlaybookSkillItem {
+  id: string;
+  name: string;
+  summary: string;
+  category: string;
+  builtin: boolean;
+  markdown: string;
+}
+
+export interface SideQuestionAnswer {
+  answer: string;
+  used_llm: boolean;
+  findings_count: number;
+  traffic_count: number;
+  coverage_count: number;
+}
+
+export interface LlmPoolProfileItem {
+  id: string;
+  name: string;
+  provider: "anthropic" | "open_ai_compatible" | "ollama";
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface BreakerStatusItem {
+  profile_id: string;
+  consecutive_failures: number;
+  trip_count: number;
+  open_until_ms: number;
+  is_open: boolean;
+  last_error?: string | null;
+}
+
+export interface AssetEnrichmentItem {
+  target_url: string;
+  host: string;
+  resolved_ips: string[];
+  status_code?: number | null;
+  title?: string | null;
+  server_header?: string | null;
+  missing_security_headers: string[];
+  nodes_added: number;
+  edges_added: number;
+}
+
+export interface Socks5StatusItem {
+  running: boolean;
+  listen_addr?: string | null;
+  connections_total: number;
+}
+
+export interface RemoteMcpServerItem {
+  id: string;
+  name: string;
+  endpoint_url: string;
+  auth_header?: string | null;
+  allow_local: boolean;
+  enabled: boolean;
+}
+
+export interface RemoteMcpProbeItem {
+  server_id: string;
+  protocol: string;
+  tools: Array<{ name: string; description: string }>;
+}
+
+export interface AlertChannelItem {
+  id: string;
+  name: string;
+  kind: "slack" | "discord" | "telegram" | "ding_talk" | "feishu" | "we_com" | "webhook";
+  endpoint_url: string;
+  min_severity: "critical" | "high" | "medium" | "low";
+  enabled: boolean;
+}
+
+export interface HypothesisItem {
+  id: string;
+  hypothesis: string;
+  direction: string;
+  status: "open" | "closed";
+  close_reason: string;
+  new_evidence: string;
+  reopen_reason: string;
+  updated_at_ms: number;
+}
+
+export interface LuauHookItem {
+  id: string;
+  name: string;
+  phase: "request" | "response";
+  enabled: boolean;
+  version: number;
+  script: string;
+  updated_at_ms: number;
+}
+
+export interface SseEventItem {
+  id: number;
+  traffic_id?: number | null;
+  timestamp_ms: number;
+  event_type: string;
+  event_id: string;
+  data_preview: string;
+}
+
+export interface AssetInterceptRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_kind: "host" | "domain_suffix" | "ip" | "cidr";
+  pattern: string;
+  action: "allow" | "ask" | "block";
+  created_at_ms: number;
+}
+
+export interface CommandAuditItem {
+  id: number;
+  timestamp_ms: number;
+  command: string;
+  risk_score: number;
+  risk_reasons: string[];
+  decision: string;
+  actor: string;
+}
+
+export interface AlertDeliveryItem {
+  id: number;
+  channel_id: string;
+  channel_name: string;
+  timestamp_ms: number;
+  status: string;
+  http_status?: number | null;
+  latency_ms: number;
+  error_text: string;
+  payload_json: string;
+}
+
+export interface FindingEvidenceItem {
+  id: number;
+  finding_id: string;
+  traffic_id: number;
+  poe_level: string;
+  note: string;
+  created_at_ms: number;
+}
+
+export interface FindingTriageItem {
+  finding_id: string;
+  fingerprint: string;
+  poe_level: string;
+  triage_status: string;
+  verification_note: string;
+  updated_at_ms: number;
+}
+
+export interface PassiveAlertItem {
+  id: number;
+  traffic_id?: number | null;
+  rule_id: string;
+  severity: string;
+  title: string;
+  host: string;
+  path: string;
+  evidence: string;
+  promoted_finding_id?: string | null;
+  created_at_ms: number;
+}
+
+export interface SiteMapHostItem {
+  host: string;
+  total_requests: number;
+  endpoints: Array<{
+    path: string;
+    methods: string[];
+    status_codes: number[];
+    exchange_count: number;
+    latest_traffic_id?: number | null;
+  }>;
+}
+
+export interface SearchableAssetItem {
+  id: string;
+  kind: string;
+  label: string;
+  domain: string;
+  ip: string;
+  method: string;
+  technology: string;
+  status_code?: number | null;
+  port?: number | null;
+}
+
+export interface WorkspaceFileItem {
+  path: string;
+  is_dir: boolean;
+  bytes: number;
+}
+
+export interface HostPaceStatsItem {
+  host: string;
+  requests_total: number;
+  throttle_events: number;
+  backoff_active: boolean;
+}
+
+export interface DecoderStepSpec {
+  op:
+    | "url_encode"
+    | "url_decode"
+    | "base64_encode"
+    | "base64_decode"
+    | "base64_url_encode"
+    | "base64_url_decode"
+    | "hex_encode"
+    | "hex_decode"
+    | "html_encode"
+    | "html_decode"
+    | "unicode_escape"
+    | "unicode_unescape"
+    | "gzip_base64_compress"
+    | "gzip_base64_decompress"
+    | "sha256_hex"
+    | "hmac_sha256_hex";
+  secret?: string;
+}
+
+export interface DecoderPipelineItem {
+  final_output: string;
+  steps: Array<{
+    step_index: number;
+    label: string;
+    output: string;
+    error?: string | null;
+  }>;
+}
+
+export interface JwtInspectionItem {
+  valid_structure: boolean;
+  algorithm: string;
+  header_json: unknown;
+  payload_json: unknown;
+  signature_b64: string;
+  expired?: boolean | null;
+  findings: Array<{ severity: string; code: string; message: string }>;
+}
+
+export interface IntruderRowItem {
+  index: number;
+  payloads: string[];
+  url: string;
+  status_code?: number | null;
+  response_bytes: number;
+  duration_ms: number;
+  traffic_id?: number | null;
+  anomaly: boolean;
+  error?: string | null;
+}
+
+export interface IntruderRunItem {
+  total_sent: number;
+  baseline_status?: number | null;
+  baseline_bytes: number;
+  rows: IntruderRowItem[];
+}
+
+export interface DiffResultItem {
+  added_lines: number;
+  removed_lines: number;
+  equal_lines: number;
+  left_bytes: number;
+  right_bytes: number;
+  lines: Array<{
+    op: "equal" | "removed" | "added";
+    left_line?: number | null;
+    right_line?: number | null;
+    text: string;
+  }>;
+}
+
+export interface WorkspaceAnalyticsItem {
+  traffic_count: number;
+  findings_total: number;
+  findings_verified: number;
+  passive_alerts_count: number;
+  coverage_count: number;
+  hypotheses_open: number;
+  llm_turns_total: number;
+  llm_prompt_tokens: number;
+  llm_completion_tokens: number;
+  command_audits_count: number;
+}
+
+export interface LlmTelemetryItem {
+  id: number;
+  session_id: string;
+  turn_index: number;
+  timestamp_ms: number;
+  provider: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
+export interface TaskGoalItem {
+  id: string;
+  title: string;
+  constraint_rule: string;
+  status: string;
+  proof_traffic_id?: number | null;
+  proof_note: string;
+  updated_at_ms: number;
+}
+
+export interface RsiLessonItem {
+  id: string;
+  title: string;
+  lesson: string;
+  category: string;
+  mode: "off" | "shadow" | "inject";
+  evidence_count: number;
+  withdrawn: boolean;
+  updated_at_ms: number;
+}
+
+export interface TrafficAnnotationItem {
+  traffic_id: number;
+  color: string;
+  bookmarked: boolean;
+  tags: string[];
+  note: string;
+  updated_at_ms: number;
+}
+
+export interface EntropyReportItem {
+  sample_count: number;
+  unique_count: number;
+  min_length: number;
+  max_length: number;
+  avg_length: number;
+  charset_size: number;
+  shannon_bits_per_char: number;
+  effective_bits: number;
+  monobit_ones_ratio: number;
+  grade: string;
+  findings: string[];
+}
+
+export interface OastStatusItem {
+  running: boolean;
+  listen_addr?: string | null;
+  sample_url?: string | null;
+  hits_total: number;
+}
+
+export interface OastCallbackItem {
+  id: number;
+  token: string;
+  label: string;
+  method: string;
+  path: string;
+  headers_json: string;
+  body_preview: string;
+  remote_addr: string;
+  timestamp_ms: number;
+}
+
+export type SnippetLang = "curl" | "python_requests" | "js_fetch" | "go_net_http" | "httpie";
+
+export interface AuditTemplateItem {
+  id: string;
+  name: string;
+  severity: string;
+  enabled: boolean;
+  yaml_text: string;
+  updated_at_ms: number;
+}
+
+export interface TemplateEvalItem {
+  template_id: string;
+  name: string;
+  severity: string;
+  matched: boolean;
+  evidence: string;
+}
+
+export interface SessionCookieItem {
+  id: string;
+  domain: string;
+  path: string;
+  name: string;
+  value: string;
+  secure: boolean;
+  http_only: boolean;
+  updated_at_ms: number;
+}
+
+export interface AuthMacroItem {
+  id: string;
+  name: string;
+  login_method: string;
+  login_url: string;
+  login_body: string;
+  extract_kind: string;
+  extract_pattern: string;
+  inject_header: string;
+  inject_prefix: string;
+  enabled: boolean;
+  updated_at_ms: number;
+}
+
+export interface CustomToolItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: "http" | "command";
+  schema_json: string;
+  template_json: string;
+  enabled: boolean;
+  updated_at_ms: number;
+}
+
+export interface CustomToolDryRunItem {
+  kind: string;
+  rendered_target: string;
+  rendered_body: string;
+  policy_decision: string;
+  policy_reason: string;
+}
+
+export interface ArchiveSummaryItem {
+  archive_path: string;
+  file_count: number;
+  total_bytes: number;
+  archive_blake3: string;
+}
+
+export interface ProxyPoolItem {
+  id: string;
+  label: string;
+  scheme: string;
+  address: string;
+  enabled: boolean;
+  active: boolean;
+  last_check_ok: boolean;
+  egress_ip: string;
+  updated_at_ms: number;
+}
+
+export interface AssessmentIdentityItem {
+  enabled: boolean;
+  engagement_ref: string;
+  allowed_origins: string[];
+}
+
+export interface StorageGcSummaryItem {
+  vacuumed: boolean;
+  blob_gc: {
+    files_removed: number;
+    bytes_freed: number;
+    files_retained: number;
+    bytes_retained: number;
+  };
 }

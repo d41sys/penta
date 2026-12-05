@@ -1,22 +1,29 @@
 //! Zero-bloat JIT plugin host: `plugin.yaml`, SHA-256 verification, Tier 0/1/2 runtimes,
 //! dual-direction MCP, and sandboxed Luau (`mlua`) scripting.
 
+pub mod custom_tool;
 pub mod installer;
 pub mod luau;
 pub mod manifest;
 pub mod mcp;
+pub mod mcp_http;
 pub mod registry;
 pub mod runner;
 
+pub use custom_tool::{CustomToolDryRunResult, CustomToolTemplate, dry_run_custom_tool};
 pub use installer::{
     InstallError, InstalledArtifact, PluginExecutionReport, current_platform_key,
     execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe, install_artifact_bytes,
     install_artifact_from_url, install_plugin_from_manifest, verify_and_load_signed_registry,
 };
-pub use luau::{LuauError, run_sandboxed_parser};
+pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser};
 pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, handle_mcp_server_request,
+};
+pub use mcp_http::{
+    McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
+    RemoteMcpToolInfo, call_remote_mcp_tool, probe_remote_mcp_tools,
 };
 pub use registry::{PluginRegistry, RegistryEntry, RegistryError, sha256_hex, verify_sha256};
 pub use runner::{

@@ -10,25 +10,51 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
-    AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, CredentialVault,
-    HttpLlmBackend, LlmProviderKind, MentorCard, MentorLens, ModelProfile, run_autonomous_loop,
-    run_two_phase_assessment,
+    AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
+    BreakerStatus, CredentialVault, KnowledgeEntry, LlmPool, LlmPoolEntry, LlmProviderKind,
+    MentorCard, MentorLens, ModelProfile, PlaybookSkill, ScanFormat, ScanIngestionReport,
+    SideQuestionResponse,
+    answer_side_question, compute_finding_fingerprint, ingest_scan_output, list_playbook_skills,
+    run_autonomous_loop, run_two_phase_assessment, save_playbook_skill, search_knowledge,
 };
 use penta_core::{
-    Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
-    ExplorationStatus, FindingRecord, GraphSnapshot, IntegrityReport, PersistedRewriteRule,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore, export_traffic_har,
+    Actor, AlertChannelConfig, AlertDeliveryRecord, AlertSnapshot, ApprovalRuleRecord,
+    ArchiveSummary, AssetInterceptRuleRecord, AssetKind, AssetNode, AuditTemplateRecord,
+    AuthMacroRecord, BlobGcReport, BlobStore, CommandAuditRecord, CoverageEntryRecord,
+    CustomToolRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
+    FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
+    HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord, OastCallbackRecord,
+    PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord, SearchableAsset,
+    SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord,
+    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent, WorkspaceStore,
+    build_site_map, enrich_findings, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
+    export_workspace_archive, filter_assets_dsl, filter_traffic_httpql, render_alert_payload,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
-    PluginManifest, PluginRegistry, Tier0ProbeResult, run_tier0_http_probe,
+    CustomToolDryRunResult, CustomToolTemplate, PluginManifest, PluginRegistry,
+    RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig, Tier0ProbeResult,
+    call_remote_mcp_tool, dry_run_custom_tool, probe_remote_mcp_tools, run_luau_http_hook,
+    run_tier0_http_probe,
 };
 use penta_policy::{
-    PolicyDecision, ScopePolicy, WorkspaceRoot, evaluate_shell_command,
+    ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity, EgressPacer,
+    HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, ScopePolicy, WorkspaceRoot,
+    evaluate_approval_rules, evaluate_shell_command, score_command_risk,
+    validate_always_allow_prefix, validate_upstream_proxy_url,
 };
 use penta_proxy::{
-    InterceptResolution, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
-    RoleDiffResult, RunningProxy, diff_role_replay, replay_request, start_proxy,
+    ApiImportResult, AssetEnrichmentResult, AuthMacroOutcome, DecoderPipelineResult, DecoderStep,
+    DiffResult, EntropyReport, InterceptResolution, IntruderConfig, IntruderRunResult,
+    JwtInspectionResult, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
+    RoleDiffResult, RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang,
+    TemplateEvalResult, analyze_token_samples, builtin_intruder_presets, compute_text_diff,
+    decode_body_for_text, diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts,
+    enrich_asset_target, evaluate_yaml_template, execute_auth_macro, generate_request_snippet,
+    import_api_schema, inspect_jwt, parse_yaml_template, replay_request, run_decoder_pipeline,
+    run_intruder_batch, sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy,
+    start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::Serialize;
@@ -69,6 +95,10 @@ struct DesktopState {
     mentor: Mutex<MentorLens>,
     active_lab: Mutex<Option<RunningLab>>,
     active_proxy: Mutex<Option<RunningProxy>>,
+    active_socks5: Mutex<Option<RunningSocks5Proxy>>,
+    active_oast: Mutex<Option<RunningOastCatcher>>,
+    llm_breakers: BreakerRegistry,
+    pacer: Mutex<EgressPacer>,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
 }
 
@@ -618,18 +648,36 @@ async fn run_autonomous_agent(
         "ollama" => LlmProviderKind::Ollama,
         _ => LlmProviderKind::OpenAiCompatible,
     };
-    let backend = HttpLlmBackend::new(
-        ModelProfile {
-            id: "desktop-llm".to_string(),
-            provider: kind,
-            base_url,
-            model,
-        },
-        api_key.filter(|k| !k.trim().is_empty()),
-    );
-    let cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
-    run_autonomous_loop(
-        &backend,
+    let mut pool_entries = vec![LlmPoolEntry {
+        id: "primary-desktop".to_string(),
+        name: "Primary".to_string(),
+        provider: kind,
+        base_url,
+        model,
+        api_key: api_key.filter(|k| !k.trim().is_empty()),
+        enabled: true,
+        priority: 0,
+    }];
+    if let Ok(Some(raw_pool)) = state.store.get_kv("llm_pool_profiles_json")
+        && let Ok(saved) = serde_json::from_str::<Vec<LlmPoolEntry>>(&raw_pool)
+    {
+        for mut entry in saved {
+            entry.priority = entry.priority.saturating_add(1);
+            pool_entries.push(entry);
+        }
+    }
+    let pool = LlmPool::new(pool_entries, state.llm_breakers.clone());
+    let noise_raw = state
+        .store
+        .get_kv("noise_profile")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "balanced".to_string());
+    let mut cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
+    cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
+
+    let outcome = run_autonomous_loop(
+        &pool,
         &cfg,
         &objective,
         &policy,
@@ -640,7 +688,29 @@ async fn run_autonomous_agent(
         proxy_url.as_deref(),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string());
+    state.llm_breakers.save_to_store(&state.store);
+
+    if let Ok(ref summary) = outcome
+        && !summary.verified_findings.is_empty()
+        && let Ok(Some(ch_raw)) = state.store.get_kv("alert_channels_json")
+        && let Ok(channels) = serde_json::from_str::<Vec<AlertChannelConfig>>(&ch_raw)
+    {
+        for finding in &summary.verified_findings {
+            let snap = AlertSnapshot {
+                title: finding.title.clone(),
+                severity: finding.severity.clone(),
+                vuln_class: finding.vuln_class.clone(),
+                asset: finding
+                    .asset_id
+                    .clone()
+                    .unwrap_or_else(|| "workspace".to_string()),
+                summary: finding.summary.clone(),
+            };
+            let _ = dispatch_matching_alerts(&channels, &snap, true, &state.store).await;
+        }
+    }
+    outcome
 }
 
 #[tauri::command]
@@ -652,13 +722,55 @@ async fn replay_http_request(
     body_utf8: String,
 ) -> Result<ReplayResponse, String> {
     let policy = state.scope.lock().await.clone();
+    let pacer = state.pacer.lock().await.clone();
+    let host_opt: Option<String> = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
+        .filter(|h| !h.is_empty());
+    if let Some(ref host) = host_opt {
+        pacer.acquire(host).await;
+    }
+
+    // Apply any enabled persisted Luau request tamper hooks before replay
+    let mut final_method = method;
+    let mut final_headers = headers;
+    let mut final_body = body_utf8;
+    if let Ok(hooks) = state.store.list_luau_hooks() {
+        for hook in hooks.into_iter().filter(|h| h.enabled && h.phase == "request") {
+            let payload = json!({
+                "method": final_method,
+                "url": url,
+                "headers": final_headers,
+                "body": final_body,
+            });
+            if let Ok(mutated) = run_luau_http_hook(&hook.script, "on_request", &payload) {
+                if let Some(m) = mutated["method"].as_str() {
+                    final_method = m.to_string();
+                }
+                if let Some(b) = mutated["body"].as_str() {
+                    final_body = b.to_string();
+                }
+                if let Some(hobj) = mutated["headers"].as_object() {
+                    let mut next_h = BTreeMap::new();
+                    for (k, v) in hobj {
+                        if let Some(vs) = v.as_str() {
+                            next_h.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                    final_headers = next_h;
+                }
+            }
+        }
+    }
+
     let req = ReplayRequest {
-        method,
+        method: final_method,
         url,
-        headers,
-        body: body_utf8.into_bytes(),
+        headers: final_headers,
+        body: final_body.into_bytes(),
     };
-    replay_request(
+    let resp = replay_request(
         &req,
         &policy,
         &state.store,
@@ -666,7 +778,11 @@ async fn replay_http_request(
         Some(&state.bus),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(ref host) = host_opt {
+        pacer.record_status(host, resp.status_code);
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -855,8 +971,61 @@ async fn pty_resize(
 }
 
 #[tauri::command]
-fn evaluate_terminal_command(command: String) -> PolicyDecision {
-    evaluate_shell_command(&command)
+fn evaluate_terminal_command(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    command: String,
+) -> PolicyDecision {
+    let risk = score_command_risk(&command);
+    let base = evaluate_shell_command(&command);
+    let final_decision = if matches!(base, PolicyDecision::Deny { .. }) {
+        base
+    } else {
+        let persisted = state.store.list_approval_rules().unwrap_or_default();
+        let rules: Vec<ApprovalRule> = persisted
+            .into_iter()
+            .map(|r| ApprovalRule {
+                id: r.id,
+                name: r.name,
+                enabled: r.enabled,
+                match_kind: match r.match_kind.as_str() {
+                    "regex" => ApprovalMatchKind::Regex,
+                    "argv_prefix" => ApprovalMatchKind::ArgvPrefix,
+                    _ => ApprovalMatchKind::String,
+                },
+                pattern: r.pattern,
+                action: match r.action.as_str() {
+                    "allow" => ApprovalRuleAction::Allow,
+                    "deny" => ApprovalRuleAction::Deny,
+                    _ => ApprovalRuleAction::Ask,
+                },
+            })
+            .collect();
+        if let Some(m) = evaluate_approval_rules(&command, &rules) {
+            match m.action {
+                ApprovalRuleAction::Deny => PolicyDecision::Deny { reason: m.reason },
+                ApprovalRuleAction::Ask => PolicyDecision::RequireApproval { reason: m.reason },
+                ApprovalRuleAction::Allow => PolicyDecision::Allow,
+            }
+        } else {
+            base
+        }
+    };
+
+    let dec_label = match &final_decision {
+        PolicyDecision::Allow => "allow",
+        PolicyDecision::RequireApproval { .. } => "ask",
+        PolicyDecision::Deny { .. } => "deny",
+    };
+    let _ = state.store.record_command_audit(&CommandAuditRecord {
+        id: 0,
+        timestamp_ms: now_ms(),
+        command,
+        risk_score: risk.score,
+        risk_reasons: risk.reasons,
+        decision: dec_label.to_string(),
+        actor: "operator".to_string(),
+    });
+    final_decision
 }
 
 #[tauri::command]
@@ -888,17 +1057,32 @@ fn list_traffic(
     Ok(records
         .into_iter()
         .map(|record| {
+            let req_enc = serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
+                .ok()
+                .and_then(|m| {
+                    m.into_iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                        .map(|(_, v)| v)
+                });
+            let resp_enc =
+                serde_json::from_str::<BTreeMap<String, String>>(&record.response_headers_json)
+                    .ok()
+                    .and_then(|m| {
+                        m.into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                            .map(|(_, v)| v)
+                    });
             let request_body = record
                 .request_blob_hash
                 .as_deref()
                 .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map(|b| decode_body_for_text(req_enc.as_deref(), &b))
                 .unwrap_or_default();
             let response_body = record
                 .response_blob_hash
                 .as_deref()
                 .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map(|b| decode_body_for_text(resp_enc.as_deref(), &b))
                 .unwrap_or_default();
             TrafficDetailPayload {
                 record,
@@ -1029,6 +1213,1630 @@ async fn latest_mentor_cards(
     Ok(cards)
 }
 
+#[derive(Debug, Serialize)]
+pub struct AlwaysAllowCheckPayload {
+    pub eligible: bool,
+    pub prefix: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[tauri::command]
+fn check_always_allow_prefix(command: String) -> AlwaysAllowCheckPayload {
+    match validate_always_allow_prefix(&command) {
+        Ok(argv) => {
+            let prefix = argv.into_iter().take(2).collect::<Vec<_>>().join(" ");
+            AlwaysAllowCheckPayload {
+                eligible: true,
+                prefix: Some(prefix),
+                reason: None,
+            }
+        }
+        Err(err) => AlwaysAllowCheckPayload {
+            eligible: false,
+            prefix: None,
+            reason: Some(err.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+fn list_approval_rules(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<ApprovalRuleRecord>, String> {
+    state.store.list_approval_rules().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_approval_rule(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    enabled: bool,
+    match_kind: String,
+    pattern: String,
+    action: String,
+) -> Result<ApprovalRuleRecord, String> {
+    if action == "allow" && match_kind == "argv_prefix" {
+        validate_always_allow_prefix(&pattern).map_err(|e| e.to_string())?;
+    }
+    let rec = ApprovalRuleRecord {
+        id,
+        name,
+        enabled,
+        match_kind,
+        pattern,
+        action,
+        created_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_approval_rule(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_approval_rule(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_approval_rule(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_noise_profile(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<NoiseProfileSpec, String> {
+    let raw = state
+        .store
+        .get_kv("noise_profile")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| "balanced".to_string());
+    Ok(NoiseProfile::from_str_lossy(&raw).spec())
+}
+
+#[tauri::command]
+async fn set_noise_profile(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profile: String,
+) -> Result<NoiseProfileSpec, String> {
+    let parsed = NoiseProfile::from_str_lossy(&profile);
+    state
+        .store
+        .set_kv("noise_profile", parsed.as_str(), now_ms())
+        .map_err(|e| e.to_string())?;
+    let mut guard = state.pacer.lock().await;
+    *guard = EgressPacer::from_profile(parsed);
+    Ok(parsed.spec())
+}
+
+#[tauri::command]
+async fn get_noise_host_stats(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<HostPaceStats>, String> {
+    let guard = state.pacer.lock().await;
+    Ok(guard.host_stats())
+}
+
+#[tauri::command]
+fn list_coverage_entries(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<CoverageEntryRecord>, String> {
+    state
+        .store
+        .list_coverage_entries()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_coverage_entry(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    surface: String,
+    risk_area: String,
+    outcome: String,
+    evidence: String,
+    reason: String,
+) -> Result<CoverageEntryRecord, String> {
+    let rec = CoverageEntryRecord {
+        id,
+        surface,
+        risk_area,
+        outcome,
+        evidence,
+        reason,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_coverage_entry(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn compute_finding_fingerprint_cmd(
+    vuln_class: String,
+    asset: String,
+    path_or_url: String,
+) -> String {
+    compute_finding_fingerprint(&vuln_class, &asset, &path_or_url)
+}
+
+#[tauri::command]
+async fn retest_finding(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: String,
+    method: String,
+    url: String,
+) -> Result<FindingRetestRecord, String> {
+    let scope = state.scope.lock().await.clone();
+    let req = ReplayRequest {
+        method,
+        url,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    let ts = now_ms();
+    let (verdict, status_code, summary) = match replay_request(
+        &req,
+        &scope,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+    )
+    .await {
+        Ok(resp) => {
+            if resp.status_code >= 400 {
+                (
+                    "fixed".to_string(),
+                    Some(resp.status_code),
+                    format!(
+                        "Retest returned HTTP {} ({} bytes in {} ms) — vulnerability no longer reproduces.",
+                        resp.status_code,
+                        resp.body_utf8.len(),
+                        resp.duration_ms
+                    ),
+                )
+            } else {
+                (
+                    "reproduced".to_string(),
+                    Some(resp.status_code),
+                    format!(
+                        "Retest still succeeded with HTTP {} ({} bytes in {} ms).",
+                        resp.status_code,
+                        resp.body_utf8.len(),
+                        resp.duration_ms
+                    ),
+                )
+            }
+        }
+        Err(err) => (
+            "inconclusive".to_string(),
+            None,
+            format!("Retest inconclusive: {err}"),
+        ),
+    };
+    let row_id = state
+        .store
+        .record_finding_retest(&finding_id, ts, &verdict, status_code, &summary, None)
+        .map_err(|e| e.to_string())?;
+    Ok(FindingRetestRecord {
+        id: row_id,
+        finding_id,
+        timestamp_ms: ts,
+        verdict,
+        status_code,
+        summary,
+        evidence_blob_hash: None,
+    })
+}
+
+#[tauri::command]
+fn list_finding_retests(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: Option<String>,
+) -> Result<Vec<FindingRetestRecord>, String> {
+    state
+        .store
+        .list_finding_retests(finding_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_knowledge_base(
+    query: String,
+    framework: Option<String>,
+    limit: Option<usize>,
+) -> Vec<KnowledgeEntry> {
+    search_knowledge(&query, framework.as_deref(), limit.unwrap_or(20))
+}
+
+#[tauri::command]
+fn list_playbook_skills_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Vec<PlaybookSkill> {
+    list_playbook_skills(Some(&state.workspace_dir))
+}
+
+#[tauri::command]
+fn save_playbook_skill_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    markdown: String,
+) -> Result<PlaybookSkill, String> {
+    save_playbook_skill(&state.workspace_dir, &id, &markdown)
+}
+
+#[tauri::command]
+async fn ask_side_question_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    question: String,
+    provider: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+) -> Result<SideQuestionResponse, String> {
+    let scope = state.scope.lock().await.clone();
+    let profile = match (provider, base_url, model) {
+        (Some(p), Some(url), Some(m)) if !url.trim().is_empty() && !m.trim().is_empty() => {
+            let kind = match p.to_ascii_lowercase().as_str() {
+                "anthropic" => LlmProviderKind::Anthropic,
+                "ollama" => LlmProviderKind::Ollama,
+                _ => LlmProviderKind::OpenAiCompatible,
+            };
+            Some(ModelProfile {
+                id: "side-question".to_string(),
+                provider: kind,
+                base_url: url,
+                model: m,
+            })
+        }
+        _ => None,
+    };
+    Ok(answer_side_question(&question, &state.store, &scope, profile, api_key).await)
+}
+
+#[tauri::command]
+fn list_llm_pool_profiles(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<LlmPoolEntry>, String> {
+    let raw = state
+        .store
+        .get_kv("llm_pool_profiles_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_llm_pool_profiles(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profiles: Vec<LlmPoolEntry>,
+) -> Result<Vec<LlmPoolEntry>, String> {
+    let json_str = serde_json::to_string(&profiles).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("llm_pool_profiles_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(profiles)
+}
+
+#[tauri::command]
+fn list_llm_breaker_status(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profile_ids: Vec<String>,
+) -> Vec<BreakerStatus> {
+    state.llm_breakers.snapshot(&profile_ids, now_ms())
+}
+
+#[tauri::command]
+fn reset_llm_breaker(state: tauri::State<'_, Arc<DesktopState>>, profile_id: String) -> bool {
+    state.llm_breakers.reset(&profile_id);
+    true
+}
+
+#[tauri::command]
+async fn enrich_asset_host_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    target: String,
+) -> Result<AssetEnrichmentResult, String> {
+    let scope = state.scope.lock().await.clone();
+    enrich_asset_target(&target, &scope, &state.store, Some(&state.bus)).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct Socks5StatusPayload {
+    pub running: bool,
+    pub listen_addr: Option<String>,
+    pub connections_total: u64,
+}
+
+#[tauri::command]
+async fn get_socks5_status(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Socks5StatusPayload, String> {
+    let guard = state.active_socks5.lock().await;
+    if let Some(s) = guard.as_ref() {
+        Ok(Socks5StatusPayload {
+            running: true,
+            listen_addr: Some(s.listen_addr.to_string()),
+            connections_total: s
+                .connections_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
+    } else {
+        Ok(Socks5StatusPayload {
+            running: false,
+            listen_addr: None,
+            connections_total: 0,
+        })
+    }
+}
+
+#[tauri::command]
+async fn start_socks5_session(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    listen_addr: Option<String>,
+) -> Result<Socks5StatusPayload, String> {
+    let mut guard = state.active_socks5.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Socks5StatusPayload {
+            running: true,
+            listen_addr: Some(existing.listen_addr.to_string()),
+            connections_total: existing
+                .connections_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        });
+    }
+    let scope = Arc::new(state.scope.lock().await.clone());
+    let addr = listen_addr.unwrap_or_else(|| "127.0.0.1:10808".to_string());
+    let running = start_socks5_proxy(&addr, scope, state.bus.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let payload = Socks5StatusPayload {
+        running: true,
+        listen_addr: Some(running.listen_addr.to_string()),
+        connections_total: 0,
+    };
+    *guard = Some(running);
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn stop_socks5_session(state: tauri::State<'_, Arc<DesktopState>>) -> Result<bool, String> {
+    let mut guard = state.active_socks5.lock().await;
+    if let Some(mut s) = guard.take() {
+        s.shutdown();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn test_luau_http_hook(
+    script: String,
+    fn_name: String,
+    payload: Value,
+) -> Result<Value, String> {
+    run_luau_http_hook(&script, &fn_name, &payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_remote_mcp_servers(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<RemoteMcpServerConfig>, String> {
+    let raw = state
+        .store
+        .get_kv("remote_mcp_servers_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_remote_mcp_servers(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    servers: Vec<RemoteMcpServerConfig>,
+) -> Result<Vec<RemoteMcpServerConfig>, String> {
+    let json_str = serde_json::to_string(&servers).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("remote_mcp_servers_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(servers)
+}
+
+#[tauri::command]
+async fn probe_remote_mcp_server_cmd(
+    server: RemoteMcpServerConfig,
+) -> Result<RemoteMcpProbeResult, String> {
+    probe_remote_mcp_tools(&server)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_alert_channels(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let raw = state
+        .store
+        .get_kv("alert_channels_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_alert_channels(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    channels: Vec<AlertChannelConfig>,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let json_str = serde_json::to_string(&channels).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("alert_channels_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(channels)
+}
+
+#[tauri::command]
+fn preview_alert_channel_payload(
+    channel: AlertChannelConfig,
+) -> Value {
+    let sample = AlertSnapshot {
+        title: "Sample Verified Finding".to_string(),
+        severity: if channel.min_severity.is_empty() {
+            "high".to_string()
+        } else {
+            channel.min_severity.clone()
+        },
+        vuln_class: "CWE-639".to_string(),
+        asset: "lab.local".to_string(),
+        summary: "Test alert rendered by Penta outbound alert dispatcher.".to_string(),
+    };
+    render_alert_payload(channel.kind, &sample)
+}
+
+#[tauri::command]
+fn list_hypotheses_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<HypothesisRecord>, String> {
+    state.store.list_hypotheses().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_hypothesis_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    hypothesis: String,
+    direction: String,
+    status: String,
+    close_reason: String,
+    new_evidence: String,
+    reopen_reason: String,
+) -> Result<HypothesisRecord, String> {
+    if status == "closed" && close_reason.trim().is_empty() {
+        return Err("closing a hypothesis requires a close_reason".to_string());
+    }
+    let rec = HypothesisRecord {
+        id,
+        hypothesis,
+        direction,
+        status,
+        close_reason,
+        new_evidence,
+        reopen_reason,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_hypothesis(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_luau_hooks_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<LuauHookRecord>, String> {
+    state.store.list_luau_hooks().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_luau_hook_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    phase: String,
+    enabled: bool,
+    script: String,
+) -> Result<LuauHookRecord, String> {
+    let rec = LuauHookRecord {
+        id,
+        name,
+        phase,
+        enabled,
+        version: 1,
+        script,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_luau_hook(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_luau_hook_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state.store.delete_luau_hook(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_sse_events_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<SseEventRecord>, String> {
+    state
+        .store
+        .list_sse_events(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_asset_intercept_rules_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<AssetInterceptRuleRecord>, String> {
+    state
+        .store
+        .list_asset_intercept_rules()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_asset_intercept_rule_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    enabled: bool,
+    match_kind: String,
+    pattern: String,
+    action: String,
+) -> Result<AssetInterceptRuleRecord, String> {
+    let rec = AssetInterceptRuleRecord {
+        id,
+        name,
+        enabled,
+        match_kind,
+        pattern,
+        action,
+        created_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_asset_intercept_rule(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_asset_intercept_rule_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_asset_intercept_rule(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_command_audits_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<CommandAuditRecord>, String> {
+    state
+        .store
+        .list_command_audits(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dispatch_alert_channel_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    channel: AlertChannelConfig,
+    title: Option<String>,
+    summary: Option<String>,
+) -> Result<AlertDeliveryRecord, String> {
+    let snap = AlertSnapshot {
+        title: title.unwrap_or_else(|| "Penta Test Alert".to_string()),
+        severity: if channel.min_severity.is_empty() {
+            "high".to_string()
+        } else {
+            channel.min_severity.clone()
+        },
+        vuln_class: "CWE-639".to_string(),
+        asset: "workspace".to_string(),
+        summary: summary
+            .unwrap_or_else(|| "Live alert delivery check from Penta Security Workbench.".to_string()),
+    };
+    let rec = dispatch_alert_channel(&channel, &snap, true, &state.store).await;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_alert_deliveries_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<AlertDeliveryRecord>, String> {
+    state
+        .store
+        .list_alert_deliveries(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn bind_finding_evidence_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: String,
+    traffic_id: i64,
+    poe_level: String,
+    note: String,
+) -> Result<FindingEvidenceRecord, String> {
+    let mut rec = FindingEvidenceRecord {
+        id: 0,
+        finding_id,
+        traffic_id,
+        poe_level,
+        note,
+        created_at_ms: now_ms(),
+    };
+    let id = state
+        .store
+        .bind_finding_evidence(&rec)
+        .map_err(|e| e.to_string())?;
+    rec.id = id;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_finding_evidence_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: Option<String>,
+) -> Result<Vec<FindingEvidenceRecord>, String> {
+    state
+        .store
+        .list_finding_evidence(finding_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_finding_triage_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    finding_id: String,
+    poe_level: String,
+    triage_status: String,
+    verification_note: String,
+) -> Result<FindingTriageRecord, String> {
+    let rec = FindingTriageRecord {
+        finding_id,
+        fingerprint: String::new(),
+        poe_level,
+        triage_status,
+        verification_note,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_finding_triage(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_finding_triages_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<FindingTriageRecord>, String> {
+    state
+        .store
+        .list_finding_triages()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_findings_multi_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    format: String,
+) -> Result<String, String> {
+    let findings = state.store.list_findings().map_err(|e| e.to_string())?;
+    let triages = state
+        .store
+        .list_finding_triages()
+        .map_err(|e| e.to_string())?;
+    let evidence = state
+        .store
+        .list_finding_evidence(None)
+        .map_err(|e| e.to_string())?;
+    let enriched = enrich_findings(&findings, &triages, &evidence);
+    Ok(match format.to_ascii_lowercase().as_str() {
+        "csv" => export_findings_csv(&enriched),
+        "json" => export_findings_json(&enriched),
+        "sarif" => export_findings_sarif(&enriched),
+        "html" => {
+            let coverage = state.store.list_coverage_entries().unwrap_or_default();
+            let passive = state.store.list_passive_alerts(200).unwrap_or_default();
+            let ws_name = state
+                .workspace_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "penta".to_string());
+            export_executive_report_html(&ws_name, &enriched, &coverage, &passive)
+        }
+        _ => export_findings_markdown(&enriched),
+    })
+}
+
+#[tauri::command]
+fn list_passive_alerts_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<PassiveAlertRecord>, String> {
+    state
+        .store
+        .list_passive_alerts(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn promote_passive_alert_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    alert_id: i64,
+) -> Result<FindingRecord, String> {
+    let alerts = state
+        .store
+        .list_passive_alerts(500)
+        .map_err(|e| e.to_string())?;
+    let alert = alerts
+        .into_iter()
+        .find(|a| a.id == alert_id)
+        .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
+    let fid = format!("passive-{}-{}", alert.rule_id.to_ascii_lowercase(), alert.id);
+    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
+    let rec = FindingRecord {
+        id: fid.clone(),
+        title: alert.title.clone(),
+        severity: alert.severity.clone(),
+        vuln_class: alert.rule_id.clone(),
+        status: "candidate".to_string(),
+        asset_id: Some(format!("origin:{}", alert.host)),
+        traffic_id: alert.traffic_id,
+        summary: alert.evidence.clone(),
+        poc_script: None,
+        created_at_ms: now_ms(),
+    };
+    state.store.upsert_finding(&rec).map_err(|e| e.to_string())?;
+    let _ = state.store.upsert_finding_triage(&FindingTriageRecord {
+        finding_id: fid.clone(),
+        fingerprint: fp,
+        poe_level: "L2".to_string(),
+        triage_status: "pending".to_string(),
+        verification_note: "Promoted from live Passive Security Scanner.".to_string(),
+        updated_at_ms: now_ms(),
+    });
+    if let Some(tid) = alert.traffic_id {
+        let _ = state.store.bind_finding_evidence(&FindingEvidenceRecord {
+            id: 0,
+            finding_id: fid.clone(),
+            traffic_id: tid,
+            poe_level: "L2".to_string(),
+            note: alert.evidence,
+            created_at_ms: now_ms(),
+        });
+    }
+    let _ = state.store.mark_passive_alert_promoted(alert_id, &fid);
+    Ok(rec)
+}
+
+#[tauri::command]
+fn search_assets_dsl_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    query: String,
+) -> Result<Vec<SearchableAsset>, String> {
+    let graph = state.store.load_asset_graph().map_err(|e| e.to_string())?;
+    let snap = graph.export_snapshot();
+    let searchable: Vec<SearchableAsset> = snap
+        .nodes
+        .iter()
+        .map(SearchableAsset::from_asset_node)
+        .collect();
+    filter_assets_dsl(&searchable, &query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_site_map_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<SiteMapHost>, String> {
+    let traffic = state.store.list_traffic(500).map_err(|e| e.to_string())?;
+    Ok(build_site_map(&traffic))
+}
+
+#[tauri::command]
+fn import_api_schema_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    raw_json: String,
+    default_base_url: String,
+) -> Result<ApiImportResult, String> {
+    import_api_schema(&raw_json, &default_base_url, Some(&state.store))
+}
+
+#[tauri::command]
+fn ingest_scan_output_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    format: ScanFormat,
+    raw_content: String,
+) -> Result<ScanIngestionReport, String> {
+    ingest_scan_output(format, &raw_content, &state.store)
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceFileEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+}
+
+#[tauri::command]
+fn list_workspace_files_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&state.workspace_dir) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".db") || name.ends_with("-wal") || name.ends_with("-shm") {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
+        let bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
+        out.push(WorkspaceFileEntry {
+            path: name,
+            is_dir,
+            bytes,
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+#[tauri::command]
+fn read_workspace_file_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    rel_path: String,
+) -> Result<String, String> {
+    let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
+    root.read_to_string(&rel_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_workspace_file_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    rel_path: String,
+    content: String,
+) -> Result<bool, String> {
+    let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
+    root.write_bytes(&rel_path, content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn delete_workspace_file_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    rel_path: String,
+) -> Result<bool, String> {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.ends_with(".db") {
+        return Err("refused unsafe workspace path".to_string());
+    }
+    let full = state.workspace_dir.join(&rel_path);
+    if full.is_file() {
+        std::fs::remove_file(full).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn run_decoder_pipeline_cmd(input: String, steps: Vec<DecoderStep>) -> DecoderPipelineResult {
+    run_decoder_pipeline(&input, &steps)
+}
+
+#[tauri::command]
+fn inspect_jwt_cmd(token: String) -> Result<JwtInspectionResult, String> {
+    inspect_jwt(&token)
+}
+
+#[tauri::command]
+fn list_intruder_presets_cmd() -> BTreeMap<String, Vec<String>> {
+    builtin_intruder_presets()
+}
+
+#[tauri::command]
+async fn run_intruder_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    config: IntruderConfig,
+) -> Result<IntruderRunResult, String> {
+    let policy = state.scope.lock().await.clone();
+    let pacer = state.pacer.lock().await.clone();
+    Ok(run_intruder_batch(
+        &config,
+        &policy,
+        &pacer,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+    )
+    .await)
+}
+
+#[tauri::command]
+fn compute_text_diff_cmd(left: String, right: String, ignore_whitespace: bool) -> DiffResult {
+    compute_text_diff(&left, &right, ignore_whitespace)
+}
+
+#[tauri::command]
+async fn call_remote_mcp_tool_cmd(
+    server: RemoteMcpServerConfig,
+    tool_name: String,
+    arguments: Value,
+) -> Result<RemoteMcpCallResult, String> {
+    call_remote_mcp_tool(&server, &tool_name, &arguments)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceAnalyticsPayload {
+    pub traffic_count: usize,
+    pub findings_total: usize,
+    pub findings_verified: usize,
+    pub passive_alerts_count: usize,
+    pub coverage_count: usize,
+    pub hypotheses_open: usize,
+    pub llm_turns_total: usize,
+    pub llm_prompt_tokens: u64,
+    pub llm_completion_tokens: u64,
+    pub command_audits_count: usize,
+}
+
+#[tauri::command]
+fn get_workspace_analytics_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<WorkspaceAnalyticsPayload, String> {
+    let traffic = state.store.list_traffic(1000).unwrap_or_default();
+    let findings = state.store.list_findings().unwrap_or_default();
+    let findings_verified = findings
+        .iter()
+        .filter(|f| f.status.eq_ignore_ascii_case("verified"))
+        .count();
+    let passive = state.store.list_passive_alerts(500).unwrap_or_default();
+    let coverage = state.store.list_coverage_entries().unwrap_or_default();
+    let hyps = state.store.list_hypotheses().unwrap_or_default();
+    let hypotheses_open = hyps.iter().filter(|h| h.status == "open").count();
+    let turns = state.store.list_all_llm_turns(500).unwrap_or_default();
+    let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
+    let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
+    let audits = state.store.list_command_audits(500).unwrap_or_default();
+    Ok(WorkspaceAnalyticsPayload {
+        traffic_count: traffic.len(),
+        findings_total: findings.len(),
+        findings_verified,
+        passive_alerts_count: passive.len(),
+        coverage_count: coverage.len(),
+        hypotheses_open,
+        llm_turns_total: turns.len(),
+        llm_prompt_tokens,
+        llm_completion_tokens,
+        command_audits_count: audits.len(),
+    })
+}
+
+#[tauri::command]
+fn list_llm_telemetry_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<LlmTurnRecord>, String> {
+    state
+        .store
+        .list_all_llm_turns(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_task_goals_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<TaskGoalRecord>, String> {
+    state.store.list_task_goals().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_task_goal_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    title: String,
+    constraint_rule: String,
+    status: String,
+    proof_traffic_id: Option<i64>,
+    proof_note: String,
+) -> Result<TaskGoalRecord, String> {
+    let rec = TaskGoalRecord {
+        id,
+        title,
+        constraint_rule,
+        status,
+        proof_traffic_id,
+        proof_note,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_task_goal(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_rsi_lessons_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<RsiLessonRecord>, String> {
+    state.store.list_rsi_lessons().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_rsi_lesson_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    title: String,
+    lesson: String,
+    category: String,
+    mode: String,
+    withdrawn: bool,
+) -> Result<RsiLessonRecord, String> {
+    let rec = RsiLessonRecord {
+        id,
+        title,
+        lesson,
+        category,
+        mode,
+        evidence_count: 1,
+        withdrawn,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_rsi_lesson(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_recent_events_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Vec<WorkspaceEvent> {
+    state.bus.snapshot()
+}
+
+#[tauri::command]
+fn search_traffic_httpql_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    query: String,
+    limit: usize,
+) -> Result<Vec<i64>, String> {
+    let recs = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
+    let anns = state
+        .store
+        .list_traffic_annotations()
+        .map_err(|e| e.to_string())?;
+    filter_traffic_httpql(&recs, &anns, &query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_traffic_annotations_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<TrafficAnnotationRecord>, String> {
+    let map = state
+        .store
+        .list_traffic_annotations()
+        .map_err(|e| e.to_string())?;
+    Ok(map.into_values().collect())
+}
+
+#[tauri::command]
+fn upsert_traffic_annotation_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    traffic_id: i64,
+    color: String,
+    bookmarked: bool,
+    tags: Vec<String>,
+    note: String,
+) -> Result<TrafficAnnotationRecord, String> {
+    let rec = TrafficAnnotationRecord {
+        traffic_id,
+        color,
+        bookmarked,
+        tags,
+        note,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_traffic_annotation(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn analyze_token_entropy_cmd(samples: Vec<String>) -> EntropyReport {
+    analyze_token_samples(&samples)
+}
+
+#[derive(Debug, Serialize)]
+pub struct OastStatusPayload {
+    pub running: bool,
+    pub listen_addr: Option<String>,
+    pub sample_url: Option<String>,
+    pub hits_total: u64,
+}
+
+#[tauri::command]
+async fn get_oast_status_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<OastStatusPayload, String> {
+    let guard = state.active_oast.lock().await;
+    if let Some(c) = guard.as_ref() {
+        Ok(OastStatusPayload {
+            running: true,
+            listen_addr: Some(c.listen_addr.to_string()),
+            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
+            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    } else {
+        Ok(OastStatusPayload {
+            running: false,
+            listen_addr: None,
+            sample_url: None,
+            hits_total: 0,
+        })
+    }
+}
+
+#[tauri::command]
+async fn start_oast_catcher_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    bind_addr: Option<String>,
+) -> Result<OastStatusPayload, String> {
+    let mut guard = state.active_oast.lock().await;
+    if let Some(c) = guard.as_ref() {
+        return Ok(OastStatusPayload {
+            running: true,
+            listen_addr: Some(c.listen_addr.to_string()),
+            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
+            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
+        });
+    }
+    let addr = bind_addr.unwrap_or_else(|| "127.0.0.1:8799".to_string());
+    let catcher = start_loopback_oast_catcher(&addr, state.store.clone(), state.bus.clone()).await?;
+    let payload = OastStatusPayload {
+        running: true,
+        listen_addr: Some(catcher.listen_addr.to_string()),
+        sample_url: Some(catcher.callback_url(&format!("probe-{}", now_ms() % 10000))),
+        hits_total: 0,
+    };
+    *guard = Some(catcher);
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn stop_oast_catcher_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Result<bool, String> {
+    let mut guard = state.active_oast.lock().await;
+    if let Some(mut c) = guard.take() {
+        c.shutdown();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn list_oast_callbacks_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    limit: usize,
+) -> Result<Vec<OastCallbackRecord>, String> {
+    state
+        .store
+        .list_oast_callbacks(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn generate_request_snippet_cmd(
+    method: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body_utf8: String,
+    lang: SnippetLang,
+    redact_auth: bool,
+) -> String {
+    let req = ReplayRequest {
+        method,
+        url,
+        headers,
+        body: body_utf8.into_bytes(),
+    };
+    generate_request_snippet(&req, lang, redact_auth)
+}
+
+#[tauri::command]
+fn get_sample_audit_template_cmd() -> String {
+    sample_audit_template_yaml().to_string()
+}
+
+#[tauri::command]
+fn list_audit_templates_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<AuditTemplateRecord>, String> {
+    state.store.list_audit_templates().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_audit_template_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    yaml_text: String,
+    enabled: bool,
+) -> Result<AuditTemplateRecord, String> {
+    let parsed = parse_yaml_template(&yaml_text)?;
+    let rec = AuditTemplateRecord {
+        id: parsed.id,
+        name: parsed.name,
+        severity: parsed.severity,
+        enabled,
+        yaml_text,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_audit_template(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_audit_template_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_audit_template(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn test_audit_template_cmd(
+    yaml_text: String,
+    status_code: u16,
+    resp_headers: BTreeMap<String, String>,
+    resp_body: String,
+) -> Result<TemplateEvalResult, String> {
+    let parsed = parse_yaml_template(&yaml_text)?;
+    evaluate_yaml_template(&parsed, status_code, &resp_headers, &resp_body)
+}
+
+#[tauri::command]
+fn list_session_cookies_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<SessionCookieRecord>, String> {
+    state.store.list_session_cookies().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_session_cookie_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    domain: String,
+    path: String,
+    name: String,
+    value: String,
+    secure: bool,
+    http_only: bool,
+) -> Result<SessionCookieRecord, String> {
+    let rec = SessionCookieRecord {
+        id: format!("{}:{}:{}", domain.to_ascii_lowercase(), path, name),
+        domain: domain.to_ascii_lowercase(),
+        path,
+        name,
+        value,
+        secure,
+        http_only,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_session_cookie(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_session_cookie_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_session_cookie(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_auth_macros_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<AuthMacroRecord>, String> {
+    state.store.list_auth_macros().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn upsert_auth_macro_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    login_method: String,
+    login_url: String,
+    login_body: String,
+    extract_kind: String,
+    extract_pattern: String,
+    inject_header: String,
+    inject_prefix: String,
+    enabled: bool,
+) -> Result<AuthMacroRecord, String> {
+    let rec = AuthMacroRecord {
+        id,
+        name,
+        login_method,
+        login_url,
+        login_body,
+        extract_kind,
+        extract_pattern,
+        inject_header,
+        inject_prefix,
+        enabled,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_auth_macro(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_auth_macro_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_auth_macro(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_auth_macro_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<AuthMacroOutcome, String> {
+    let macros = state.store.list_auth_macros().map_err(|e| e.to_string())?;
+    let m = macros
+        .into_iter()
+        .find(|x| x.id == id)
+        .ok_or_else(|| format!("auth macro '{id}' not found"))?;
+    let policy = state.scope.lock().await.clone();
+    execute_auth_macro(&m, &policy, &state.store, Some(&state.blobs), Some(&state.bus)).await
+}
+
+#[tauri::command]
+fn list_custom_tools_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<CustomToolRecord>, String> {
+    state.store.list_custom_tools().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    name: String,
+    description: String,
+    kind: String,
+    schema_json: String,
+    template_json: String,
+    enabled: bool,
+) -> Result<CustomToolRecord, String> {
+    let rec = CustomToolRecord {
+        id,
+        name,
+        description,
+        kind,
+        schema_json,
+        template_json,
+        enabled,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_custom_tool(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_custom_tool(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dry_run_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    kind: String,
+    template: CustomToolTemplate,
+    params: BTreeMap<String, Value>,
+) -> Result<CustomToolDryRunResult, String> {
+    let scope = state.scope.lock().await.clone();
+    Ok(dry_run_custom_tool(&kind, &template, &params, &scope))
+}
+
+#[tauri::command]
+fn export_workspace_archive_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<ArchiveSummary, String> {
+    let ts = now_ms();
+    let out_path = state
+        .workspace_dir
+        .join(format!("penta-archive-{ts}.tar.gz"));
+    export_workspace_archive(&state.workspace_dir, &out_path, ts).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_proxy_pool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<ProxyPoolRecord>, String> {
+    state.store.list_proxy_pool().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_proxy_pool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    label: String,
+    address: String,
+    active: bool,
+) -> Result<ProxyPoolRecord, String> {
+    let (scheme, masked) = validate_upstream_proxy_url(&address)?;
+    let rec = ProxyPoolRecord {
+        id,
+        label,
+        scheme,
+        address: masked,
+        enabled: true,
+        active,
+        last_check_ok: false,
+        egress_ip: String::new(),
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_proxy_pool_entry(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_proxy_pool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .store
+        .delete_proxy_pool_entry(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_assessment_identity_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<AssessmentIdentity, String> {
+    match state
+        .store
+        .get_kv("assessment_identity_json")
+        .map_err(|e| e.to_string())?
+    {
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+        None => Ok(AssessmentIdentity::default()),
+    }
+}
+
+#[tauri::command]
+fn save_assessment_identity_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    identity: AssessmentIdentity,
+) -> Result<AssessmentIdentity, String> {
+    let raw = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("assessment_identity_json", &raw, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(identity)
+}
+
+#[tauri::command]
+fn purge_traffic_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    host: Option<String>,
+) -> Result<usize, String> {
+    if let Some(h) = host.filter(|s| !s.trim().is_empty()) {
+        state
+            .store
+            .purge_traffic_by_host(h.trim())
+            .map_err(|e| e.to_string())
+    } else {
+        state.store.purge_all_traffic().map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct StorageGcSummary {
+    pub vacuumed: bool,
+    pub blob_gc: BlobGcReport,
+}
+
+#[tauri::command]
+fn compact_and_gc_storage_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<StorageGcSummary, String> {
+    state.store.compact_storage().map_err(|e| e.to_string())?;
+    let referenced = state
+        .store
+        .referenced_blob_hashes()
+        .map_err(|e| e.to_string())?;
+    let blob_gc = state
+        .blobs
+        .gc_unreferenced(&referenced)
+        .map_err(|e| e.to_string())?;
+    Ok(StorageGcSummary {
+        vacuumed: true,
+        blob_gc,
+    })
+}
+
 fn parse_auth_role(raw: &str) -> Result<AuthRole, String> {
     match raw.to_ascii_lowercase().as_str() {
         "anon" => Ok(AuthRole::Anon),
@@ -1090,6 +2898,14 @@ pub fn run() {
     };
 
     let bus = EventBus::new();
+    let llm_breakers = BreakerRegistry::new();
+    llm_breakers.load_from_store(&store);
+    let init_noise = store
+        .get_kv("noise_profile")
+        .ok()
+        .flatten()
+        .map(|s| NoiseProfile::from_str_lossy(&s))
+        .unwrap_or(NoiseProfile::Balanced);
     let state = Arc::new(DesktopState {
         workspace_dir,
         store,
@@ -1101,6 +2917,10 @@ pub fn run() {
         mentor: Mutex::new(MentorLens::new()),
         active_lab: Mutex::new(None),
         active_proxy: Mutex::new(None),
+        active_socks5: Mutex::new(None),
+        active_oast: Mutex::new(None),
+        llm_breakers,
+        pacer: Mutex::new(EgressPacer::from_profile(init_noise)),
         pty_sessions: Mutex::new(BTreeMap::new()),
     });
 
@@ -1156,6 +2976,110 @@ pub fn run() {
             verify_workspace_integrity,
             list_findings,
             latest_mentor_cards,
+            check_always_allow_prefix,
+            list_approval_rules,
+            upsert_approval_rule,
+            delete_approval_rule,
+            get_noise_profile,
+            set_noise_profile,
+            list_coverage_entries,
+            upsert_coverage_entry,
+            compute_finding_fingerprint_cmd,
+            retest_finding,
+            list_finding_retests,
+            search_knowledge_base,
+            list_playbook_skills_cmd,
+            save_playbook_skill_cmd,
+            ask_side_question_cmd,
+            list_llm_pool_profiles,
+            save_llm_pool_profiles,
+            list_llm_breaker_status,
+            reset_llm_breaker,
+            enrich_asset_host_cmd,
+            get_socks5_status,
+            start_socks5_session,
+            stop_socks5_session,
+            test_luau_http_hook,
+            list_remote_mcp_servers,
+            save_remote_mcp_servers,
+            probe_remote_mcp_server_cmd,
+            list_alert_channels,
+            save_alert_channels,
+            preview_alert_channel_payload,
+            list_hypotheses_cmd,
+            upsert_hypothesis_cmd,
+            get_noise_host_stats,
+            list_luau_hooks_cmd,
+            upsert_luau_hook_cmd,
+            delete_luau_hook_cmd,
+            list_sse_events_cmd,
+            list_asset_intercept_rules_cmd,
+            upsert_asset_intercept_rule_cmd,
+            delete_asset_intercept_rule_cmd,
+            list_command_audits_cmd,
+            dispatch_alert_channel_cmd,
+            list_alert_deliveries_cmd,
+            bind_finding_evidence_cmd,
+            list_finding_evidence_cmd,
+            upsert_finding_triage_cmd,
+            list_finding_triages_cmd,
+            export_findings_multi_cmd,
+            list_passive_alerts_cmd,
+            promote_passive_alert_cmd,
+            search_assets_dsl_cmd,
+            get_site_map_cmd,
+            import_api_schema_cmd,
+            ingest_scan_output_cmd,
+            list_workspace_files_cmd,
+            read_workspace_file_cmd,
+            write_workspace_file_cmd,
+            delete_workspace_file_cmd,
+            run_decoder_pipeline_cmd,
+            inspect_jwt_cmd,
+            list_intruder_presets_cmd,
+            run_intruder_cmd,
+            compute_text_diff_cmd,
+            call_remote_mcp_tool_cmd,
+            get_workspace_analytics_cmd,
+            list_llm_telemetry_cmd,
+            list_task_goals_cmd,
+            upsert_task_goal_cmd,
+            list_rsi_lessons_cmd,
+            upsert_rsi_lesson_cmd,
+            list_recent_events_cmd,
+            search_traffic_httpql_cmd,
+            list_traffic_annotations_cmd,
+            upsert_traffic_annotation_cmd,
+            analyze_token_entropy_cmd,
+            get_oast_status_cmd,
+            start_oast_catcher_cmd,
+            stop_oast_catcher_cmd,
+            list_oast_callbacks_cmd,
+            generate_request_snippet_cmd,
+            get_sample_audit_template_cmd,
+            list_audit_templates_cmd,
+            upsert_audit_template_cmd,
+            delete_audit_template_cmd,
+            test_audit_template_cmd,
+            list_session_cookies_cmd,
+            upsert_session_cookie_cmd,
+            delete_session_cookie_cmd,
+            list_auth_macros_cmd,
+            upsert_auth_macro_cmd,
+            delete_auth_macro_cmd,
+            run_auth_macro_cmd,
+            list_custom_tools_cmd,
+            upsert_custom_tool_cmd,
+            delete_custom_tool_cmd,
+            dry_run_custom_tool_cmd,
+            export_workspace_archive_cmd,
+            list_proxy_pool_cmd,
+            upsert_proxy_pool_cmd,
+            delete_proxy_pool_cmd,
+            get_assessment_identity_cmd,
+            save_assessment_identity_cmd,
+            purge_traffic_cmd,
+            compact_and_gc_storage_cmd,
         ])
         .run(tauri::generate_context!());
 }

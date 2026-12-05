@@ -1,10 +1,20 @@
 //! Content-addressed BLAKE3 blob storage for raw HTTP bodies and tool outputs.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobGcReport {
+    pub files_removed: usize,
+    pub bytes_freed: u64,
+    pub files_retained: usize,
+    pub bytes_retained: u64,
+}
 
 /// Maximum default blob size (16 MiB) to bound local disk usage per exchange.
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
@@ -77,6 +87,44 @@ impl BlobStore {
             });
         }
         Ok(bytes)
+    }
+
+    /// Remove blob files not present in `referenced_hashes` and report reclaimed space.
+    pub fn gc_unreferenced(
+        &self,
+        referenced_hashes: &HashSet<String>,
+    ) -> Result<BlobGcReport, BlobError> {
+        let mut report = BlobGcReport {
+            files_removed: 0,
+            bytes_freed: 0,
+            files_retained: 0,
+            bytes_retained: 0,
+        };
+        if !self.root.exists() {
+            return Ok(report);
+        }
+        for prefix_entry in fs::read_dir(&self.root)?.flatten() {
+            let p_path = prefix_entry.path();
+            if !p_path.is_dir() {
+                continue;
+            }
+            for blob_entry in fs::read_dir(&p_path)?.flatten() {
+                let b_path = blob_entry.path();
+                if !b_path.is_file() {
+                    continue;
+                }
+                let name = blob_entry.file_name().to_string_lossy().to_string();
+                let size = blob_entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if referenced_hashes.contains(&name) {
+                    report.files_retained += 1;
+                    report.bytes_retained = report.bytes_retained.saturating_add(size);
+                } else if fs::remove_file(&b_path).is_ok() {
+                    report.files_removed += 1;
+                    report.bytes_freed = report.bytes_freed.saturating_add(size);
+                }
+            }
+        }
+        Ok(report)
     }
 
     fn path_for_hash(&self, hash: &str) -> Result<PathBuf, BlobError> {

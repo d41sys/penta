@@ -3,10 +3,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { LoaderStyle } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import type {
+  AuthMacroItem,
+  LuauHookItem,
+  OastCallbackItem,
+  OastStatusItem,
   PendingInterceptItem,
   ReplayResponseItem,
   RewriteRuleItem,
   RoleDiffResponseItem,
+  SessionCookieItem,
+  SnippetLang,
+  SseEventItem,
+  TrafficAnnotationItem,
   TrafficExchangeItem,
   WsFrameItem,
 } from "../lib/types";
@@ -44,6 +52,9 @@ interface Props {
   repeaterSeed: { method: string; url: string } | null;
   onConsumeRepeaterSeed: () => void;
   onOpenInRepeater: (method: string, url: string) => void;
+  onSendToDecoder?: (text: string) => void;
+  onSendToComparer?: (left: string) => void;
+  onSendToIntruder?: (method: string, url: string) => void;
   onToggleIntercept: (enabled: boolean) => void;
   onResolveIntercept: (
     id: number,
@@ -199,13 +210,53 @@ export function TrafficPane({
   repeaterSeed,
   onConsumeRepeaterSeed,
   onOpenInRepeater,
+  onSendToDecoder,
+  onSendToComparer,
+  onSendToIntruder,
   onToggleIntercept,
   onResolveIntercept,
   onUpsertRewriteRule,
   onDeleteRewriteRule,
   onRefreshTraffic,
 }: Props) {
-  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws">("queue");
+  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
+    "queue",
+  );
+  const [oastStatus, setOastStatus] = useState<OastStatusItem>({
+    running: false,
+    listen_addr: null,
+    sample_url: null,
+    hits_total: 0,
+  });
+  const [oastHits, setOastHits] = useState<OastCallbackItem[]>([]);
+  const [searchMode, setSearchMode] = useState<"fts" | "httpql">("fts");
+  const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
+  const [annotations, setAnnotations] = useState<Record<number, TrafficAnnotationItem>>({});
+  const [annTagsText, setAnnTagsText] = useState("");
+  const [annNoteText, setAnnNoteText] = useState("");
+  const [sessionCookies, setSessionCookies] = useState<SessionCookieItem[]>([]);
+  const [authMacros, setAuthMacros] = useState<AuthMacroItem[]>([]);
+  const [cookieDomain, setCookieDomain] = useState("127.0.0.1");
+  const [cookieName, setCookieName] = useState("session");
+  const [cookieVal, setCookieVal] = useState("");
+  const [macroName, setMacroName] = useState("Refresh JWT");
+  const [macroUrl, setMacroUrl] = useState(`${defaultTargetUrl}/api/login`);
+  const [macroExtract, setMacroExtract] = useState("token");
+  const [luauScript, setLuauScript] = useState(
+    `function on_request(req)\n  req.headers = req.headers or {}\n  req.headers["X-Penta-Hook"] = "active"\n  req.headers["X-Penta-Sig"] = penta.hmac_sha256("lab-key", req.body or "")\n  return req\nend`,
+  );
+  const [luauHookName, setLuauHookName] = useState("Sign requests (HMAC)");
+  const [savedLuauHooks, setSavedLuauHooks] = useState<LuauHookItem[]>([]);
+  const [sseEvents, setSseEvents] = useState<SseEventItem[]>([]);
+  const [luauSamplePayload, setLuauSamplePayload] = useState(
+    JSON.stringify(
+      { method: "GET", path: "/api/invoices/101", headers: { Accept: "application/json" } },
+      null,
+      2,
+    ),
+  );
+  const [luauOutput, setLuauOutput] = useState<string>("");
+  const [luauBusy, setLuauBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusChip, setStatusChip] = useState<StatusChip>("all");
   const [hideStatic, setHideStatic] = useState(false);
@@ -235,7 +286,7 @@ export function TrafficPane({
   ]);
   const [activeRepTabId, setActiveRepTabId] = useState("rep-1");
   const nextRepTabRef = useRef(2);
-  const [repEditTab, setRepEditTab] = useState<"headers" | "body">("headers");
+  const [repEditTab, setRepEditTab] = useState<"headers" | "body" | "session">("headers");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
   const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
   const repBusy = repAction !== null;
@@ -401,7 +452,68 @@ export function TrafficPane({
     duration: 250,
   });
 
-  useDirectionalSlide(interceptBodyRef, interceptTab, ["queue", "rewrite", "ws"], 30, 250);
+  useDirectionalSlide(
+    interceptBodyRef,
+    interceptTab,
+    ["queue", "rewrite", "ws", "luau", "oast"],
+    30,
+    250,
+  );
+
+  useEffect(() => {
+    if (section === "history") {
+      void invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd").then((rows) => {
+        if (rows) {
+          const map: Record<number, TrafficAnnotationItem> = {};
+          for (const r of rows) {
+            map[r.traffic_id] = r;
+          }
+          setAnnotations(map);
+        }
+      });
+    }
+    if (section === "repeater" && repEditTab === "session") {
+      void invokeNative<SessionCookieItem[]>("list_session_cookies_cmd").then((c) => {
+        if (c) {
+          setSessionCookies(c);
+        }
+      });
+      void invokeNative<AuthMacroItem[]>("list_auth_macros_cmd").then((m) => {
+        if (m) {
+          setAuthMacros(m);
+        }
+      });
+    }
+    if (section !== "intercept") {
+      return;
+    }
+    if (interceptTab === "luau") {
+      void invokeNative<LuauHookItem[]>("list_luau_hooks_cmd").then((res) => {
+        if (res) {
+          setSavedLuauHooks(res);
+        }
+      });
+    } else if (interceptTab === "ws") {
+      void invokeNative<SseEventItem[]>("list_sse_events_cmd", { limit: 80 }).then((res) => {
+        if (res) {
+          setSseEvents(res);
+        }
+      });
+    } else if (interceptTab === "oast") {
+      void invokeNative<OastStatusItem>("get_oast_status_cmd").then((st) => {
+        if (st) {
+          setOastStatus(st);
+        }
+      });
+      void invokeNative<OastCallbackItem[]>("list_oast_callbacks_cmd", { limit: 60 }).then(
+        (rows) => {
+          if (rows) {
+            setOastHits(rows);
+          }
+        },
+      );
+    }
+  }, [section, interceptTab, repEditTab]);
   useDirectionalSlide(
     repBodyRef,
     activeRepTabId,
@@ -409,7 +521,7 @@ export function TrafficPane({
     28,
     240,
   );
-  useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body"], 22, 210);
+  useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body", "session"], 22, 210);
 
   useEffect(() => {
     if (section !== "history" || filtered.length === 0) {
@@ -645,18 +757,75 @@ export function TrafficPane({
 
     return (
       <div className="wb-pane" style={{ flex: 1 }}>
-        <div className="wb-toolbar">
-          <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 220 }}>
-            <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-            <input
-              aria-label="Search traffic FTS5"
-              value={searchQuery}
-              onChange={(e) => void handleFtsSearch(e.target.value)}
-              placeholder="Filter traffic (FTS5 URL, headers, body)…"
-              className="wb-input mono"
-              style={{ flex: 1, maxWidth: 320 }}
-            />
-            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
+        <div
+          className="wb-toolbar"
+          style={{
+            flexWrap: "wrap",
+            height: "auto",
+            minHeight: "var(--toolbar-h)",
+            padding: "6px var(--space-md)",
+            rowGap: 6,
+          }}
+        >
+          <div
+            className="wb-toolbar-group"
+            style={{ width: "100%", justifyContent: "space-between", flexWrap: "wrap", rowGap: 6 }}
+          >
+            <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 260 }}>
+              <SlidingSeg activeKey={searchMode}>
+                <button
+                  type="button"
+                  className={`wb-seg-btn ${searchMode === "fts" ? "active" : ""}`}
+                  onClick={() => setSearchMode("fts")}
+                >
+                  FTS
+                </button>
+                <button
+                  type="button"
+                  className={`wb-seg-btn ${searchMode === "httpql" ? "active" : ""}`}
+                  onClick={() => setSearchMode("httpql")}
+                >
+                  HTTPQL
+                </button>
+              </SlidingSeg>
+              <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+              <input
+                aria-label="Search traffic FTS5 or HTTPQL"
+                value={searchQuery}
+                onChange={(e) => {
+                  const q = e.target.value;
+                  if (searchMode === "httpql") {
+                    setSearchQuery(q);
+                    if (!q.trim()) {
+                      setFtsIds(null);
+                    } else {
+                      void invokeNative<number[]>("search_traffic_httpql_cmd", {
+                        query: q,
+                        limit: 500,
+                      })
+                        .then((ids) => {
+                          if (ids) {
+                            setFtsIds(new Set(ids));
+                          }
+                        })
+                        .catch(() => {
+                          // Keep typing until HTTPQL expression completes
+                        });
+                    }
+                  } else {
+                    void handleFtsSearch(q);
+                  }
+                }}
+                placeholder={
+                  searchMode === "httpql"
+                    ? "req.method=POST AND resp.code>=400"
+                    : "Filter traffic (FTS5 URL, headers, body)…"
+                }
+                className="wb-input mono"
+                style={{ flex: 1, maxWidth: 360 }}
+              />
+            </div>
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)", flexShrink: 0 }}>
               <SlidingChips activeKey={statusChip}>
                 {chips.map((c) => (
                   <button
@@ -679,10 +848,91 @@ export function TrafficPane({
               </button>
             </div>
           </div>
-          <div className="wb-toolbar-group">
-            <button type="button" className="wb-btn" disabled={!selected} onClick={handleCopyCurl}>
+          <div className="wb-toolbar-group" style={{ width: "100%", flexWrap: "wrap", rowGap: 6 }}>
+            <ProSelect
+              ariaLabel="Code snippet language"
+              value={snippetLang}
+              options={[
+                { value: "curl", label: "cURL" },
+                { value: "python_requests", label: "Python" },
+                { value: "js_fetch", label: "JS fetch" },
+                { value: "go_net_http", label: "Go" },
+                { value: "httpie", label: "HTTPie" },
+              ]}
+              onChange={(v) => setSnippetLang(v as SnippetLang)}
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={async () => {
+                if (!selected) {
+                  return;
+                }
+                if (snippetLang === "curl") {
+                  handleCopyCurl();
+                  return;
+                }
+                const parsed = parseRawHttp(selected.requestRaw);
+                const hdrs: Record<string, string> = {};
+                for (const [k, v] of parsed.headers) {
+                  hdrs[k] = v;
+                }
+                const code = await invokeNative<string>("generate_request_snippet_cmd", {
+                  method: selected.method,
+                  url: `http://${selected.host}${selected.path}`,
+                  headers: hdrs,
+                  bodyUtf8: parsed.body,
+                  lang: snippetLang,
+                  redactAuth: true,
+                });
+                const text = code ?? buildCurlCommand(selected);
+                void navigator.clipboard?.writeText(text);
+                setNotice(`Copied ${snippetLang} snippet (auth headers redacted).`);
+              }}
+            >
               {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
-              {copiedCurl ? "Copied" : "cURL"}
+              Copy Code
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={async () => {
+                if (!selected) {
+                  return;
+                }
+                const cur = annotations[selected.id];
+                const next: TrafficAnnotationItem = {
+                  traffic_id: selected.id,
+                  color: cur?.color ?? "accent",
+                  bookmarked: !cur?.bookmarked,
+                  tags: annTagsText
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  note: annNoteText.trim() || cur?.note || "",
+                  updated_at_ms: Date.now(),
+                };
+                const saved = await invokeNative<TrafficAnnotationItem>(
+                  "upsert_traffic_annotation_cmd",
+                  {
+                    trafficId: next.traffic_id,
+                    color: next.color,
+                    bookmarked: next.bookmarked,
+                    tags: next.tags,
+                    note: next.note,
+                  },
+                );
+                setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
+                setNotice(
+                  next.bookmarked
+                    ? `Bookmarked exchange #${selected.id}.`
+                    : `Removed bookmark on #${selected.id}.`,
+                );
+              }}
+            >
+              {selected && annotations[selected.id]?.bookmarked ? "★ Saved" : "☆ Bookmark"}
             </button>
             <button
               type="button"
@@ -697,6 +947,48 @@ export function TrafficPane({
               <ArrowRightUpIcon size={14} />
               Repeater
             </button>
+            {onSendToIntruder && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    onSendToIntruder(selected.method, `http://${selected.host}${selected.path}`);
+                  }
+                }}
+              >
+                Intruder
+              </button>
+            )}
+            {onSendToDecoder && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    onSendToDecoder(selected.responseRaw || selected.requestRaw);
+                  }
+                }}
+              >
+                Decoder
+              </button>
+            )}
+            {onSendToComparer && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    onSendToComparer(selected.responseRaw || selected.requestRaw);
+                  }
+                }}
+              >
+                Comparer
+              </button>
+            )}
             <button
               type="button"
               className="wb-btn"
@@ -705,6 +997,19 @@ export function TrafficPane({
             >
               <DownloadMinimalisticIcon size={14} />
               HAR
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={exchanges.length === 0}
+              onClick={async () => {
+                const deleted = await invokeNative<number>("purge_traffic_cmd", { host: null });
+                setNotice(`Purged ${deleted ?? exchanges.length} traffic exchange(s).`);
+                onRefreshTraffic();
+              }}
+            >
+              <TrashBinMinimalisticIcon size={13} />
+              Purge
             </button>
           </div>
         </div>
@@ -793,6 +1098,32 @@ export function TrafficPane({
 
             <div className="wb-split-h">
               <div className="wb-pane wb-pane-right-border">
+                {selected && (
+                  <div
+                    className="wb-toolbar-group"
+                    style={{
+                      padding: "4px var(--space-sm)",
+                      borderBottom: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <input
+                      aria-label="Exchange tags"
+                      className="wb-input mono"
+                      style={{ width: 150 }}
+                      value={annTagsText}
+                      onChange={(e) => setAnnTagsText(e.target.value)}
+                      placeholder="tags: authz, idor"
+                    />
+                    <input
+                      aria-label="Exchange annotation note"
+                      className="wb-input"
+                      style={{ flex: 1 }}
+                      value={annNoteText}
+                      onChange={(e) => setAnnNoteText(e.target.value)}
+                      placeholder="Operator note on this exchange..."
+                    />
+                  </div>
+                )}
                 <div className="wb-pane-header">
                   <div className="wb-toolbar-group">
                     <span>Request</span>
@@ -897,6 +1228,20 @@ export function TrafficPane({
               onClick={() => setInterceptTab("ws")}
             >
               WebSockets ({wsFrames.length})
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${interceptTab === "luau" ? "active" : ""}`}
+              onClick={() => setInterceptTab("luau")}
+            >
+              Luau Hooks
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${interceptTab === "oast" ? "active" : ""}`}
+              onClick={() => setInterceptTab("oast")}
+            >
+              Loopback OAST ({oastHits.length})
             </button>
           </SlidingSeg>
 
@@ -1131,33 +1476,338 @@ export function TrafficPane({
           )}
 
           {interceptTab === "ws" &&
-            (wsFrames.length === 0 ? (
+            (wsFrames.length === 0 && sseEvents.length === 0 ? (
               <div className="wb-empty">
-                <strong>No WebSocket frames captured</strong>
-                <span>Proxied WebSocket upgrades decode RFC 6455 frames here automatically.</span>
+                <strong>No WebSocket or SSE frames captured</strong>
+                <span>
+                  Proxied WebSocket upgrades (RFC 6455) and text/event-stream responses decode here
+                  automatically.
+                </span>
               </div>
             ) : (
               <div className="wb-scroll">
+                {wsFrames.length > 0 && (
+                  <table className="wb-table">
+                    <thead>
+                      <tr>
+                        <th>Direction</th>
+                        <th>Opcode</th>
+                        <th>WebSocket Payload</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wsFrames.map((f) => (
+                        <tr key={f.id}>
+                          <td>{f.direction}</td>
+                          <td className="mono">{f.opcode}</td>
+                          <td className="mono">{f.payload_preview}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                {sseEvents.length > 0 && (
+                  <table className="wb-table" style={{ marginTop: "var(--space-sm)" }}>
+                    <thead>
+                      <tr>
+                        <th>SSE Event</th>
+                        <th>ID</th>
+                        <th>Data</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sseEvents.map((ev) => (
+                        <tr key={ev.id}>
+                          <td className="mono">{ev.event_type}</td>
+                          <td className="mono">{ev.event_id}</td>
+                          <td className="mono">{ev.data_preview}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            ))}
+
+          {interceptTab === "luau" && (
+            <div
+              className="wb-scroll"
+              style={{
+                padding: "var(--space-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div
+                className="wb-toolbar-group"
+                style={{ justifyContent: "space-between", width: "100%" }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: "var(--text-sm)" }}>
+                    Sandboxed Luau HTTP rewrite hook
+                  </strong>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Executes on_request(req) inside a memory-capped, instruction-limited Luau VM.
+                  </span>
+                </div>
+                <div className="wb-toolbar-group">
+                  <input
+                    aria-label="Luau hook name"
+                    className="wb-input"
+                    style={{ width: 170 }}
+                    value={luauHookName}
+                    onChange={(e) => setLuauHookName(e.target.value)}
+                    placeholder="Hook name"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    onClick={async () => {
+                      const id = `luau-${Date.now()}`;
+                      const draft: LuauHookItem = {
+                        id,
+                        name: luauHookName.trim() || "Custom Hook",
+                        phase: "request",
+                        enabled: true,
+                        version: 1,
+                        script: luauScript,
+                        updated_at_ms: Date.now(),
+                      };
+                      const saved = await invokeNative<LuauHookItem>("upsert_luau_hook_cmd", {
+                        id: draft.id,
+                        name: draft.name,
+                        phase: draft.phase,
+                        enabled: draft.enabled,
+                        script: draft.script,
+                      });
+                      setSavedLuauHooks((prev) => [saved ?? draft, ...prev]);
+                      setNotice(`Saved live Luau hook "${draft.name}".`);
+                    }}
+                  >
+                    <AddIcon size={13} />
+                    Save Hook
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary"
+                    disabled={luauBusy}
+                    onClick={async () => {
+                      setLuauBusy(true);
+                      try {
+                        const parsed = JSON.parse(luauSamplePayload) as Record<string, unknown>;
+                        const res = await invokeNative<Record<string, unknown>>(
+                          "test_luau_http_hook",
+                          {
+                            script: luauScript,
+                            fnName: "on_request",
+                            payload: parsed,
+                          },
+                        );
+                        if (res) {
+                          setLuauOutput(JSON.stringify(res, null, 2));
+                        } else {
+                          const headers =
+                            typeof parsed.headers === "object" && parsed.headers !== null
+                              ? { ...(parsed.headers as Record<string, unknown>) }
+                              : {};
+                          headers["X-Penta-Hook"] = "active";
+                          setLuauOutput(JSON.stringify({ ...parsed, headers }, null, 2));
+                        }
+                      } catch (err) {
+                        setLuauOutput(`Hook error: ${String(err)}`);
+                      } finally {
+                        setLuauBusy(false);
+                      }
+                    }}
+                  >
+                    <PlayIcon size={13} />
+                    {luauBusy ? "Running..." : "Test Hook"}
+                  </button>
+                </div>
+              </div>
+
+              {savedLuauHooks.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                  {savedLuauHooks.map((hk) => (
+                    <div
+                      key={hk.id}
+                      className="pro-card"
+                      style={{
+                        padding: "4px 8px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <RuneBadge variant={hk.enabled ? "ok" : "subtle"} mono>
+                        v{hk.version}
+                      </RuneBadge>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        onClick={() => {
+                          setLuauHookName(hk.name);
+                          setLuauScript(hk.script);
+                        }}
+                      >
+                        {hk.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        aria-label={`Delete Luau hook ${hk.name}`}
+                        onClick={async () => {
+                          await invokeNative("delete_luau_hook_cmd", { id: hk.id });
+                          setSavedLuauHooks((prev) => prev.filter((x) => x.id !== hk.id));
+                        }}
+                      >
+                        <TrashBinMinimalisticIcon size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: "var(--space-sm)",
+                }}
+              >
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Luau script (on_request)
+                  </span>
+                  <textarea
+                    aria-label="Luau rewrite hook script"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauScript}
+                    onChange={(e) => setLuauScript(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Sample JSON request payload
+                  </span>
+                  <textarea
+                    aria-label="Sample JSON request payload"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauSamplePayload}
+                    onChange={(e) => setLuauSamplePayload(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              {luauOutput && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Hook output
+                  </span>
+                  <CodeViewer code={luauOutput} language="json" showLineNumbers={false} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {interceptTab === "oast" && (
+            <div
+              className="wb-scroll"
+              style={{
+                padding: "var(--space-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: "var(--text-sm)" }}>
+                    Loopback OAST Callback Catcher (127.0.0.1 only)
+                  </strong>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    {oastStatus.running
+                      ? `Listening at ${oastStatus.listen_addr ?? "127.0.0.1:8799"} — probe URL: ${oastStatus.sample_url ?? ""}`
+                      : "Start a local loopback HTTP listener to confirm authorized lab webhook or SSRF callbacks."}
+                  </span>
+                </div>
+                <div className="wb-toolbar-group">
+                  {oastStatus.sample_url && (
+                    <button
+                      type="button"
+                      className="wb-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(oastStatus.sample_url ?? "");
+                        setNotice(`Copied callback URL ${oastStatus.sample_url}`);
+                      }}
+                    >
+                      <CopyIcon size={13} />
+                      Copy URL
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`wb-btn ${oastStatus.running ? "wb-btn-danger" : "wb-btn-primary"}`}
+                    onClick={async () => {
+                      if (oastStatus.running) {
+                        await invokeNative("stop_oast_catcher_cmd");
+                        setOastStatus({
+                          running: false,
+                          listen_addr: null,
+                          sample_url: null,
+                          hits_total: 0,
+                        });
+                      } else {
+                        const res = await invokeNative<OastStatusItem>("start_oast_catcher_cmd", {
+                          bindAddr: "127.0.0.1:8799",
+                        });
+                        setOastStatus(
+                          res ?? {
+                            running: true,
+                            listen_addr: "127.0.0.1:8799",
+                            sample_url: "http://127.0.0.1:8799/cb/probe-1001",
+                            hits_total: 0,
+                          },
+                        );
+                      }
+                    }}
+                  >
+                    {oastStatus.running ? "Stop OAST" : "Start :8799"}
+                  </button>
+                </div>
+              </div>
+              {oastHits.length === 0 ? (
+                <div className="wb-empty">
+                  <strong>No loopback callbacks received yet</strong>
+                  <span>Requests sent to /cb/&lt;token&gt; are logged here automatically.</span>
+                </div>
+              ) : (
                 <table className="wb-table">
                   <thead>
                     <tr>
-                      <th>Direction</th>
-                      <th>Opcode</th>
-                      <th>Payload</th>
+                      <th>Token</th>
+                      <th>Method</th>
+                      <th>Path</th>
+                      <th>Source</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {wsFrames.map((f) => (
-                      <tr key={f.id}>
-                        <td>{f.direction}</td>
-                        <td className="mono">{f.opcode}</td>
-                        <td className="mono">{f.payload_preview}</td>
+                    {oastHits.map((h) => (
+                      <tr key={h.id}>
+                        <td className="mono">{h.token}</td>
+                        <td className="mono">{h.method}</td>
+                        <td className="mono">{h.path}</td>
+                        <td className="mono">{h.remote_addr}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-              </div>
-            ))}
+              )}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1351,11 +2001,197 @@ export function TrafficPane({
               >
                 Body{repBody.trim() ? " •" : ""}
               </button>
+              <button
+                type="button"
+                className={`wb-seg-btn ${repEditTab === "session" ? "active" : ""}`}
+                onClick={() => setRepEditTab("session")}
+              >
+                Session &amp; Macros
+              </button>
             </SlidingSeg>
           </div>
 
           <div ref={repEditBodyRef} className="wb-pane" style={{ flex: 1 }}>
-            {repEditTab === "headers" ? (
+            {repEditTab === "session" ? (
+              <div
+                className="wb-scroll"
+                style={{
+                  padding: "var(--space-md)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-sm)",
+                }}
+              >
+                <strong style={{ fontSize: "var(--text-xs)" }}>
+                  Session Cookie Jar ({sessionCookies.length})
+                </strong>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 6 }}>
+                  <input
+                    aria-label="Cookie domain"
+                    className="wb-input mono"
+                    value={cookieDomain}
+                    onChange={(e) => setCookieDomain(e.target.value)}
+                    placeholder="127.0.0.1"
+                  />
+                  <input
+                    aria-label="Cookie name"
+                    className="wb-input mono"
+                    value={cookieName}
+                    onChange={(e) => setCookieName(e.target.value)}
+                    placeholder="session"
+                  />
+                  <input
+                    aria-label="Cookie value"
+                    className="wb-input mono"
+                    value={cookieVal}
+                    onChange={(e) => setCookieVal(e.target.value)}
+                    placeholder="cookie value"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    onClick={async () => {
+                      if (!cookieName.trim()) {
+                        return;
+                      }
+                      const saved = await invokeNative<SessionCookieItem>(
+                        "upsert_session_cookie_cmd",
+                        {
+                          domain: cookieDomain,
+                          path: "/",
+                          name: cookieName,
+                          value: cookieVal,
+                          secure: false,
+                          httpOnly: true,
+                        },
+                      );
+                      const rec: SessionCookieItem = saved ?? {
+                        id: `${cookieDomain}:/:${cookieName}`,
+                        domain: cookieDomain,
+                        path: "/",
+                        name: cookieName,
+                        value: cookieVal,
+                        secure: false,
+                        http_only: true,
+                        updated_at_ms: Date.now(),
+                      };
+                      setSessionCookies((prev) => [rec, ...prev.filter((c) => c.id !== rec.id)]);
+                      setCookieVal("");
+                    }}
+                  >
+                    <AddIcon size={12} />
+                    Add
+                  </button>
+                </div>
+                {sessionCookies.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {sessionCookies.map((c) => (
+                      <RuneBadge key={c.id} variant="subtle" mono>
+                        {c.domain} {c.name}={c.value.slice(0, 14)}
+                      </RuneBadge>
+                    ))}
+                  </div>
+                )}
+
+                <strong style={{ fontSize: "var(--text-xs)", marginTop: 4 }}>
+                  Auth Refresh Macros ({authMacros.length})
+                </strong>
+                <div
+                  style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr 100px auto", gap: 6 }}
+                >
+                  <input
+                    aria-label="Auth macro name"
+                    className="wb-input"
+                    value={macroName}
+                    onChange={(e) => setMacroName(e.target.value)}
+                    placeholder="Macro name"
+                  />
+                  <input
+                    aria-label="Auth macro login URL"
+                    className="wb-input mono"
+                    value={macroUrl}
+                    onChange={(e) => setMacroUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:3000/api/login"
+                  />
+                  <input
+                    aria-label="JSON key to extract"
+                    className="wb-input mono"
+                    value={macroExtract}
+                    onChange={(e) => setMacroExtract(e.target.value)}
+                    placeholder="token"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-primary"
+                    onClick={async () => {
+                      const id = `macro-${Date.now()}`;
+                      const saved = await invokeNative<AuthMacroItem>("upsert_auth_macro_cmd", {
+                        id,
+                        name: macroName,
+                        loginMethod: "POST",
+                        loginUrl: macroUrl,
+                        loginBody: "{}",
+                        extractKind: "json_key",
+                        extractPattern: macroExtract,
+                        injectHeader: "Authorization",
+                        injectPrefix: "Bearer ",
+                        enabled: true,
+                      });
+                      const rec: AuthMacroItem = saved ?? {
+                        id,
+                        name: macroName,
+                        login_method: "POST",
+                        login_url: macroUrl,
+                        login_body: "{}",
+                        extract_kind: "json_key",
+                        extract_pattern: macroExtract,
+                        inject_header: "Authorization",
+                        inject_prefix: "Bearer ",
+                        enabled: true,
+                        updated_at_ms: Date.now(),
+                      };
+                      setAuthMacros((prev) => [rec, ...prev]);
+                    }}
+                  >
+                    Save
+                  </button>
+                </div>
+                {authMacros.map((m) => (
+                  <div
+                    key={m.id}
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between" }}
+                  >
+                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      {m.name} ({m.login_url})
+                    </span>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={async () => {
+                        try {
+                          const out = await invokeNative<{ inject_value: string }>(
+                            "run_auth_macro_cmd",
+                            { id: m.id },
+                          );
+                          if (out) {
+                            updateActiveRep({ authHeader: out.inject_value });
+                            setNotice(`Macro refreshed Authorization header.`);
+                          } else {
+                            updateActiveRep({ authHeader: "Bearer preview-refreshed-token" });
+                            setNotice("Preview mode: macro populated Authorization header.");
+                          }
+                        } catch (err) {
+                          setNotice(`Auth macro failed: ${String(err)}`);
+                        }
+                      }}
+                    >
+                      Run Macro
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : repEditTab === "headers" ? (
               <div
                 style={{
                   padding: "var(--space-md)",
