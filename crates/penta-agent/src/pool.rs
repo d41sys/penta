@@ -1,0 +1,358 @@
+//! Multi-provider LLM failover pool with persisted circuit-breaker health state
+//! inspired by ARTEX (`llmpool/pool.go`, `llmpool/health.go`).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::autonomous::{AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, ToolSchema};
+use crate::llm::{LlmError, LlmProviderKind, ModelProfile};
+
+const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
+const SOFT_TRIP_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmPoolEntry {
+    pub id: String,
+    pub name: String,
+    pub provider: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerStatus {
+    pub profile_id: String,
+    pub consecutive_failures: u32,
+    pub trip_count: u32,
+    pub open_until_ms: i64,
+    pub is_open: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BreakerRecord {
+    consecutive_failures: u32,
+    trip_count: u32,
+    open_until_ms: i64,
+    last_error: Option<String>,
+}
+
+/// Thread-safe circuit-breaker registry with `1m -> 5m -> 30m` cooldown ladder.
+#[derive(Debug, Clone, Default)]
+pub struct BreakerRegistry {
+    records: Arc<Mutex<HashMap<String, BreakerRecord>>>,
+}
+
+impl BreakerRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_open_at(&self, profile_id: &str, now_ms: i64) -> bool {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(profile_id)
+            .is_some_and(|r| r.open_until_ms > now_ms)
+    }
+
+    pub fn record_success(&self, profile_id: &str) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(profile_id);
+    }
+
+    /// Record a backend error. Auth/quota errors trip immediately; transient errors soft-trip
+    /// after `SOFT_TRIP_THRESHOLD` consecutive failures.
+    pub fn record_failure(
+        &self,
+        profile_id: &str,
+        err_msg: &str,
+        immediate_trip: bool,
+        now_ms: i64,
+    ) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map.entry(profile_id.to_string()).or_default();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = Some(err_msg.chars().take(240).collect());
+
+        if immediate_trip || rec.consecutive_failures >= SOFT_TRIP_THRESHOLD {
+            let idx = usize::try_from(rec.trip_count)
+                .unwrap_or(COOLDOWN_LADDER_MS.len() - 1)
+                .min(COOLDOWN_LADDER_MS.len() - 1);
+            let cooldown = COOLDOWN_LADDER_MS[idx];
+            rec.trip_count = rec.trip_count.saturating_add(1);
+            rec.open_until_ms = now_ms.saturating_add(cooldown);
+        }
+    }
+
+    pub fn reset(&self, profile_id: &str) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(profile_id);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self, profile_ids: &[String], now_ms: i64) -> Vec<BreakerStatus> {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        profile_ids
+            .iter()
+            .map(|id| {
+                if let Some(rec) = map.get(id) {
+                    BreakerStatus {
+                        profile_id: id.clone(),
+                        consecutive_failures: rec.consecutive_failures,
+                        trip_count: rec.trip_count,
+                        open_until_ms: rec.open_until_ms,
+                        is_open: rec.open_until_ms > now_ms,
+                        last_error: rec.last_error.clone(),
+                    }
+                } else {
+                    BreakerStatus {
+                        profile_id: id.clone(),
+                        consecutive_failures: 0,
+                        trip_count: 0,
+                        open_until_ms: 0,
+                        is_open: false,
+                        last_error: None,
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// Ordered multi-provider LLM failover pool with safe-window retry & circuit breakers.
+#[derive(Debug, Clone)]
+pub struct LlmPool {
+    profiles: Vec<LlmPoolEntry>,
+    breakers: BreakerRegistry,
+}
+
+impl LlmPool {
+    #[must_use]
+    pub fn new(mut profiles: Vec<LlmPoolEntry>, breakers: BreakerRegistry) -> Self {
+        profiles.sort_by_key(|p| p.priority);
+        Self { profiles, breakers }
+    }
+
+    #[must_use]
+    pub fn breakers(&self) -> &BreakerRegistry {
+        &self.breakers
+    }
+
+    fn enabled_candidates(&self, now_ms: i64) -> Vec<LlmPoolEntry> {
+        let mut healthy = Vec::new();
+        let mut tripped = Vec::new();
+        for p in self.profiles.iter().filter(|p| p.enabled) {
+            if self.breakers.is_open_at(&p.id, now_ms) {
+                tripped.push(p.clone());
+            } else {
+                healthy.push(p.clone());
+            }
+        }
+        // Try healthy profiles first; fall back to tripped only if all enabled profiles are tripped
+        if healthy.is_empty() { tripped } else { healthy }
+    }
+}
+
+impl LlmBackend for LlmPool {
+    fn provider_label(&self) -> String {
+        "llm_pool".to_string()
+    }
+
+    fn model_label(&self) -> String {
+        self.profiles
+            .iter()
+            .find(|p| p.enabled)
+            .map_or_else(|| "pool".to_string(), |p| p.model.clone())
+    }
+
+    fn complete<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolSchema],
+    ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now = now_ms();
+            let candidates = self.enabled_candidates(now);
+            if candidates.is_empty() {
+                return Err(LlmError::InvalidResponse(
+                    "no enabled LLM profiles configured in pool".to_string(),
+                ));
+            }
+
+            let mut last_err: Option<LlmError> = None;
+            for entry in candidates {
+                let backend = HttpLlmBackend::new(
+                    ModelProfile {
+                        id: entry.id.clone(),
+                        provider: entry.provider,
+                        base_url: entry.base_url.clone(),
+                        model: entry.model.clone(),
+                    },
+                    entry.api_key.clone(),
+                );
+
+                match backend.complete(messages, tools).await {
+                    Ok(resp) => {
+                        self.breakers.record_success(&entry.id);
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        let immediate = err_str.contains("401")
+                            || err_str.contains("402")
+                            || err_str.contains("403")
+                            || err_str.to_ascii_lowercase().contains("unauthorized");
+                        self.breakers
+                            .record_failure(&entry.id, &err_str, immediate, now_ms());
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                LlmError::InvalidResponse("all LLM profiles failed".to_string())
+            }))
+        })
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn circuit_breaker_applies_cooldown_ladder_and_resets() {
+        let reg = BreakerRegistry::new();
+        assert!(!reg.is_open_at("p1", 1_000));
+
+        // 2 transient failures do not trip yet
+        reg.record_failure("p1", "timeout", false, 1_000);
+        reg.record_failure("p1", "timeout", false, 2_000);
+        assert!(!reg.is_open_at("p1", 2_500));
+
+        // 3rd transient failure trips for 60s
+        reg.record_failure("p1", "502 bad gateway", false, 3_000);
+        assert!(reg.is_open_at("p1", 30_000));
+        assert!(!reg.is_open_at("p1", 70_000));
+
+        // Auth error trips immediately
+        reg.record_failure("p2", "401 unauthorized", true, 5_000);
+        assert!(reg.is_open_at("p2", 10_000));
+        reg.reset("p2");
+        assert!(!reg.is_open_at("p2", 10_000));
+    }
+
+    #[tokio::test]
+    async fn llm_pool_fails_over_from_401_primary_to_healthy_secondary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = TcpListener::bind("127.0.0.1:0").await?;
+        let primary_addr = primary.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\ninvalid key!",
+                    )
+                    .await;
+            }
+        });
+
+        let backup = TcpListener::bind("127.0.0.1:0").await?;
+        let backup_addr = backup.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Backup model answered!" } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let breakers = BreakerRegistry::new();
+        let pool = LlmPool::new(
+            vec![
+                LlmPoolEntry {
+                    id: "primary".to_string(),
+                    name: "Primary".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{primary_addr}/v1/chat/completions"),
+                    model: "gpt-primary".to_string(),
+                    api_key: Some("bad-key".to_string()),
+                    enabled: true,
+                    priority: 1,
+                },
+                LlmPoolEntry {
+                    id: "backup".to_string(),
+                    name: "Backup".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{backup_addr}/v1/chat/completions"),
+                    model: "gpt-backup".to_string(),
+                    api_key: Some("ok-key".to_string()),
+                    enabled: true,
+                    priority: 2,
+                },
+            ],
+            breakers.clone(),
+        );
+
+        let messages = vec![AgentMessage::User {
+            content: "Hello".to_string(),
+        }];
+        let res = pool.complete(&messages, &[]).await?;
+        assert_eq!(res.content, "Backup model answered!");
+        assert!(breakers.is_open_at("primary", now_ms()));
+        assert!(!breakers.is_open_at("backup", now_ms()));
+        Ok(())
+    }
+}

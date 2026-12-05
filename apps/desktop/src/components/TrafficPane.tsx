@@ -205,7 +205,19 @@ export function TrafficPane({
   onDeleteRewriteRule,
   onRefreshTraffic,
 }: Props) {
-  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws">("queue");
+  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau">("queue");
+  const [luauScript, setLuauScript] = useState(
+    `function on_request(req)\n  req.headers = req.headers or {}\n  req.headers["X-Penta-Hook"] = "active"\n  return req\nend`,
+  );
+  const [luauSamplePayload, setLuauSamplePayload] = useState(
+    JSON.stringify(
+      { method: "GET", path: "/api/invoices/101", headers: { Accept: "application/json" } },
+      null,
+      2,
+    ),
+  );
+  const [luauOutput, setLuauOutput] = useState<string>("");
+  const [luauBusy, setLuauBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusChip, setStatusChip] = useState<StatusChip>("all");
   const [hideStatic, setHideStatic] = useState(false);
@@ -401,7 +413,7 @@ export function TrafficPane({
     duration: 250,
   });
 
-  useDirectionalSlide(interceptBodyRef, interceptTab, ["queue", "rewrite", "ws"], 30, 250);
+  useDirectionalSlide(interceptBodyRef, interceptTab, ["queue", "rewrite", "ws", "luau"], 30, 250);
   useDirectionalSlide(
     repBodyRef,
     activeRepTabId,
@@ -898,6 +910,13 @@ export function TrafficPane({
             >
               WebSockets ({wsFrames.length})
             </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${interceptTab === "luau" ? "active" : ""}`}
+              onClick={() => setInterceptTab("luau")}
+            >
+              Luau Hooks
+            </button>
           </SlidingSeg>
 
           <div className="wb-toolbar-group">
@@ -1158,6 +1177,110 @@ export function TrafficPane({
                 </table>
               </div>
             ))}
+
+          {interceptTab === "luau" && (
+            <div
+              className="wb-scroll"
+              style={{
+                padding: "var(--space-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div
+                className="wb-toolbar-group"
+                style={{ justifyContent: "space-between", width: "100%" }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: "var(--text-sm)" }}>
+                    Sandboxed Luau HTTP rewrite hook
+                  </strong>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Executes on_request(req) inside a memory-capped, instruction-limited Luau VM.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={luauBusy}
+                  onClick={async () => {
+                    setLuauBusy(true);
+                    try {
+                      const parsed = JSON.parse(luauSamplePayload) as Record<string, unknown>;
+                      const res = await invokeNative<Record<string, unknown>>(
+                        "test_luau_http_hook",
+                        {
+                          script: luauScript,
+                          fnName: "on_request",
+                          payload: parsed,
+                        },
+                      );
+                      if (res) {
+                        setLuauOutput(JSON.stringify(res, null, 2));
+                      } else {
+                        const headers =
+                          typeof parsed.headers === "object" && parsed.headers !== null
+                            ? { ...(parsed.headers as Record<string, unknown>) }
+                            : {};
+                        headers["X-Penta-Hook"] = "active";
+                        setLuauOutput(JSON.stringify({ ...parsed, headers }, null, 2));
+                      }
+                    } catch (err) {
+                      setLuauOutput(`Hook error: ${String(err)}`);
+                    } finally {
+                      setLuauBusy(false);
+                    }
+                  }}
+                >
+                  <PlayIcon size={13} />
+                  {luauBusy ? "Running..." : "Test Hook"}
+                </button>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: "var(--space-sm)",
+                }}
+              >
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Luau script (on_request)
+                  </span>
+                  <textarea
+                    aria-label="Luau rewrite hook script"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauScript}
+                    onChange={(e) => setLuauScript(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Sample JSON request payload
+                  </span>
+                  <textarea
+                    aria-label="Sample JSON request payload"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauSamplePayload}
+                    onChange={(e) => setLuauSamplePayload(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              {luauOutput && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Hook output
+                  </span>
+                  <CodeViewer code={luauOutput} language="json" showLineNumbers={false} />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );

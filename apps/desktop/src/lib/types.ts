@@ -302,3 +302,76 @@ export interface SideQuestionAnswer {
   traffic_count: number;
   coverage_count: number;
 }
+
+export interface LlmPoolProfileItem {
+  id: string;
+  name: string;
+  provider: "anthropic" | "open_ai_compatible" | "ollama";
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface BreakerStatusItem {
+  profile_id: string;
+  consecutive_failures: number;
+  trip_count: number;
+  open_until_ms: number;
+  is_open: boolean;
+  last_error?: string | null;
+}
+
+export interface AssetEnrichmentItem {
+  target_url: string;
+  host: string;
+  resolved_ips: string[];
+  status_code?: number | null;
+  title?: string | null;
+  server_header?: string | null;
+  missing_security_headers: string[];
+  nodes_added: number;
+  edges_added: number;
+}
+
+export interface Socks5StatusItem {
+  running: boolean;
+  listen_addr?: string | null;
+  connections_total: number;
+}
+
+export interface RemoteMcpServerItem {
+  id: string;
+  name: string;
+  endpoint_url: string;
+  auth_header?: string | null;
+  allow_local: boolean;
+  enabled: boolean;
+}
+
+export interface RemoteMcpProbeItem {
+  server_id: string;
+  protocol: string;
+  tools: Array<{ name: string; description: string }>;
+}
+
+export interface AlertChannelItem {
+  id: string;
+  name: string;
+  kind: "slack" | "discord" | "telegram" | "webhook";
+  endpoint_url: string;
+  min_severity: "critical" | "high" | "medium" | "low";
+  enabled: boolean;
+}
+
+export interface HypothesisItem {
+  id: string;
+  hypothesis: string;
+  direction: string;
+  status: "open" | "closed";
+  close_reason: string;
+  new_evidence: string;
+  reopen_reason: string;
+  updated_at_ms: number;
+}

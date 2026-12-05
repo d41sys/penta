@@ -10,21 +10,23 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
-    AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, CredentialVault,
-    HttpLlmBackend, KnowledgeEntry, LlmProviderKind, MentorCard, MentorLens, ModelProfile,
-    PlaybookSkill, SideQuestionResponse, answer_side_question, compute_finding_fingerprint,
-    list_playbook_skills, run_autonomous_loop, run_two_phase_assessment, save_playbook_skill,
-    search_knowledge,
+    AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
+    BreakerStatus, CredentialVault, HttpLlmBackend, KnowledgeEntry, LlmPoolEntry, LlmProviderKind,
+    MentorCard, MentorLens, ModelProfile, PlaybookSkill, SideQuestionResponse,
+    answer_side_question, compute_finding_fingerprint, list_playbook_skills, run_autonomous_loop,
+    run_two_phase_assessment, save_playbook_skill, search_knowledge,
 };
 use penta_core::{
-    Actor, ApprovalRuleRecord, AssetKind, AssetNode, BlobStore, CoverageEntryRecord, EventBus,
-    EventKind, ExplorationKind, ExplorationNode, ExplorationStatus, FindingRecord,
-    FindingRetestRecord, GraphSnapshot, IntegrityReport, PersistedRewriteRule, TrafficRecord,
-    TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore, export_traffic_har,
+    Actor, AlertChannelConfig, AlertSnapshot, ApprovalRuleRecord, AssetKind, AssetNode, BlobStore,
+    CoverageEntryRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
+    FindingRecord, FindingRetestRecord, GraphSnapshot, HypothesisRecord, IntegrityReport,
+    PersistedRewriteRule, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    export_traffic_har, render_alert_payload,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
-    PluginManifest, PluginRegistry, Tier0ProbeResult, run_tier0_http_probe,
+    PluginManifest, PluginRegistry, RemoteMcpProbeResult, RemoteMcpServerConfig, Tier0ProbeResult,
+    probe_remote_mcp_tools, run_luau_http_hook, run_tier0_http_probe,
 };
 use penta_policy::{
     ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, NoiseProfile, NoiseProfileSpec,
@@ -32,8 +34,9 @@ use penta_policy::{
     validate_always_allow_prefix,
 };
 use penta_proxy::{
-    InterceptResolution, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
-    RoleDiffResult, RunningProxy, diff_role_replay, replay_request, start_proxy,
+    AssetEnrichmentResult, InterceptResolution, PendingIntercept, ProxyConfig, ReplayRequest,
+    ReplayResponse, RewriteRule, RoleDiffResult, RunningProxy, RunningSocks5Proxy,
+    diff_role_replay, enrich_asset_target, replay_request, start_proxy, start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::Serialize;
@@ -74,6 +77,8 @@ struct DesktopState {
     mentor: Mutex<MentorLens>,
     active_lab: Mutex<Option<RunningLab>>,
     active_proxy: Mutex<Option<RunningProxy>>,
+    active_socks5: Mutex<Option<RunningSocks5Proxy>>,
+    llm_breakers: BreakerRegistry,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
 }
 
@@ -1345,6 +1350,252 @@ async fn ask_side_question_cmd(
     Ok(answer_side_question(&question, &state.store, &scope, profile, api_key).await)
 }
 
+#[tauri::command]
+fn list_llm_pool_profiles(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<LlmPoolEntry>, String> {
+    let raw = state
+        .store
+        .get_kv("llm_pool_profiles_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_llm_pool_profiles(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profiles: Vec<LlmPoolEntry>,
+) -> Result<Vec<LlmPoolEntry>, String> {
+    let json_str = serde_json::to_string(&profiles).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("llm_pool_profiles_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(profiles)
+}
+
+#[tauri::command]
+fn list_llm_breaker_status(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    profile_ids: Vec<String>,
+) -> Vec<BreakerStatus> {
+    state.llm_breakers.snapshot(&profile_ids, now_ms())
+}
+
+#[tauri::command]
+fn reset_llm_breaker(state: tauri::State<'_, Arc<DesktopState>>, profile_id: String) -> bool {
+    state.llm_breakers.reset(&profile_id);
+    true
+}
+
+#[tauri::command]
+async fn enrich_asset_host_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    target: String,
+) -> Result<AssetEnrichmentResult, String> {
+    let scope = state.scope.lock().await.clone();
+    enrich_asset_target(&target, &scope, &state.store, Some(&state.bus)).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct Socks5StatusPayload {
+    pub running: bool,
+    pub listen_addr: Option<String>,
+    pub connections_total: u64,
+}
+
+#[tauri::command]
+async fn get_socks5_status(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Socks5StatusPayload, String> {
+    let guard = state.active_socks5.lock().await;
+    if let Some(s) = guard.as_ref() {
+        Ok(Socks5StatusPayload {
+            running: true,
+            listen_addr: Some(s.listen_addr.to_string()),
+            connections_total: s
+                .connections_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
+    } else {
+        Ok(Socks5StatusPayload {
+            running: false,
+            listen_addr: None,
+            connections_total: 0,
+        })
+    }
+}
+
+#[tauri::command]
+async fn start_socks5_session(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    listen_addr: Option<String>,
+) -> Result<Socks5StatusPayload, String> {
+    let mut guard = state.active_socks5.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Socks5StatusPayload {
+            running: true,
+            listen_addr: Some(existing.listen_addr.to_string()),
+            connections_total: existing
+                .connections_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        });
+    }
+    let scope = Arc::new(state.scope.lock().await.clone());
+    let addr = listen_addr.unwrap_or_else(|| "127.0.0.1:10808".to_string());
+    let running = start_socks5_proxy(&addr, scope, state.bus.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let payload = Socks5StatusPayload {
+        running: true,
+        listen_addr: Some(running.listen_addr.to_string()),
+        connections_total: 0,
+    };
+    *guard = Some(running);
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn stop_socks5_session(state: tauri::State<'_, Arc<DesktopState>>) -> Result<bool, String> {
+    let mut guard = state.active_socks5.lock().await;
+    if let Some(mut s) = guard.take() {
+        s.shutdown();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn test_luau_http_hook(
+    script: String,
+    fn_name: String,
+    payload: Value,
+) -> Result<Value, String> {
+    run_luau_http_hook(&script, &fn_name, &payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_remote_mcp_servers(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<RemoteMcpServerConfig>, String> {
+    let raw = state
+        .store
+        .get_kv("remote_mcp_servers_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_remote_mcp_servers(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    servers: Vec<RemoteMcpServerConfig>,
+) -> Result<Vec<RemoteMcpServerConfig>, String> {
+    let json_str = serde_json::to_string(&servers).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("remote_mcp_servers_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(servers)
+}
+
+#[tauri::command]
+async fn probe_remote_mcp_server_cmd(
+    server: RemoteMcpServerConfig,
+) -> Result<RemoteMcpProbeResult, String> {
+    probe_remote_mcp_tools(&server)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_alert_channels(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let raw = state
+        .store
+        .get_kv("alert_channels_json")
+        .map_err(|e| e.to_string())?;
+    match raw {
+        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_alert_channels(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    channels: Vec<AlertChannelConfig>,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let json_str = serde_json::to_string(&channels).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("alert_channels_json", &json_str, now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(channels)
+}
+
+#[tauri::command]
+fn preview_alert_channel_payload(
+    channel: AlertChannelConfig,
+) -> Value {
+    let sample = AlertSnapshot {
+        title: "Sample Verified Finding".to_string(),
+        severity: if channel.min_severity.is_empty() {
+            "high".to_string()
+        } else {
+            channel.min_severity.clone()
+        },
+        vuln_class: "CWE-639".to_string(),
+        asset: "lab.local".to_string(),
+        summary: "Test alert rendered by Penta outbound alert dispatcher.".to_string(),
+    };
+    render_alert_payload(channel.kind, &sample)
+}
+
+#[tauri::command]
+fn list_hypotheses_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<HypothesisRecord>, String> {
+    state.store.list_hypotheses().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_hypothesis_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: String,
+    hypothesis: String,
+    direction: String,
+    status: String,
+    close_reason: String,
+    new_evidence: String,
+    reopen_reason: String,
+) -> Result<HypothesisRecord, String> {
+    if status == "closed" && close_reason.trim().is_empty() {
+        return Err("closing a hypothesis requires a close_reason".to_string());
+    }
+    let rec = HypothesisRecord {
+        id,
+        hypothesis,
+        direction,
+        status,
+        close_reason,
+        new_evidence,
+        reopen_reason,
+        updated_at_ms: now_ms(),
+    };
+    state
+        .store
+        .upsert_hypothesis(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
 fn parse_auth_role(raw: &str) -> Result<AuthRole, String> {
     match raw.to_ascii_lowercase().as_str() {
         "anon" => Ok(AuthRole::Anon),
@@ -1417,6 +1668,8 @@ pub fn run() {
         mentor: Mutex::new(MentorLens::new()),
         active_lab: Mutex::new(None),
         active_proxy: Mutex::new(None),
+        active_socks5: Mutex::new(None),
+        llm_breakers: BreakerRegistry::new(),
         pty_sessions: Mutex::new(BTreeMap::new()),
     });
 
@@ -1487,6 +1740,23 @@ pub fn run() {
             list_playbook_skills_cmd,
             save_playbook_skill_cmd,
             ask_side_question_cmd,
+            list_llm_pool_profiles,
+            save_llm_pool_profiles,
+            list_llm_breaker_status,
+            reset_llm_breaker,
+            enrich_asset_host_cmd,
+            get_socks5_status,
+            start_socks5_session,
+            stop_socks5_session,
+            test_luau_http_hook,
+            list_remote_mcp_servers,
+            save_remote_mcp_servers,
+            probe_remote_mcp_server_cmd,
+            list_alert_channels,
+            save_alert_channels,
+            preview_alert_channel_payload,
+            list_hypotheses_cmd,
+            upsert_hypothesis_cmd,
         ])
         .run(tauri::generate_context!());
 }

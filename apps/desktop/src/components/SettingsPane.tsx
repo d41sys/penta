@@ -11,10 +11,14 @@ import {
 } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import type {
+  AlertChannelItem,
   ApprovalRuleItem,
+  BreakerStatusItem,
   LlmConfig,
+  LlmPoolProfileItem,
   NoiseProfileName,
   NoiseProfileSpecItem,
+  Socks5StatusItem,
   VaultRoleItem,
 } from "../lib/types";
 import {
@@ -88,6 +92,21 @@ export function SettingsPane({
   const [ruleKind, setRuleKind] = useState<"argv_prefix" | "string" | "regex">("argv_prefix");
   const [rulePattern, setRulePattern] = useState("");
   const [ruleAction, setRuleAction] = useState<"allow" | "ask" | "deny">("ask");
+  const [poolProfiles, setPoolProfiles] = useState<LlmPoolProfileItem[]>([]);
+  const [breakers, setBreakers] = useState<BreakerStatusItem[]>([]);
+  const [poolName, setPoolName] = useState("");
+  const [poolModel, setPoolModel] = useState("gpt-4o-mini");
+  const [poolUrl, setPoolUrl] = useState("https://api.openai.com/v1/chat/completions");
+  const [socks5Status, setSocks5Status] = useState<Socks5StatusItem>({
+    running: false,
+    listen_addr: null,
+    connections_total: 0,
+  });
+  const [alertChannels, setAlertChannels] = useState<AlertChannelItem[]>([]);
+  const [alertName, setAlertName] = useState("");
+  const [alertKind, setAlertKind] = useState<AlertChannelItem["kind"]>("slack");
+  const [alertUrl, setAlertUrl] = useState("");
+  const [alertSev, setAlertSev] = useState<AlertChannelItem["min_severity"]>("high");
 
   useEffect(() => {
     void invokeNative<NoiseProfileSpecItem>("get_noise_profile").then((spec) => {
@@ -101,7 +120,117 @@ export function SettingsPane({
         setApprovalRules(rules);
       }
     });
+    void invokeNative<LlmPoolProfileItem[]>("list_llm_pool_profiles").then((profiles) => {
+      if (profiles) {
+        setPoolProfiles(profiles);
+        if (profiles.length > 0) {
+          void invokeNative<BreakerStatusItem[]>("list_llm_breaker_status", {
+            profileIds: profiles.map((p) => p.id),
+          }).then((b) => {
+            if (b) {
+              setBreakers(b);
+            }
+          });
+        }
+      }
+    });
+    void invokeNative<Socks5StatusItem>("get_socks5_status").then((st) => {
+      if (st) {
+        setSocks5Status(st);
+      }
+    });
+    void invokeNative<AlertChannelItem[]>("list_alert_channels").then((ch) => {
+      if (ch) {
+        setAlertChannels(ch);
+      }
+    });
   }, []);
+
+  const handleAddPoolProfile = async () => {
+    const model = poolModel.trim();
+    const baseUrl = poolUrl.trim();
+    if (!model || !baseUrl) {
+      return;
+    }
+    const next: LlmPoolProfileItem = {
+      id: `pool-${Date.now()}`,
+      name: poolName.trim() || model,
+      provider: baseUrl.includes("anthropic")
+        ? "anthropic"
+        : baseUrl.includes("11434")
+          ? "ollama"
+          : "open_ai_compatible",
+      base_url: baseUrl,
+      model,
+      api_key: null,
+      enabled: true,
+      priority: poolProfiles.length + 1,
+    };
+    const updated = [...poolProfiles, next];
+    setPoolProfiles(updated);
+    await invokeNative("save_llm_pool_profiles", { profiles: updated });
+    setPoolName("");
+    setStatusMessage(`Added failover profile "${next.name}" (priority #${next.priority}).`);
+  };
+
+  const handleRemovePoolProfile = async (id: string) => {
+    const updated = poolProfiles.filter((p) => p.id !== id);
+    setPoolProfiles(updated);
+    await invokeNative("save_llm_pool_profiles", { profiles: updated });
+  };
+
+  const handleResetBreaker = async (profileId: string) => {
+    await invokeNative("reset_llm_breaker", { profileId });
+    setBreakers((prev) =>
+      prev.map((b) =>
+        b.profile_id === profileId ? { ...b, is_open: false, consecutive_failures: 0 } : b,
+      ),
+    );
+    setStatusMessage(`Reset circuit breaker for ${profileId}.`);
+  };
+
+  const handleToggleSocks5 = async () => {
+    if (socks5Status.running) {
+      await invokeNative("stop_socks5_session");
+      setSocks5Status({ running: false, listen_addr: null, connections_total: 0 });
+      setStatusMessage("Loopback SOCKS5 proxy stopped.");
+      return;
+    }
+    const res = await invokeNative<Socks5StatusItem>("start_socks5_session", {
+      listenAddr: "127.0.0.1:10808",
+    });
+    setSocks5Status(res ?? { running: true, listen_addr: "127.0.0.1:10808", connections_total: 0 });
+    setStatusMessage(
+      `Loopback SOCKS5 proxy listening on ${res?.listen_addr ?? "127.0.0.1:10808"}.`,
+    );
+  };
+
+  const handleAddAlertChannel = async () => {
+    const endpoint = alertUrl.trim();
+    if (!endpoint) {
+      return;
+    }
+    const next: AlertChannelItem = {
+      id: `al-${Date.now()}`,
+      name: alertName.trim() || `${alertKind} alerts`,
+      kind: alertKind,
+      endpoint_url: endpoint,
+      min_severity: alertSev,
+      enabled: true,
+    };
+    const updated = [next, ...alertChannels];
+    setAlertChannels(updated);
+    await invokeNative("save_alert_channels", { channels: updated });
+    setAlertName("");
+    setAlertUrl("");
+    setStatusMessage(`Saved outbound alert channel "${next.name}" (>= ${next.min_severity}).`);
+  };
+
+  const handleDeleteAlertChannel = async (id: string) => {
+    const updated = alertChannels.filter((c) => c.id !== id);
+    setAlertChannels(updated);
+    await invokeNative("save_alert_channels", { channels: updated });
+  };
 
   const handleNoiseProfileChange = async (next: NoiseProfileName) => {
     setNoiseProfile(next);
@@ -878,6 +1007,216 @@ export function SettingsPane({
                         className="wb-term-icon-btn"
                         aria-label={`Delete rule ${rule.name}`}
                         onClick={() => void handleDeleteApprovalRule(rule.id)}
+                      >
+                        <TrashBinMinimalisticIcon size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Loopback SOCKS5 proxy</span>
+                <span className="pro-row-hint">
+                  {socks5Status.running
+                    ? `Listening on ${socks5Status.listen_addr ?? "127.0.0.1:10808"} (${socks5Status.connections_total} tunnels, scope-gated)`
+                    : "Opt-in RFC 1928 loopback CONNECT listener enforced by ScopePolicy and PinnedResolver."}
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`wb-btn ${socks5Status.running ? "wb-btn-danger" : ""}`}
+                onClick={() => void handleToggleSocks5()}
+              >
+                {socks5Status.running ? "Stop SOCKS5" : "Start :10808"}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">LLM Failover Pool &amp; Outbound Alerts</h2>
+            <p className="pro-section-desc">
+              Configure ordered fallback LLM profiles with automatic 1m/5m/30m circuit breakers and
+              severity-filtered Slack, Discord, Telegram, or webhook alert channels.
+            </p>
+          </div>
+          <div className="pro-card">
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Failover profile chain</span>
+                <span className="pro-row-hint">
+                  Retries healthy backup profiles on 401/402/429/5xx before any output is emitted.
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <input
+                  aria-label="Failover profile name"
+                  className="wb-input"
+                  style={{ width: 130 }}
+                  value={poolName}
+                  onChange={(e) => setPoolName(e.target.value)}
+                  placeholder="Backup name"
+                />
+                <input
+                  aria-label="Failover model"
+                  className="wb-input mono"
+                  style={{ width: 150 }}
+                  value={poolModel}
+                  onChange={(e) => setPoolModel(e.target.value)}
+                  placeholder="model id"
+                />
+                <input
+                  aria-label="Failover endpoint URL"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={poolUrl}
+                  onChange={(e) => setPoolUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1/chat/completions"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!poolModel.trim() || !poolUrl.trim()}
+                  onClick={() => void handleAddPoolProfile()}
+                >
+                  <AddIcon size={13} />
+                  Add profile
+                </button>
+              </div>
+              {poolProfiles.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                  {poolProfiles.map((p, idx) => {
+                    const br = breakers.find((b) => b.profile_id === p.id);
+                    return (
+                      <div
+                        key={p.id}
+                        className="wb-toolbar-group"
+                        style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                      >
+                        <div className="wb-toolbar-group">
+                          <RuneBadge variant="subtle" mono>
+                            #{idx + 1}
+                          </RuneBadge>
+                          <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
+                            {p.name}
+                          </span>
+                          <code className="penta-inline-code">{p.model}</code>
+                          <RuneBadge variant={br?.is_open ? "danger" : "ok"}>
+                            {br?.is_open ? "tripped" : "healthy"}
+                          </RuneBadge>
+                        </div>
+                        <div className="wb-toolbar-group">
+                          {br?.is_open && (
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={() => void handleResetBreaker(p.id)}
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="wb-term-icon-btn"
+                            aria-label={`Remove profile ${p.name}`}
+                            onClick={() => void handleRemovePoolProfile(p.id)}
+                          >
+                            <TrashBinMinimalisticIcon size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Outbound alert channels</span>
+                <span className="pro-row-hint">
+                  Dispatch verified findings matching minimum severity to Slack, Discord, Telegram,
+                  or custom webhooks.
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <ProSelect
+                  ariaLabel="Alert channel type"
+                  value={alertKind}
+                  options={[
+                    { value: "slack", label: "Slack" },
+                    { value: "discord", label: "Discord" },
+                    { value: "telegram", label: "Telegram" },
+                    { value: "webhook", label: "Webhook" },
+                  ]}
+                  onChange={setAlertKind}
+                />
+                <ProSelect
+                  ariaLabel="Alert minimum severity"
+                  value={alertSev}
+                  options={[
+                    { value: "critical", label: "Critical" },
+                    { value: "high", label: "High+" },
+                    { value: "medium", label: "Medium+" },
+                    { value: "low", label: "Low+" },
+                  ]}
+                  onChange={setAlertSev}
+                />
+                <input
+                  aria-label="Alert channel name"
+                  className="wb-input"
+                  style={{ width: 120 }}
+                  value={alertName}
+                  onChange={(e) => setAlertName(e.target.value)}
+                  placeholder="SecOps"
+                />
+                <input
+                  aria-label="Alert webhook URL"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={alertUrl}
+                  onChange={(e) => setAlertUrl(e.target.value)}
+                  placeholder="https://hooks.slack.com/services/..."
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!alertUrl.trim()}
+                  onClick={() => void handleAddAlertChannel()}
+                >
+                  <AddIcon size={13} />
+                  Add channel
+                </button>
+              </div>
+              {alertChannels.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                  {alertChannels.map((ch) => (
+                    <div
+                      key={ch.id}
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                    >
+                      <div className="wb-toolbar-group">
+                        <RuneBadge variant="accent">{ch.kind}</RuneBadge>
+                        <RuneBadge variant="warn">{ch.min_severity}+</RuneBadge>
+                        <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
+                          {ch.name}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Delete alert channel ${ch.name}`}
+                        onClick={() => void handleDeleteAlertChannel(ch.id)}
                       >
                         <TrashBinMinimalisticIcon size={13} />
                       </button>

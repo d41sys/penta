@@ -4,9 +4,11 @@
 
 pub mod ca;
 pub mod encoding;
+pub mod enrich;
 pub mod intercept;
 pub mod replay;
 pub mod rewrite;
+pub mod socks5;
 pub mod websocket;
 
 use std::collections::BTreeMap;
@@ -33,6 +35,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 pub use ca::{CaError, WorkspaceCa};
 pub use encoding::{DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_http_body};
+pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
     InterceptController, InterceptFilter, InterceptPhase, InterceptResolution, PendingIntercept,
 };
@@ -44,6 +47,7 @@ pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
     RewriteTraceEntry,
 };
+pub use socks5::{RunningSocks5Proxy, start_socks5_proxy};
 pub use websocket::{ParsedWsFrame, WsFrameDecoder, persist_ws_frame};
 
 #[derive(Debug, Error)]

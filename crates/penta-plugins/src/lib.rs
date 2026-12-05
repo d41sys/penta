@@ -5,6 +5,7 @@ pub mod installer;
 pub mod luau;
 pub mod manifest;
 pub mod mcp;
+pub mod mcp_http;
 pub mod registry;
 pub mod runner;
 
@@ -13,10 +14,14 @@ pub use installer::{
     execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe, install_artifact_bytes,
     install_artifact_from_url, install_plugin_from_manifest, verify_and_load_signed_registry,
 };
-pub use luau::{LuauError, run_sandboxed_parser};
+pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser};
 pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, handle_mcp_server_request,
+};
+pub use mcp_http::{
+    McpHttpError, RemoteMcpProbeResult, RemoteMcpServerConfig, RemoteMcpToolInfo,
+    probe_remote_mcp_tools,
 };
 pub use registry::{PluginRegistry, RegistryEntry, RegistryError, sha256_hex, verify_sha256};
 pub use runner::{

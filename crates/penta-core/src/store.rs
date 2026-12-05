@@ -207,6 +207,20 @@ CREATE TABLE IF NOT EXISTS workspace_kv (
 );
 "#;
 
+const MIGRATION_0004_NAME: &str = "0004_hypotheses_and_extensions";
+const MIGRATION_0004_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS hypotheses (
+    id TEXT PRIMARY KEY,
+    hypothesis TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    close_reason TEXT NOT NULL DEFAULT '',
+    new_evidence TEXT NOT NULL DEFAULT '',
+    reopen_reason TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -328,6 +342,19 @@ pub struct FindingRetestRecord {
     pub evidence_blob_hash: Option<String>,
 }
 
+/// Persisted planner hypothesis row with explicit close/reopen evidence tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HypothesisRecord {
+    pub id: String,
+    pub hypothesis: String,
+    pub direction: String,
+    pub status: String,
+    pub close_reason: String,
+    pub new_evidence: String,
+    pub reopen_reason: String,
+    pub updated_at_ms: i64,
+}
+
 /// Persisted PoC replay execution receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocReplayRecord {
@@ -382,6 +409,7 @@ impl WorkspaceStore {
         apply_migration(&conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
         apply_migration(&conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
         apply_migration(&conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
+        apply_migration(&conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1332,6 +1360,64 @@ impl WorkspaceStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(err) => Err(StoreError::Sqlite(err)),
         }
+    }
+
+    pub fn upsert_hypothesis(&self, rec: &HypothesisRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO hypotheses (id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               hypothesis = excluded.hypothesis,
+               direction = excluded.direction,
+               status = excluded.status,
+               close_reason = excluded.close_reason,
+               new_evidence = excluded.new_evidence,
+               reopen_reason = excluded.reopen_reason,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                rec.id,
+                rec.hypothesis,
+                rec.direction,
+                rec.status,
+                rec.close_reason,
+                rec.new_evidence,
+                rec.reopen_reason,
+                rec.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hypotheses(&self) -> Result<Vec<HypothesisRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms
+             FROM hypotheses ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HypothesisRecord {
+                id: row.get(0)?,
+                hypothesis: row.get(1)?,
+                direction: row.get(2)?,
+                status: row.get(3)?,
+                close_reason: row.get(4)?,
+                new_evidence: row.get(5)?,
+                reopen_reason: row.get(6)?,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
 

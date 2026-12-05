@@ -12,10 +12,16 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { GraphEdgeData, GraphNodeData } from "../lib/types";
+import { invokeNative } from "../lib/ipc";
+import type {
+  AssetEnrichmentItem,
+  GraphEdgeData,
+  GraphNodeData,
+  HypothesisItem,
+} from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { AddIcon, RefreshIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
-import { RuneBadge } from "./RunePrimitives";
+import { AddIcon, Radar2Icon, RefreshIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
@@ -82,7 +88,7 @@ export function DualGraphPane({
   explorationEdges,
   onRefreshGraphs,
 }: Props) {
-  const [graphView, setGraphView] = useState<"asset" | "exploration">("asset");
+  const [graphView, setGraphView] = useState<"asset" | "exploration" | "hypotheses">("asset");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [customNodes, setCustomNodes] = useState<Record<"asset" | "exploration", GraphNodeData[]>>({
     asset: [],
@@ -94,13 +100,36 @@ export function DualGraphPane({
   });
   const nextCustomIdRef = useRef(1);
 
+  const [enrichTarget, setEnrichTarget] = useState("http://127.0.0.1:3000");
+  const [enrichBusy, setEnrichBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const [hypotheses, setHypotheses] = useState<HypothesisItem[]>([]);
+  const [newHypothesis, setNewHypothesis] = useState("");
+  const [newDirection, setNewDirection] = useState("");
+  const [transitionNote, setTransitionNote] = useState("");
+
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
-  const serverItems = graphView === "asset" ? assetNodes : explorationNodes;
-  const serverEdges = graphView === "asset" ? assetEdges : explorationEdges;
-  const userNodes = customNodes[graphView];
-  const userEdges = customEdges[graphView];
+  const canvasView: "asset" | "exploration" = graphView === "exploration" ? "exploration" : "asset";
+  const serverItems = canvasView === "asset" ? assetNodes : explorationNodes;
+  const serverEdges = canvasView === "asset" ? assetEdges : explorationEdges;
+  const userNodes = customNodes[canvasView];
+  const userEdges = customEdges[canvasView];
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const loaded = await invokeNative<HypothesisItem[]>("list_hypotheses_cmd");
+        if (loaded) {
+          setHypotheses(loaded);
+        }
+      } catch {
+        // Keep empty local state when running outside Tauri
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     const combined = [...serverItems, ...userNodes];
@@ -125,28 +154,28 @@ export function DualGraphPane({
       setEdges((eds) => addEdge(edge, eds));
       setCustomEdges((prev) => ({
         ...prev,
-        [graphView]: [...prev[graphView], edge],
+        [canvasView]: [...prev[canvasView], edge],
       }));
     },
-    [graphView, setEdges],
+    [canvasView, setEdges],
   );
 
   const handleAddNode = useCallback(() => {
     const n = nextCustomIdRef.current++;
-    const kind = graphView === "asset" ? "ENDPOINT" : "HYPOTHESIS";
-    const id = `wb-${graphView}-${n}`;
+    const kind = canvasView === "asset" ? "ENDPOINT" : "HYPOTHESIS";
+    const id = `wb-${canvasView}-${n}`;
     const newNode: GraphNodeData = {
       id,
       kind,
-      label: graphView === "asset" ? `/api/target-${n}` : `Step ${n}: test auth boundary`,
+      label: canvasView === "asset" ? `/api/target-${n}` : `Step ${n}: test auth boundary`,
       focal: false,
     };
     setCustomNodes((prev) => ({
       ...prev,
-      [graphView]: [...prev[graphView], newNode],
+      [canvasView]: [...prev[canvasView], newNode],
     }));
     setSelectedNodeId(id);
-  }, [graphView]);
+  }, [canvasView]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selectedNodeId?.startsWith("wb-")) {
@@ -154,16 +183,118 @@ export function DualGraphPane({
     }
     setCustomNodes((prev) => ({
       ...prev,
-      [graphView]: prev[graphView].filter((n) => n.id !== selectedNodeId),
+      [canvasView]: prev[canvasView].filter((n) => n.id !== selectedNodeId),
     }));
     setCustomEdges((prev) => ({
       ...prev,
-      [graphView]: prev[graphView].filter(
+      [canvasView]: prev[canvasView].filter(
         (e) => e.source !== selectedNodeId && e.target !== selectedNodeId,
       ),
     }));
     setSelectedNodeId(null);
-  }, [graphView, selectedNodeId]);
+  }, [canvasView, selectedNodeId]);
+
+  const handleEnrichAsset = useCallback(async () => {
+    const target = enrichTarget.trim();
+    if (!target) {
+      return;
+    }
+    setEnrichBusy(true);
+    setNotice(null);
+    try {
+      const result = await invokeNative<AssetEnrichmentItem>("enrich_asset_host_cmd", { target });
+      if (result) {
+        const missing =
+          result.missing_security_headers.length > 0
+            ? ` Missing headers: ${result.missing_security_headers.join(", ")}.`
+            : "";
+        setNotice(
+          `Enriched ${result.host} (${result.resolved_ips.join(", ") || "no DNS IPs"}), HTTP ${result.status_code ?? "n/a"}, +${result.nodes_added} nodes.${missing}`,
+        );
+        onRefreshGraphs();
+      } else {
+        setNotice(`Preview mode: queued passive DNS & header enrichment for ${target}.`);
+      }
+    } catch (err) {
+      setNotice(`Enrichment blocked or failed: ${String(err)}`);
+    } finally {
+      setEnrichBusy(false);
+    }
+  }, [enrichTarget, onRefreshGraphs]);
+
+  const handleAddHypothesis = useCallback(async () => {
+    const hyp = newHypothesis.trim();
+    if (!hyp) {
+      return;
+    }
+    const dir = newDirection.trim() || "Authorization & state checks";
+    const id = `hyp-${Date.now()}`;
+    const draft: HypothesisItem = {
+      id,
+      hypothesis: hyp,
+      direction: dir,
+      status: "open",
+      close_reason: "",
+      new_evidence: "",
+      reopen_reason: "",
+      updated_at_ms: Date.now(),
+    };
+    try {
+      const saved = await invokeNative<HypothesisItem>("upsert_hypothesis_cmd", {
+        id: draft.id,
+        hypothesis: draft.hypothesis,
+        direction: draft.direction,
+        status: draft.status,
+        closeReason: draft.close_reason,
+        newEvidence: draft.new_evidence,
+        reopenReason: draft.reopen_reason,
+      });
+      setHypotheses((prev) => [saved ?? draft, ...prev]);
+      setNewHypothesis("");
+      setNewDirection("");
+      setNotice(null);
+    } catch (err) {
+      setNotice(`Failed to save hypothesis: ${String(err)}`);
+    }
+  }, [newDirection, newHypothesis]);
+
+  const handleToggleHypothesis = useCallback(
+    async (item: HypothesisItem) => {
+      const closing = item.status === "open";
+      const note = transitionNote.trim();
+      const next: HypothesisItem = closing
+        ? {
+            ...item,
+            status: "closed",
+            close_reason: note || "Verified via authorized check",
+            updated_at_ms: Date.now(),
+          }
+        : {
+            ...item,
+            status: "open",
+            new_evidence: note || "New response signal observed",
+            reopen_reason: note || "Reopened for follow-up validation",
+            updated_at_ms: Date.now(),
+          };
+      try {
+        const saved = await invokeNative<HypothesisItem>("upsert_hypothesis_cmd", {
+          id: next.id,
+          hypothesis: next.hypothesis,
+          direction: next.direction,
+          status: next.status,
+          closeReason: next.close_reason,
+          newEvidence: next.new_evidence,
+          reopenReason: next.reopen_reason,
+        });
+        setHypotheses((prev) => prev.map((h) => (h.id === item.id ? (saved ?? next) : h)));
+        setTransitionNote("");
+        setNotice(null);
+      } catch (err) {
+        setNotice(`Failed to update hypothesis: ${String(err)}`);
+      }
+    },
+    [transitionNote],
+  );
 
   const allItems = [...serverItems, ...userNodes];
   const selectedNode = allItems.find((n) => n.id === selectedNodeId) ?? null;
@@ -194,117 +325,252 @@ export function DualGraphPane({
           >
             Exploration graph ({explorationTotal})
           </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${graphView === "hypotheses" ? "active" : ""}`}
+            onClick={() => {
+              setGraphView("hypotheses");
+              setSelectedNodeId(null);
+            }}
+          >
+            Hypotheses ({hypotheses.length})
+          </button>
         </SlidingSeg>
 
-        <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn" onClick={handleAddNode}>
-            <AddIcon size={14} />
-            Add node
-          </button>
-          <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
-            <RefreshIcon size={14} />
-            Refresh
-          </button>
-        </div>
-      </div>
-
-      <div className="wb-graph-canvas">
-        <div className="wb-graph-legend">
-          <span className="wb-graph-legend-item">
-            <span className="wb-dot accent" />
-            {graphView === "asset" ? "Origin" : "Goal"}
-          </span>
-          <span className="wb-graph-legend-item">
-            <span className="wb-dot" />
-            {graphView === "asset" ? "Endpoint / Service" : "Intent / Step"}
-          </span>
-          <span className="wb-graph-legend-item">
-            <span className="wb-dot err" />
-            Finding
-          </span>
-        </div>
-
-        {nodes.length === 0 && (
-          <div className="wb-graph-empty-hint">
-            Click “Add node” to sketch attack paths, or probe a target to populate live nodes.
-          </div>
-        )}
-
-        <ReactFlow
-          key={graphView}
-          nodes={nodes}
-          edges={edges}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onConnect={handleConnect}
-          onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
-          onPaneClick={() => setSelectedNodeId(null)}
-          proOptions={{ hideAttribution: true }}
-          fitView={nodes.length > 0}
-          fitViewOptions={{ padding: 0.24 }}
-        >
-          <Background color="var(--border-strong)" gap={24} />
-          <Controls showInteractive={false} />
-        </ReactFlow>
-
-        {selectedNode && (
-          <div className="wb-graph-card">
-            <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
-              <RuneBadge variant="accent" mono>
-                {selectedNode.kind.toLowerCase()}
-              </RuneBadge>
-              <div className="wb-toolbar-group">
-                {selectedNode.id.startsWith("wb-") && (
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-danger"
-                    aria-label="Delete custom node"
-                    onClick={handleDeleteSelected}
-                  >
-                    <TrashBinMinimalisticIcon size={12} />
-                  </button>
-                )}
+        {graphView !== "hypotheses" && (
+          <div className="wb-toolbar-group">
+            {graphView === "asset" && (
+              <>
+                <input
+                  aria-label="Target URL to enrich"
+                  className="wb-input mono"
+                  style={{ width: 210 }}
+                  value={enrichTarget}
+                  onChange={(e) => setEnrichTarget(e.target.value)}
+                  placeholder="http://127.0.0.1:3000"
+                />
                 <button
                   type="button"
-                  className="wb-btn wb-btn-xs wb-btn-ghost"
-                  onClick={() => setSelectedNodeId(null)}
+                  className="wb-btn"
+                  disabled={enrichBusy}
+                  onClick={() => void handleEnrichAsset()}
                 >
-                  Close
+                  <Radar2Icon size={14} />
+                  {enrichBusy ? "Enriching..." : "Enrich"}
                 </button>
-              </div>
-            </div>
-            {selectedNode.id.startsWith("wb-") ? (
-              <input
-                aria-label="Edit node label"
-                className="wb-input mono"
-                value={selectedNode.label}
-                onChange={(e) => {
-                  const nextLabel = e.target.value;
-                  setCustomNodes((prev) => ({
-                    ...prev,
-                    [graphView]: prev[graphView].map((n) =>
-                      n.id === selectedNode.id ? { ...n, label: nextLabel } : n,
-                    ),
-                  }));
-                }}
-              />
-            ) : (
-              <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                {selectedNode.label}
-              </strong>
+              </>
             )}
-            <div
-              className="mono"
-              style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
-            >
-              {selectedNode.id}
-            </div>
-            {selectedNode.metadata && (
-              <CodeViewer code={selectedNode.metadata} language="json" showLineNumbers={false} />
-            )}
+            <button type="button" className="wb-btn" onClick={handleAddNode}>
+              <AddIcon size={14} />
+              Add node
+            </button>
+            <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
+              <RefreshIcon size={14} />
+              Refresh
+            </button>
           </div>
         )}
       </div>
+
+      {notice && (
+        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+        </div>
+      )}
+
+      {graphView === "hypotheses" ? (
+        <div className="wb-pane" style={{ flex: 1 }}>
+          <div
+            style={{
+              padding: "var(--space-sm) var(--space-md)",
+              borderBottom: "1px solid var(--border-subtle)",
+              display: "grid",
+              gridTemplateColumns: "2fr 1.2fr 1.2fr auto",
+              gap: "var(--space-xs)",
+            }}
+          >
+            <input
+              aria-label="Hypothesis statement"
+              className="wb-input"
+              value={newHypothesis}
+              onChange={(e) => setNewHypothesis(e.target.value)}
+              placeholder="Hypothesis (e.g., Invoice download lacks tenant ownership check)"
+            />
+            <input
+              aria-label="Investigation direction"
+              className="wb-input"
+              value={newDirection}
+              onChange={(e) => setNewDirection(e.target.value)}
+              placeholder="Direction (e.g., IDOR / AuthZ)"
+            />
+            <input
+              aria-label="Close or reopen evidence note"
+              className="wb-input"
+              value={transitionNote}
+              onChange={(e) => setTransitionNote(e.target.value)}
+              placeholder="Evidence note for close/reopen"
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={() => void handleAddHypothesis()}
+            >
+              <AddIcon size={14} />
+              Add
+            </button>
+          </div>
+
+          {hypotheses.length === 0 ? (
+            <div className="wb-empty">
+              <strong>No planner hypotheses logged yet</strong>
+              <span>
+                Track security hypotheses with required close reasons and new evidence before
+                reopening.
+              </span>
+            </div>
+          ) : (
+            <div className="wb-scroll">
+              <table className="wb-table">
+                <thead>
+                  <tr>
+                    <th>Status</th>
+                    <th>Hypothesis</th>
+                    <th>Direction</th>
+                    <th>Evidence / Reason</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {hypotheses.map((h) => (
+                    <tr key={h.id}>
+                      <td>
+                        <RuneBadge variant={h.status === "open" ? "accent" : "neutral"} mono>
+                          {h.status}
+                        </RuneBadge>
+                      </td>
+                      <td style={{ fontWeight: 500 }}>{h.hypothesis}</td>
+                      <td>{h.direction}</td>
+                      <td style={{ color: "var(--ink-secondary)", fontSize: "var(--text-xs)" }}>
+                        {h.status === "closed"
+                          ? h.close_reason || "Closed"
+                          : h.reopen_reason || h.new_evidence || "Active investigation"}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          onClick={() => void handleToggleHypothesis(h)}
+                        >
+                          {h.status === "open" ? "Close" : "Reopen"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="wb-graph-canvas">
+          <div className="wb-graph-legend">
+            <span className="wb-graph-legend-item">
+              <span className="wb-dot accent" />
+              {canvasView === "asset" ? "Origin" : "Goal"}
+            </span>
+            <span className="wb-graph-legend-item">
+              <span className="wb-dot" />
+              {canvasView === "asset" ? "Endpoint / Service" : "Intent / Step"}
+            </span>
+            <span className="wb-graph-legend-item">
+              <span className="wb-dot err" />
+              Finding
+            </span>
+          </div>
+
+          {nodes.length === 0 && (
+            <div className="wb-graph-empty-hint">
+              Click “Add node” to sketch attack paths, or enrich a scoped target to populate live
+              nodes.
+            </div>
+          )}
+
+          <ReactFlow
+            key={canvasView}
+            nodes={nodes}
+            edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={handleConnect}
+            onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
+            onPaneClick={() => setSelectedNodeId(null)}
+            proOptions={{ hideAttribution: true }}
+            fitView={nodes.length > 0}
+            fitViewOptions={{ padding: 0.24 }}
+          >
+            <Background color="var(--border-strong)" gap={24} />
+            <Controls showInteractive={false} />
+          </ReactFlow>
+
+          {selectedNode && (
+            <div className="wb-graph-card">
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <RuneBadge variant="accent" mono>
+                  {selectedNode.kind.toLowerCase()}
+                </RuneBadge>
+                <div className="wb-toolbar-group">
+                  {selectedNode.id.startsWith("wb-") && (
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-danger"
+                      aria-label="Delete custom node"
+                      onClick={handleDeleteSelected}
+                    >
+                      <TrashBinMinimalisticIcon size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                    onClick={() => setSelectedNodeId(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+              {selectedNode.id.startsWith("wb-") ? (
+                <input
+                  aria-label="Edit node label"
+                  className="wb-input mono"
+                  value={selectedNode.label}
+                  onChange={(e) => {
+                    const nextLabel = e.target.value;
+                    setCustomNodes((prev) => ({
+                      ...prev,
+                      [canvasView]: prev[canvasView].map((n) =>
+                        n.id === selectedNode.id ? { ...n, label: nextLabel } : n,
+                      ),
+                    }));
+                  }}
+                />
+              ) : (
+                <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                  {selectedNode.label}
+                </strong>
+              )}
+              <div
+                className="mono"
+                style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+              >
+                {selectedNode.id}
+              </div>
+              {selectedNode.metadata && (
+                <CodeViewer code={selectedNode.metadata} language="json" showLineNumbers={false} />
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
