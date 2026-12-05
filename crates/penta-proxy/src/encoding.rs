@@ -1,8 +1,9 @@
-//! Bounded HTTP `Content-Encoding` decompression (`gzip`, `deflate`, `identity`)
-//! with decompression-bomb limits inspired by ARTEX (`traffic/encoding.go`).
+//! Bounded HTTP `Content-Encoding` decompression (`gzip`, `deflate`, `br`, `identity`)
+//! with decompression-bomb limits and binary-body guards inspired by ARTEX (`traffic/encoding.go`).
 
 use std::io::Read;
 
+use brotli_decompressor::Decompressor as BrotliDecoder;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -26,8 +27,23 @@ pub struct DecodedBody {
     pub was_compressed: bool,
 }
 
+/// Detect binary payloads (images, PDFs, protobuf, null-heavy blobs) so FTS indexing skips them.
+#[must_use]
+pub fn is_likely_binary(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let sample_len = bytes.len().min(512);
+    let sample = &bytes[..sample_len];
+    let non_text = sample
+        .iter()
+        .filter(|&&b| b == 0 || (b < 0x09) || (b > 0x0d && b < 0x20))
+        .count();
+    non_text.saturating_mul(10) > sample_len
+}
+
 /// Decode an HTTP body according to `Content-Encoding`, enforcing a strict `max_decoded_bytes`
-/// cap to defeat zip/gzip bombs.
+/// cap to defeat zip/gzip/brotli bombs.
 pub fn decode_http_body(
     content_encoding: Option<&str>,
     raw: &[u8],
@@ -51,6 +67,7 @@ pub fn decode_http_body(
 
     let bytes = match enc.as_str() {
         "gzip" | "x-gzip" => read_bounded(GzDecoder::new(raw), max_decoded_bytes)?,
+        "br" | "brotli" => read_bounded(BrotliDecoder::new(raw, 4096), max_decoded_bytes)?,
         "deflate" => match read_bounded(ZlibDecoder::new(raw), max_decoded_bytes) {
             Ok(out) => out,
             Err(EncodingError::LimitExceeded { limit }) => {
@@ -66,6 +83,19 @@ pub fn decode_http_body(
         bytes,
         was_compressed: true,
     })
+}
+
+/// Decode compressed text for FTS5 indexing / UI preview, returning empty string for binary payloads.
+#[must_use]
+pub fn decode_body_for_text(content_encoding: Option<&str>, raw: &[u8]) -> String {
+    let bytes = match decode_http_body(content_encoding, raw, DEFAULT_MAX_DECODED_BYTES) {
+        Ok(decoded) => decoded.bytes,
+        Err(_) => raw.to_vec(),
+    };
+    if is_likely_binary(&bytes) {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, EncodingError> {
@@ -86,7 +116,8 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn decodes_gzip_and_deflate_and_blocks_zip_bombs() -> Result<(), Box<dyn std::error::Error>> {
+    fn decodes_gzip_deflate_brotli_guards_binary_and_blocks_zip_bombs()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(b"{\"status\":\"ok\",\"token\":\"jwt-sample\"}")?;
         let gz_bytes = gz.finish()?;
@@ -104,6 +135,20 @@ mod tests {
         let decoded_deflate =
             decode_http_body(Some("deflate"), &zl_bytes, DEFAULT_MAX_DECODED_BYTES)?;
         assert_eq!(decoded_deflate.bytes, b"hello-deflate");
+
+        // Valid RFC 7932 Brotli uncompressed meta-block for "hello-brotli" (12 bytes) + empty last block
+        let br_bytes: &[u8] = &[
+            0xb0, 0x00, 0x10, b'h', b'e', b'l', b'l', b'o', b'-', b'b', b'r', b'o', b't', b'l',
+            b'i', 0x03,
+        ];
+        let decoded_br = decode_http_body(Some("br"), br_bytes, DEFAULT_MAX_DECODED_BYTES)?;
+        assert_eq!(decoded_br.bytes, b"hello-brotli");
+
+        // Binary body guard
+        assert!(is_likely_binary(&[
+            0x89, b'P', b'N', b'G', 0x00, 0x00, 0x01, 0x02
+        ]));
+        assert!(!is_likely_binary(b"{\"hello\":\"world\"}"));
 
         // Decompression bomb guard
         let mut bomb = GzEncoder::new(Vec::new(), Compression::best());

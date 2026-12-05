@@ -182,7 +182,11 @@ pub async fn replay_request(
         .to_bytes()
         .to_vec();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-    let body_utf8 = String::from_utf8_lossy(&resp_bytes).into_owned();
+    let resp_enc = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
 
     let req_hash = if req.body.is_empty() {
         None
@@ -216,6 +220,23 @@ pub async fn replay_request(
     let traffic_id = store
         .record_traffic_with_fts(&record, &String::from_utf8_lossy(&req.body), &body_utf8)
         .map_err(|e| ReplayError::Store(e.to_string()))?;
+
+    let _ = crate::passive::scan_and_persist_passive_alerts(
+        store,
+        traffic_id,
+        &host_port,
+        &path_and_query,
+        &resp_headers,
+        &body_utf8,
+        ts_ms,
+    );
+    let _ = crate::passive::extract_and_persist_sse_events(
+        store,
+        traffic_id,
+        &resp_headers,
+        &body_utf8,
+        ts_ms,
+    );
 
     if let Some(bus) = bus {
         bus.publish_with_payload(

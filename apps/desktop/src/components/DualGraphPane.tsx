@@ -18,9 +18,18 @@ import type {
   GraphEdgeData,
   GraphNodeData,
   HypothesisItem,
+  SearchableAssetItem,
+  SiteMapHostItem,
 } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
-import { AddIcon, Radar2Icon, RefreshIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
+import {
+  AddIcon,
+  MagnifierIcon,
+  Radar2Icon,
+  RefreshIcon,
+  TrashBinMinimalisticIcon,
+} from "./PentaIcons";
+import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
 
@@ -30,6 +39,7 @@ interface Props {
   explorationNodes: GraphNodeData[];
   explorationEdges: GraphEdgeData[];
   onRefreshGraphs: () => void;
+  onOpenInRepeater?: (method: string, url: string) => void;
 }
 
 function buildNodeStyle(highlighted: boolean) {
@@ -87,8 +97,11 @@ export function DualGraphPane({
   explorationNodes,
   explorationEdges,
   onRefreshGraphs,
+  onOpenInRepeater,
 }: Props) {
-  const [graphView, setGraphView] = useState<"asset" | "exploration" | "hypotheses">("asset");
+  const [graphView, setGraphView] = useState<
+    "asset" | "sitemap" | "exploration" | "hypotheses" | "import"
+  >("asset");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [customNodes, setCustomNodes] = useState<Record<"asset" | "exploration", GraphNodeData[]>>({
     asset: [],
@@ -108,6 +121,25 @@ export function DualGraphPane({
   const [newHypothesis, setNewHypothesis] = useState("");
   const [newDirection, setNewDirection] = useState("");
   const [transitionNote, setTransitionNote] = useState("");
+
+  const [siteMap, setSiteMap] = useState<SiteMapHostItem[]>([]);
+  const [dslQuery, setDslQuery] = useState("");
+  const [dslResults, setDslResults] = useState<SearchableAssetItem[] | null>(null);
+  const [importKind, setImportKind] = useState<
+    "api_schema" | "nmap_xml" | "nuclei_jsonl" | "httpx_json" | "ffuf_json"
+  >("api_schema");
+  const [importBaseUrl, setImportBaseUrl] = useState("http://127.0.0.1:3000");
+  const [importPayload, setImportPayload] = useState(
+    JSON.stringify(
+      {
+        openapi: "3.0.0",
+        servers: [{ url: "http://127.0.0.1:3000" }],
+        paths: { "/api/invoices/{id}": { get: { summary: "Fetch invoice" } } },
+      },
+      null,
+      2,
+    ),
+  );
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -130,6 +162,16 @@ export function DualGraphPane({
       }
     })();
   }, []);
+
+  useEffect(() => {
+    if (graphView === "sitemap") {
+      void invokeNative<SiteMapHostItem[]>("get_site_map_cmd").then((res) => {
+        if (res) {
+          setSiteMap(res);
+        }
+      });
+    }
+  }, [graphView]);
 
   useEffect(() => {
     const combined = [...serverItems, ...userNodes];
@@ -317,13 +359,23 @@ export function DualGraphPane({
           </button>
           <button
             type="button"
+            className={`wb-seg-btn ${graphView === "sitemap" ? "active" : ""}`}
+            onClick={() => {
+              setGraphView("sitemap");
+              setSelectedNodeId(null);
+            }}
+          >
+            Site Map ({siteMap.length})
+          </button>
+          <button
+            type="button"
             className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
             onClick={() => {
               setGraphView("exploration");
               setSelectedNodeId(null);
             }}
           >
-            Exploration graph ({explorationTotal})
+            Exploration ({explorationTotal})
           </button>
           <button
             type="button"
@@ -335,9 +387,19 @@ export function DualGraphPane({
           >
             Hypotheses ({hypotheses.length})
           </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${graphView === "import" ? "active" : ""}`}
+            onClick={() => {
+              setGraphView("import");
+              setSelectedNodeId(null);
+            }}
+          >
+            Import API / Scan
+          </button>
         </SlidingSeg>
 
-        {graphView !== "hypotheses" && (
+        {(graphView === "asset" || graphView === "exploration") && (
           <div className="wb-toolbar-group">
             {graphView === "asset" && (
               <>
@@ -378,7 +440,231 @@ export function DualGraphPane({
         </div>
       )}
 
-      {graphView === "hypotheses" ? (
+      {graphView === "sitemap" ? (
+        <div className="wb-pane" style={{ flex: 1 }}>
+          <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
+            <MagnifierIcon size={14} style={{ color: "var(--ink-muted)" }} />
+            <input
+              aria-label="Asset DSL search expression"
+              className="wb-input mono"
+              style={{ flex: 1 }}
+              value={dslQuery}
+              onChange={(e) => setDslQuery(e.target.value)}
+              placeholder={"Asset DSL: domain=lab AND status_code>=200 OR method=POST"}
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={async () => {
+                try {
+                  const res = await invokeNative<SearchableAssetItem[]>("search_assets_dsl_cmd", {
+                    query: dslQuery,
+                  });
+                  if (res) {
+                    setDslResults(res);
+                  } else {
+                    const q = dslQuery.trim().toLowerCase();
+                    setDslResults(
+                      assetNodes
+                        .filter((n) => !q || n.label.toLowerCase().includes(q))
+                        .map((n) => ({
+                          id: n.id,
+                          kind: n.kind,
+                          label: n.label,
+                          domain: n.label,
+                          ip: "",
+                          method: "",
+                          technology: "",
+                        })),
+                    );
+                  }
+                } catch (err) {
+                  setNotice(`DSL parse error: ${String(err)}`);
+                }
+              }}
+            >
+              Filter DSL
+            </button>
+            {dslResults && (
+              <button type="button" className="wb-btn" onClick={() => setDslResults(null)}>
+                Clear
+              </button>
+            )}
+          </div>
+
+          {dslResults ? (
+            <div className="wb-scroll">
+              <table className="wb-table">
+                <thead>
+                  <tr>
+                    <th>Kind</th>
+                    <th>Label</th>
+                    <th>Domain / IP</th>
+                    <th>Tech</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dslResults.map((a) => (
+                    <tr key={a.id}>
+                      <td>
+                        <RuneBadge variant="accent" mono>
+                          {a.kind}
+                        </RuneBadge>
+                      </td>
+                      <td className="mono">{a.label}</td>
+                      <td className="mono">{a.domain || a.ip}</td>
+                      <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                        {a.technology}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : siteMap.length === 0 ? (
+            <div className="wb-empty">
+              <strong>Site Map is empty</strong>
+              <span>
+                Capture HTTP traffic via the proxy or Repeater to build a hierarchical host &amp;
+                endpoint tree automatically.
+              </span>
+            </div>
+          ) : (
+            <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
+              {siteMap.map((h) => (
+                <div
+                  key={h.host}
+                  className="pro-card"
+                  style={{ marginBottom: "var(--space-sm)", padding: "var(--space-sm)" }}
+                >
+                  <div
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between", marginBottom: 6 }}
+                  >
+                    <strong className="mono">{h.host}</strong>
+                    <RuneBadge variant="subtle" mono>
+                      {h.total_requests} reqs
+                    </RuneBadge>
+                  </div>
+                  <table className="wb-table">
+                    <tbody>
+                      {h.endpoints.map((ep) => (
+                        <tr key={ep.path}>
+                          <td className="mono">{ep.path}</td>
+                          <td className="mono">{ep.methods.join(", ")}</td>
+                          <td className="mono">{ep.status_codes.join(", ")}</td>
+                          <td style={{ textAlign: "right" }}>
+                            {onOpenInRepeater && (
+                              <button
+                                type="button"
+                                className="wb-btn wb-btn-xs"
+                                onClick={() =>
+                                  onOpenInRepeater(
+                                    ep.methods[0] ?? "GET",
+                                    `http://${h.host}${ep.path}`,
+                                  )
+                                }
+                              >
+                                Repeater
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : graphView === "import" ? (
+        <div
+          className="wb-scroll"
+          style={{
+            padding: "var(--space-md)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "var(--space-sm)",
+          }}
+        >
+          <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+            <ProSelect
+              ariaLabel="Import format"
+              value={importKind}
+              options={[
+                { value: "api_schema", label: "OpenAPI / Swagger / GraphQL JSON" },
+                { value: "nuclei_jsonl", label: "Nuclei JSONL (-jsonl)" },
+                { value: "httpx_json", label: "httpx JSONL (-json)" },
+                { value: "ffuf_json", label: "ffuf JSON (-of json)" },
+                { value: "nmap_xml", label: "Nmap XML (-oX)" },
+              ]}
+              onChange={(v) => setImportKind(v as typeof importKind)}
+            />
+            {importKind === "api_schema" && (
+              <input
+                aria-label="Default API base URL"
+                className="wb-input mono"
+                style={{ width: 220 }}
+                value={importBaseUrl}
+                onChange={(e) => setImportBaseUrl(e.target.value)}
+                placeholder="http://127.0.0.1:3000"
+              />
+            )}
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              onClick={async () => {
+                try {
+                  if (importKind === "api_schema") {
+                    const res = await invokeNative<{
+                      schema_kind: string;
+                      endpoints: unknown[];
+                      nodes_added: number;
+                    }>("import_api_schema_cmd", {
+                      rawJson: importPayload,
+                      defaultBaseUrl: importBaseUrl,
+                    });
+                    setNotice(
+                      res
+                        ? `Imported ${res.endpoints.length} ${res.schema_kind.toUpperCase()} endpoints (+${res.nodes_added} graph nodes).`
+                        : "Preview mode: parsed OpenAPI/GraphQL schema endpoints.",
+                    );
+                  } else {
+                    const res = await invokeNative<{
+                      format: string;
+                      assets_added: number;
+                      findings_added: number;
+                      findings_deduplicated: number;
+                    }>("ingest_scan_output_cmd", {
+                      format: importKind,
+                      rawContent: importPayload,
+                    });
+                    setNotice(
+                      res
+                        ? `Ingested ${res.format}: +${res.assets_added} assets, +${res.findings_added} findings (${res.findings_deduplicated} deduplicated).`
+                        : `Preview mode: deterministically parsed ${importKind} output.`,
+                    );
+                  }
+                  onRefreshGraphs();
+                } catch (err) {
+                  setNotice(`Import error: ${String(err)}`);
+                }
+              }}
+            >
+              <AddIcon size={14} />
+              Import deterministically
+            </button>
+          </div>
+          <textarea
+            aria-label="API schema or scanner output payload"
+            className="wb-textarea mono"
+            rows={14}
+            value={importPayload}
+            onChange={(e) => setImportPayload(e.target.value)}
+          />
+        </div>
+      ) : graphView === "hypotheses" ? (
         <div className="wb-pane" style={{ flex: 1 }}>
           <div
             style={{

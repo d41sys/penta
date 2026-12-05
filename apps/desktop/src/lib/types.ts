@@ -5,9 +5,13 @@ export type PaneKind =
   | "history"
   | "intercept"
   | "repeater"
+  | "decoder"
+  | "intruder"
+  | "comparer"
   | "findings"
   | "graph"
   | "agent"
+  | "dashboard"
   | "tools"
   | "notes"
   | "settings";
@@ -359,7 +363,7 @@ export interface RemoteMcpProbeItem {
 export interface AlertChannelItem {
   id: string;
   name: string;
-  kind: "slack" | "discord" | "telegram" | "webhook";
+  kind: "slack" | "discord" | "telegram" | "ding_talk" | "feishu" | "we_com" | "webhook";
   endpoint_url: string;
   min_severity: "critical" | "high" | "medium" | "low";
   enabled: boolean;
@@ -373,5 +377,243 @@ export interface HypothesisItem {
   close_reason: string;
   new_evidence: string;
   reopen_reason: string;
+  updated_at_ms: number;
+}
+
+export interface LuauHookItem {
+  id: string;
+  name: string;
+  phase: "request" | "response";
+  enabled: boolean;
+  version: number;
+  script: string;
+  updated_at_ms: number;
+}
+
+export interface SseEventItem {
+  id: number;
+  traffic_id?: number | null;
+  timestamp_ms: number;
+  event_type: string;
+  event_id: string;
+  data_preview: string;
+}
+
+export interface AssetInterceptRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_kind: "host" | "domain_suffix" | "ip" | "cidr";
+  pattern: string;
+  action: "allow" | "ask" | "block";
+  created_at_ms: number;
+}
+
+export interface CommandAuditItem {
+  id: number;
+  timestamp_ms: number;
+  command: string;
+  risk_score: number;
+  risk_reasons: string[];
+  decision: string;
+  actor: string;
+}
+
+export interface AlertDeliveryItem {
+  id: number;
+  channel_id: string;
+  channel_name: string;
+  timestamp_ms: number;
+  status: string;
+  http_status?: number | null;
+  latency_ms: number;
+  error_text: string;
+  payload_json: string;
+}
+
+export interface FindingEvidenceItem {
+  id: number;
+  finding_id: string;
+  traffic_id: number;
+  poe_level: string;
+  note: string;
+  created_at_ms: number;
+}
+
+export interface FindingTriageItem {
+  finding_id: string;
+  fingerprint: string;
+  poe_level: string;
+  triage_status: string;
+  verification_note: string;
+  updated_at_ms: number;
+}
+
+export interface PassiveAlertItem {
+  id: number;
+  traffic_id?: number | null;
+  rule_id: string;
+  severity: string;
+  title: string;
+  host: string;
+  path: string;
+  evidence: string;
+  promoted_finding_id?: string | null;
+  created_at_ms: number;
+}
+
+export interface SiteMapHostItem {
+  host: string;
+  total_requests: number;
+  endpoints: Array<{
+    path: string;
+    methods: string[];
+    status_codes: number[];
+    exchange_count: number;
+    latest_traffic_id?: number | null;
+  }>;
+}
+
+export interface SearchableAssetItem {
+  id: string;
+  kind: string;
+  label: string;
+  domain: string;
+  ip: string;
+  method: string;
+  technology: string;
+  status_code?: number | null;
+  port?: number | null;
+}
+
+export interface WorkspaceFileItem {
+  path: string;
+  is_dir: boolean;
+  bytes: number;
+}
+
+export interface HostPaceStatsItem {
+  host: string;
+  requests_total: number;
+  throttle_events: number;
+  backoff_active: boolean;
+}
+
+export interface DecoderStepSpec {
+  op:
+    | "url_encode"
+    | "url_decode"
+    | "base64_encode"
+    | "base64_decode"
+    | "base64_url_encode"
+    | "base64_url_decode"
+    | "hex_encode"
+    | "hex_decode"
+    | "html_encode"
+    | "html_decode"
+    | "unicode_escape"
+    | "unicode_unescape"
+    | "gzip_base64_compress"
+    | "gzip_base64_decompress"
+    | "sha256_hex"
+    | "hmac_sha256_hex";
+  secret?: string;
+}
+
+export interface DecoderPipelineItem {
+  final_output: string;
+  steps: Array<{
+    step_index: number;
+    label: string;
+    output: string;
+    error?: string | null;
+  }>;
+}
+
+export interface JwtInspectionItem {
+  valid_structure: boolean;
+  algorithm: string;
+  header_json: unknown;
+  payload_json: unknown;
+  signature_b64: string;
+  expired?: boolean | null;
+  findings: Array<{ severity: string; code: string; message: string }>;
+}
+
+export interface IntruderRowItem {
+  index: number;
+  payloads: string[];
+  url: string;
+  status_code?: number | null;
+  response_bytes: number;
+  duration_ms: number;
+  traffic_id?: number | null;
+  anomaly: boolean;
+  error?: string | null;
+}
+
+export interface IntruderRunItem {
+  total_sent: number;
+  baseline_status?: number | null;
+  baseline_bytes: number;
+  rows: IntruderRowItem[];
+}
+
+export interface DiffResultItem {
+  added_lines: number;
+  removed_lines: number;
+  equal_lines: number;
+  left_bytes: number;
+  right_bytes: number;
+  lines: Array<{
+    op: "equal" | "removed" | "added";
+    left_line?: number | null;
+    right_line?: number | null;
+    text: string;
+  }>;
+}
+
+export interface WorkspaceAnalyticsItem {
+  traffic_count: number;
+  findings_total: number;
+  findings_verified: number;
+  passive_alerts_count: number;
+  coverage_count: number;
+  hypotheses_open: number;
+  llm_turns_total: number;
+  llm_prompt_tokens: number;
+  llm_completion_tokens: number;
+  command_audits_count: number;
+}
+
+export interface LlmTelemetryItem {
+  id: number;
+  session_id: string;
+  turn_index: number;
+  timestamp_ms: number;
+  provider: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
+export interface TaskGoalItem {
+  id: string;
+  title: string;
+  constraint_rule: string;
+  status: string;
+  proof_traffic_id?: number | null;
+  proof_note: string;
+  updated_at_ms: number;
+}
+
+export interface RsiLessonItem {
+  id: string;
+  title: string;
+  lesson: string;
+  category: string;
+  mode: "off" | "shadow" | "inject";
+  evidence_count: number;
+  withdrawn: boolean;
   updated_at_ms: number;
 }

@@ -1,5 +1,6 @@
 //! Outbound alert channel definitions, severity filtering, secret masking, and payload
-//! rendering for Slack, Discord, Telegram, and generic webhooks inspired by ARTEX (`notify/`).
+//! rendering for Slack, Discord, Telegram, DingTalk, Feishu/Lark, WeCom, and generic webhooks
+//! inspired by ARTEX (`notify/`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +11,9 @@ pub enum AlertChannelKind {
     Slack,
     Discord,
     Telegram,
+    DingTalk,
+    Feishu,
+    WeCom,
     Webhook,
 }
 
@@ -103,6 +107,32 @@ pub fn render_alert_payload(kind: AlertChannelKind, alert: &AlertSnapshot) -> Va
         AlertChannelKind::Telegram => json!({
             "text": format!("{line}\n\n{}", alert.summary),
             "disable_web_page_preview": true
+        }),
+        AlertChannelKind::DingTalk => json!({
+            "msgtype": "markdown",
+            "markdown": {
+                "title": line,
+                "text": format!("### {line}\n\n- **Severity:** {sev}\n- **Class:** {}\n- **Asset:** {}\n\n{}", alert.vuln_class, alert.asset, alert.summary)
+            }
+        }),
+        AlertChannelKind::Feishu => json!({
+            "msg_type": "post",
+            "content": {
+                "post": {
+                    "en_us": {
+                        "title": line,
+                        "content": [[
+                            { "tag": "text", "text": format!("[{sev}] {} on {} — {}", alert.vuln_class, alert.asset, alert.summary) }
+                        ]]
+                    }
+                }
+            }
+        }),
+        AlertChannelKind::WeCom => json!({
+            "msgtype": "markdown",
+            "markdown": {
+                "content": format!("**{line}**\n> Severity: `{sev}`\n> Class: `{}`\n> Asset: `{}`\n\n{}", alert.vuln_class, alert.asset, alert.summary)
+            }
         }),
         AlertChannelKind::Webhook => json!({
             "source": "penta",

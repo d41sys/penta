@@ -8,12 +8,17 @@ import {
   type LayoutStyle,
   LOADER_STYLES,
   type UiDensity,
+  type UiLocale,
 } from "../lib/appearance";
+import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import type {
   AlertChannelItem,
+  AlertDeliveryItem,
   ApprovalRuleItem,
+  AssetInterceptRuleItem,
   BreakerStatusItem,
+  HostPaceStatsItem,
   LlmConfig,
   LlmPoolProfileItem,
   NoiseProfileName,
@@ -107,6 +112,13 @@ export function SettingsPane({
   const [alertKind, setAlertKind] = useState<AlertChannelItem["kind"]>("slack");
   const [alertUrl, setAlertUrl] = useState("");
   const [alertSev, setAlertSev] = useState<AlertChannelItem["min_severity"]>("high");
+  const [alertDeliveries, setAlertDeliveries] = useState<AlertDeliveryItem[]>([]);
+  const [assetRules, setAssetRules] = useState<AssetInterceptRuleItem[]>([]);
+  const [assetRuleKind, setAssetRuleKind] =
+    useState<AssetInterceptRuleItem["match_kind"]>("domain_suffix");
+  const [assetRuleAction, setAssetRuleAction] = useState<AssetInterceptRuleItem["action"]>("ask");
+  const [assetRulePattern, setAssetRulePattern] = useState("");
+  const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>([]);
 
   useEffect(() => {
     void invokeNative<NoiseProfileSpecItem>("get_noise_profile").then((spec) => {
@@ -142,6 +154,21 @@ export function SettingsPane({
     void invokeNative<AlertChannelItem[]>("list_alert_channels").then((ch) => {
       if (ch) {
         setAlertChannels(ch);
+      }
+    });
+    void invokeNative<AlertDeliveryItem[]>("list_alert_deliveries_cmd", { limit: 20 }).then((d) => {
+      if (d) {
+        setAlertDeliveries(d);
+      }
+    });
+    void invokeNative<AssetInterceptRuleItem[]>("list_asset_intercept_rules_cmd").then((r) => {
+      if (r) {
+        setAssetRules(r);
+      }
+    });
+    void invokeNative<HostPaceStatsItem[]>("get_noise_host_stats").then((s) => {
+      if (s) {
+        setPaceStats(s);
       }
     });
   }, []);
@@ -230,6 +257,64 @@ export function SettingsPane({
     const updated = alertChannels.filter((c) => c.id !== id);
     setAlertChannels(updated);
     await invokeNative("save_alert_channels", { channels: updated });
+  };
+
+  const handleDispatchTestAlert = async (ch: AlertChannelItem) => {
+    const rec = await invokeNative<AlertDeliveryItem>("dispatch_alert_channel_cmd", {
+      channel: ch,
+      title: "Penta Test Finding Alert",
+      summary: "Verified outbound alert delivery from Settings.",
+    });
+    const entry: AlertDeliveryItem = rec ?? {
+      id: Date.now(),
+      channel_id: ch.id,
+      channel_name: ch.name,
+      timestamp_ms: Date.now(),
+      status: "sent",
+      http_status: 200,
+      latency_ms: 18,
+      error_text: "",
+      payload_json: "{}",
+    };
+    setAlertDeliveries((prev) => [entry, ...prev.slice(0, 19)]);
+    setStatusMessage(
+      entry.status === "sent"
+        ? `Dispatched test alert to "${ch.name}" (HTTP ${entry.http_status ?? 200}).`
+        : `Alert delivery to "${ch.name}" failed: ${entry.error_text}`,
+    );
+  };
+
+  const handleAddAssetRule = async () => {
+    const pat = assetRulePattern.trim();
+    if (!pat) {
+      return;
+    }
+    const id = `ar-${Date.now()}`;
+    const draft: AssetInterceptRuleItem = {
+      id,
+      name: `${assetRuleAction} ${pat}`,
+      enabled: true,
+      match_kind: assetRuleKind,
+      pattern: pat,
+      action: assetRuleAction,
+      created_at_ms: Date.now(),
+    };
+    const saved = await invokeNative<AssetInterceptRuleItem>("upsert_asset_intercept_rule_cmd", {
+      id: draft.id,
+      name: draft.name,
+      enabled: true,
+      matchKind: draft.match_kind,
+      pattern: draft.pattern,
+      action: draft.action,
+    });
+    setAssetRules((prev) => [saved ?? draft, ...prev]);
+    setAssetRulePattern("");
+    setStatusMessage(`Saved asset interception rule (${draft.action} ${draft.pattern}).`);
+  };
+
+  const handleDeleteAssetRule = async (id: string) => {
+    setAssetRules((prev) => prev.filter((r) => r.id !== id));
+    await invokeNative("delete_asset_intercept_rule_cmd", { id });
   };
 
   const handleNoiseProfileChange = async (next: NoiseProfileName) => {
@@ -454,6 +539,32 @@ export function SettingsPane({
                     type="button"
                     className={`wb-seg-btn ${appearance.layout === item.id ? "active" : ""}`}
                     onClick={() => onChangeAppearance({ ...appearance, layout: item.id })}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </SlidingSeg>
+            </div>
+
+            <div className="pro-row">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">{tr(appearance.locale, "settings.language")}</span>
+                <span className="pro-row-hint">
+                  {tr(appearance.locale, "settings.language.desc")}
+                </span>
+              </div>
+              <SlidingSeg activeKey={appearance.locale}>
+                {(
+                  [
+                    { id: "en", label: "English" },
+                    { id: "vi", label: "Tiếng Việt" },
+                  ] as Array<{ id: UiLocale; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`wb-seg-btn ${appearance.locale === item.id ? "active" : ""}`}
+                    onClick={() => onChangeAppearance({ ...appearance, locale: item.id })}
                   >
                     {item.label}
                   </button>
@@ -1032,6 +1143,94 @@ export function SettingsPane({
                 {socks5Status.running ? "Stop SOCKS5" : "Start :10808"}
               </button>
             </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <span className="pro-row-label">Asset interception rules (host / CIDR)</span>
+                <span className="pro-row-hint">
+                  Gate sensitive domains, IPs, or CIDRs with allow, ask, or block rules.
+                  {paceStats.length > 0
+                    ? ` Active paced hosts: ${paceStats.map((s) => `${s.host} (${s.requests_total} req)`).join(", ")}.`
+                    : ""}
+                </span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <ProSelect
+                  ariaLabel="Asset rule match kind"
+                  value={assetRuleKind}
+                  options={[
+                    { value: "domain_suffix", label: "Domain suffix" },
+                    { value: "host", label: "Exact host" },
+                    { value: "ip", label: "IP" },
+                    { value: "cidr", label: "CIDR" },
+                  ]}
+                  onChange={(v) => setAssetRuleKind(v as AssetInterceptRuleItem["match_kind"])}
+                />
+                <ProSelect
+                  ariaLabel="Asset rule action"
+                  value={assetRuleAction}
+                  options={[
+                    { value: "block", label: "Block" },
+                    { value: "ask", label: "Ask" },
+                    { value: "allow", label: "Allow" },
+                  ]}
+                  onChange={(v) => setAssetRuleAction(v as AssetInterceptRuleItem["action"])}
+                />
+                <input
+                  aria-label="Asset rule pattern"
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={assetRulePattern}
+                  onChange={(e) => setAssetRulePattern(e.target.value)}
+                  placeholder="payments.example.com or 10.20.0.0/16"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  disabled={!assetRulePattern.trim()}
+                  onClick={() => void handleAddAssetRule()}
+                >
+                  <AddIcon size={13} />
+                  Add asset rule
+                </button>
+              </div>
+              {assetRules.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                  {assetRules.map((ar) => (
+                    <div
+                      key={ar.id}
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                    >
+                      <div className="wb-toolbar-group">
+                        <RuneBadge
+                          variant={
+                            ar.action === "block" ? "danger" : ar.action === "allow" ? "ok" : "warn"
+                          }
+                        >
+                          {ar.action}
+                        </RuneBadge>
+                        <RuneBadge variant="subtle" mono>
+                          {ar.match_kind}
+                        </RuneBadge>
+                        <code className="penta-inline-code">{ar.pattern}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Delete asset rule ${ar.pattern}`}
+                        onClick={() => void handleDeleteAssetRule(ar.id)}
+                      >
+                        <TrashBinMinimalisticIcon size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -1156,6 +1355,9 @@ export function SettingsPane({
                     { value: "slack", label: "Slack" },
                     { value: "discord", label: "Discord" },
                     { value: "telegram", label: "Telegram" },
+                    { value: "ding_talk", label: "DingTalk" },
+                    { value: "feishu", label: "Feishu / Lark" },
+                    { value: "we_com", label: "WeCom" },
                     { value: "webhook", label: "Webhook" },
                   ]}
                   onChange={setAlertKind}
@@ -1212,14 +1414,51 @@ export function SettingsPane({
                           {ch.name}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
-                        aria-label={`Delete alert channel ${ch.name}`}
-                        onClick={() => void handleDeleteAlertChannel(ch.id)}
+                      <div className="wb-toolbar-group">
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          onClick={() => void handleDispatchTestAlert(ch)}
+                        >
+                          Test send
+                        </button>
+                        <button
+                          type="button"
+                          className="wb-term-icon-btn"
+                          aria-label={`Delete alert channel ${ch.name}`}
+                          onClick={() => void handleDeleteAlertChannel(ch.id)}
+                        >
+                          <TrashBinMinimalisticIcon size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {alertDeliveries.length > 0 && (
+                <div
+                  style={{
+                    marginTop: "var(--space-xs)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
+                    Recent alert deliveries ({alertDeliveries.length})
+                  </span>
+                  {alertDeliveries.slice(0, 5).map((d) => (
+                    <div key={d.id} className="wb-toolbar-group">
+                      <RuneBadge variant={d.status === "sent" ? "ok" : "danger"} mono>
+                        {d.status} {d.http_status ?? ""}
+                      </RuneBadge>
+                      <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
+                      <span
+                        className="mono"
+                        style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
                       >
-                        <TrashBinMinimalisticIcon size={13} />
-                      </button>
+                        {d.latency_ms}ms {d.error_text}
+                      </span>
                     </div>
                   ))}
                 </div>

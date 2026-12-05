@@ -1,5 +1,6 @@
 //! SSRF-guarded remote MCP client supporting Streamable HTTP (`2025-11-25`) and legacy
-//! SSE JSON-RPC responses (`data: {...}`) inspired by ARTEX (`mcphttp/client.go`, `mcphttp/ssrf.go`).
+//! SSE JSON-RPC responses (`data: {...}`), including `initialize` handshake with
+//! `Mcp-Session-Id` propagation, `tools/list`, and `tools/call`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -55,13 +56,21 @@ pub struct RemoteMcpToolInfo {
 pub struct RemoteMcpProbeResult {
     pub server_id: String,
     pub protocol: String,
+    pub session_id: Option<String>,
     pub tools: Vec<RemoteMcpToolInfo>,
 }
 
-/// Probe a remote MCP server via SSRF-guarded Streamable HTTP / SSE (`tools/list`).
-pub async fn probe_remote_mcp_tools(
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteMcpCallResult {
+    pub server_id: String,
+    pub tool_name: String,
+    pub protocol: String,
+    pub result: Value,
+}
+
+async fn build_pinned_client(
     cfg: &RemoteMcpServerConfig,
-) -> Result<RemoteMcpProbeResult, McpHttpError> {
+) -> Result<(reqwest::Client, Url), McpHttpError> {
     let parsed =
         Url::parse(cfg.endpoint_url.trim()).map_err(|e| McpHttpError::InvalidUrl(e.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -78,8 +87,6 @@ pub async fn probe_remote_mcp_tools(
         None => host.to_string(),
     };
 
-    // Enforce dial-time SSRF protection (blocks 169.254.169.254, RFC1918, NAT64, etc.;
-    // allows loopback only when `allow_local` is explicitly toggled on by the operator).
     let policy = ScopePolicy::new(vec![scope_entry], vec![], cfg.allow_local);
     let resolver =
         PinnedResolver::from_system().map_err(|e| McpHttpError::BlockedByPolicy(e.to_string()))?;
@@ -89,7 +96,7 @@ pub async fn probe_remote_mcp_tools(
         .map_err(|e| McpHttpError::BlockedByPolicy(e.to_string()))?;
 
     let mut client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
     if let Some(addr) = pinned.first().copied() {
         client_builder = client_builder.resolve(host, addr);
@@ -97,7 +104,16 @@ pub async fn probe_remote_mcp_tools(
     let client = client_builder
         .build()
         .map_err(|e| McpHttpError::Transport(e.to_string()))?;
+    Ok((client, parsed))
+}
 
+async fn send_jsonrpc(
+    client: &reqwest::Client,
+    url: &Url,
+    cfg: &RemoteMcpServerConfig,
+    session_id: Option<&str>,
+    body: &Value,
+) -> Result<(String, Option<String>, Value), McpHttpError> {
     let mut headers = BTreeMap::new();
     headers.insert(
         "Accept".to_string(),
@@ -108,15 +124,13 @@ pub async fn probe_remote_mcp_tools(
     {
         headers.insert("Authorization".to_string(), auth.trim().to_string());
     }
+    if let Some(sid) = session_id
+        && !sid.is_empty()
+    {
+        headers.insert("Mcp-Session-Id".to_string(), sid.to_string());
+    }
 
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {}
-    });
-
-    let mut req = client.post(parsed.as_str()).json(&body);
+    let mut req = client.post(url.as_str()).json(body);
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -126,6 +140,11 @@ pub async fn probe_remote_mcp_tools(
         .await
         .map_err(|e| McpHttpError::Transport(e.to_string()))?;
     let status = resp.status().as_u16();
+    let returned_session = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
     let content_type = resp
         .headers()
         .get("content-type")
@@ -158,6 +177,45 @@ pub async fn probe_remote_mcp_tools(
             serde_json::from_str(&text).map_err(|e| McpHttpError::InvalidJson(e.to_string()))?;
         ("streamable-http".to_string(), val)
     };
+    Ok((protocol, returned_session, rpc_val))
+}
+
+async fn try_initialize_session(
+    client: &reqwest::Client,
+    url: &Url,
+    cfg: &RemoteMcpServerConfig,
+) -> Option<String> {
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "penta", "version": "0.1.0" }
+        }
+    });
+    match send_jsonrpc(client, url, cfg, None, &init_body).await {
+        Ok((_, sid, _)) => sid,
+        Err(_) => None,
+    }
+}
+
+/// Probe a remote MCP server via SSRF-guarded Streamable HTTP / SSE (`initialize` + `tools/list`).
+pub async fn probe_remote_mcp_tools(
+    cfg: &RemoteMcpServerConfig,
+) -> Result<RemoteMcpProbeResult, McpHttpError> {
+    let (client, parsed) = build_pinned_client(cfg).await?;
+    let session_id = try_initialize_session(&client, &parsed, cfg).await;
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {}
+    });
+    let (protocol, returned_sid, rpc_val) =
+        send_jsonrpc(&client, &parsed, cfg, session_id.as_deref(), &body).await?;
 
     let tools = rpc_val["result"]["tools"]
         .as_array()
@@ -175,7 +233,37 @@ pub async fn probe_remote_mcp_tools(
     Ok(RemoteMcpProbeResult {
         server_id: cfg.id.clone(),
         protocol,
+        session_id: returned_sid.or(session_id),
         tools,
+    })
+}
+
+/// Execute a remote MCP tool (`tools/call`) over SSRF-guarded Streamable HTTP / SSE.
+pub async fn call_remote_mcp_tool(
+    cfg: &RemoteMcpServerConfig,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<RemoteMcpCallResult, McpHttpError> {
+    let (client, parsed) = build_pinned_client(cfg).await?;
+    let session_id = try_initialize_session(&client, &parsed, cfg).await;
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments
+        }
+    });
+    let (protocol, _, rpc_val) =
+        send_jsonrpc(&client, &parsed, cfg, session_id.as_deref(), &body).await?;
+
+    Ok(RemoteMcpCallResult {
+        server_id: cfg.id.clone(),
+        tool_name: tool_name.to_string(),
+        protocol,
+        result: rpc_val["result"].clone(),
     })
 }
 
@@ -198,9 +286,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn blocks_ssrf_metadata_and_probes_local_sse_mcp_server()
+    async fn blocks_ssrf_metadata_and_probes_and_calls_local_sse_mcp_server()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Metadata endpoint is strictly rejected by SSRF guard
         let ssrf_cfg = RemoteMcpServerConfig {
             id: "bad".to_string(),
             name: "Metadata".to_string(),
@@ -214,19 +301,27 @@ mod tests {
             Err(McpHttpError::BlockedByPolicy(_))
         ));
 
-        // 2. Local SSE MCP server with allow_local=true returns parsed tools
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"lookup_cve\",\"description\":\"Look up CVE details\"}]}}\n\n";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                    sse.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let sse = if req.contains("\"initialize\"") {
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"capabilities\":{}}}\n\n"
+                    } else if req.contains("\"tools/call\"") {
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"CVE-2025-0001 verified\"}]}}\n\n"
+                    } else {
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"lookup_cve\",\"description\":\"Look up CVE details\"}]}}\n\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
             }
         });
 
@@ -240,8 +335,16 @@ mod tests {
         };
         let probed = probe_remote_mcp_tools(&ok_cfg).await?;
         assert_eq!(probed.protocol, "sse");
+        assert_eq!(probed.session_id.as_deref(), Some("sess-42"));
         assert_eq!(probed.tools.len(), 1);
         assert_eq!(probed.tools[0].name, "lookup_cve");
+
+        let called =
+            call_remote_mcp_tool(&ok_cfg, "lookup_cve", &json!({"id": "CVE-2025-0001"})).await?;
+        assert_eq!(
+            called.result["content"][0]["text"],
+            "CVE-2025-0001 verified"
+        );
         Ok(())
     }
 }

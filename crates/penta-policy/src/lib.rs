@@ -5,6 +5,7 @@ pub mod dns_pin;
 pub mod fs_root;
 pub mod nonce;
 pub mod pace;
+pub mod risk;
 pub mod sandbox;
 pub mod scope;
 pub mod shell_ast;
@@ -19,6 +20,10 @@ pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PaceConfig};
+pub use risk::{
+    AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
+    StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,
+};
 pub use sandbox::{
     SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
     render_macos_seatbelt_profile, run_sandboxed_command,

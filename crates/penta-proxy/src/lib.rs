@@ -2,10 +2,16 @@
 //! match/rewrite rules, interactive breakpoints, request replay, WebSocket frame capture,
 //! and evidence storage into `penta-core` SQLite + FTS5 + BLAKE3 blobs.
 
+pub mod alerts;
+pub mod api_import;
 pub mod ca;
+pub mod comparer;
+pub mod decoder;
 pub mod encoding;
 pub mod enrich;
 pub mod intercept;
+pub mod intruder;
+pub mod passive;
 pub mod replay;
 pub mod rewrite;
 pub mod socks5;
@@ -33,11 +39,29 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
+pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
+pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
 pub use ca::{CaError, WorkspaceCa};
-pub use encoding::{DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_http_body};
+pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
+pub use decoder::{
+    DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding, JwtInspectionResult,
+    inspect_jwt, run_decoder_pipeline,
+};
+pub use encoding::{
+    DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text, decode_http_body,
+    is_likely_binary,
+};
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
     InterceptController, InterceptFilter, InterceptPhase, InterceptResolution, PendingIntercept,
+};
+pub use intruder::{
+    IntruderConfig, IntruderMode, IntruderRow, IntruderRunResult, MAX_INTRUDER_REQUESTS,
+    builtin_intruder_presets, expand_intruder_requests, run_intruder_batch,
+};
+pub use passive::{
+    extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
+    scan_exchange_passively,
 };
 pub use replay::{
     ReplayError, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay, replay_request,
@@ -514,12 +538,36 @@ async fn forward_http_request(
         response_headers_json: serde_json::to_string(&resp_headers_map)
             .unwrap_or_else(|_| "{}".to_string()),
     };
-    let req_text = String::from_utf8_lossy(&req_bytes_obj);
-    let resp_text = String::from_utf8_lossy(&resp_bytes_obj);
+    let req_enc = req_headers_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let resp_enc = resp_headers_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let req_text = encoding::decode_body_for_text(req_enc, &req_bytes_obj);
+    let resp_text = encoding::decode_body_for_text(resp_enc, &resp_bytes_obj);
     if let Ok(traffic_id) = state
         .store
         .record_traffic_with_fts(&record, &req_text, &resp_text)
     {
+        let _ = passive::scan_and_persist_passive_alerts(
+            &state.store,
+            traffic_id,
+            &host_port,
+            &path_and_query,
+            &resp_headers_map,
+            &resp_text,
+            ts_ms,
+        );
+        let _ = passive::extract_and_persist_sse_events(
+            &state.store,
+            traffic_id,
+            &resp_headers_map,
+            &resp_text,
+            ts_ms,
+        );
         state.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficExchangeCaptured,

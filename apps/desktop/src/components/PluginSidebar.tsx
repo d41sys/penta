@@ -40,6 +40,9 @@ export function PluginSidebar({
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpAllowLocal, setMcpAllowLocal] = useState(false);
   const [mcpProbeResults, setMcpProbeResults] = useState<Record<string, RemoteMcpProbeItem>>({});
+  const [mcpCallToolName, setMcpCallToolName] = useState("");
+  const [mcpCallArgsJson, setMcpCallArgsJson] = useState("{}");
+  const [mcpCallOutput, setMcpCallOutput] = useState<string | null>(null);
   const [mcpNotice, setMcpNotice] = useState<string | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const rowSliderRef = useRef<HTMLSpanElement | null>(null);
@@ -293,6 +296,33 @@ export function PluginSidebar({
                             </button>
                             <button
                               type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={async () => {
+                                const toolName =
+                                  mcpCallToolName.trim() || probe?.tools[0]?.name || "ping";
+                                try {
+                                  const parsedArgs = JSON.parse(mcpCallArgsJson || "{}") as Record<
+                                    string,
+                                    unknown
+                                  >;
+                                  const res = await invokeNative<{ result: unknown }>(
+                                    "call_remote_mcp_tool_cmd",
+                                    { server: s, toolName, arguments: parsedArgs },
+                                  );
+                                  setMcpCallOutput(
+                                    res
+                                      ? JSON.stringify(res.result, null, 2)
+                                      : `Preview mode: invoked ${toolName} on ${s.name}.`,
+                                  );
+                                } catch (err) {
+                                  setMcpCallOutput(`MCP call error: ${String(err)}`);
+                                }
+                              }}
+                            >
+                              Run tool
+                            </button>
+                            <button
+                              type="button"
                               className="wb-term-icon-btn"
                               aria-label={`Remove ${s.name}`}
                               onClick={() => void handleRemoveMcpServer(s.id)}
@@ -306,6 +336,49 @@ export function PluginSidebar({
                   })}
                 </tbody>
               </table>
+              <div
+                style={{
+                  padding: "var(--space-sm) var(--space-md)",
+                  borderTop: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-xs)",
+                }}
+              >
+                <div className="wb-toolbar-group">
+                  <input
+                    aria-label="Remote MCP tool name"
+                    className="wb-input mono"
+                    style={{ width: 170 }}
+                    value={mcpCallToolName}
+                    onChange={(e) => setMcpCallToolName(e.target.value)}
+                    placeholder="Tool name (e.g., lookup_cve)"
+                  />
+                  <input
+                    aria-label="Remote MCP JSON arguments"
+                    className="wb-input mono"
+                    style={{ flex: 1 }}
+                    value={mcpCallArgsJson}
+                    onChange={(e) => setMcpCallArgsJson(e.target.value)}
+                    placeholder='{"id":"CVE-2025-0001"}'
+                  />
+                </div>
+                {mcpCallOutput && (
+                  <pre
+                    className="mono"
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-secondary)",
+                      background: "var(--bg-surface)",
+                      padding: "var(--space-xs)",
+                      borderRadius: "var(--radius-sm)",
+                      overflowX: "auto",
+                    }}
+                  >
+                    {mcpCallOutput}
+                  </pre>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -395,6 +468,49 @@ export function PluginSidebar({
                   })}
                 </tbody>
               </table>
+              <div
+                style={{
+                  padding: "var(--space-sm) var(--space-md)",
+                  borderTop: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-xs)",
+                }}
+              >
+                <div className="wb-toolbar-group">
+                  <input
+                    aria-label="Remote MCP tool name"
+                    className="wb-input mono"
+                    style={{ width: 170 }}
+                    value={mcpCallToolName}
+                    onChange={(e) => setMcpCallToolName(e.target.value)}
+                    placeholder="Tool name (e.g., lookup_cve)"
+                  />
+                  <input
+                    aria-label="Remote MCP JSON arguments"
+                    className="wb-input mono"
+                    style={{ flex: 1 }}
+                    value={mcpCallArgsJson}
+                    onChange={(e) => setMcpCallArgsJson(e.target.value)}
+                    placeholder='{"id":"CVE-2025-0001"}'
+                  />
+                </div>
+                {mcpCallOutput && (
+                  <pre
+                    className="mono"
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-secondary)",
+                      background: "var(--bg-surface)",
+                      padding: "var(--space-xs)",
+                      borderRadius: "var(--radius-sm)",
+                      overflowX: "auto",
+                    }}
+                  >
+                    {mcpCallOutput}
+                  </pre>
+                )}
+              </div>
             </div>
           </div>
 

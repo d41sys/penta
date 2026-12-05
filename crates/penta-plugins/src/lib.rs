@@ -20,8 +20,8 @@ pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, handle_mcp_server_request,
 };
 pub use mcp_http::{
-    McpHttpError, RemoteMcpProbeResult, RemoteMcpServerConfig, RemoteMcpToolInfo,
-    probe_remote_mcp_tools,
+    McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
+    RemoteMcpToolInfo, call_remote_mcp_tool, probe_remote_mcp_tools,
 };
 pub use registry::{PluginRegistry, RegistryEntry, RegistryError, sha256_hex, verify_sha256};
 pub use runner::{

@@ -1,7 +1,9 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
 pub mod blobs;
+pub mod dsl;
 pub mod events;
+pub mod export;
 pub mod graph;
 pub mod har;
 pub mod notify;
@@ -9,7 +11,14 @@ pub mod store;
 pub mod workspace;
 
 pub use blobs::{BlobError, BlobStore};
+pub use dsl::{
+    DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
+};
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
+pub use export::{
+    EnrichedFinding, enrich_findings, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_sarif,
+};
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
@@ -20,9 +29,12 @@ pub use notify::{
     severity_rank, should_dispatch_alert,
 };
 pub use store::{
-    ApprovalRuleRecord, CoverageEntryRecord, FindingRecord, FindingRetestRecord, HypothesisRecord,
-    IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord, StoreError,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, CommandAuditRecord,
+    CoverageEntryRecord, FindingEvidenceRecord, FindingRecord, FindingRetestRecord,
+    FindingTriageRecord, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
+    PassiveAlertRecord, PersistedRewriteRule, PocReplayRecord, RsiLessonRecord, SseEventRecord,
+    StoreError, TaskGoalRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord,
+    WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -87,7 +99,8 @@ mod tests {
                 "0001_initial_schema",
                 "0002_production_fts_and_ledgers",
                 "0003_artex_parity_ledgers",
-                "0004_hypotheses_and_extensions"
+                "0004_hypotheses_and_extensions",
+                "0005_full_security_workbench"
             ]
         );
 

@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use penta_core::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 
 use crate::autonomous::{AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, ToolSchema};
@@ -44,7 +45,7 @@ pub struct BreakerStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BreakerRecord {
     consecutive_failures: u32,
     trip_count: u32,
@@ -115,6 +116,30 @@ impl BreakerRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.remove(profile_id);
+    }
+
+    /// Persist circuit breaker state into SQLite `workspace_kv` so cooldowns survive restarts.
+    pub fn save_to_store(&self, store: &WorkspaceStore) {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(json_str) = serde_json::to_string(&*map) {
+            let _ = store.set_kv("llm_breakers_json", &json_str, now_ms());
+        }
+    }
+
+    /// Restore persisted circuit breaker states from SQLite `workspace_kv`.
+    pub fn load_from_store(&self, store: &WorkspaceStore) {
+        if let Ok(Some(raw)) = store.get_kv("llm_breakers_json")
+            && let Ok(parsed) = serde_json::from_str::<HashMap<String, BreakerRecord>>(&raw)
+        {
+            let mut map = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *map = parsed;
+        }
     }
 
     #[must_use]

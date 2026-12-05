@@ -4,6 +4,8 @@
 pub mod acp;
 pub mod autonomous;
 pub mod fingerprint;
+pub mod guardrails;
+pub mod ingest;
 pub mod knowledge;
 pub mod llm;
 pub mod mentor;
@@ -24,6 +26,8 @@ pub use autonomous::{
     agent_tool_schemas, run_autonomous_loop,
 };
 pub use fingerprint::compute_finding_fingerprint;
+pub use guardrails::AntiPollDetector;
+pub use ingest::{ScanFormat, ScanIngestionReport, ingest_scan_output};
 pub use knowledge::{KnowledgeEntry, search_knowledge};
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};

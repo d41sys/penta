@@ -3,8 +3,11 @@ import { invokeNative } from "../lib/ipc";
 import type {
   CoverageEntryItem,
   CoverageOutcome,
+  FindingEvidenceItem,
   FindingItem,
   FindingRetestItem,
+  FindingTriageItem,
+  PassiveAlertItem,
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
@@ -24,6 +27,7 @@ interface Props {
   onSendToTerminal: (cmd: string) => void;
   onOpenInRepeater: (method: string, url: string) => void;
   onStartLab: () => void;
+  onRefreshFindings?: () => void;
 }
 
 function extractRequestFromPoc(poc: string): { method: string; url: string } | null {
@@ -39,7 +43,7 @@ function extractRequestFromPoc(poc: string): { method: string; url: string } | n
 }
 
 type SevLevel = "all" | "critical" | "high" | "medium" | "low";
-type FindingsView = "findings" | "coverage";
+type FindingsView = "findings" | "passive" | "coverage";
 
 function severityDotClass(sev: FindingItem["severity"]): string {
   switch (sev) {
@@ -54,7 +58,13 @@ function severityDotClass(sev: FindingItem["severity"]): string {
   }
 }
 
-export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onStartLab }: Props) {
+export function FindingsPane({
+  findings,
+  onSendToTerminal,
+  onOpenInRepeater,
+  onStartLab,
+  onRefreshFindings,
+}: Props) {
   const [view, setView] = useState<FindingsView>("findings");
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
@@ -63,6 +73,12 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
   const [retests, setRetests] = useState<FindingRetestItem[]>([]);
   const [retestBusy, setRetestBusy] = useState(false);
   const [fingerprint, setFingerprint] = useState<string | null>(null);
+  const [passiveAlerts, setPassiveAlerts] = useState<PassiveAlertItem[]>([]);
+  const [triages, setTriages] = useState<Record<string, FindingTriageItem>>({});
+  const [evidenceList, setEvidenceList] = useState<FindingEvidenceItem[]>([]);
+  const [bindTrafficId, setBindTrafficId] = useState("1");
+  const [bindPoeLevel, setBindPoeLevel] = useState("L2");
+  const [bindNote, setBindNote] = useState("");
 
   const [coverage, setCoverage] = useState<CoverageEntryItem[]>([]);
   const [covSurface, setCovSurface] = useState("");
@@ -90,7 +106,7 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
   const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
   const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
 
-  useDirectionalSlide(viewBodyRef, view, ["findings", "coverage"], 28, 240);
+  useDirectionalSlide(viewBodyRef, view, ["findings", "passive", "coverage"], 28, 240);
 
   useFlipIndicator(statStripRef, statSliderRef, {
     activeKey: view === "findings" ? sevFilter : null,
@@ -140,7 +156,31 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
       asset: selected.assetId,
       pathOrUrl: pocReq?.url ?? selected.title,
     }).then((fp) => setFingerprint(fp));
+    void invokeNative<FindingEvidenceItem[]>("list_finding_evidence_cmd", {
+      findingId: selected.id,
+    }).then((res) => {
+      if (res) {
+        setEvidenceList(res);
+      }
+    });
   }, [selected]);
+
+  useEffect(() => {
+    void invokeNative<FindingTriageItem[]>("list_finding_triages_cmd").then((res) => {
+      if (res) {
+        const map: Record<string, FindingTriageItem> = {};
+        for (const t of res) {
+          map[t.finding_id] = t;
+        }
+        setTriages(map);
+      }
+    });
+    void invokeNative<PassiveAlertItem[]>("list_passive_alerts_cmd", { limit: 200 }).then((res) => {
+      if (res) {
+        setPassiveAlerts(res);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (view === "coverage") {
@@ -149,6 +189,14 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
           setCoverage(res);
         }
       });
+    } else if (view === "passive") {
+      void invokeNative<PassiveAlertItem[]>("list_passive_alerts_cmd", { limit: 200 }).then(
+        (res) => {
+          if (res) {
+            setPassiveAlerts(res);
+          }
+        },
+      );
     }
   }, [view]);
 
@@ -210,8 +258,8 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
     setCovReason("");
   };
 
-  const handleExport = async (format: "md" | "sarif") => {
-    const out = await invokeNative<string>("export_findings_report", { format });
+  const handleExport = async (format: "md" | "sarif" | "csv" | "json") => {
+    const out = await invokeNative<string>("export_findings_multi_cmd", { format });
     const content =
       out ??
       (format === "sarif"
@@ -223,11 +271,21 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
             null,
             2,
           )
-        : findings
-            .map(
-              (f) => `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
-            )
-            .join("\n\n"));
+        : format === "json"
+          ? JSON.stringify({ schema: "penta.findings.v1", findings }, null, 2)
+          : format === "csv"
+            ? [
+                "id,title,severity,vuln_class,status",
+                ...findings.map(
+                  (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
+                ),
+              ].join("\n")
+            : findings
+                .map(
+                  (f) =>
+                    `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
+                )
+                .join("\n\n"));
 
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       void navigator.clipboard.writeText(content);
@@ -235,6 +293,61 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
     setExportNotice(
       `Copied ${format.toUpperCase()} report (${findings.length} findings, ${content.length} bytes).`,
     );
+  };
+
+  const handleUpdateTriage = async (findingId: string, triageStatus: string, poeLevel: string) => {
+    const draft: FindingTriageItem = {
+      finding_id: findingId,
+      fingerprint: fingerprint ?? "",
+      poe_level: poeLevel,
+      triage_status: triageStatus,
+      verification_note: triages[findingId]?.verification_note ?? "",
+      updated_at_ms: Date.now(),
+    };
+    const saved = await invokeNative<FindingTriageItem>("upsert_finding_triage_cmd", {
+      findingId,
+      poeLevel,
+      triageStatus,
+      verificationNote: draft.verification_note,
+    });
+    setTriages((prev) => ({ ...prev, [findingId]: saved ?? draft }));
+    setExportNotice(`Updated triage to ${triageStatus} (${poeLevel}).`);
+  };
+
+  const handleBindEvidence = async () => {
+    if (!selected) {
+      return;
+    }
+    const tid = Number.parseInt(bindTrafficId, 10) || 1;
+    const draft: FindingEvidenceItem = {
+      id: Date.now(),
+      finding_id: selected.id,
+      traffic_id: tid,
+      poe_level: bindPoeLevel,
+      note: bindNote.trim() || "Captured traffic proof",
+      created_at_ms: Date.now(),
+    };
+    const saved = await invokeNative<FindingEvidenceItem>("bind_finding_evidence_cmd", {
+      findingId: selected.id,
+      trafficId: tid,
+      poeLevel: bindPoeLevel,
+      note: draft.note,
+    });
+    setEvidenceList((prev) => [saved ?? draft, ...prev]);
+    setBindNote("");
+  };
+
+  const handlePromotePassive = async (alert: PassiveAlertItem) => {
+    const promoted = await invokeNative<FindingItem>("promote_passive_alert_cmd", {
+      alertId: alert.id,
+    });
+    setPassiveAlerts((prev) =>
+      prev.map((a) =>
+        a.id === alert.id ? { ...a, promoted_finding_id: promoted?.id ?? `passive-${a.id}` } : a,
+      ),
+    );
+    setExportNotice(`Promoted passive alert '${alert.title}' to Findings.`);
+    onRefreshFindings?.();
   };
 
   const statItems: Array<{
@@ -279,6 +392,13 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
             </button>
             <button
               type="button"
+              className={`wb-seg-btn ${view === "passive" ? "active" : ""}`}
+              onClick={() => setView("passive")}
+            >
+              Passive Scan ({passiveAlerts.length})
+            </button>
+            <button
+              type="button"
               className={`wb-seg-btn ${view === "coverage" ? "active" : ""}`}
               onClick={() => setView("coverage")}
             >
@@ -303,6 +423,22 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
         </div>
 
         <div className="wb-toolbar-group">
+          <button
+            type="button"
+            className="wb-btn"
+            disabled={findings.length === 0}
+            onClick={() => void handleExport("csv")}
+          >
+            CSV
+          </button>
+          <button
+            type="button"
+            className="wb-btn"
+            disabled={findings.length === 0}
+            onClick={() => void handleExport("json")}
+          >
+            JSON
+          </button>
           <button
             type="button"
             className="wb-btn"
@@ -335,7 +471,79 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
       )}
 
       <div ref={viewBodyRef} className="wb-pane" style={{ flex: 1 }}>
-        {view === "coverage" ? (
+        {view === "passive" ? (
+          <div className="wb-pane" style={{ flex: 1 }}>
+            {passiveAlerts.length === 0 ? (
+              <div className="wb-empty">
+                <strong>No passive security alerts yet</strong>
+                <span>
+                  Every proxied or replayed HTTP exchange is automatically checked for missing
+                  CSP/XCTO/XFO headers, permissive CORS, insecure cookies, stack traces, and exposed
+                  tokens.
+                </span>
+              </div>
+            ) : (
+              <div className="wb-scroll">
+                <table className="wb-table">
+                  <thead>
+                    <tr>
+                      <th>Severity</th>
+                      <th>Rule</th>
+                      <th>Alert</th>
+                      <th>Host &amp; Path</th>
+                      <th>Evidence</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {passiveAlerts.map((a) => (
+                      <tr key={a.id}>
+                        <td>
+                          <RuneBadge
+                            variant={
+                              a.severity === "high"
+                                ? "danger"
+                                : a.severity === "medium"
+                                  ? "warn"
+                                  : "neutral"
+                            }
+                            mono
+                          >
+                            {a.severity}
+                          </RuneBadge>
+                        </td>
+                        <td className="mono">{a.rule_id}</td>
+                        <td style={{ fontWeight: 500 }}>{a.title}</td>
+                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                          {a.host}
+                          {a.path}
+                        </td>
+                        <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                          {a.evidence}
+                        </td>
+                        <td>
+                          {a.promoted_finding_id ? (
+                            <RuneBadge variant="ok" mono>
+                              promoted
+                            </RuneBadge>
+                          ) : (
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={() => void handlePromotePassive(a)}
+                            >
+                              Promote
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : view === "coverage" ? (
           <div className="wb-pane" style={{ flex: 1 }}>
             <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
               <input
@@ -630,6 +838,110 @@ export function FindingsPane({ findings, onSendToTerminal, onOpenInRepeater, onS
                           onPasteToTerminal={onSendToTerminal}
                         />
                       )}
+
+                      <div
+                        className="pro-card"
+                        style={{
+                          padding: "var(--space-sm)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "var(--space-xs)",
+                        }}
+                      >
+                        <div
+                          className="wb-toolbar-group"
+                          style={{ justifyContent: "space-between" }}
+                        >
+                          <strong style={{ fontSize: "var(--text-xs)" }}>
+                            Triage &amp; Proof-of-Evidence (PoE)
+                          </strong>
+                          <div className="wb-toolbar-group">
+                            <ProSelect
+                              ariaLabel="Triage status"
+                              value={triages[selected.id]?.triage_status ?? "pending"}
+                              options={[
+                                { value: "pending", label: "Pending" },
+                                { value: "confirmed", label: "Confirmed" },
+                                { value: "fixed", label: "Fixed" },
+                                { value: "false_positive", label: "False positive" },
+                                { value: "duplicate", label: "Duplicate" },
+                              ]}
+                              onChange={(st) =>
+                                void handleUpdateTriage(
+                                  selected.id,
+                                  st,
+                                  triages[selected.id]?.poe_level ?? "L2",
+                                )
+                              }
+                            />
+                            <ProSelect
+                              ariaLabel="PoE level"
+                              value={triages[selected.id]?.poe_level ?? "L2"}
+                              options={["L0", "L1", "L2", "L3", "L4"].map((lvl) => ({
+                                value: lvl,
+                                label: `PoE ${lvl}`,
+                              }))}
+                              onChange={(lvl) =>
+                                void handleUpdateTriage(
+                                  selected.id,
+                                  triages[selected.id]?.triage_status ?? "pending",
+                                  lvl,
+                                )
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "90px 90px 1fr auto",
+                            gap: "var(--space-xs)",
+                          }}
+                        >
+                          <input
+                            aria-label="Traffic ID to bind"
+                            className="wb-input mono"
+                            value={bindTrafficId}
+                            onChange={(e) => setBindTrafficId(e.target.value)}
+                            placeholder="#ID"
+                          />
+                          <ProSelect
+                            ariaLabel="Evidence PoE level"
+                            value={bindPoeLevel}
+                            options={["L1", "L2", "L3", "L4"].map((lvl) => ({
+                              value: lvl,
+                              label: lvl,
+                            }))}
+                            onChange={setBindPoeLevel}
+                          />
+                          <input
+                            aria-label="Traffic evidence note"
+                            className="wb-input"
+                            value={bindNote}
+                            onChange={(e) => setBindNote(e.target.value)}
+                            placeholder="Evidence note for traffic binding"
+                          />
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-xs"
+                            onClick={() => void handleBindEvidence()}
+                          >
+                            <AddIcon size={12} />
+                            Bind
+                          </button>
+                        </div>
+
+                        {evidenceList.length > 0 && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {evidenceList.map((ev) => (
+                              <RuneBadge key={ev.id} variant="accent" mono>
+                                Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
+                              </RuneBadge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
 
                       {retests.length > 0 && (
                         <div className="pro-card" style={{ padding: "var(--space-sm)" }}>

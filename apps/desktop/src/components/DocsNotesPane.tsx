@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
-import type { KnowledgeEntryItem, PlaybookSkillItem } from "../lib/types";
+import type { KnowledgeEntryItem, PlaybookSkillItem, WorkspaceFileItem } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
-import { DisketteIcon, MagnifierIcon } from "./PentaIcons";
+import { AddIcon, DisketteIcon, MagnifierIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
@@ -16,7 +16,7 @@ interface Props {
   onPasteToTerminal: (cmd: string) => void;
 }
 
-type NotesTab = "edit" | "split" | "preview" | "skills" | "knowledge";
+type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
 type KnowledgeFramework = "all" | "CWE" | "WSTG" | "ATT&CK";
 
 const FALLBACK_SKILLS: PlaybookSkillItem[] = [
@@ -102,6 +102,10 @@ export function DocsNotesPane({
   const [knowledgeFw, setKnowledgeFw] = useState<KnowledgeFramework>("all");
   const [knowledgeEntries, setKnowledgeEntries] =
     useState<KnowledgeEntryItem[]>(FALLBACK_KNOWLEDGE);
+  const [wsFiles, setWsFiles] = useState<WorkspaceFileItem[]>([]);
+  const [selectedFile, setSelectedFile] = useState<string>("");
+  const [fileContent, setFileContent] = useState<string>("");
+  const [newFileName, setNewFileName] = useState<string>("");
 
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const skillsWrapRef = useRef<HTMLDivElement | null>(null);
@@ -110,10 +114,22 @@ export function DocsNotesPane({
   useDirectionalSlide(
     notesBodyRef,
     viewMode,
-    ["edit", "split", "preview", "skills", "knowledge"],
+    ["edit", "split", "preview", "files", "skills", "knowledge"],
     28,
     240,
   );
+
+  useEffect(() => {
+    if (viewMode === "files") {
+      void invokeNative<WorkspaceFileItem[]>("list_workspace_files_cmd").then((res) => {
+        if (res) {
+          setWsFiles(res);
+        } else if (wsFiles.length === 0) {
+          setWsFiles([{ path: "notes.md", is_dir: false, bytes: notes.length }]);
+        }
+      });
+    }
+  }, [viewMode, notes.length, wsFiles.length]);
 
   useEffect(() => {
     if (viewMode === "skills") {
@@ -184,6 +200,7 @@ export function DocsNotesPane({
               { id: "edit", label: "Edit" },
               { id: "split", label: "Split" },
               { id: "preview", label: "Preview" },
+              { id: "files", label: "Files" },
               { id: "skills", label: "Playbooks" },
               { id: "knowledge", label: "Knowledge" },
             ] as const
@@ -222,6 +239,39 @@ export function DocsNotesPane({
                 </button>
               ))}
             </SlidingChips>
+          </div>
+        ) : viewMode === "files" ? (
+          <div className="wb-toolbar-group">
+            <input
+              aria-label="New workspace file path"
+              className="wb-input mono"
+              style={{ width: 170 }}
+              value={newFileName}
+              onChange={(e) => setNewFileName(e.target.value)}
+              placeholder="scope-notes.txt"
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={async () => {
+                const name = newFileName.trim();
+                if (!name) {
+                  return;
+                }
+                await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
+                setWsFiles((prev) =>
+                  prev.some((f) => f.path === name)
+                    ? prev
+                    : [...prev, { path: name, is_dir: false, bytes: 0 }],
+                );
+                setSelectedFile(name);
+                setFileContent("");
+                setNewFileName("");
+              }}
+            >
+              <AddIcon size={13} />
+              New file
+            </button>
           </div>
         ) : viewMode === "skills" ? (
           <RuneBadge variant="subtle" mono>
@@ -269,6 +319,111 @@ export function DocsNotesPane({
         ) : viewMode === "preview" ? (
           <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
             <MarkdownView markdown={notes} onPasteCode={onPasteToTerminal} />
+          </div>
+        ) : viewMode === "files" ? (
+          <div className="wb-split-h">
+            <div className="wb-pane wb-pane-right-border" style={{ maxWidth: 260 }}>
+              <div className="wb-scroll">
+                <table className="wb-table">
+                  <thead>
+                    <tr>
+                      <th>Workspace Files</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {wsFiles.map((f) => (
+                      <tr
+                        key={f.path}
+                        className={selectedFile === f.path ? "selected" : ""}
+                        onClick={async () => {
+                          if (f.is_dir) {
+                            return;
+                          }
+                          setSelectedFile(f.path);
+                          const txt = await invokeNative<string>("read_workspace_file_cmd", {
+                            relPath: f.path,
+                          });
+                          setFileContent(txt ?? (f.path === "notes.md" ? notes : ""));
+                        }}
+                      >
+                        <td className="mono">{f.path}</td>
+                        <td>
+                          {!f.is_dir && (
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-ghost"
+                              aria-label={`Delete ${f.path}`}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                await invokeNative("delete_workspace_file_cmd", {
+                                  relPath: f.path,
+                                });
+                                setWsFiles((prev) => prev.filter((x) => x.path !== f.path));
+                                if (selectedFile === f.path) {
+                                  setSelectedFile("");
+                                  setFileContent("");
+                                }
+                              }}
+                            >
+                              <TrashBinMinimalisticIcon size={12} />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="wb-pane" style={{ flex: 1, padding: "var(--space-sm)" }}>
+              {selectedFile ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "var(--space-xs)",
+                    flex: 1,
+                  }}
+                >
+                  <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                    <span className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
+                      {selectedFile}
+                    </span>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-primary wb-btn-xs"
+                      onClick={async () => {
+                        await invokeNative("write_workspace_file_cmd", {
+                          relPath: selectedFile,
+                          content: fileContent,
+                        });
+                        setWsFiles((prev) =>
+                          prev.map((x) =>
+                            x.path === selectedFile ? { ...x, bytes: fileContent.length } : x,
+                          ),
+                        );
+                      }}
+                    >
+                      <DisketteIcon size={12} />
+                      Save file
+                    </button>
+                  </div>
+                  <textarea
+                    aria-label="Workspace file content editor"
+                    className="wb-textarea mono"
+                    style={{ flex: 1, minHeight: 260 }}
+                    value={fileContent}
+                    onChange={(e) => setFileContent(e.target.value)}
+                  />
+                </div>
+              ) : (
+                <div className="wb-empty">
+                  <strong>Workspace File Explorer</strong>
+                  <span>Select a file on the left or create a new sandboxed workspace file.</span>
+                </div>
+              )}
+            </div>
           </div>
         ) : viewMode === "skills" ? (
           <div className="wb-split-master">

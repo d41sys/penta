@@ -53,6 +53,7 @@ clap = { version = "4", features = ["derive"] }
 regex = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+brotli-decompressor = "5"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
