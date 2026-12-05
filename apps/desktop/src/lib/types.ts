@@ -227,3 +227,151 @@ export interface WorkspaceInfoPayload {
   intercept_enabled: boolean;
   vault_roles: VaultRoleItem[];
 }
+
+export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
+
+export interface NoiseProfileSpecItem {
+  profile: NoiseProfileName;
+  requests_per_second: number;
+  burst: number;
+  max_concurrency: number;
+  jitter_ms: number;
+  backoff_on_429_ms: number;
+  prompt_guidance: string;
+}
+
+export interface ApprovalRuleItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_kind: "string" | "regex" | "argv_prefix";
+  pattern: string;
+  action: "allow" | "ask" | "deny";
+  created_at_ms: number;
+}
+
+export type CoverageOutcome =
+  | "reported"
+  | "no_issue_found"
+  | "ruled_out"
+  | "not_applicable"
+  | "needs_followup";
+
+export interface CoverageEntryItem {
+  id: string;
+  surface: string;
+  risk_area: string;
+  outcome: CoverageOutcome;
+  evidence: string;
+  reason: string;
+  updated_at_ms: number;
+}
+
+export interface FindingRetestItem {
+  id: number;
+  finding_id: string;
+  timestamp_ms: number;
+  verdict: "reproduced" | "fixed" | "inconclusive";
+  status_code?: number | null;
+  summary: string;
+}
+
+export interface KnowledgeEntryItem {
+  id: string;
+  framework: string;
+  title: string;
+  summary: string;
+  verification_focus: string;
+  remediation: string;
+  tags: string[];
+}
+
+export interface PlaybookSkillItem {
+  id: string;
+  name: string;
+  summary: string;
+  category: string;
+  builtin: boolean;
+  markdown: string;
+}
+
+export interface SideQuestionAnswer {
+  answer: string;
+  used_llm: boolean;
+  findings_count: number;
+  traffic_count: number;
+  coverage_count: number;
+}
+
+export interface LlmPoolProfileItem {
+  id: string;
+  name: string;
+  provider: "anthropic" | "open_ai_compatible" | "ollama";
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface BreakerStatusItem {
+  profile_id: string;
+  consecutive_failures: number;
+  trip_count: number;
+  open_until_ms: number;
+  is_open: boolean;
+  last_error?: string | null;
+}
+
+export interface AssetEnrichmentItem {
+  target_url: string;
+  host: string;
+  resolved_ips: string[];
+  status_code?: number | null;
+  title?: string | null;
+  server_header?: string | null;
+  missing_security_headers: string[];
+  nodes_added: number;
+  edges_added: number;
+}
+
+export interface Socks5StatusItem {
+  running: boolean;
+  listen_addr?: string | null;
+  connections_total: number;
+}
+
+export interface RemoteMcpServerItem {
+  id: string;
+  name: string;
+  endpoint_url: string;
+  auth_header?: string | null;
+  allow_local: boolean;
+  enabled: boolean;
+}
+
+export interface RemoteMcpProbeItem {
+  server_id: string;
+  protocol: string;
+  tools: Array<{ name: string; description: string }>;
+}
+
+export interface AlertChannelItem {
+  id: string;
+  name: string;
+  kind: "slack" | "discord" | "telegram" | "webhook";
+  endpoint_url: string;
+  min_severity: "critical" | "high" | "medium" | "low";
+  enabled: boolean;
+}
+
+export interface HypothesisItem {
+  id: string;
+  hypothesis: string;
+  direction: string;
+  status: "open" | "closed";
+  close_reason: string;
+  new_evidence: string;
+  reopen_reason: string;
+  updated_at_ms: number;
+}

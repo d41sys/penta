@@ -4,6 +4,7 @@ pub mod blobs;
 pub mod events;
 pub mod graph;
 pub mod har;
+pub mod notify;
 pub mod store;
 pub mod workspace;
 
@@ -14,9 +15,14 @@ pub use graph::{
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
 pub use har::{HarError, export_traffic_har, import_traffic_har};
+pub use notify::{
+    AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
+    severity_rank, should_dispatch_alert,
+};
 pub use store::{
-    FindingRecord, IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord,
-    StoreError, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    ApprovalRuleRecord, CoverageEntryRecord, FindingRecord, FindingRetestRecord, HypothesisRecord,
+    IntegrityReport, LlmTurnRecord, PersistedRewriteRule, PocReplayRecord, StoreError,
+    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -77,7 +83,12 @@ mod tests {
         let store = WorkspaceStore::open(&layout.db_file)?;
         assert_eq!(
             store.applied_migrations()?,
-            vec!["0001_initial_schema", "0002_production_fts_and_ledgers"]
+            vec![
+                "0001_initial_schema",
+                "0002_production_fts_and_ledgers",
+                "0003_artex_parity_ledgers",
+                "0004_hypotheses_and_extensions"
+            ]
         );
 
         store.upsert_asset(

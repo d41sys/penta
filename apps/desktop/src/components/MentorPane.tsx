@@ -20,10 +20,12 @@ import {
   BotIcon,
   CheckIcon,
   CopyIcon,
+  InfoCircleIcon,
 } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { SideQuestionDrawer } from "./SideQuestionDrawer";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
 
@@ -135,6 +137,7 @@ export function MentorPane({
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [btwOpen, setBtwOpen] = useState(false);
   const subBodyRef = useRef<HTMLDivElement | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -380,6 +383,15 @@ export function MentorPane({
 
         {isChatTab ? (
           <div className="wb-toolbar-group">
+            <button
+              type="button"
+              className={`wb-btn wb-btn-xs ${btwOpen ? "wb-btn-primary" : "wb-btn-ghost"}`}
+              title="Open read-only context-isolated /btw side question drawer"
+              onClick={() => setBtwOpen((v) => !v)}
+            >
+              <InfoCircleIcon size={13} />
+              /btw
+            </button>
             {logs.length > 0 && (
               <button
                 type="button"
@@ -485,154 +497,163 @@ export function MentorPane({
           ))}
 
         {isChatTab && (
-          <div className="codex-chat-shell">
-            {isChatEmpty ? (
-              <div className="codex-hero-wrap">
-                <div className="codex-hero">
-                  <div className="codex-hero-head">
-                    <span className="codex-hero-badge" aria-hidden="true">
-                      <BotIcon size={18} />
-                    </span>
-                    <h2 className="codex-hero-title">
-                      {activeTab === "acp_agent"
-                        ? `${ACP_LABELS[acpProvider]} bridge`
-                        : "What should we test?"}
-                    </h2>
-                    <p className="codex-hero-sub">
-                      {activeTab === "acp_agent"
-                        ? "Delegate scoped tasks to your local ACP adapter with redaction and approval gates."
-                        : "Run scoped checks, inspect HTTP flows, and verify proof-of-concept findings inside your allowlist."}
-                    </p>
-                  </div>
+          <div className="codex-chat-workspace">
+            <div className="codex-chat-shell">
+              {isChatEmpty ? (
+                <div className="codex-hero-wrap">
+                  <div className="codex-hero">
+                    <div className="codex-hero-head">
+                      <span className="codex-hero-badge" aria-hidden="true">
+                        <BotIcon size={18} />
+                      </span>
+                      <h2 className="codex-hero-title">
+                        {activeTab === "acp_agent"
+                          ? `${ACP_LABELS[acpProvider]} bridge`
+                          : "What should we test?"}
+                      </h2>
+                      <p className="codex-hero-sub">
+                        {activeTab === "acp_agent"
+                          ? "Delegate scoped tasks to your local ACP adapter with redaction and approval gates."
+                          : "Run scoped checks, inspect HTTP flows, and verify proof-of-concept findings inside your allowlist."}
+                      </p>
+                    </div>
 
-                  {composerCard}
+                    {composerCard}
 
-                  <div className="codex-starters">
-                    {starterChips.map((item) => (
-                      <button
-                        key={item.label}
-                        type="button"
-                        className="codex-starter-btn"
-                        onClick={() => {
-                          setObjective(item.prompt);
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <BoltIcon size={13} className="tern-pane-icon" />
-                        <span>{item.label}</span>
-                      </button>
-                    ))}
+                    <div className="codex-starters">
+                      {starterChips.map((item) => (
+                        <button
+                          key={item.label}
+                          type="button"
+                          className="codex-starter-btn"
+                          onClick={() => {
+                            setObjective(item.prompt);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <BoltIcon size={13} className="tern-pane-icon" />
+                          <span>{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ) : (
-              <>
-                <div ref={threadScrollRef} className="wb-scroll codex-thread-scroll">
-                  <div className="codex-thread-inner">
-                    {logs.map((entry) => {
-                      if (entry.role === "user") {
-                        return (
-                          <div key={entry.id} className="codex-turn codex-turn-user">
-                            <div className="codex-user-bubble">{entry.text}</div>
-                          </div>
-                        );
-                      }
-                      if (entry.role === "system") {
-                        return (
-                          <div key={entry.id} className="codex-turn codex-turn-system">
-                            <span>{entry.text}</span>
-                          </div>
-                        );
-                      }
-                      return (
-                        <article key={entry.id} className="codex-turn codex-turn-agent">
-                          <div className="codex-agent-head">
-                            <span className="codex-agent-id">
-                              <BotIcon size={14} className="tern-pane-icon" />
-                              <span>{agentDisplayName}</span>
-                              <span className="codex-turn-time">
-                                {formatClock(entry.timestamp)}
-                              </span>
-                            </span>
-                            <button
-                              type="button"
-                              className="wb-term-icon-btn"
-                              aria-label="Copy response"
-                              title="Copy response"
-                              onClick={() => handleCopyMessage(entry)}
-                            >
-                              {copiedId === entry.id ? (
-                                <CheckIcon size={13} />
-                              ) : (
-                                <CopyIcon size={13} />
-                              )}
-                            </button>
-                          </div>
-
-                          {entry.tools && entry.tools.length > 0 && (
-                            <div className="codex-tool-stack">
-                              {entry.tools.map((trace) => {
-                                const open = Boolean(expandedTools[trace.id]);
-                                return (
-                                  <div key={trace.id} className="pro-tool-card">
-                                    <button
-                                      type="button"
-                                      className="pro-tool-head"
-                                      onClick={() =>
-                                        setExpandedTools((prev) => ({
-                                          ...prev,
-                                          [trace.id]: !open,
-                                        }))
-                                      }
-                                    >
-                                      <span className="wb-toolbar-group">
-                                        <BoltIcon size={13} className="tern-pane-icon" />
-                                        <span className="mono">{trace.kind}</span>
-                                        <span style={{ color: "var(--ink-secondary)" }}>
-                                          {trace.summary}
-                                        </span>
-                                      </span>
-                                      <AltArrowDownIcon size={12} />
-                                    </button>
-                                    {open && trace.detail && (
-                                      <div className="pro-tool-body">{trace.detail}</div>
-                                    )}
-                                  </div>
-                                );
-                              })}
+              ) : (
+                <>
+                  <div ref={threadScrollRef} className="wb-scroll codex-thread-scroll">
+                    <div className="codex-thread-inner">
+                      {logs.map((entry) => {
+                        if (entry.role === "user") {
+                          return (
+                            <div key={entry.id} className="codex-turn codex-turn-user">
+                              <div className="codex-user-bubble">{entry.text}</div>
                             </div>
-                          )}
+                          );
+                        }
+                        if (entry.role === "system") {
+                          return (
+                            <div key={entry.id} className="codex-turn codex-turn-system">
+                              <span>{entry.text}</span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <article key={entry.id} className="codex-turn codex-turn-agent">
+                            <div className="codex-agent-head">
+                              <span className="codex-agent-id">
+                                <BotIcon size={14} className="tern-pane-icon" />
+                                <span>{agentDisplayName}</span>
+                                <span className="codex-turn-time">
+                                  {formatClock(entry.timestamp)}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="wb-term-icon-btn"
+                                aria-label="Copy response"
+                                title="Copy response"
+                                onClick={() => handleCopyMessage(entry)}
+                              >
+                                {copiedId === entry.id ? (
+                                  <CheckIcon size={13} />
+                                ) : (
+                                  <CopyIcon size={13} />
+                                )}
+                              </button>
+                            </div>
 
-                          <div className="codex-agent-body">
-                            <MarkdownView markdown={entry.text} onPasteCode={onSendToTerminal} />
-                          </div>
-                        </article>
-                      );
-                    })}
+                            {entry.tools && entry.tools.length > 0 && (
+                              <div className="codex-tool-stack">
+                                {entry.tools.map((trace) => {
+                                  const open = Boolean(expandedTools[trace.id]);
+                                  return (
+                                    <div key={trace.id} className="pro-tool-card">
+                                      <button
+                                        type="button"
+                                        className="pro-tool-head"
+                                        onClick={() =>
+                                          setExpandedTools((prev) => ({
+                                            ...prev,
+                                            [trace.id]: !open,
+                                          }))
+                                        }
+                                      >
+                                        <span className="wb-toolbar-group">
+                                          <BoltIcon size={13} className="tern-pane-icon" />
+                                          <span className="mono">{trace.kind}</span>
+                                          <span style={{ color: "var(--ink-secondary)" }}>
+                                            {trace.summary}
+                                          </span>
+                                        </span>
+                                        <AltArrowDownIcon size={12} />
+                                      </button>
+                                      {open && trace.detail && (
+                                        <div className="pro-tool-body">{trace.detail}</div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
 
-                    {busy && (
-                      <div className="codex-turn codex-turn-thinking">
-                        <PentaSpinner
-                          variant={
-                            spinnerStyle === "neural" || spinnerStyle === "matrix"
-                              ? spinnerStyle
-                              : "neural"
-                          }
-                          size={16}
-                          label="Agent reasoning"
-                        />
-                        <span className="codex-thinking-label">
-                          Thinking{elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}
-                        </span>
-                        <span className="codex-thinking-sub">Planning scoped tool calls…</span>
-                      </div>
-                    )}
+                            <div className="codex-agent-body">
+                              <MarkdownView markdown={entry.text} onPasteCode={onSendToTerminal} />
+                            </div>
+                          </article>
+                        );
+                      })}
+
+                      {busy && (
+                        <div className="codex-turn codex-turn-thinking">
+                          <PentaSpinner
+                            variant={
+                              spinnerStyle === "neural" || spinnerStyle === "matrix"
+                                ? spinnerStyle
+                                : "neural"
+                            }
+                            size={16}
+                            label="Agent reasoning"
+                          />
+                          <span className="codex-thinking-label">
+                            Thinking{elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}
+                          </span>
+                          <span className="codex-thinking-sub">Planning scoped tool calls…</span>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
 
-                <div className="codex-composer-dock">{composerCard}</div>
-              </>
-            )}
+                  <div className="codex-composer-dock">{composerCard}</div>
+                </>
+              )}
+            </div>
+            <SideQuestionDrawer
+              open={btwOpen}
+              llmConfig={llmConfig}
+              spinnerStyle={spinnerStyle}
+              onClose={() => setBtwOpen(false)}
+              onSendToTerminal={onSendToTerminal}
+            />
           </div>
         )}
 
