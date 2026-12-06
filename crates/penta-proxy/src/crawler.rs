@@ -72,6 +72,7 @@ const MAX_ROBOTS_RULES_PER_HOST: usize = 512;
 const MAX_SITEMAPS_PER_ORIGIN: usize = 8;
 const MAX_SITEMAP_URLS_PER_FILE: usize = 2_048;
 const MAX_EXTRACTED_ITEMS_PER_PAGE: usize = 1_024;
+const MAX_HTML_TAG_BYTES: usize = 16 * 1024;
 const DEFAULT_CRAWLER_USER_AGENT: &str = "Penta-Crawler/1.0";
 
 /// Frontier traversal order for the crawler queue.
@@ -1377,11 +1378,17 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             continue;
         }
 
-        let Some((tag, next_idx)) = parse_html_tag(html, tag_start) else {
-            idx = tag_start + 1;
-            continue;
+        let tag = match parse_html_tag(html, tag_start) {
+            TagParseOutcome::Parsed(tag, next_idx) => {
+                idx = next_idx;
+                tag
+            }
+            TagParseOutcome::MalformedAdvance(next_idx) => {
+                idx = next_idx.max(tag_start + 1);
+                continue;
+            }
+            TagParseOutcome::Eof => break,
         };
-        idx = next_idx;
 
         if tag.is_closing {
             if tag.name == "form"
@@ -1603,24 +1610,39 @@ impl ParsedTag {
     }
 }
 
-fn parse_html_tag(html: &str, tag_start: usize) -> Option<(ParsedTag, usize)> {
+enum TagParseOutcome {
+    Parsed(ParsedTag, usize),
+    MalformedAdvance(usize),
+    Eof,
+}
+
+fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = tag_start + 1;
     if i >= len {
-        return None;
+        return TagParseOutcome::Eof;
     }
+
+    let scan_limit = adjust_char_boundary(html, (tag_start + MAX_HTML_TAG_BYTES).min(len));
 
     let is_closing = bytes[i] == b'/';
     if is_closing {
         i += 1;
     }
 
-    while i < len && bytes[i].is_ascii_whitespace() {
+    while i < scan_limit && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
+    if i >= len {
+        return TagParseOutcome::Eof;
+    }
+    if i >= scan_limit {
+        return TagParseOutcome::MalformedAdvance(i);
+    }
+
     let name_start = i;
-    while i < len
+    while i < scan_limit
         && !bytes[i].is_ascii_whitespace()
         && bytes[i] != b'>'
         && bytes[i] != b'/'
@@ -1629,22 +1651,32 @@ fn parse_html_tag(html: &str, tag_start: usize) -> Option<(ParsedTag, usize)> {
         i += 1;
     }
     if i == name_start {
-        return None;
+        return if i < len && bytes[i] == b'<' {
+            TagParseOutcome::MalformedAdvance(i)
+        } else {
+            TagParseOutcome::MalformedAdvance(tag_start + 1)
+        };
     }
-    let name = html[name_start..i].to_ascii_lowercase();
+    let Some(name_slice) = html.get(name_start..i) else {
+        return TagParseOutcome::MalformedAdvance(i.max(tag_start + 1));
+    };
+    let name = name_slice.to_ascii_lowercase();
 
     let mut attrs = Vec::new();
     let mut is_self_closing = false;
 
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+    while i < scan_limit {
+        while i < scan_limit && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= len {
-            return None;
+            return TagParseOutcome::Eof;
+        }
+        if i >= scan_limit {
+            return TagParseOutcome::MalformedAdvance(i);
         }
         if bytes[i] == b'>' {
-            return Some((
+            return TagParseOutcome::Parsed(
                 ParsedTag {
                     name,
                     is_closing,
@@ -1652,7 +1684,10 @@ fn parse_html_tag(html: &str, tag_start: usize) -> Option<(ParsedTag, usize)> {
                     attrs,
                 },
                 i + 1,
-            ));
+            );
+        }
+        if bytes[i] == b'<' {
+            return TagParseOutcome::MalformedAdvance(i);
         }
         if bytes[i] == b'/' {
             is_self_closing = true;
@@ -1661,58 +1696,86 @@ fn parse_html_tag(html: &str, tag_start: usize) -> Option<(ParsedTag, usize)> {
         }
 
         let attr_start = i;
-        while i < len
+        while i < scan_limit
             && !bytes[i].is_ascii_whitespace()
             && bytes[i] != b'='
             && bytes[i] != b'>'
             && bytes[i] != b'/'
+            && bytes[i] != b'<'
         {
             i += 1;
         }
         if i == attr_start {
+            if i < len && bytes[i] == b'<' {
+                return TagParseOutcome::MalformedAdvance(i);
+            }
             i += 1;
             continue;
         }
-        let attr_name = html[attr_start..i].to_ascii_lowercase();
+        let attr_end = i;
 
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < scan_limit && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
 
-        let attr_val = if i < len && bytes[i] == b'=' {
+        let val_range = if i < scan_limit && bytes[i] == b'=' {
             i += 1;
-            while i < len && bytes[i].is_ascii_whitespace() {
+            while i < scan_limit && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            if i >= len {
+                return TagParseOutcome::Eof;
+            }
+            if i >= scan_limit {
+                return TagParseOutcome::MalformedAdvance(i);
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
                 let quote = bytes[i];
                 i += 1;
                 let val_start = i;
-                while i < len && bytes[i] != quote {
+                while i < scan_limit && bytes[i] != quote {
                     i += 1;
                 }
-                let val = html[val_start..i].to_string();
-                if i < len {
-                    i += 1;
+                if i >= len {
+                    return TagParseOutcome::Eof;
                 }
-                val
+                if i >= scan_limit {
+                    return TagParseOutcome::MalformedAdvance(i);
+                }
+                let val_end = i;
+                i += 1;
+                Some((val_start, val_end))
             } else {
                 let val_start = i;
-                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                while i < scan_limit
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                    && bytes[i] != b'<'
+                {
                     i += 1;
                 }
-                html[val_start..i].to_string()
+                Some((val_start, i))
             }
         } else {
-            String::new()
+            None
         };
 
-        if attrs.len() < 64 {
-            attrs.push((attr_name, attr_val));
+        if attrs.len() < 64
+            && let Some(attr_name_slice) = html.get(attr_start..attr_end)
+        {
+            let attr_val = val_range
+                .and_then(|(vs, ve)| html.get(vs..ve))
+                .map(str::to_string)
+                .unwrap_or_default();
+            attrs.push((attr_name_slice.to_ascii_lowercase(), attr_val));
         }
     }
 
-    None
+    if i >= len {
+        TagParseOutcome::Eof
+    } else {
+        TagParseOutcome::MalformedAdvance(i)
+    }
 }
 
 fn consume_raw_element_body<'a>(html: &'a str, start: usize, tag_name: &str) -> (&'a str, usize) {
@@ -1898,6 +1961,9 @@ pub fn extract_fragment_routes(text: &str, max_routes: usize) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
 
+    let mut next_closing_brace: Option<usize> = Some(0);
+    let mut brace_scan_initialized = false;
+
     while i + 2 <= bytes.len() {
         if bytes[i] == b'#' && bytes[i + 1] == b'/' {
             let start = i;
@@ -1905,8 +1971,21 @@ pub fn extract_fragment_routes(text: &str, max_routes: usize) -> Vec<String> {
             while i < bytes.len() && is_route_char(bytes[i]) {
                 // Normalize JS template interpolation `${...}` inside template literals
                 if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    if let Some(end_brace) = text[i + 2..].find('}') {
-                        i += 2 + end_brace + 1;
+                    let search_start = i + 2;
+                    if let Some(pos) = next_closing_brace
+                        && (!brace_scan_initialized || pos < search_start)
+                    {
+                        brace_scan_initialized = true;
+                        next_closing_brace = text
+                            .get(search_start..)
+                            .and_then(|s| s.find('}'))
+                            .map(|rel| search_start + rel);
+                    }
+                    if let Some(end_pos) = next_closing_brace
+                        && end_pos >= search_start
+                        && end_pos - search_start <= 256
+                    {
+                        i = end_pos + 1;
                         continue;
                     }
                     break;
@@ -2008,17 +2087,16 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
             let mut val = String::new();
             while i < len {
                 let b = bytes[i];
-                if b == b'\\' && i + 1 < len {
-                    let escaped = bytes[i + 1];
-                    match escaped {
-                        b'/' => val.push('/'),
-                        b'"' => val.push('"'),
-                        b'\'' => val.push('\''),
-                        b'`' => val.push('`'),
-                        b'\\' => val.push('\\'),
+                if b == b'\\' {
+                    let Some(escaped_ch) = js.get(i + 1..).and_then(|s| s.chars().next()) else {
+                        i = len;
+                        break;
+                    };
+                    match escaped_ch {
+                        '/' | '"' | '\'' | '`' | '\\' if val.len() < 512 => val.push(escaped_ch),
                         _ => {}
                     }
-                    i += 2;
+                    i += 1 + escaped_ch.len_utf8();
                     continue;
                 }
                 if b == quote {
@@ -2028,14 +2106,13 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                 if b == b'\n' || b == b'\r' {
                     break;
                 }
-                if val.len() < 512
-                    && let Some(ch) = js[i..].chars().next()
-                {
+                let Some(ch) = js.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if val.len() < 512 {
                     val.push(ch);
-                    i += ch.len_utf8();
-                } else {
-                    i += 1;
                 }
+                i += ch.len_utf8();
             }
 
             if !val.is_empty() {

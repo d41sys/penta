@@ -11,10 +11,12 @@ use hyper_util::rt::TokioIo;
 use penta_policy::{AssessmentIdentity, EgressPacer, NoiseProfile, ScopePolicy};
 use penta_proxy::{
     CrawlConfig, CrawlStrategy, Crawler, DiscoveredForm, MAX_CRAWL_REDIRECT_HOPS, SiteMapTree,
-    SuiteLogFilter, SuiteLogger, ToolSource,
+    SuiteLogFilter, SuiteLogger, ToolSource, extract_fragment_routes, extract_html_surface,
+    extract_js_endpoints,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use url::Url;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -617,4 +619,74 @@ async fn bfs_vs_dfs_strategy_and_body_and_hidden_link_bounds() -> TestResult {
 
     let _ = shutdown_tx.send(());
     Ok(())
+}
+
+#[test]
+fn js_extractor_handles_multibyte_utf8_escapes_without_panicking() {
+    let eps = extract_js_endpoints("fetch(\"/api/v1/\\é\");", 64);
+    assert!(eps.contains(&"/api/v1/".to_string()));
+
+    let replacement_escape = "fetch(\"/api/v2/\\\u{FFFD}orders\");";
+    let eps2 = extract_js_endpoints(replacement_escape, 64);
+    assert!(eps2.contains(&"/api/v2/orders".to_string()));
+
+    // Trailing backslash at EOF and >512-byte string containing multi-byte UTF-8 must not panic.
+    let _ = extract_js_endpoints("fetch(\"/api/v1/\\", 64);
+    let long_utf8 = format!("fetch(\"/api/{}\");", "é".repeat(400));
+    let _ = extract_js_endpoints(&long_utf8, 64);
+}
+
+#[test]
+fn html_extractor_handles_adversarial_unclosed_tags_in_linear_time() -> TestResult {
+    let base = Url::parse("http://127.0.0.1:8080/")?;
+    let cfg = CrawlConfig::default();
+
+    let payload = format!("{}<a href=\"/after\">ok</a>", "<a ".repeat(10_000));
+    let started = Instant::now();
+    let extracted = extract_html_surface(&payload, &base, &cfg);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "extract_html_surface took {elapsed:?} on unclosed <a tags (expected < 200ms)"
+    );
+    assert!(
+        extracted
+            .links
+            .iter()
+            .any(|u| u.as_str() == "http://127.0.0.1:8080/after")
+    );
+
+    let unclosed_quotes = "<a href=\"x".repeat(5_000);
+    let started_q = Instant::now();
+    let _ = extract_html_surface(&unclosed_quotes, &base, &cfg);
+    let elapsed_q = started_q.elapsed();
+    assert!(
+        elapsed_q < Duration::from_millis(200),
+        "extract_html_surface took {elapsed_q:?} on unclosed quotes (expected < 200ms)"
+    );
+    Ok(())
+}
+
+#[test]
+fn fragment_route_extractor_handles_unclosed_template_interpolations_in_linear_time() {
+    let payload = "#/${".repeat(50_000);
+    let started = Instant::now();
+    let routes = extract_fragment_routes(&payload, 64);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "extract_fragment_routes took {elapsed:?} on unclosed interpolations (expected < 200ms)"
+    );
+    assert!(routes.contains(&"#/".to_string()));
+
+    let trailing_brace = format!("{payload}}}");
+    let started2 = Instant::now();
+    let _ = extract_fragment_routes(&trailing_brace, 64);
+    let elapsed2 = started2.elapsed();
+    assert!(
+        elapsed2 < Duration::from_millis(200),
+        "extract_fragment_routes took {elapsed2:?} with trailing brace (expected < 200ms)"
+    );
 }
