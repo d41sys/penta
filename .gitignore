@@ -13,6 +13,9 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Local docs & plans (kept locally, not tracked in git)
+docs/
+
 # Local test workspaces & secrets
 *.sqlite
 *.sqlite-wal

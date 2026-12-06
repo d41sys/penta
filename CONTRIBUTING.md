@@ -31,6 +31,5 @@ npm run check
 
 ## Design Rules
 
-- UI and figures follow Penta's minimalist **Blue / Gray / White** design system (`docs/DESIGN-SYSTEM.md`).
-- Every new plugin must include both `plugin.yaml` and a concise beginner `GUIDE.md` (`docs/PLUGIN-SPEC.md`).
+- Every new plugin must include both `plugin.yaml` and a concise beginner `GUIDE.md`.
 - No `unsafe` Rust (`unsafe_code = "forbid"` at workspace level).

@@ -83,9 +83,3 @@ jobs:
         run: |
           grep -q '"csp":' apps/desktop/src-tauri/tauri.conf.json
           grep -q "object-src 'none'" apps/desktop/src-tauri/tauri.conf.json
-      - name: Verify diagrams are self-contained HTML with accessible SVG titles
-        run: |
-          for html in docs/diagrams/*.html; do
-            grep -q 'role="img"' "$html"
-            grep -q 'aria-labelledby=' "$html"
-          done
