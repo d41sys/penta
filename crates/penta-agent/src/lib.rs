@@ -2,6 +2,7 @@
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
+pub mod attack_chain;
 pub mod autonomous;
 pub mod fingerprint;
 pub mod guardrails;
@@ -20,10 +21,19 @@ pub use acp::{
     AcpFrame, AcpProvider, AcpSession, build_prompt_frame, build_steering_frame,
     evaluate_acp_permission, redact_acp_payload,
 };
+pub use attack_chain::{
+    AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
+    MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
+    SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
+};
 pub use autonomous::{
-    AgentLoopError, AgentMessage, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    AutonomousRunSummary, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, HttpLlmBackend, LlmBackend,
-    LlmTurnResponse, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema, agent_tool_schemas,
+    AgentLoopError, AgentMessage, AutonomousAgent, AutonomousConfig, AutonomousContext,
+    AutonomousRunOptions, AutonomousRunSummary, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome,
+    DEFAULT_REMOTE_MCP_TIMEOUT_SECS, HttpLlmBackend, LlmBackend, LlmTurnResponse,
+    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
+    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
+    RemoteMcpToolPin, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema, agent_tool_schemas,
+    compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
     run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
 };
 pub use fingerprint::compute_finding_fingerprint;
