@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod dsl;
 pub mod events;
 pub mod export;
+pub mod fingerprint;
 pub mod graph;
 pub mod har;
 pub mod httpql;
@@ -22,16 +23,21 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    CvssV4Error, CvssV4Score, EnrichedFinding, LivingRemediation, deduplicate_enriched_findings,
-    default_cvss4_for_finding, enrich_findings, export_executive_report_html, export_findings_csv,
+    CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
+    LivingRemediation, deduplicate_enriched_findings, default_cvss4_for_finding, enrich_findings,
+    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif,
     export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
+    redact_enriched_findings, redact_export_text,
 };
+pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
 };
-pub use har::{HarError, export_traffic_har, import_traffic_har};
+pub use har::{
+    HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
+};
 pub use httpql::{HttpqlError, filter_traffic_httpql};
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
@@ -40,17 +46,18 @@ pub use notify::{
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, HoneytokenRow,
-    HypothesisRecord, IntegrityReport, KmsKeyRow, LlmTurnRecord, LuauHookRecord,
-    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
-    ProtectionAuditRow, ProxyPoolRecord, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
-    StoreError, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit,
-    VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+    FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
+    FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
+    LlmTurnRecord, LuauHookRecord, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
+    PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
+    PocReplayRecord, ProtectionAuditRow, ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, TaskGoalRecord,
+    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
-    init_workspace, load_manifest,
+    export_finding_markdown_redacted, init_workspace, load_manifest,
 };
 
 #[cfg(test)]

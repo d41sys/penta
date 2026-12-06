@@ -5,16 +5,33 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use penta_core::{BlobStore, EventBus, WorkspaceStore};
-use penta_policy::ScopePolicy;
+use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Barrier;
+use url::Url;
 
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
 
 pub const MAX_RACE_CONCURRENCY: usize = 32;
+pub const DEFAULT_RACE_REQUEST_TIMEOUT_MS: u64 = 10_000;
+
+/// Configuration for barrier-synchronized concurrent race bursts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaceConfig {
+    /// Per-worker HTTP request timeout in milliseconds.
+    pub request_timeout_ms: u64,
+}
+
+impl Default for RaceConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_ms: DEFAULT_RACE_REQUEST_TIMEOUT_MS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaceAttemptOutcome {
@@ -23,6 +40,10 @@ pub struct RaceAttemptOutcome {
     pub body_len: usize,
     pub duration_ms: u64,
     pub traffic_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,13 +53,20 @@ pub struct RaceBurstReport {
     pub total_wall_ms: u64,
     pub status_histogram: BTreeMap<u16, usize>,
     pub success_2xx_count: usize,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default)]
+    pub timeout_count: usize,
     pub potential_race_condition: bool,
     pub attempts: Vec<RaceAttemptOutcome>,
 }
 
-/// Fire `concurrency` (capped at `MAX_RACE_CONCURRENCY`) barrier-synchronized HTTP requests
+/// Fire `concurrency` (`2..=MAX_RACE_CONCURRENCY`) barrier-synchronized HTTP requests
 /// simultaneously through Penta's scoped, DNS-pinned replay engine to surface limit-overrun
 /// race conditions (e.g., multiple 200 OKs on a single-use coupon or transfer endpoint).
+///
+/// Enforces `ActionRisk::Active` up front (honoring `passive_only_lock` even on `GET`/`HEAD`
+/// bursts) and applies [`DEFAULT_RACE_REQUEST_TIMEOUT_MS`] per worker.
 pub async fn run_race_burst(
     req: &ReplayRequest,
     concurrency: usize,
@@ -47,12 +75,83 @@ pub async fn run_race_burst(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<RaceBurstReport, ReplayError> {
-    let count = concurrency.clamp(2, MAX_RACE_CONCURRENCY);
-    let barrier = Arc::new(Barrier::new(count));
+    run_race_burst_with_config(
+        req,
+        concurrency,
+        &RaceConfig::default(),
+        policy,
+        store,
+        blobs,
+        bus,
+    )
+    .await
+}
+
+/// Execute a barrier-synchronized concurrent HTTP race burst with an explicit [`RaceConfig`].
+///
+/// Validates concurrency bounds (`2..=MAX_RACE_CONCURRENCY`), parses and verifies the target URL,
+/// enforces `ActionRisk::Active` scope policy and dial-time SSRF/DNS pinning BEFORE spawning any
+/// worker tasks, wraps every worker in `tokio::time::timeout`, and joins all worker handles cleanly
+/// so per-worker failures or timeouts never leak background tasks.
+pub async fn run_race_burst_with_config(
+    req: &ReplayRequest,
+    concurrency: usize,
+    config: &RaceConfig,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<RaceBurstReport, ReplayError> {
+    if !(2..=MAX_RACE_CONCURRENCY).contains(&concurrency) {
+        return Err(ReplayError::PolicyDenied(format!(
+            "invalid race concurrency {concurrency}: must be between 2 and {MAX_RACE_CONCURRENCY}"
+        )));
+    }
+    if config.request_timeout_ms == 0 {
+        return Err(ReplayError::Transport(
+            "race request timeout must be greater than 0ms".to_string(),
+        ));
+    }
+
+    // Pre-validate URL, Active scope policy (blocking passive_only_lock even on GET/HEAD/OPTIONS),
+    // and dial-time DNS/SSRF rules once before spawning any worker tasks.
+    let parsed = Url::parse(&req.url)
+        .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(ReplayError::InvalidUrl(
+            req.url.clone(),
+            format!("unsupported scheme '{scheme}'"),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing host".to_string()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing port".to_string()))?;
+    let host_port = format!("{host}:{port}");
+
+    match policy.evaluate_host(&host_port, ActionRisk::Active) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(ReplayError::PolicyDenied(reason));
+        }
+    }
+
+    let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
+    resolver
+        .resolve_and_pin(policy, host, port, ActionRisk::Active)
+        .await
+        .map_err(|e| ReplayError::Dns(e.to_string()))?;
+
+    let timeout_dur = Duration::from_millis(config.request_timeout_ms);
+    let timeout_ms = config.request_timeout_ms;
+    let barrier = Arc::new(Barrier::new(concurrency));
     let started = Instant::now();
 
-    let mut handles = Vec::with_capacity(count);
-    for idx in 0..count {
+    let mut handles = Vec::with_capacity(concurrency);
+    for idx in 0..concurrency {
         let b = Arc::clone(&barrier);
         let req_clone = req.clone();
         let pol_clone = policy.clone();
@@ -61,35 +160,81 @@ pub async fn run_race_burst(
         let bus_clone = bus.cloned();
         handles.push(tokio::spawn(async move {
             b.wait().await;
-            let resp = replay_request(
-                &req_clone,
-                &pol_clone,
-                &store_clone,
-                blobs_clone.as_ref(),
-                bus_clone.as_ref(),
+            let attempt_started = Instant::now();
+            match tokio::time::timeout(
+                timeout_dur,
+                replay_request(
+                    &req_clone,
+                    &pol_clone,
+                    &store_clone,
+                    blobs_clone.as_ref(),
+                    bus_clone.as_ref(),
+                ),
             )
-            .await?;
-            Ok::<RaceAttemptOutcome, ReplayError>(RaceAttemptOutcome {
-                index: idx,
-                status_code: resp.status_code,
-                body_len: resp.body.len(),
-                duration_ms: resp.duration_ms,
-                traffic_id: resp.traffic_id,
-            })
+            .await
+            {
+                Ok(Ok(resp)) => RaceAttemptOutcome {
+                    index: idx,
+                    status_code: resp.status_code,
+                    body_len: resp.body.len(),
+                    duration_ms: resp.duration_ms,
+                    traffic_id: resp.traffic_id,
+                    error: None,
+                    timed_out: false,
+                },
+                Ok(Err(err)) => RaceAttemptOutcome {
+                    index: idx,
+                    status_code: 0,
+                    body_len: 0,
+                    duration_ms: u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(0),
+                    traffic_id: 0,
+                    error: Some(err.to_string()),
+                    timed_out: false,
+                },
+                Err(_) => RaceAttemptOutcome {
+                    index: idx,
+                    status_code: 0,
+                    body_len: 0,
+                    duration_ms: u64::try_from(attempt_started.elapsed().as_millis())
+                        .unwrap_or(timeout_ms),
+                    traffic_id: 0,
+                    error: Some(format!("request timed out after {timeout_ms}ms")),
+                    timed_out: true,
+                },
+            }
         }));
     }
 
-    let mut attempts = Vec::with_capacity(count);
+    let mut attempts = Vec::with_capacity(concurrency);
     let mut histogram: BTreeMap<u16, usize> = BTreeMap::new();
     let mut success_2xx_count = 0usize;
+    let mut error_count = 0usize;
+    let mut timeout_count = 0usize;
 
-    for h in handles {
-        let outcome = h
-            .await
-            .map_err(|e| ReplayError::Transport(format!("race worker panicked: {e}")))??;
-        *histogram.entry(outcome.status_code).or_insert(0) += 1;
-        if (200..300).contains(&outcome.status_code) {
-            success_2xx_count += 1;
+    // Join EVERY worker handle without short-circuiting so no background tasks leak.
+    for (idx, h) in handles.into_iter().enumerate() {
+        let outcome = match h.await {
+            Ok(outcome) => outcome,
+            Err(join_err) => RaceAttemptOutcome {
+                index: idx,
+                status_code: 0,
+                body_len: 0,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                traffic_id: 0,
+                error: Some(format!("race worker panicked: {join_err}")),
+                timed_out: false,
+            },
+        };
+        if outcome.error.is_some() {
+            error_count += 1;
+            if outcome.timed_out {
+                timeout_count += 1;
+            }
+        } else {
+            *histogram.entry(outcome.status_code).or_insert(0) += 1;
+            if (200..300).contains(&outcome.status_code) {
+                success_2xx_count += 1;
+            }
         }
         attempts.push(outcome);
     }
@@ -105,10 +250,12 @@ pub async fn run_race_burst(
 
     Ok(RaceBurstReport {
         target_url: req.url.clone(),
-        concurrency: count,
+        concurrency,
         total_wall_ms,
         status_histogram: histogram,
         success_2xx_count,
+        error_count,
+        timeout_count,
         potential_race_condition,
         attempts,
     })
@@ -252,6 +399,293 @@ mod tests {
         };
         let skip = probe_workflow_step_skip(&journey, 1, &policy, &store, None, None).await?;
         assert!(skip.potential_workflow_bypass);
+        let _ = srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_concurrency_bounds_instead_of_clamping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:9/api/redeem".to_string(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+
+        for bad in [0usize, 1, MAX_RACE_CONCURRENCY + 1, 100] {
+            let res = run_race_burst(&req, bad, &policy, &store, None, None).await;
+            assert!(
+                matches!(res, Err(ReplayError::PolicyDenied(_))),
+                "expected PolicyDenied for concurrency={bad}, got {res:?}"
+            );
+        }
+
+        // Zero timeout must also be rejected
+        let zero_timeout = run_race_burst_with_config(
+            &req,
+            2,
+            &RaceConfig {
+                request_timeout_ms: 0,
+            },
+            &policy,
+            &store,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(zero_timeout, Err(ReplayError::Transport(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn passive_only_lock_blocks_get_head_options_race_burst_before_spawning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let locked_policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            let req = ReplayRequest {
+                method: method.to_string(),
+                url: format!("http://{addr}/api/balance"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            };
+            let res = run_race_burst(&req, 4, &locked_policy, &store, None, None).await;
+            assert!(
+                matches!(res, Err(ReplayError::PolicyDenied(_))),
+                "{method} race burst must be denied under passive_only_lock"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero connections may be dialed when passive_only_lock denies a race burst"
+        );
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_scope_and_ssrf_targets_up_front()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+
+        // Out-of-scope host denied
+        let scoped_policy = ScopePolicy::new(vec!["allowed.lab.local".to_string()], vec![], false);
+        let oos_req = ReplayRequest {
+            method: "POST".to_string(),
+            url: "http://evil.example.com/api/transfer".to_string(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            run_race_burst(&oos_req, 3, &scoped_policy, &store, None, None).await,
+            Err(ReplayError::PolicyDenied(_))
+        ));
+
+        // Cloud metadata SSRF denied even if mistakenly present in allowlist
+        let ssrf_policy = ScopePolicy::new(vec!["169.254.169.254".to_string()], vec![], false);
+        let ssrf_req = ReplayRequest {
+            method: "GET".to_string(),
+            url: "http://169.254.169.254/latest/meta-data/".to_string(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            run_race_burst(&ssrf_req, 2, &ssrf_policy, &store, None, None).await,
+            Err(ReplayError::Dns(_))
+        ));
+
+        // Loopback denied when allow_loopback_lab == false
+        let no_loopback_policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], false);
+        let lb_req = ReplayRequest {
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:8080/admin".to_string(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            run_race_burst(&lb_req, 2, &no_loopback_policy, &store, None, None).await,
+            Err(ReplayError::Dns(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hung_server_triggers_per_worker_timeout_without_stalling_burst()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        // Accept sockets and intentionally hold them open without replying
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/slow"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+        };
+
+        let started = Instant::now();
+        let report = run_race_burst_with_config(
+            &req,
+            4,
+            &RaceConfig {
+                request_timeout_ms: 150,
+            },
+            &policy,
+            &store,
+            None,
+            None,
+        )
+        .await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "burst stalled past worker timeout"
+        );
+        assert_eq!(report.concurrency, 4);
+        assert_eq!(report.attempts.len(), 4);
+        assert_eq!(report.timeout_count, 4);
+        assert_eq!(report.error_count, 4);
+        assert_eq!(report.success_2xx_count, 0);
+        assert!(
+            report
+                .attempts
+                .iter()
+                .all(|a| a.timed_out && a.error.is_some())
+        );
+
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_connection_resets_do_not_abort_healthy_race_workers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..6 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let c = Arc::clone(&counter_clone);
+                    tokio::spawn(async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        if n.is_multiple_of(2) {
+                            // Drop connection immediately without writing HTTP response
+                            drop(stream);
+                        } else {
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf).await;
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/flaky"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+
+        let report = run_race_burst(&req, 6, &policy, &store, None, None).await?;
+        assert_eq!(report.concurrency, 6);
+        assert_eq!(report.attempts.len(), 6);
+        assert_eq!(report.success_2xx_count, 3);
+        assert_eq!(report.error_count, 3);
+        assert_eq!(report.timeout_count, 0);
+        assert!(report.potential_race_condition);
+        let _ = srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn thirty_two_way_max_concurrency_stress_test_completes_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..MAX_RACE_CONCURRENCY {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let c = Arc::clone(&counter_clone);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        let status = if n < 3 {
+                            "200 OK"
+                        } else {
+                            "429 Too Many Requests"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/transfer"),
+            headers: BTreeMap::new(),
+            body: b"{\"amount\":100}".to_vec(),
+        };
+
+        let report =
+            run_race_burst(&req, MAX_RACE_CONCURRENCY, &policy, &store, None, None).await?;
+        assert_eq!(report.concurrency, MAX_RACE_CONCURRENCY);
+        assert_eq!(report.attempts.len(), MAX_RACE_CONCURRENCY);
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.success_2xx_count, 3);
+        assert_eq!(report.status_histogram.get(&200), Some(&3));
+        assert_eq!(
+            report.status_histogram.get(&429),
+            Some(&(MAX_RACE_CONCURRENCY - 3))
+        );
+        assert!(report.potential_race_condition);
         let _ = srv.await;
         Ok(())
     }

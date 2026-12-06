@@ -192,7 +192,8 @@ fn ingest_nuclei_jsonl(
             assets_added += 1;
         }
 
-        let fp = compute_finding_fingerprint(&template_id, &host, &matched_at);
+        let canonical_class = extract_nuclei_vuln_class(&val, &template_id);
+        let fp = compute_finding_fingerprint(&canonical_class, &host, &matched_at);
         if store
             .find_finding_by_fingerprint(&fp)
             .ok()
@@ -208,7 +209,7 @@ fn ingest_nuclei_jsonl(
             id: fid.clone(),
             title: name,
             severity,
-            vuln_class: template_id.clone(),
+            vuln_class: canonical_class,
             status: "candidate".to_string(),
             asset_id: Some(asset_id),
             traffic_id: None,
@@ -365,6 +366,20 @@ fn ingest_ffuf_json(
     })
 }
 
+fn extract_nuclei_vuln_class(val: &Value, template_id: &str) -> String {
+    let cwe_candidate = val["info"]["classification"]["cwe-id"]
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(Value::as_str))
+        .or_else(|| val["info"]["classification"]["cwe-id"].as_str());
+    let raw = cwe_candidate.unwrap_or(template_id);
+    let normalized = penta_core::normalize_vuln_class(raw);
+    if normalized.starts_with("cwe-") {
+        normalized.to_ascii_uppercase()
+    } else {
+        template_id.to_string()
+    }
+}
+
 fn extract_xml_attr(line: &str, attr: &str) -> Option<String> {
     let needle = format!("{attr}=\"");
     let start = line.find(&needle)? + needle.len();
@@ -398,6 +413,47 @@ mod tests {
         let nmap = r#"<host><address addr="127.0.0.1" addrtype="ipv4"/><port protocol="tcp" portid="3000" state="open" name="http"/></host>"#;
         let n_rep = ingest_scan_output(ScanFormat::NmapXml, nmap, &store)?;
         assert!(n_rep.assets_added >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn nuclei_findings_deduplicate_against_penta_autonomous_cwe_findings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+
+        // Existing Penta autonomous finding using canonical CWE-89 on HTTPS default port
+        let penta_fp = compute_finding_fingerprint(
+            "CWE-89",
+            "shop.lab.local",
+            "https://shop.lab.local:443/api/orders/101?sort=asc&q=1",
+        );
+        store.upsert_finding(&FindingRecord {
+            id: "penta-sqli-1".to_string(),
+            title: "SQL Injection on /api/orders/{id}".to_string(),
+            severity: "critical".to_string(),
+            vuln_class: "CWE-89".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:shop.lab.local".to_string()),
+            traffic_id: None,
+            summary: "Verified SQLi".to_string(),
+            poc_script: None,
+            created_at_ms: 1000,
+        })?;
+        store.upsert_finding_triage(&FindingTriageRecord {
+            finding_id: "penta-sqli-1".to_string(),
+            fingerprint: penta_fp,
+            poe_level: "L3".to_string(),
+            triage_status: "confirmed".to_string(),
+            verification_note: "Verified by PoC replay".to_string(),
+            updated_at_ms: 1000,
+        })?;
+
+        // Nuclei emits a different template-id, scheme, default port, numeric ID, query order, and fragment
+        let nuclei = r#"{"template-id":"error-based-sqli","info":{"name":"Generic Error-Based SQLi","severity":"high"},"host":"http://shop.lab.local:80","matched-at":"http://shop.lab.local:80/api//orders/999/?q=test&sort=desc#row1"}"#;
+        let rep = ingest_scan_output(ScanFormat::NucleiJsonl, nuclei, &store)?;
+        assert_eq!(rep.findings_added, 0);
+        assert_eq!(rep.findings_deduplicated, 1);
+        assert_eq!(store.list_findings()?.len(), 1);
         Ok(())
     }
 }

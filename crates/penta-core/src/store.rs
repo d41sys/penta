@@ -1,14 +1,16 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::events::{Actor, EventKind, WorkspaceEvent};
+use crate::events::{Actor, EventBus, EventKind, WorkspaceEvent};
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
@@ -517,6 +519,10 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("migration checksum mismatch for '{name}'")]
     MigrationChecksumMismatch { name: String },
+    #[error("invalid retest verdict '{0}': expected 'reproduced', 'fixed', or 'inconclusive'")]
+    InvalidRetestVerdict(String),
+    #[error("finding '{0}' not found")]
+    FindingNotFound(String),
 }
 
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
@@ -616,6 +622,71 @@ pub struct CoverageEntryRecord {
     pub evidence: String,
     pub reason: String,
     pub updated_at_ms: i64,
+}
+
+/// Typed verdict for a finding retest verification run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetestVerdict {
+    Reproduced,
+    Fixed,
+    Inconclusive,
+}
+
+impl RetestVerdict {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reproduced => "reproduced",
+            Self::Fixed => "fixed",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// Strictly parse a retest verdict string (`reproduced`, `fixed`, or `inconclusive`).
+    pub fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reproduced" => Ok(Self::Reproduced),
+            "fixed" => Ok(Self::Fixed),
+            "inconclusive" => Ok(Self::Inconclusive),
+            _ => Err(StoreError::InvalidRetestVerdict(raw.to_string())),
+        }
+    }
+}
+
+impl FromStr for RetestVerdict {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for RetestVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Input payload for recording a finding retest verification run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingRetestInput<'a> {
+    pub finding_id: &'a str,
+    pub timestamp_ms: i64,
+    pub verdict: &'a str,
+    pub status_code: Option<u16>,
+    pub summary: &'a str,
+    pub evidence_blob_hash: Option<&'a str>,
+}
+
+/// Deterministic outcome of recording a finding retest and updating finding lifecycle status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetestTransitionOutcome {
+    pub retest_id: i64,
+    pub finding_id: String,
+    pub verdict: RetestVerdict,
+    pub previous_status: String,
+    pub new_status: String,
 }
 
 /// Persisted verification retest verdict for an existing finding.
@@ -1330,6 +1401,33 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    pub fn get_finding(&self, finding_id: &str) -> Result<Option<FindingRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms
+             FROM findings WHERE id = ?1 LIMIT 1",
+        )?;
+        stmt.query_row(params![finding_id], |row| {
+            Ok(FindingRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                severity: row.get(2)?,
+                vuln_class: row.get(3)?,
+                status: row.get(4)?,
+                asset_id: row.get(5)?,
+                traffic_id: row.get(6)?,
+                summary: row.get(7)?,
+                poc_script: row.get(8)?,
+                created_at_ms: row.get(9)?,
+            })
+        })
+        .optional()
+        .map_err(StoreError::from)
+    }
+
     pub fn list_findings(&self) -> Result<Vec<FindingRecord>, StoreError> {
         let conn = self
             .conn
@@ -1565,29 +1663,112 @@ impl WorkspaceStore {
         summary: &str,
         evidence_blob_hash: Option<&str>,
     ) -> Result<i64, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+        let outcome = self.record_finding_retest_with_events(
+            &FindingRetestInput {
                 finding_id,
                 timestamp_ms,
                 verdict,
-                status_code.map(i64::from),
+                status_code,
                 summary,
-                evidence_blob_hash
-            ],
+                evidence_blob_hash,
+            },
+            None,
         )?;
-        if verdict == "fixed" {
-            let _ = conn.execute(
-                "UPDATE findings SET status = 'fixed' WHERE id = ?1",
-                params![finding_id],
+        Ok(outcome.retest_id)
+    }
+
+    /// Record a finding retest verdict inside a SQLite transaction, enforcing deterministic
+    /// bidirectional finding status transitions (`fixed` <-> `verified`, preserving status on
+    /// `inconclusive`), and optionally publishing a `WorkspaceEvent` audit entry.
+    pub fn record_finding_retest_with_events(
+        &self,
+        input: &FindingRetestInput<'_>,
+        bus: Option<&EventBus>,
+    ) -> Result<RetestTransitionOutcome, StoreError> {
+        let parsed_verdict = RetestVerdict::parse(input.verdict)?;
+        let outcome = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            let previous_status: String = tx
+                .query_row(
+                    "SELECT status FROM findings WHERE id = ?1",
+                    params![input.finding_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::FindingNotFound(input.finding_id.to_string()))?;
+
+            tx.execute(
+                "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    input.finding_id,
+                    input.timestamp_ms,
+                    parsed_verdict.as_str(),
+                    input.status_code.map(i64::from),
+                    input.summary,
+                    input.evidence_blob_hash
+                ],
+            )?;
+            let retest_id = tx.last_insert_rowid();
+
+            let new_status = match parsed_verdict {
+                RetestVerdict::Fixed => {
+                    tx.execute(
+                        "UPDATE findings SET status = 'fixed' WHERE id = ?1",
+                        params![input.finding_id],
+                    )?;
+                    "fixed".to_string()
+                }
+                RetestVerdict::Reproduced => {
+                    tx.execute(
+                        "UPDATE findings SET status = 'verified' WHERE id = ?1",
+                        params![input.finding_id],
+                    )?;
+                    "verified".to_string()
+                }
+                RetestVerdict::Inconclusive => previous_status.clone(),
+            };
+
+            tx.commit()?;
+            RetestTransitionOutcome {
+                retest_id,
+                finding_id: input.finding_id.to_string(),
+                verdict: parsed_verdict,
+                previous_status,
+                new_status,
+            }
+        };
+
+        if let Some(bus) = bus {
+            bus.publish_with_payload(
+                Actor::Operator,
+                EventKind::FindingVerified,
+                format!(
+                    "Retest #{} for {} recorded verdict '{}': {} -> {}",
+                    outcome.retest_id,
+                    outcome.finding_id,
+                    outcome.verdict,
+                    outcome.previous_status,
+                    outcome.new_status
+                ),
+                serde_json::json!({
+                    "event": "finding_retest_recorded",
+                    "retest_id": outcome.retest_id,
+                    "finding_id": outcome.finding_id,
+                    "verdict": outcome.verdict.as_str(),
+                    "previous_status": outcome.previous_status,
+                    "new_status": outcome.new_status,
+                    "status_code": input.status_code,
+                    "summary": input.summary,
+                }),
             );
         }
-        Ok(conn.last_insert_rowid())
+
+        Ok(outcome)
     }
 
     pub fn list_finding_retests(
@@ -1611,7 +1792,7 @@ impl WorkspaceStore {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
-                 FROM finding_retests ORDER BY id DESC LIMIT 100",
+                 FROM finding_retests ORDER BY id DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], map_retest_row)?;
             for r in rows {
@@ -3726,5 +3907,138 @@ fn sanitize_fts5_query(raw: &str) -> String {
         "\"\"".to_string()
     } else {
         tokens.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod retest_tests {
+    use super::*;
+
+    fn seed_finding(store: &WorkspaceStore, id: &str, status: &str) -> Result<(), StoreError> {
+        store.upsert_finding(&FindingRecord {
+            id: id.to_string(),
+            title: "IDOR on invoices".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: status.to_string(),
+            asset_id: Some("endpoint:/api/invoices/101".to_string()),
+            traffic_id: None,
+            summary: "Cross-tenant read".to_string(),
+            poc_script: None,
+            created_at_ms: 1000,
+        })
+    }
+
+    #[test]
+    fn retest_verdict_parsing_is_strict() {
+        assert_eq!(
+            "reproduced".parse::<RetestVerdict>().ok(),
+            Some(RetestVerdict::Reproduced)
+        );
+        assert_eq!(
+            " FIXED ".parse::<RetestVerdict>().ok(),
+            Some(RetestVerdict::Fixed)
+        );
+        assert_eq!(
+            "Inconclusive".parse::<RetestVerdict>().ok(),
+            Some(RetestVerdict::Inconclusive)
+        );
+        assert_eq!(RetestVerdict::Reproduced.as_str(), "reproduced");
+        assert_eq!(RetestVerdict::Fixed.as_str(), "fixed");
+        assert_eq!(RetestVerdict::Inconclusive.as_str(), "inconclusive");
+        assert!(matches!(
+            RetestVerdict::parse("maybe"),
+            Err(StoreError::InvalidRetestVerdict(_))
+        ));
+    }
+
+    #[test]
+    fn retest_state_machine_enforces_bidirectional_transitions_and_emits_audit_events()
+    -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        seed_finding(&store, "F-100", "verified")?;
+
+        // 1. Unknown verdict is rejected cleanly with no DB mutation
+        let bad_verdict = store.record_finding_retest("F-100", 1001, "patched", None, "bad", None);
+        assert!(matches!(
+            bad_verdict,
+            Err(StoreError::InvalidRetestVerdict(_))
+        ));
+        assert!(store.list_finding_retests(Some("F-100"))?.is_empty());
+
+        // 2. Missing finding ID is rejected cleanly with no retest row inserted
+        let missing =
+            store.record_finding_retest("F-DOES-NOT-EXIST", 1001, "fixed", None, "n/a", None);
+        assert!(matches!(missing, Err(StoreError::FindingNotFound(_))));
+        assert!(store.list_finding_retests(None)?.is_empty());
+
+        // 3. Fixed verdict transitions status verified -> fixed
+        let out1 = store.record_finding_retest_with_events(
+            &FindingRetestInput {
+                finding_id: "F-100",
+                timestamp_ms: 1002,
+                verdict: "fixed",
+                status_code: Some(403),
+                summary: "Server now returns 403 Forbidden",
+                evidence_blob_hash: None,
+            },
+            Some(&bus),
+        )?;
+        assert_eq!(out1.previous_status, "verified");
+        assert_eq!(out1.new_status, "fixed");
+        assert_eq!(out1.verdict, RetestVerdict::Fixed);
+        assert_eq!(
+            store.get_finding("F-100")?.map(|f| f.status),
+            Some("fixed".to_string())
+        );
+
+        // 4. Inconclusive preserves existing 'fixed' status
+        let out2 = store.record_finding_retest_with_events(
+            &FindingRetestInput {
+                finding_id: "F-100",
+                timestamp_ms: 1003,
+                verdict: "inconclusive",
+                status_code: Some(503),
+                summary: "Staging backend unavailable",
+                evidence_blob_hash: None,
+            },
+            Some(&bus),
+        )?;
+        assert_eq!(out2.previous_status, "fixed");
+        assert_eq!(out2.new_status, "fixed");
+        assert_eq!(
+            store.get_finding("F-100")?.map(|f| f.status),
+            Some("fixed".to_string())
+        );
+
+        // 5. Reproduced reopens a previously 'fixed' finding on regression -> 'verified'
+        let out3 = store.record_finding_retest_with_events(
+            &FindingRetestInput {
+                finding_id: "F-100",
+                timestamp_ms: 1004,
+                verdict: "reproduced",
+                status_code: Some(200),
+                summary: "Regression after deploy; invoice 102 readable again",
+                evidence_blob_hash: None,
+            },
+            Some(&bus),
+        )?;
+        assert_eq!(out3.previous_status, "fixed");
+        assert_eq!(out3.new_status, "verified");
+        assert_eq!(
+            store.get_finding("F-100")?.map(|f| f.status),
+            Some("verified".to_string())
+        );
+
+        // 6. All 3 retests persisted and 3 audit events emitted on EventBus
+        let history = store.list_finding_retests(Some("F-100"))?;
+        assert_eq!(history.len(), 3);
+        let events = bus.snapshot();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].payload["event"], "finding_retest_recorded");
+        assert_eq!(events[2].payload["previous_status"], "fixed");
+        assert_eq!(events[2].payload["new_status"], "verified");
+        Ok(())
     }
 }
