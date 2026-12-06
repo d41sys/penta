@@ -3,7 +3,7 @@
 //! fingerprints, Living Remediation guidance, retest history, bound traffic evidence,
 //! and the universal Export Redaction Gate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -36,17 +36,89 @@ pub struct CvssV4Score {
     pub nomenclature: String,
 }
 
-/// Strictly parse and validate a FIRST CVSS v4.0 vector string and compute its numeric score (`0.0–10.0`).
+/// Alias for [`CvssV4Score`] representing a strictly validated FIRST CVSS v4.0 assessment.
+pub type CvssV4Assessment = CvssV4Score;
+
+const CVSS4_MANDATORY_BASE_METRICS: &[&str] = &[
+    "AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA",
+];
+
+/// Strictly validate a FIRST CVSS v4.0 vector string and compute its official MacroVector score
+/// (`0.0–10.0`), qualitative severity rating, and FIRST Section 1.3 nomenclature
+/// (`CVSS-B`, `CVSS-BT`, `CVSS-BE`, `CVSS-BTE`).
 ///
-/// Rejects malformed prefixes, missing mandatory Base metrics (`AV`, `AC`, `AT`, `PR`, `UI`,
-/// `VC`, `VI`, `VA`, `SC`, `SI`, `SA`), unknown metrics, or invalid metric values.
-pub fn parse_and_score_cvss4(vector_str: &str) -> Result<CvssV4Score, CvssV4Error> {
+/// Rejects malformed prefixes, empty segments, duplicate metrics, missing mandatory Base metrics
+/// (`AV`, `AC`, `AT`, `PR`, `UI`, `VC`, `VI`, `VA`, `SC`, `SI`, `SA`), unknown metrics, or
+/// invalid metric values.
+pub fn validate_cvss4_vector(vector_str: &str) -> Result<CvssV4Assessment, CvssV4Error> {
     let trimmed = vector_str.trim();
-    if !trimmed.starts_with("CVSS:4.0/") {
+    let Some(body) = trimmed.strip_prefix("CVSS:4.0/") else {
         return Err(CvssV4Error::InvalidVector(
             "vector must start with 'CVSS:4.0/'".to_string(),
         ));
+    };
+    if body.is_empty() {
+        return Err(CvssV4Error::InvalidVector(
+            "vector contains no metrics".to_string(),
+        ));
     }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut has_threat = false;
+    let mut has_environmental = false;
+    for segment in body.split('/') {
+        if segment.is_empty() {
+            return Err(CvssV4Error::InvalidVector(
+                "vector contains an empty metric segment".to_string(),
+            ));
+        }
+        let Some((key, val)) = segment.split_once(':') else {
+            return Err(CvssV4Error::InvalidVector(format!(
+                "malformed metric segment '{segment}'"
+            )));
+        };
+        if key.is_empty() || val.is_empty() || val.contains(':') {
+            return Err(CvssV4Error::InvalidVector(format!(
+                "malformed metric key/value '{segment}'"
+            )));
+        }
+        if !seen.insert(key) {
+            return Err(CvssV4Error::InvalidVector(format!(
+                "duplicate CVSS v4.0 metric '{key}'"
+            )));
+        }
+        if val != "X" {
+            if key == "E" {
+                has_threat = true;
+            } else if matches!(
+                key,
+                "CR" | "IR"
+                    | "AR"
+                    | "MAV"
+                    | "MAC"
+                    | "MAT"
+                    | "MPR"
+                    | "MUI"
+                    | "MVC"
+                    | "MVI"
+                    | "MVA"
+                    | "MSC"
+                    | "MSI"
+                    | "MSA"
+            ) {
+                has_environmental = true;
+            }
+        }
+    }
+
+    for &mandatory in CVSS4_MANDATORY_BASE_METRICS {
+        if !seen.contains(mandatory) {
+            return Err(CvssV4Error::InvalidVector(format!(
+                "missing mandatory CVSS v4.0 Base metric '{mandatory}'"
+            )));
+        }
+    }
+
     let parsed = cvss::v4::Vector::from_str(trimmed)
         .map_err(|e| CvssV4Error::InvalidVector(e.to_string()))?;
     let scored = parsed.score();
@@ -58,25 +130,63 @@ pub fn parse_and_score_cvss4(vector_str: &str) -> Result<CvssV4Score, CvssV4Erro
         cvss::Severity::High => "high",
         cvss::Severity::Critical => "critical",
     };
+    let nomenclature = match (has_threat, has_environmental) {
+        (false, false) => "CVSS-B",
+        (true, false) => "CVSS-BT",
+        (false, true) => "CVSS-BE",
+        (true, true) => "CVSS-BTE",
+    };
     Ok(CvssV4Score {
         vector: parsed.to_string(),
         score: score_val,
         severity: severity.to_string(),
-        nomenclature: parsed.nomenclature().to_string(),
+        nomenclature: nomenclature.to_string(),
     })
 }
 
-/// Derive a canonical, FIRST-validated CVSS v4.0 base vector and numeric score for a finding
-/// when an explicit operator-supplied vector is not already attached.
+/// Strictly parse and validate a FIRST CVSS v4.0 vector string and compute its numeric score (`0.0–10.0`).
+///
+/// Rejects malformed prefixes, duplicate metrics, missing mandatory Base metrics (`AV`, `AC`, `AT`,
+/// `PR`, `UI`, `VC`, `VI`, `VA`, `SC`, `SI`, `SA`), unknown metrics, or invalid metric values.
+pub fn parse_and_score_cvss4(vector_str: &str) -> Result<CvssV4Score, CvssV4Error> {
+    validate_cvss4_vector(vector_str)
+}
+
+/// Return a canonical, FIRST-validated CVSS v4.0 base vector string for a vulnerability class
+/// (falling back to a severity-calibrated vector when the class is unmapped).
 #[must_use]
-pub fn default_cvss4_for_finding(vuln_class: &str, severity: &str) -> CvssV4Score {
+pub fn default_cvss4_vector(vuln_class: &str, severity: &str) -> &'static str {
     let key = normalize_vuln_class(vuln_class).to_ascii_uppercase();
-    let vector = match key.as_str() {
+    match key.as_str() {
+        // OS Command Injection (full vulnerable + subsequent system compromise)
+        "CWE-78" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+        // Code Injection
+        "CWE-94" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:N",
+        // Command Injection
+        "CWE-77" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:L/SI:L/SA:L",
+        // SQL Injection
         "CWE-89" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+        // Deserialization of Untrusted Data
+        "CWE-502" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+        // Use of Hard-coded Credentials / Exposed Secrets
         "CWE-798" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:L/SI:L/SA:N",
+        // Improper Verification of Cryptographic Signature (JWT / signature bypass)
         "CWE-347" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+        // Improper Authentication
+        "CWE-287" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+        // Improper Restriction of XML External Entity Reference (XXE)
+        "CWE-611" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:L/SC:L/SI:N/SA:N",
+        // Path Traversal
+        "CWE-22" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+        // Server-Side Request Forgery (SSRF)
         "CWE-918" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:H/SI:L/SA:N",
+        // Authorization Bypass Through User-Controlled Key (IDOR / BOLA)
         "CWE-639" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
+        // Race Condition / TOCTOU (Attack Requirements Present)
+        "CWE-362" => "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:N/VI:H/VA:L/SC:N/SI:N/SA:N",
+        // Exposure of Sensitive Information to an Unauthorized Actor
+        "CWE-200" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
+        // Cross-Site Scripting (XSS)
         "CWE-79" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N",
         _ => match severity.trim().to_ascii_lowercase().as_str() {
             "critical" => "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
@@ -85,8 +195,15 @@ pub fn default_cvss4_for_finding(vuln_class: &str, severity: &str) -> CvssV4Scor
             "low" => "CVSS:4.0/AV:N/AC:H/AT:N/PR:L/UI:P/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
             _ => "CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
         },
-    };
-    parse_and_score_cvss4(vector).unwrap_or_else(|_| CvssV4Score {
+    }
+}
+
+/// Derive a canonical, FIRST-validated CVSS v4.0 base vector and numeric score for a finding
+/// when an explicit operator-supplied vector is not already attached.
+#[must_use]
+pub fn default_cvss4_for_finding(vuln_class: &str, severity: &str) -> CvssV4Score {
+    let vector = default_cvss4_vector(vuln_class, severity);
+    validate_cvss4_vector(vector).unwrap_or_else(|_| CvssV4Score {
         vector: vector.to_string(),
         score: 0.0,
         severity: "none".to_string(),
@@ -319,32 +436,73 @@ pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
     out
 }
 
-/// Build a strict GitHub Code Scanning-compatible SARIF 2.1.0 JSON `Value`, populating
-/// `tool.driver.rules` (with CWE tags, `security-severity`, and `LivingRemediation` help text),
-/// `ruleIndex`, CVSS v4.0 properties, retest history, and `partialFingerprints.primaryLocationLineHash`.
+/// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value`, populating
+/// `taxonomies` (MITRE CWE 4.16), `automationDetails`, `invocations`, `tool.driver.semanticVersion`,
+/// deduplicated `tool.driver.rules` (with CWE `relationships`, max `security-severity`, and
+/// `LivingRemediation` help text), `ruleIndex`, `taxa`, `rank` (`0.0..=100.0`), `suppressions`,
+/// RFC 3986 relative `artifactLocation.uri`, chronological `codeFlows`, CVSS v4.0 properties,
+/// retest history, and `partialFingerprints.primaryLocationLineHash`.
 #[must_use]
 pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
     let deduped = deduplicate_enriched_findings(items);
     let mut rule_indices: HashMap<String, usize> = HashMap::new();
+    let mut rule_max_scores: Vec<f64> = Vec::new();
+    let mut rule_max_levels: Vec<&'static str> = Vec::new();
     let mut rules: Vec<Value> = Vec::new();
+    let mut cwe_taxon_indices: HashMap<String, usize> = HashMap::new();
+    let mut cwe_taxa: Vec<Value> = Vec::new();
     let mut results: Vec<Value> = Vec::with_capacity(deduped.len());
 
     for item in &deduped {
         let f = &item.finding;
         let level = sarif_level(&f.severity);
         let cvss = item.resolved_cvss4();
-        let rule_id = if f.vuln_class.trim().is_empty() {
-            "PENTA-UNCLASSIFIED".to_string()
+        let rule_id = canonical_sarif_rule_id(&f.vuln_class);
+
+        let taxon_ref = if let Some(num) = cwe_digits(&rule_id) {
+            let taxon_idx = if let Some(&idx) = cwe_taxon_indices.get(&rule_id) {
+                idx
+            } else {
+                let idx = cwe_taxa.len();
+                cwe_taxon_indices.insert(rule_id.clone(), idx);
+                cwe_taxa.push(build_cwe_taxon_descriptor(&rule_id, num));
+                idx
+            };
+            Some(sarif_cwe_taxon_ref(&rule_id, taxon_idx))
         } else {
-            f.vuln_class.trim().to_string()
+            None
         };
 
         let rule_index = if let Some(&idx) = rule_indices.get(&rule_id) {
+            if cvss.score > rule_max_scores[idx] {
+                rule_max_scores[idx] = cvss.score;
+                if let Some(props) = rules[idx]
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.insert(
+                        "security-severity".to_string(),
+                        json!(format!("{:.1}", cvss.score)),
+                    );
+                    props.insert("cvss4_vector".to_string(), json!(cvss.vector));
+                }
+            }
+            if sarif_level_rank(level) > sarif_level_rank(rule_max_levels[idx]) {
+                rule_max_levels[idx] = level;
+                if let Some(cfg) = rules[idx]
+                    .get_mut("defaultConfiguration")
+                    .and_then(Value::as_object_mut)
+                {
+                    cfg.insert("level".to_string(), json!(level));
+                }
+            }
             idx
         } else {
             let idx = rules.len();
             rule_indices.insert(rule_id.clone(), idx);
-            rules.push(build_sarif_rule(&rule_id, level, &cvss));
+            rule_max_scores.push(cvss.score);
+            rule_max_levels.push(level);
+            rules.push(build_sarif_rule(&rule_id, level, &cvss, taxon_ref.as_ref()));
             idx
         };
 
@@ -353,8 +511,9 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
             .triage
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
-        let artifact_uri = f.asset_id.as_deref().unwrap_or("workspace");
-        let primary_hash = compute_primary_location_line_hash(item, &rule_id, artifact_uri);
+        let artifact_uri = normalize_sarif_artifact_uri(f.asset_id.as_deref());
+        let primary_hash = compute_primary_location_line_hash(item, &rule_id, &artifact_uri);
+        let rank = ((cvss.score * 100.0).round() / 10.0).clamp(0.0, 100.0);
 
         let mut partial_fingerprints = json!({
             "primaryLocationLineHash": primary_hash
@@ -369,10 +528,11 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
             obj.insert("pentaFindingFingerprint".to_string(), json!(fp));
         }
 
-        results.push(json!({
+        let mut result_obj = json!({
             "ruleId": rule_id,
             "ruleIndex": rule_index,
             "level": level,
+            "rank": rank,
             "message": { "text": format!("{}: {}", f.title, f.summary) },
             "locations": [{
                 "physicalLocation": {
@@ -399,21 +559,49 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
                 "cvss4_nomenclature": cvss.nomenclature,
                 "poc": f.poc_script
             }
-        }));
+        });
+
+        if let Some(obj) = result_obj.as_object_mut() {
+            if let Some(tref) = taxon_ref {
+                obj.insert("taxa".to_string(), json!([tref]));
+            }
+            if let Some(suppressions) = sarif_suppression_for_triage(item.triage.as_ref()) {
+                obj.insert("suppressions".to_string(), suppressions);
+            }
+            if let Some(code_flows) = build_sarif_code_flows(item, &artifact_uri) {
+                obj.insert("codeFlows".to_string(), code_flows);
+            }
+        }
+
+        results.push(result_obj);
     }
 
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
+            "automationDetails": {
+                "id": "penta/security-assessment"
+            },
+            "invocations": [{
+                "executionSuccessful": true
+            }],
             "tool": {
                 "driver": {
                     "name": "Penta",
                     "version": env!("CARGO_PKG_VERSION"),
+                    "semanticVersion": env!("CARGO_PKG_VERSION"),
                     "informationUri": "https://github.com/d41sys/penta",
                     "rules": rules
                 }
             },
+            "taxonomies": [{
+                "name": "CWE",
+                "version": "4.16",
+                "informationUri": "https://cwe.mitre.org/",
+                "isComprehensive": false,
+                "taxa": cwe_taxa
+            }],
             "results": results
         }]
     })
@@ -434,6 +622,26 @@ fn sarif_level(severity: &str) -> &'static str {
     }
 }
 
+fn sarif_level_rank(level: &str) -> u8 {
+    match level {
+        "error" => 3,
+        "warning" => 2,
+        _ => 1,
+    }
+}
+
+fn canonical_sarif_rule_id(vuln_class: &str) -> String {
+    let trimmed = vuln_class.trim();
+    if trimmed.is_empty() {
+        return "PENTA-UNCLASSIFIED".to_string();
+    }
+    let normalized = normalize_vuln_class(trimmed);
+    if cwe_digits(&normalized).is_some() {
+        return normalized.to_ascii_uppercase();
+    }
+    trimmed.to_ascii_uppercase()
+}
+
 fn cwe_digits(rule_id: &str) -> Option<&str> {
     let rest = rule_id
         .trim()
@@ -446,7 +654,266 @@ fn cwe_digits(rule_id: &str) -> Option<&str> {
     }
 }
 
-fn build_sarif_rule(rule_id: &str, default_level: &str, cvss: &CvssV4Score) -> Value {
+fn cwe_taxon_name(cwe_id: &str) -> &'static str {
+    match cwe_id {
+        "CWE-22" => {
+            "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
+        }
+        "CWE-77" => {
+            "Improper Neutralization of Special Elements used in a Command ('Command Injection')"
+        }
+        "CWE-78" => {
+            "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+        }
+        "CWE-79" => {
+            "Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+        }
+        "CWE-89" => {
+            "Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+        }
+        "CWE-94" => "Improper Control of Generation of Code ('Code Injection')",
+        "CWE-200" => "Exposure of Sensitive Information to an Unauthorized Actor",
+        "CWE-285" => "Improper Authorization",
+        "CWE-287" => "Improper Authentication",
+        "CWE-347" => "Improper Verification of Cryptographic Signature",
+        "CWE-352" => "Cross-Site Request Forgery (CSRF)",
+        "CWE-362" => {
+            "Concurrent Execution using Shared Resource with Improper Synchronization ('Race Condition')"
+        }
+        "CWE-502" => "Deserialization of Untrusted Data",
+        "CWE-601" => "URL Redirection to Untrusted Site ('Open Redirect')",
+        "CWE-611" => "Improper Restriction of XML External Entity Reference",
+        "CWE-639" => "Authorization Bypass Through User-Controlled Key",
+        "CWE-798" => "Use of Hard-coded Credentials",
+        "CWE-918" => "Server-Side Request Forgery (SSRF)",
+        "CWE-942" => "Permissive Cross-domain Policy with Untrusted Domains",
+        "CWE-1236" => "Improper Neutralization of Formula Elements in a CSV File",
+        "CWE-1336" => "Improper Neutralization of Special Elements Used in a Template Engine",
+        _ => "Common Weakness Enumeration",
+    }
+}
+
+fn build_cwe_taxon_descriptor(cwe_id: &str, num: &str) -> Value {
+    let name = cwe_taxon_name(cwe_id);
+    json!({
+        "id": cwe_id,
+        "name": name,
+        "shortDescription": {
+            "text": name
+        },
+        "helpUri": format!("https://cwe.mitre.org/data/definitions/{num}.html")
+    })
+}
+
+fn sarif_cwe_taxon_ref(cwe_id: &str, taxon_index: usize) -> Value {
+    json!({
+        "id": cwe_id,
+        "index": taxon_index,
+        "toolComponent": {
+            "name": "CWE",
+            "index": 0
+        }
+    })
+}
+
+fn sarif_suppression_for_triage(triage: Option<&FindingTriageRecord>) -> Option<Value> {
+    let record = triage?;
+    let status = record.triage_status.trim().to_ascii_lowercase();
+    if !matches!(
+        status.as_str(),
+        "false_positive" | "duplicate" | "ignored" | "wont_fix"
+    ) {
+        return None;
+    }
+    let note = record.verification_note.trim();
+    let justification = if note.is_empty() {
+        format!("Suppressed by operator triage status: {status}")
+    } else {
+        format!("Triaged as {status}: {note}")
+    };
+    Some(json!([{
+        "kind": "external",
+        "status": "accepted",
+        "justification": justification
+    }]))
+}
+
+fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<Value> {
+    if item.evidence.is_empty() && item.retests.is_empty() {
+        return None;
+    }
+
+    struct TraceStep {
+        timestamp_ms: i64,
+        kind_order: u8,
+        id: i64,
+        message: String,
+        kind_tag: &'static str,
+        importance: &'static str,
+    }
+
+    let mut steps: Vec<TraceStep> = Vec::with_capacity(item.evidence.len() + item.retests.len());
+    for ev in &item.evidence {
+        let note = ev.note.trim();
+        let message = if note.is_empty() {
+            format!("Traffic evidence #{} (PoE {})", ev.traffic_id, ev.poe_level)
+        } else {
+            format!(
+                "Traffic evidence #{} (PoE {}): {note}",
+                ev.traffic_id, ev.poe_level
+            )
+        };
+        let importance = if ev.poe_level.eq_ignore_ascii_case("L3") {
+            "essential"
+        } else {
+            "important"
+        };
+        steps.push(TraceStep {
+            timestamp_ms: ev.created_at_ms,
+            kind_order: 0,
+            id: ev.id,
+            message,
+            kind_tag: "evidence",
+            importance,
+        });
+    }
+
+    for rt in &item.retests {
+        let status_part = rt
+            .status_code
+            .map_or_else(String::new, |code| format!(" (HTTP {code})"));
+        let summary = rt.summary.trim();
+        let summary_part = if summary.is_empty() {
+            String::new()
+        } else {
+            format!(": {summary}")
+        };
+        let message = format!(
+            "Retest verdict '{}'{} @ {}ms{}",
+            rt.verdict, status_part, rt.timestamp_ms, summary_part
+        );
+        steps.push(TraceStep {
+            timestamp_ms: rt.timestamp_ms,
+            kind_order: 1,
+            id: rt.id,
+            message,
+            kind_tag: "verification",
+            importance: "essential",
+        });
+    }
+
+    steps.sort_by_key(|s| (s.timestamp_ms, s.kind_order, s.id));
+
+    let locations: Vec<Value> = steps
+        .into_iter()
+        .enumerate()
+        .map(|(idx, step)| {
+            json!({
+                "executionOrder": idx + 1,
+                "location": {
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": artifact_uri
+                        },
+                        "region": {
+                            "startLine": 1
+                        }
+                    },
+                    "message": {
+                        "text": step.message
+                    }
+                },
+                "kinds": [step.kind_tag],
+                "importance": step.importance
+            })
+        })
+        .collect();
+
+    Some(json!([{
+        "message": {
+            "text": "Chronological evidence and retest verification trace"
+        },
+        "threadFlows": [{
+            "id": "verification-trace",
+            "locations": locations
+        }]
+    }]))
+}
+
+/// Normalize a finding `asset_id` into an RFC 3986-compliant relative URI suitable for SARIF 2.1.0
+/// `artifactLocation.uri` (§3.4.3): strips internal `endpoint:`/`origin:`/`service:` prefixes and
+/// URL schemes, collapses slashes, neutralizes dot-segments, and percent-encodes spaces, colons,
+/// and other non-unreserved characters so no invalid scheme or unescaped colon is ever emitted.
+#[must_use]
+pub fn normalize_sarif_artifact_uri(asset_id: Option<&str>) -> String {
+    let raw = asset_id.map_or("", str::trim);
+    if raw.is_empty() {
+        return "workspace".to_string();
+    }
+
+    let (prefix_segments, rest): (&[&str], &str) =
+        if let Some(r) = strip_ascii_prefix_ci(raw, "endpoint:ffuf:") {
+            (&["endpoints", "ffuf"], r)
+        } else if let Some(r) = strip_ascii_prefix_ci(raw, "endpoint:") {
+            (&["endpoints"], r)
+        } else if let Some(r) = strip_ascii_prefix_ci(raw, "origin:") {
+            (&["origins"], r)
+        } else if let Some(r) = strip_ascii_prefix_ci(raw, "service:") {
+            (&["services"], r)
+        } else if let Some(r) = strip_known_url_scheme(raw) {
+            (&["origins"], r)
+        } else {
+            (&[], raw)
+        };
+
+    let stripped = strip_known_url_scheme(rest).unwrap_or(rest);
+    let mut segments: Vec<String> = prefix_segments.iter().map(|s| (*s).to_string()).collect();
+    for seg in stripped.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let encoded = match seg {
+            "." => "%2E".to_string(),
+            ".." => "%2E%2E".to_string(),
+            other => percent_encode_all_reserved(other, true),
+        };
+        if !encoded.is_empty() {
+            segments.push(encoded);
+        }
+    }
+
+    if segments.is_empty() {
+        "workspace".to_string()
+    } else {
+        segments.join("/")
+    }
+}
+
+fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_known_url_scheme(input: &str) -> Option<&str> {
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = strip_ascii_prefix_ci(input, scheme) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn build_sarif_rule(
+    rule_id: &str,
+    default_level: &str,
+    cvss: &CvssV4Score,
+    taxon_ref: Option<&Value>,
+) -> Value {
     let rem = lookup_living_remediation(rule_id);
     let mut tags = vec!["security".to_string()];
     let help_uri = if let Some(num) = cwe_digits(rule_id) {
@@ -481,7 +948,7 @@ fn build_sarif_rule(rule_id: &str, default_level: &str, cvss: &CvssV4Score) -> V
             .join("\n")
     );
 
-    json!({
+    let mut rule = json!({
         "id": rule_id,
         "name": format!("PentaRule_{safe_name}"),
         "shortDescription": {
@@ -504,7 +971,21 @@ fn build_sarif_rule(rule_id: &str, default_level: &str, cvss: &CvssV4Score) -> V
             "security-severity": format!("{:.1}", cvss.score),
             "cvss4_vector": cvss.vector
         }
-    })
+    });
+
+    if let Some(tref) = taxon_ref
+        && let Some(obj) = rule.as_object_mut()
+    {
+        obj.insert(
+            "relationships".to_string(),
+            json!([{
+                "target": tref,
+                "kinds": ["superset"]
+            }]),
+        );
+    }
+
+    rule
 }
 
 fn compute_primary_location_line_hash(
@@ -530,11 +1011,55 @@ fn compute_primary_location_line_hash(
     format!("{}:1", &digest[..32])
 }
 
-fn csv_escape(raw: &str) -> String {
+/// Escape a CSV field per RFC 4180 while neutralizing OWASP CWE-1236 spreadsheet formula
+/// injection triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, or leading whitespace followed by those
+/// triggers) without corrupting plain negative decimal numbers.
+#[must_use]
+pub fn csv_escape(raw: &str) -> String {
+    if needs_csv_formula_neutralization(raw) {
+        return format!("\"'{}\"", raw.replace('"', "\"\""));
+    }
     if raw.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", raw.replace('"', "\"\""))
     } else {
         raw.to_string()
+    }
+}
+
+fn needs_csv_formula_neutralization(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.starts_with(['\t', '\r']) {
+        return true;
+    }
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(['=', '+', '@']) {
+        return true;
+    }
+    if trimmed.starts_with('-') {
+        return !is_plain_negative_number(raw);
+    }
+    false
+}
+
+fn is_plain_negative_number(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    if let Some((int_part, frac_part)) = rest.split_once('.') {
+        !int_part.is_empty()
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && !frac_part.is_empty()
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        rest.bytes().all(|b| b.is_ascii_digit())
     }
 }
 
@@ -801,6 +1326,79 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             remediation: "Enforce an explicit outbound destination allowlist, pin and validate resolved IP addresses at dial time (blocking RFC1918/loopback/metadata), and re-validate HTTP redirects.".to_string(),
             verification_step: "Verify attempts to fetch 169.254.169.254, 127.0.0.1, and redirect-chained private IPs are rejected.".to_string(),
         },
+        "CWE-78" | "CWE-77" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec![
+                "OWASP WSTG-INPV-12".to_string(),
+                "OWASP ASVS v5.0 V5".to_string(),
+            ],
+            remediation: "Eliminate shell invocation in favor of parameterized OS APIs with explicit argument arrays, strict allowlist validation, and minimal process privileges.".to_string(),
+            verification_step: "Replay command separator payloads (`;`, `|`, `$()`) and confirm no command execution occurs.".to_string(),
+        },
+        "CWE-22" => LivingRemediation {
+            vuln_class: "CWE-22".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-ATHZ-01".to_string(),
+                "OWASP ASVS v5.0 V12".to_string(),
+            ],
+            remediation: "Resolve and canonicalize file paths against a fixed base directory, reject traversal components and symlinks outside the root, and prefer opaque file identifiers.".to_string(),
+            verification_step: "Replay encoded and nested `../` traversal payloads and verify strict rejection (HTTP 400/403).".to_string(),
+        },
+        "CWE-287" => LivingRemediation {
+            vuln_class: "CWE-287".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-ATHN-01".to_string(),
+                "OWASP ASVS v5.0 V2".to_string(),
+                "NIST SP 800-63B".to_string(),
+            ],
+            remediation: "Enforce centralized, fail-closed authentication verification on every protected route, use constant-time credential comparison, and rotate compromised session tokens.".to_string(),
+            verification_step: "Replay requests without valid credentials or with forged/expired tokens and confirm HTTP 401.".to_string(),
+        },
+        "CWE-362" => LivingRemediation {
+            vuln_class: "CWE-362".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-BUSL-01".to_string(),
+                "OWASP ASVS v5.0 V11".to_string(),
+            ],
+            remediation: "Enforce atomic database transactions with unique constraints or serializable/row-level locks (`SELECT ... FOR UPDATE`) and idempotency keys on state-mutating operations.".to_string(),
+            verification_step: "Replay a synchronized parallel burst against the target endpoint and confirm the state transition executes at most once.".to_string(),
+        },
+        "CWE-502" => LivingRemediation {
+            vuln_class: "CWE-502".to_string(),
+            standard_refs: vec![
+                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP Deserialization Cheat Sheet".to_string(),
+            ],
+            remediation: "Avoid deserializing untrusted binary/polymorphic object graphs; use strict schema-validated data formats (JSON) with explicit type allowlists and integrity signatures.".to_string(),
+            verification_step: "Submit a malformed or gadget-bearing serialized payload and verify strict schema rejection without side effects.".to_string(),
+        },
+        "CWE-611" => LivingRemediation {
+            vuln_class: "CWE-611".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-INPV-07".to_string(),
+                "OWASP ASVS v5.0 V5".to_string(),
+            ],
+            remediation: "Disable DTD processing and external entity resolution in all XML parsers, and reject documents containing `DOCTYPE` declarations.".to_string(),
+            verification_step: "Submit an XML payload with external `SYSTEM` entity declarations and confirm the parser rejects it without local file read or outbound callbacks.".to_string(),
+        },
+        "CWE-94" => LivingRemediation {
+            vuln_class: "CWE-94".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-INPV-11".to_string(),
+                "OWASP ASVS v5.0 V5".to_string(),
+            ],
+            remediation: "Never pass untrusted input into dynamic code evaluation (`eval`, template engines, scripting runtimes); replace with static dispatch or sandboxed declarative expressions.".to_string(),
+            verification_step: "Replay code evaluation probes and verify inputs are treated strictly as inert data.".to_string(),
+        },
+        "CWE-200" => LivingRemediation {
+            vuln_class: "CWE-200".to_string(),
+            standard_refs: vec![
+                "OWASP WSTG-INFO-05".to_string(),
+                "OWASP ASVS v5.0 V7/V14".to_string(),
+            ],
+            remediation: "Remove sensitive fields, stack traces, and internal metadata from responses, enforce strict response DTO allowlists, and apply Cache-Control: no-store on sensitive endpoints.".to_string(),
+            verification_step: "Re-request the affected endpoint and verify sensitive attributes and debug artifacts are absent.".to_string(),
+        },
         _ => LivingRemediation {
             vuln_class: if key.is_empty() { "UNCLASSIFIED".to_string() } else { key },
             standard_refs: vec!["OWASP ASVS v5.0".to_string(), "NIST CSF 2.0".to_string()],
@@ -932,7 +1530,7 @@ fn triage_status_rank(status: &str) -> u8 {
         "confirmed" => 5,
         "triaged" | "in_review" => 4,
         "pending" | "open" | "candidate" => 3,
-        "ignored" => 2,
+        "ignored" | "wont_fix" => 2,
         "duplicate" => 1,
         "false_positive" => 0,
         _ => 2,
