@@ -41,11 +41,46 @@ export function parseSideQuestionShortcut(query: string): SideQuestionShortcutRe
   };
 }
 
+export const SHOW_KEYBOARD_SHORTCUTS_ACTION_ID = "show-keyboard-shortcuts";
+
+export const SHOW_KEYBOARD_SHORTCUTS_KEYWORDS = [
+  "shortcuts",
+  "keys",
+  "help",
+  "hotkeys",
+  "?",
+] as const;
+
+export function createShowKeyboardShortcutsAction(onOpenShortcuts?: () => void): PaletteAction {
+  return {
+    id: SHOW_KEYBOARD_SHORTCUTS_ACTION_ID,
+    label: "Show Keyboard Shortcuts",
+    group: "Help",
+    keywords: SHOW_KEYBOARD_SHORTCUTS_KEYWORDS.join(" "),
+    icon: <InfoCircleIcon size={14} aria-hidden="true" />,
+    shortcut: "?",
+    run: () => onOpenShortcuts?.(),
+  };
+}
+
+export function executePaletteAction(
+  action: PaletteAction | undefined,
+  onClose: () => void,
+): boolean {
+  if (!action) {
+    return false;
+  }
+  onClose();
+  action.run();
+  return true;
+}
+
 interface Props {
   open: boolean;
   actions: PaletteAction[];
   onClose: () => void;
   onOpenSideQuestion?: (initialQuestion?: string) => void;
+  onOpenShortcuts?: () => void;
   initialQuery?: string;
 }
 
@@ -112,6 +147,7 @@ export function CommandPalette({
   actions,
   onClose,
   onOpenSideQuestion,
+  onOpenShortcuts,
   initialQuery = "",
 }: Props) {
   const baseId = useId();
@@ -236,7 +272,14 @@ export function CommandPalette({
       return [...shortcutActions, ...otherMatches];
     }
 
-    const pool = onOpenSideQuestion && !hasExistingBtw ? [...actions, btwBaseAction] : actions;
+    const hasExistingShortcuts = actions.some((a) => a.id === SHOW_KEYBOARD_SHORTCUTS_ACTION_ID);
+    const pool: PaletteAction[] = [...actions];
+    if (onOpenSideQuestion && !hasExistingBtw) {
+      pool.push(btwBaseAction);
+    }
+    if (onOpenShortcuts && !hasExistingShortcuts) {
+      pool.push(createShowKeyboardShortcutsAction(onOpenShortcuts));
+    }
     if (!q) {
       return pool;
     }
@@ -251,7 +294,7 @@ export function CommandPalette({
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
       .map((entry) => entry.action);
-  }, [actions, btwShortcut, onOpenSideQuestion, query]);
+  }, [actions, btwShortcut, onOpenSideQuestion, onOpenShortcuts, query]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, Array<{ action: PaletteAction; flatIndex: number }>>();
@@ -287,11 +330,7 @@ export function CommandPalette({
   }
 
   const execute = (action: PaletteAction | undefined) => {
-    if (!action) {
-      return;
-    }
-    onClose();
-    action.run();
+    executePaletteAction(action, onClose);
   };
 
   return (
