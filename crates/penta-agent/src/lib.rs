@@ -30,7 +30,9 @@ pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
-pub use ingest::{ScanFormat, ScanIngestionReport, ingest_scan_output};
+pub use ingest::{
+    MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
+};
 pub use knowledge::{KnowledgeEntry, search_knowledge};
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
