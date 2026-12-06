@@ -2,6 +2,8 @@
 //! inspired by ARTEX (`knowledge/knowledge.go`) so findings and Mentor guidance cite
 //! verified identifiers instead of hallucinated references.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,28 +165,39 @@ const TAXONOMY_PACK: &[StaticEntry] = &[
     },
 ];
 
-/// Search the embedded offline taxonomy pack by exact ID, framework filter (`CWE`, `WSTG`, `ATT&CK`),
-/// or keyword relevance.
+/// Search the embedded offline taxonomy pack by exact ID, framework filter (`CWE`, `WSTG`/`OWASP`,
+/// `ATT&CK`/`MITRE`), or normalized keyword relevance.
 #[must_use]
 pub fn search_knowledge(query: &str, framework: Option<&str>, limit: usize) -> Vec<KnowledgeEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    let fw_filter = framework
-        .map(|f| f.trim().to_ascii_lowercase())
-        .filter(|f| !f.is_empty() && f != "all");
-    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let q_raw = query.trim().to_ascii_lowercase();
+    let q_norm = normalize_token(&q_raw);
+    let fw_filter = framework.and_then(normalize_framework_filter);
+
+    let mut seen_tokens: HashSet<&str> = HashSet::new();
+    let tokens: Vec<&str> = q_raw
+        .split_whitespace()
+        .map(normalize_token)
+        .filter(|tok| !tok.is_empty() && seen_tokens.insert(*tok))
+        .collect();
 
     let mut scored: Vec<(i32, KnowledgeEntry)> = TAXONOMY_PACK
         .iter()
         .filter(|entry| {
             fw_filter
                 .as_deref()
-                .is_none_or(|fw| entry.framework.to_ascii_lowercase() == fw)
+                .is_none_or(|fw| entry.framework.eq_ignore_ascii_case(fw))
         })
         .filter_map(|entry| {
-            let score = if q.is_empty() {
+            let score = if q_raw.is_empty() {
                 1
+            } else if tokens.is_empty() {
+                0
             } else {
-                score_entry(entry, &q, &tokens)
+                score_entry(entry, q_norm, &tokens)
             };
             if score > 0 {
                 Some((
@@ -208,36 +221,62 @@ pub fn search_knowledge(query: &str, framework: Option<&str>, limit: usize) -> V
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     scored
         .into_iter()
-        .take(limit.max(1))
+        .take(limit)
         .map(|(_, entry)| entry)
         .collect()
 }
 
-fn score_entry(entry: &StaticEntry, q: &str, tokens: &[&str]) -> i32 {
+fn normalize_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
+fn normalize_framework_filter(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean == "all" {
+        return None;
+    }
+    let mapped = match clean.as_str() {
+        "cwe" => "cwe",
+        "wstg" | "owasp" | "owasp wstg" | "owasp-wstg" => "wstg",
+        "att&ck" | "attack" | "mitre" | "mitre att&ck" | "mitre-attack" | "mitre attack" => {
+            "att&ck"
+        }
+        other => other,
+    };
+    Some(mapped.to_string())
+}
+
+fn score_entry(entry: &StaticEntry, q_norm: &str, tokens: &[&str]) -> i32 {
     let id_low = entry.id.to_ascii_lowercase();
-    if id_low == q {
+    if !q_norm.is_empty() && id_low == q_norm {
         return 1000;
     }
-    let mut score = 0;
-    if id_low.contains(q) {
-        score += 300;
+    let mut score: i32 = 0;
+    if !q_norm.is_empty() && id_low.contains(q_norm) {
+        score = score.saturating_add(300);
     }
     let title_low = entry.title.to_ascii_lowercase();
     let summary_low = entry.summary.to_ascii_lowercase();
+    let focus_low = entry.verification_focus.to_ascii_lowercase();
     let rem_low = entry.remediation.to_ascii_lowercase();
 
     for tok in tokens {
-        if id_low.contains(tok) {
-            score += 120;
+        if id_low == *tok {
+            score = score.saturating_add(500);
+        } else if id_low.contains(tok) {
+            score = score.saturating_add(120);
         }
         if entry.tags.iter().any(|t| t.contains(tok)) {
-            score += 80;
+            score = score.saturating_add(80);
         }
         if title_low.contains(tok) {
-            score += 60;
+            score = score.saturating_add(60);
+        }
+        if focus_low.contains(tok) {
+            score = score.saturating_add(30);
         }
         if summary_low.contains(tok) || rem_low.contains(tok) {
-            score += 20;
+            score = score.saturating_add(20);
         }
     }
     score
@@ -257,5 +296,50 @@ mod tests {
 
         let all = search_knowledge("", None, 50);
         assert!(all.len() >= 12);
+    }
+
+    #[test]
+    fn natural_language_punctuation_verification_focus_aliases_and_zero_limit() {
+        let q1 = search_knowledge("What is CWE-639?", None, 5);
+        assert_eq!(q1.first().map(|e| e.id.as_str()), Some("CWE-639"));
+
+        let q2 = search_knowledge("Explain (XSS)!", None, 5);
+        assert_eq!(q2.first().map(|e| e.id.as_str()), Some("CWE-79"));
+
+        let q3 = search_knowledge("cwe-89,", None, 5);
+        assert_eq!(q3.first().map(|e| e.id.as_str()), Some("CWE-89"));
+
+        let empty_limit = search_knowledge("jwt", None, 0);
+        assert!(empty_limit.is_empty());
+
+        let mitre = search_knowledge("", Some("mitre"), 10);
+        assert!(!mitre.is_empty());
+        assert!(mitre.iter().all(|e| e.framework == "ATT&CK"));
+
+        let attack = search_knowledge("", Some("attack"), 10);
+        assert_eq!(attack.len(), mitre.len());
+
+        let owasp = search_knowledge("", Some("owasp"), 10);
+        assert!(!owasp.is_empty());
+        assert!(owasp.iter().all(|e| e.framework == "WSTG"));
+
+        let focus = search_knowledge("Repeater Role Diff", None, 5);
+        assert_eq!(focus.first().map(|e| e.id.as_str()), Some("CWE-639"));
+
+        let focus_sqli = search_knowledge("database error suppression", None, 5);
+        assert_eq!(focus_sqli.first().map(|e| e.id.as_str()), Some("CWE-89"));
+    }
+
+    #[test]
+    fn repeated_tokens_are_deduplicated_and_cannot_inflate_or_overflow() {
+        let repeated_query = "jwt ".repeat(5000);
+        let repeated_hits = search_knowledge(&repeated_query, None, 5);
+        let single_hits = search_knowledge("jwt", None, 5);
+        assert_eq!(repeated_hits, single_hits);
+
+        // Repeated weak token must not outrank exact ID match
+        let query = format!("{} CWE-639", "redirect ".repeat(200));
+        let hits = search_knowledge(&query, None, 3);
+        assert_eq!(hits.first().map(|e| e.id.as_str()), Some("CWE-639"));
     }
 }
