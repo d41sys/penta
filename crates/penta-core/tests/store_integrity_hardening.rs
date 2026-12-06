@@ -679,7 +679,7 @@ fn migration_checksum_tampering_is_detected_and_migrations_remain_atomic()
     let dir = unique_tmp_dir("migration-atomicity");
     let db_path = dir.join("workspace.sqlite");
     let store = WorkspaceStore::open(&db_path)?;
-    assert_eq!(store.applied_migrations()?.len(), 9);
+    assert_eq!(store.applied_migrations()?.len(), 10);
     drop(store);
 
     // Tamper with an applied migration's checksum

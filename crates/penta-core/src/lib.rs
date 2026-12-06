@@ -59,12 +59,13 @@ pub use store::{
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
     FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
     FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
-    LlmTurnRecord, LuauHookRecord, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
+    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    MAX_LLM_TELEMETRY_LIMIT, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
     PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
-    PocReplayRecord, ProtectionAuditRow, ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict,
-    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, TaskGoalRecord,
-    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord,
-    WorkflowRunRow, WorkspaceStore,
+    PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary, ProxyPoolRecord,
+    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
+    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
+    TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -134,7 +135,8 @@ mod tests {
                 "0006_round3_workbench",
                 "0007_protect_and_workflow",
                 "0008_kms_and_pam",
-                "0009_referential_integrity"
+                "0009_referential_integrity",
+                "0010_telemetry_and_binary_triage"
             ]
         );
 

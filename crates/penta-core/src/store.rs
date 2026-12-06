@@ -6,15 +6,18 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::{Actor, EventBus, EventKind, WorkspaceEvent};
+use crate::fingerprint::compute_finding_fingerprint;
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
 };
+use crate::notify::severity_rank;
+use crate::static_re::{EvidenceKind, StaticTriageReport};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -528,6 +531,47 @@ BEGIN
 END;
 "#;
 
+const MIGRATION_0010_NAME: &str = "0010_telemetry_and_binary_triage";
+const MIGRATION_0010_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llm_telemetry (
+    id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+    prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+    completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+    failover_from TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+    status TEXT NOT NULL,
+    error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_telemetry_created_at
+    ON llm_telemetry(created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS binary_triage_reports (
+    id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    blake3 TEXT NOT NULL,
+    format TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    overall_entropy REAL NOT NULL,
+    anomaly_count INTEGER NOT NULL DEFAULT 0,
+    llm_injection_count INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL,
+    yara_rule TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_binary_triage_reports_created_at
+    ON binary_triage_reports(created_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_finding_triage_fingerprint
+    ON finding_triage(fingerprint);
+"#;
+
 /// Maximum input byte length accepted for an FTS5 search query before truncation (CWE-400).
 pub const MAX_FTS_QUERY_BYTES: usize = 1_024;
 /// Maximum whitespace-separated tokens accepted for an FTS5 search query (CWE-400).
@@ -535,6 +579,10 @@ pub const MAX_FTS_QUERY_TOKENS: usize = 32;
 /// Hard upper bound for SQL `LIMIT` clauses across store listing/search queries (OWASP API4).
 pub const MAX_QUERY_LIMIT: usize = 10_000;
 const MAX_QUERY_LIMIT_I64: i64 = 10_000;
+/// Hard upper bound for `list_llm_telemetry` query results.
+pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
+/// Hard upper bound for `list_binary_triage_reports` query results.
+pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
 const BLOB_REFERENCE_QUERIES: [&str; 5] = [
     "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
@@ -560,6 +608,10 @@ pub enum StoreError {
     FindingNotFound(String),
     #[error("traffic exchange '{0}' not found")]
     TrafficNotFound(i64),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("invalid hypothesis transition: {0}")]
+    InvalidHypothesisTransition(String),
 }
 
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
@@ -818,6 +870,7 @@ impl WorkspaceStore {
         apply_migration(&mut conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
         apply_migration(&mut conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
         apply_migration(&mut conn, MIGRATION_0009_NAME, MIGRATION_0009_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0010_NAME, MIGRATION_0010_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1482,6 +1535,178 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Atomically deduplicate and persist a finding inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Computes the canonical deduplication fingerprint from `(vuln_class, asset_id, endpoint)`
+    /// via [`compute_finding_fingerprint`] and delegates to
+    /// [`Self::upsert_finding_dedup_with_fingerprint`].
+    ///
+    /// Returns `(finding_id, was_deduplicated)`.
+    pub fn upsert_finding_dedup(
+        &self,
+        finding: &FindingRecord,
+    ) -> Result<(String, bool), StoreError> {
+        let asset = finding.asset_id.as_deref().unwrap_or("");
+        let endpoint = finding
+            .asset_id
+            .as_deref()
+            .unwrap_or(finding.title.as_str());
+        let fp = compute_finding_fingerprint(&finding.vuln_class, asset, endpoint);
+        self.upsert_finding_dedup_with_fingerprint(finding, &fp)
+    }
+
+    /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`
+    /// inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// When `fingerprint` is non-empty and matches an existing `finding_triage.fingerprint` whose
+    /// parent finding row exists, mutable fields on the existing finding are merged in place
+    /// (elevating severity/status when higher and updating `summary`, `poc_script`, `traffic_id`,
+    /// and triage `updated_at_ms`) without wiping `fingerprint` or creating a duplicate row,
+    /// returning `(existing_id, true)`.
+    ///
+    /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
+    /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
+    pub fn upsert_finding_dedup_with_fingerprint(
+        &self,
+        finding: &FindingRecord,
+        fingerprint: &str,
+    ) -> Result<(String, bool), StoreError> {
+        if finding.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "finding id must not be empty".to_string(),
+            ));
+        }
+        let fp = fingerprint.trim();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !fp.is_empty() {
+            let existing: Option<FindingRecord> = tx
+                .query_row(
+                    "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
+                     FROM finding_triage ft
+                     JOIN findings f ON f.id = ft.finding_id
+                     WHERE ft.fingerprint = ?1
+                     LIMIT 1",
+                    params![fp],
+                    map_finding_row,
+                )
+                .optional()?;
+
+            if let Some(cur) = existing {
+                let merged_severity =
+                    if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
+                        finding.severity.as_str()
+                    } else {
+                        cur.severity.as_str()
+                    };
+                let merged_status =
+                    if finding_status_rank(&finding.status) > finding_status_rank(&cur.status) {
+                        finding.status.as_str()
+                    } else {
+                        cur.status.as_str()
+                    };
+                let merged_summary = if !finding.summary.trim().is_empty() {
+                    finding.summary.as_str()
+                } else {
+                    cur.summary.as_str()
+                };
+                let merged_poc = finding
+                    .poc_script
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(cur.poc_script.as_deref());
+                let merged_traffic_id = finding.traffic_id.or(cur.traffic_id);
+                let merged_asset_id = cur.asset_id.as_deref().or(finding.asset_id.as_deref());
+                let merged_title = if cur.title.trim().is_empty() {
+                    finding.title.as_str()
+                } else {
+                    cur.title.as_str()
+                };
+
+                tx.execute(
+                    "UPDATE findings
+                     SET title = ?1,
+                         severity = ?2,
+                         status = ?3,
+                         asset_id = ?4,
+                         traffic_id = ?5,
+                         summary = ?6,
+                         poc_script = ?7
+                     WHERE id = ?8",
+                    params![
+                        merged_title,
+                        merged_severity,
+                        merged_status,
+                        merged_asset_id,
+                        merged_traffic_id,
+                        merged_summary,
+                        merged_poc,
+                        cur.id,
+                    ],
+                )?;
+
+                let updated_at = finding.created_at_ms.max(current_epoch_ms());
+                tx.execute(
+                    "UPDATE finding_triage
+                     SET updated_at_ms = ?1
+                     WHERE finding_id = ?2",
+                    params![updated_at, cur.id],
+                )?;
+
+                tx.commit()?;
+                return Ok((cur.id, true));
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO findings
+                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                severity = excluded.severity,
+                status = excluded.status,
+                asset_id = COALESCE(excluded.asset_id, findings.asset_id),
+                traffic_id = COALESCE(excluded.traffic_id, findings.traffic_id),
+                summary = excluded.summary,
+                poc_script = COALESCE(excluded.poc_script, findings.poc_script)",
+            params![
+                finding.id,
+                finding.title,
+                finding.severity,
+                finding.vuln_class,
+                finding.status,
+                finding.asset_id,
+                finding.traffic_id,
+                finding.summary,
+                finding.poc_script,
+                finding.created_at_ms,
+            ],
+        )?;
+
+        if !fp.is_empty() {
+            tx.execute(
+                "INSERT INTO finding_triage
+                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                 VALUES (?1, ?2, 'L1', 'pending', '', ?3)
+                 ON CONFLICT(finding_id) DO UPDATE SET
+                    fingerprint = CASE
+                        WHEN finding_triage.fingerprint = '' THEN excluded.fingerprint
+                        ELSE finding_triage.fingerprint
+                    END,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![finding.id, fp, finding.created_at_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok((finding.id.clone(), false))
+    }
+
     pub fn get_finding(&self, finding_id: &str) -> Result<Option<FindingRecord>, StoreError> {
         let conn = self
             .conn
@@ -1920,11 +2145,47 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_hypothesis(&self, rec: &HypothesisRecord) -> Result<(), StoreError> {
-        let conn = self
+        if rec.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "hypothesis id must not be empty".to_string(),
+            ));
+        }
+        let incoming_status = rec.status.trim().to_ascii_lowercase();
+        if is_hypothesis_closed_status(&incoming_status) && rec.close_reason.trim().is_empty() {
+            return Err(StoreError::InvalidHypothesisTransition(
+                "transitioning a hypothesis to a closed state requires a non-empty close_reason"
+                    .to_string(),
+            ));
+        }
+
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM hypotheses WHERE id = ?1 LIMIT 1",
+                params![rec.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(prev) = existing_status {
+            let prev_norm = prev.trim().to_ascii_lowercase();
+            if is_hypothesis_closed_status(&prev_norm)
+                && is_hypothesis_open_status(&incoming_status)
+                && (rec.new_evidence.trim().is_empty() || rec.reopen_reason.trim().is_empty())
+            {
+                return Err(StoreError::InvalidHypothesisTransition(
+                    "reopening a closed hypothesis requires non-empty new_evidence and reopen_reason"
+                        .to_string(),
+                ));
+            }
+        }
+
+        tx.execute(
             "INSERT INTO hypotheses (id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
@@ -1946,6 +2207,7 @@ impl WorkspaceStore {
                 rec.updated_at_ms
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2364,6 +2626,70 @@ impl WorkspaceStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Update only triage fields (`triage_status`, `poe_level`, `verification_note`, `updated_at_ms`)
+    /// for `id` inside a `BEGIN IMMEDIATE` transaction without ever overwriting `fingerprint`.
+    ///
+    /// Returns `Ok(false)` when no finding exists for `id`.
+    pub fn update_finding_triage_preserving_fingerprint(
+        &self,
+        id: &str,
+        triage_state: &str,
+        poe_level: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let state = triage_state.trim();
+        if state.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "triage_state must not be empty".to_string(),
+            ));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let parent_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            return Ok(false);
+        }
+
+        let now_ms = current_epoch_ms();
+        let updated = tx.execute(
+            "UPDATE finding_triage
+             SET triage_status = ?1,
+                 poe_level = COALESCE(?2, poe_level),
+                 verification_note = COALESCE(?3, verification_note),
+                 updated_at_ms = ?4
+             WHERE finding_id = ?5",
+            params![state, poe_level, notes, now_ms, id],
+        )?;
+
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO finding_triage
+                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    poe_level.unwrap_or("L1"),
+                    state,
+                    notes.unwrap_or(""),
+                    now_ms,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_finding_triages(&self) -> Result<Vec<FindingTriageRecord>, StoreError> {
@@ -3939,6 +4265,407 @@ impl WorkspaceStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    /// Persist an LLM provider invocation telemetry row (idempotent by `id`).
+    pub fn record_llm_telemetry(&self, record: &LlmTelemetryRecord) -> Result<(), StoreError> {
+        if record.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry id must not be empty".to_string(),
+            ));
+        }
+        if record.provider.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry provider must not be empty".to_string(),
+            ));
+        }
+        if record.model.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry model must not be empty".to_string(),
+            ));
+        }
+        if record.status.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry status must not be empty".to_string(),
+            ));
+        }
+        if record.attempt_count == 0 {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry attempt_count must be >= 1".to_string(),
+            ));
+        }
+        let latency_ms = i64::try_from(record.latency_ms).unwrap_or(i64::MAX);
+        let prompt_tokens = i64::try_from(record.prompt_tokens).unwrap_or(i64::MAX);
+        let completion_tokens = i64::try_from(record.completion_tokens).unwrap_or(i64::MAX);
+        let attempt_count = i64::from(record.attempt_count);
+
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO llm_telemetry
+                (id, created_at_ms, provider, model, latency_ms, prompt_tokens, completion_tokens, failover_from, attempt_count, status, error_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                created_at_ms = excluded.created_at_ms,
+                provider = excluded.provider,
+                model = excluded.model,
+                latency_ms = excluded.latency_ms,
+                prompt_tokens = excluded.prompt_tokens,
+                completion_tokens = excluded.completion_tokens,
+                failover_from = excluded.failover_from,
+                attempt_count = excluded.attempt_count,
+                status = excluded.status,
+                error_summary = excluded.error_summary",
+            params![
+                record.id,
+                record.created_at_ms,
+                record.provider,
+                record.model,
+                latency_ms,
+                prompt_tokens,
+                completion_tokens,
+                record.failover_from,
+                attempt_count,
+                record.status,
+                record.error_summary,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List recent LLM telemetry entries ordered newest-first (`limit` clamped to `<= 2000`).
+    pub fn list_llm_telemetry(&self, limit: usize) -> Result<Vec<LlmTelemetryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_limit_to(limit, MAX_LLM_TELEMETRY_LIMIT);
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at_ms, provider, model, latency_ms, prompt_tokens, completion_tokens, failover_from, attempt_count, status, error_summary
+             FROM llm_telemetry
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], map_llm_telemetry_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Aggregate LLM call counts, failures, failovers, average latency, and token totals per provider.
+    pub fn summarize_llm_telemetry(&self) -> Result<Vec<ProviderTelemetrySummary>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT
+                provider,
+                COUNT(*) AS total_calls,
+                SUM(CASE WHEN LOWER(TRIM(status)) NOT IN ('ok', 'success', 'succeeded', 'completed') THEN 1 ELSE 0 END) AS failed_calls,
+                SUM(CASE WHEN failover_from IS NOT NULL AND TRIM(failover_from) != '' THEN 1 ELSE 0 END) AS failover_calls,
+                AVG(CAST(latency_ms AS REAL)) AS avg_latency_ms,
+                SUM(prompt_tokens) AS total_prompt_tokens,
+                SUM(completion_tokens) AS total_completion_tokens
+             FROM llm_telemetry
+             GROUP BY provider
+             ORDER BY provider ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let total_calls = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+                let failed_calls = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                let failover_calls = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
+                let avg_latency_ms: f64 = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0);
+                let total_prompt_tokens = u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+                let total_completion_tokens = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+                Ok(ProviderTelemetrySummary {
+                    provider: row.get(0)?,
+                    total_calls,
+                    failed_calls,
+                    failover_calls,
+                    avg_latency_ms,
+                    total_prompt_tokens,
+                    total_completion_tokens,
+                    total_tokens: total_prompt_tokens.saturating_add(total_completion_tokens),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persist a static reverse-engineering binary triage report (idempotent upsert by `sha256`).
+    ///
+    /// Preserves an existing `yara_rule` when `yara_rule` is `None` on subsequent upserts.
+    pub fn save_binary_triage_report(
+        &self,
+        file_name: &str,
+        report: &StaticTriageReport,
+        yara_rule: Option<&str>,
+    ) -> Result<StoredBinaryTriageRecord, StoreError> {
+        let clean_name = file_name.trim();
+        if clean_name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "binary triage file_name must not be empty".to_string(),
+            ));
+        }
+        let sha256 = report.sha256.trim().to_ascii_lowercase();
+        if sha256.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "binary triage report sha256 must not be empty".to_string(),
+            ));
+        }
+
+        let created_at_ms = current_epoch_ms();
+        let id = format!("re-{sha256}");
+        let format_str = report.format.as_str().to_string();
+        let size_bytes = i64::try_from(report.size_bytes).unwrap_or(i64::MAX);
+        let anomaly_count = i64::try_from(report.anomalies.len()).unwrap_or(i64::MAX);
+        let llm_injection_count_usize = report
+            .evidence
+            .iter()
+            .filter(|ev| ev.kind == EvidenceKind::LlmInjectionText)
+            .count();
+        let llm_injection_count = i64::try_from(llm_injection_count_usize).unwrap_or(i64::MAX);
+        let report_json = serde_json::to_string(report)?;
+        let yara_clean = yara_rule.filter(|s| !s.trim().is_empty());
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO binary_triage_reports
+                (id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(sha256) DO UPDATE SET
+                created_at_ms = excluded.created_at_ms,
+                file_name = excluded.file_name,
+                blake3 = excluded.blake3,
+                format = excluded.format,
+                size_bytes = excluded.size_bytes,
+                overall_entropy = excluded.overall_entropy,
+                anomaly_count = excluded.anomaly_count,
+                llm_injection_count = excluded.llm_injection_count,
+                report_json = excluded.report_json,
+                yara_rule = COALESCE(excluded.yara_rule, binary_triage_reports.yara_rule)",
+            params![
+                id,
+                created_at_ms,
+                clean_name,
+                sha256,
+                report.blake3,
+                format_str,
+                size_bytes,
+                report.overall_entropy,
+                anomaly_count,
+                llm_injection_count,
+                report_json,
+                yara_clean,
+            ],
+        )?;
+
+        let stored = tx.query_row(
+            "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+             FROM binary_triage_reports
+             WHERE sha256 = ?1
+             LIMIT 1",
+            params![sha256],
+            map_binary_triage_row,
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Look up a persisted static binary triage report by its lowercase SHA-256 hex digest.
+    pub fn get_binary_triage_report_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<StoredBinaryTriageRecord>, StoreError> {
+        let normalized = sha256.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = conn
+            .query_row(
+                "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+                 FROM binary_triage_reports
+                 WHERE sha256 = ?1
+                 LIMIT 1",
+                params![normalized],
+                map_binary_triage_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// List persisted static binary triage reports ordered newest-first (`limit` clamped to `<= 500`).
+    pub fn list_binary_triage_reports(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredBinaryTriageRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_limit_to(limit, MAX_BINARY_TRIAGE_LIMIT);
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+             FROM binary_triage_reports
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], map_binary_triage_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// Persisted LLM provider invocation telemetry row (latency, tokens, failovers, status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmTelemetryRecord {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub failover_from: Option<String>,
+    pub attempt_count: u32,
+    pub status: String,
+    pub error_summary: Option<String>,
+}
+
+/// Aggregated LLM telemetry metrics per provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTelemetrySummary {
+    pub provider: String,
+    pub total_calls: u64,
+    pub failed_calls: u64,
+    pub failover_calls: u64,
+    pub avg_latency_ms: f64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Persisted static reverse-engineering binary triage report with optional YARA-X rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredBinaryTriageRecord {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub file_name: String,
+    pub sha256: String,
+    pub blake3: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub overall_entropy: f64,
+    pub anomaly_count: usize,
+    pub llm_injection_count: usize,
+    pub report_json: String,
+    pub yara_rule: Option<String>,
+}
+
+impl StoredBinaryTriageRecord {
+    /// Deserialize the persisted JSON payload back into a [`StaticTriageReport`].
+    pub fn parse_report(&self) -> Result<StaticTriageReport, StoreError> {
+        Ok(serde_json::from_str(&self.report_json)?)
+    }
+}
+
+fn map_finding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRecord> {
+    Ok(FindingRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        severity: row.get(2)?,
+        vuln_class: row.get(3)?,
+        status: row.get(4)?,
+        asset_id: row.get(5)?,
+        traffic_id: row.get(6)?,
+        summary: row.get(7)?,
+        poc_script: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
+
+fn map_llm_telemetry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmTelemetryRecord> {
+    let latency_ms = u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
+    let prompt_tokens = u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+    let completion_tokens = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+    let attempt_count = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(1).max(1);
+    Ok(LlmTelemetryRecord {
+        id: row.get(0)?,
+        created_at_ms: row.get(1)?,
+        provider: row.get(2)?,
+        model: row.get(3)?,
+        latency_ms,
+        prompt_tokens,
+        completion_tokens,
+        failover_from: row.get(7)?,
+        attempt_count,
+        status: row.get(9)?,
+        error_summary: row.get(10)?,
+    })
+}
+
+fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBinaryTriageRecord> {
+    let size_bytes = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+    let anomaly_count = usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+    let llm_injection_count = usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
+    Ok(StoredBinaryTriageRecord {
+        id: row.get(0)?,
+        created_at_ms: row.get(1)?,
+        file_name: row.get(2)?,
+        sha256: row.get(3)?,
+        blake3: row.get(4)?,
+        format: row.get(5)?,
+        size_bytes,
+        overall_entropy: row.get(7)?,
+        anomaly_count,
+        llm_injection_count,
+        report_json: row.get(10)?,
+        yara_rule: row.get(11)?,
+    })
+}
+
+fn finding_status_rank(status: &str) -> u8 {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "verified" => 3,
+        "fixed" => 2,
+        "candidate" => 1,
+        _ => 0,
+    }
+}
+
+fn is_hypothesis_closed_status(normalized_status: &str) -> bool {
+    matches!(normalized_status, "closed" | "refuted" | "confirmed")
+}
+
+fn is_hypothesis_open_status(normalized_status: &str) -> bool {
+    matches!(
+        normalized_status,
+        "open" | "active" | "investigating" | "reopened"
+    )
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn clamp_limit_to(limit: usize, max: usize) -> i64 {
+    let clamped = limit.min(max);
+    i64::try_from(clamped).unwrap_or(i64::MAX)
 }
 
 fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingEvidenceRecord> {
