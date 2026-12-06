@@ -48,7 +48,7 @@ pub struct LabScenario {
     pub starter_endpoint: &'static str,
 }
 
-/// Curated starter labs matching `docs/MVP.md`.
+/// Curated starter practice labs.
 pub const STARTER_LABS: &[LabScenario] = &[
     LabScenario {
         id: "lab-01-idor",

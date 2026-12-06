@@ -27,7 +27,7 @@ pub enum Actor {
     System,
 }
 
-/// Core event taxonomy matching `docs/ARCHITECTURE.md`.
+/// Core workspace event taxonomy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {

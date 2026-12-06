@@ -1,4 +1,4 @@
-//! Unified policy choke point for Penta (`docs/ARCHITECTURE.md`, `SECURITY.md`).
+//! Unified policy choke point for Penta (`SECURITY.md`).
 
 pub mod approval_rules;
 pub mod dns_pin;
