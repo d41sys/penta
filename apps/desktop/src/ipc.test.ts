@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import registryJson from "../../../registry/registry.json";
-import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./lib/ipc";
+import {
+  executeCustomTool,
+  invokeNative,
+  isTauriRuntime,
+  listenNative,
+  listTraffic,
+  STARTER_PLUGINS,
+} from "./lib/ipc";
 import type {
   BenchmarkReportView,
   CbomReportView,
+  CustomToolExecutionRequest,
+  CustomToolExecutionResult,
   FindingItem,
   HoneytokenRecord,
   LivingRemediation,
@@ -126,5 +135,22 @@ describe("Desktop IPC runtime & plugin registry parity", () => {
     expect(wf.nodes).toHaveLength(1);
     expect(bench.all_passed).toBe(true);
     expect(cbom.pqc_ready_count).toBe(1);
+  });
+
+  it("supports executeCustomTool IPC contract and safe non-Tauri fallback", async () => {
+    const request: CustomToolExecutionRequest = {
+      tool_name: "invoice_probe",
+      arguments: { id: "101" },
+      workspace_path: "/tmp/demo-ws",
+    };
+    const result: CustomToolExecutionResult = await executeCustomTool(request);
+    expect(result.tool_name).toBe("invoice_probe");
+    expect(result.exit_code).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Penta.app");
+    expect(result.duration_ms).toBe(0);
+    expect(result.truncated).toBe(false);
+
+    expect(await listTraffic(25)).toBeNull();
   });
 });

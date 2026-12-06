@@ -1,9 +1,12 @@
 import type {
+  CustomToolExecutionRequest,
+  CustomToolExecutionResult,
   FindingItem,
   GraphEdgeData,
   GraphNodeData,
   MentorCardItem,
   PluginItem,
+  TrafficEntry,
   TrafficExchangeItem,
 } from "./types";
 
@@ -40,6 +43,61 @@ export async function listenNative<T>(
     handler(event.payload);
   });
   return unlisten;
+}
+
+interface NativeTrafficDetail {
+  record: {
+    id: number;
+    method: string;
+    host: string;
+    path: string;
+    status_code: number;
+    request_headers_json: string;
+    response_headers_json: string;
+  };
+  request_body: string;
+  response_body: string;
+}
+
+export async function listTraffic(limit = 100): Promise<TrafficEntry[] | null> {
+  const rows = await invokeNative<NativeTrafficDetail[]>("list_traffic", { limit });
+  if (!rows) {
+    return null;
+  }
+  return rows.map((item) => ({
+    id: item.record.id,
+    method: item.record.method,
+    host: item.record.host,
+    path: item.record.path,
+    statusCode: item.record.status_code,
+    requestRaw: `${item.record.method} ${item.record.path}\n${item.record.request_headers_json}\n\n${item.request_body}`,
+    responseRaw: `HTTP ${item.record.status_code}\n${item.record.response_headers_json}\n\n${item.response_body}`,
+    headersJson: item.record.response_headers_json,
+  }));
+}
+
+export async function executeCustomTool(
+  request: CustomToolExecutionRequest,
+): Promise<CustomToolExecutionResult> {
+  const args: Record<string, unknown> = {
+    toolName: request.tool_name,
+    arguments: request.arguments ?? {},
+  };
+  if (request.workspace_path) {
+    args.workspacePath = request.workspace_path;
+  }
+  const result = await invokeNative<CustomToolExecutionResult>("execute_custom_tool_cmd", args);
+  if (result) {
+    return result;
+  }
+  return {
+    tool_name: request.tool_name,
+    exit_code: 0,
+    stdout: "",
+    stderr: "Custom tool execution requires the native Penta.app desktop runtime.",
+    duration_ms: 0,
+    truncated: false,
+  };
 }
 
 export const STARTER_PLUGINS: PluginItem[] = [

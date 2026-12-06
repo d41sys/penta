@@ -69,6 +69,8 @@ export interface TrafficExchangeItem {
   headersJson?: string;
 }
 
+export type TrafficEntry = TrafficExchangeItem;
+
 export interface FindingItem {
   id: string;
   title: string;
@@ -723,6 +725,21 @@ export interface CustomToolDryRunItem {
   rendered_body: string;
   policy_decision: string;
   policy_reason: string;
+}
+
+export interface CustomToolExecutionRequest {
+  tool_name: string;
+  arguments?: Record<string, unknown>;
+  workspace_path?: string;
+}
+
+export interface CustomToolExecutionResult {
+  tool_name: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  truncated: boolean;
 }
 
 export interface ArchiveSummaryItem {

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
@@ -42,8 +42,9 @@ use penta_plugins::{
 };
 use penta_policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
-    EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, ScopePolicy,
-    WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command, score_command_risk,
+    EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
+    ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
+    parse_shell_commands, run_sandboxed_command, score_command_risk,
     validate_always_allow_prefix, validate_upstream_proxy_url,
 };
 use penta_proxy::{
@@ -69,6 +70,618 @@ const MAX_PTY_SESSIONS: usize = 16;
 const MAX_PTY_WRITE_BYTES: usize = 64 * 1024;
 const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IPC_LIST_LIMIT: usize = 2_000;
+const MAX_AGENT_STREAM_CHUNK_CHARS: usize = 240;
+const MAX_AGENT_STREAM_SUMMARY_CHARS: usize = 512;
+const MAX_CUSTOM_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_CUSTOM_TOOL_NAME_LEN: usize = 64;
+const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 30;
+
+pub const AGENT_STREAM_EVENT: &str = "penta://agent-stream";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStreamPayload {
+    pub run_id: String,
+    pub kind: String,
+    pub delta: Option<String>,
+    pub tool_name: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub provider: Option<String>,
+}
+
+fn is_token_boundary_prev(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_'),
+    }
+}
+
+fn is_bearer_token_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+fn is_secret_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let mut prev: Option<char> = None;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        if is_token_boundary_prev(prev)
+            && rest.len() > 6
+            && rest.is_char_boundary(6)
+            && rest[..6].eq_ignore_ascii_case("bearer")
+        {
+            let after_word = &rest[6..];
+            let ws_len: usize = after_word
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(char::len_utf8)
+                .sum();
+            if ws_len > 0 {
+                let token_start = 6 + ws_len;
+                let token_rest = &rest[token_start..];
+                let token_len: usize = token_rest
+                    .chars()
+                    .take_while(|c| is_bearer_token_char(*c))
+                    .map(char::len_utf8)
+                    .sum();
+                if token_len > 0 && !token_rest.starts_with("[REDACTED") {
+                    out.push_str(&rest[..6]);
+                    out.push(' ');
+                    out.push_str("[REDACTED]");
+                    idx += token_start + token_len;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+            prev = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn scrub_prefixed_secret_tokens(input: &str) -> String {
+    const PREFIXES: &[(&str, bool)] = &[
+        ("github_pat_", false),
+        ("sk-", false),
+        ("ghp_", false),
+        ("gho_", false),
+        ("ghs_", false),
+        ("AKIA", true),
+        ("ASIA", true),
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let mut prev: Option<char> = None;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        let mut matched_len: Option<usize> = None;
+        if is_token_boundary_prev(prev) {
+            for &(prefix, upper_alnum_only) in PREFIXES {
+                if let Some(tail) = rest.strip_prefix(prefix) {
+                    let tail_len: usize = tail
+                        .chars()
+                        .take_while(|c| {
+                            if upper_alnum_only {
+                                c.is_ascii_uppercase() || c.is_ascii_digit()
+                            } else {
+                                is_secret_token_char(*c)
+                            }
+                        })
+                        .map(char::len_utf8)
+                        .sum();
+                    if tail_len >= 4 {
+                        matched_len = Some(prefix.len() + tail_len);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(len) = matched_len {
+            out.push_str("[REDACTED]");
+            idx += len;
+            prev = Some(']');
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+            prev = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn redact_stream_credentials(text: &str) -> String {
+    let (scanner_redacted, _) = penta_protect::SecretScanner::new().redact_text_for_export(text);
+    let bearer_scrubbed = scrub_bearer_tokens(&scanner_redacted);
+    scrub_prefixed_secret_tokens(&bearer_scrubbed)
+}
+
+#[must_use]
+pub fn sanitize_stream_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let redacted = redact_stream_credentials(text);
+    redacted.chars().take(max_chars).collect()
+}
+
+#[must_use]
+pub fn chunk_agent_stream_tokens(
+    run_id: &str,
+    provider: Option<&str>,
+    text: &str,
+    chunk_chars: usize,
+) -> Vec<AgentStreamPayload> {
+    let redacted = redact_stream_credentials(text);
+    let step = chunk_chars.max(1);
+    let provider_owned = provider.map(ToOwned::to_owned);
+    let mut payloads = Vec::new();
+    let mut chars = redacted.chars().peekable();
+
+    while chars.peek().is_some() {
+        let chunk: String = chars.by_ref().take(step).collect();
+        if !chunk.is_empty() {
+            payloads.push(AgentStreamPayload {
+                run_id: run_id.to_string(),
+                kind: "token".to_string(),
+                delta: Some(chunk),
+                tool_name: None,
+                summary: None,
+                error: None,
+                provider: provider_owned.clone(),
+            });
+        }
+    }
+
+    let chunk_count = payloads.len();
+    payloads.push(AgentStreamPayload {
+        run_id: run_id.to_string(),
+        kind: "done".to_string(),
+        delta: None,
+        tool_name: None,
+        summary: Some(format!("Streamed {chunk_count} token chunk(s).")),
+        error: None,
+        provider: provider_owned,
+    });
+    payloads
+}
+
+fn emit_agent_stream(app: &AppHandle, payload: &AgentStreamPayload) {
+    let _ = app.emit(AGENT_STREAM_EVENT, payload);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomToolExecutionResult {
+    pub tool_name: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub truncated: bool,
+}
+
+struct CustomToolExecContext<'a> {
+    workspace_dir: &'a Path,
+    store: &'a WorkspaceStore,
+    blobs: &'a BlobStore,
+    bus: &'a EventBus,
+    scope: &'a ScopePolicy,
+    pacer: &'a EgressPacer,
+    proxy_url: Option<&'a str>,
+}
+
+struct ValidatedCustomTool {
+    canonical_workspace: PathBuf,
+    record: CustomToolRecord,
+    template: CustomToolTemplate,
+    dry_run: CustomToolDryRunResult,
+}
+
+fn validate_custom_tool_name(tool_name: &str) -> Result<(), String> {
+    if tool_name.is_empty() || tool_name.len() > MAX_CUSTOM_TOOL_NAME_LEN {
+        return Err(format!(
+            "invalid custom tool name '{tool_name}': must be 1..={MAX_CUSTOM_TOOL_NAME_LEN} chars matching [a-z0-9_-]"
+        ));
+    }
+    if !tool_name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid custom tool name '{tool_name}': only lowercase ASCII letters, digits, '_' and '-' are permitted"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_workspace_root(
+    workspace_dir: &Path,
+    requested_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let ws_meta = std::fs::symlink_metadata(workspace_dir)
+        .map_err(|e| format!("workspace root is not accessible: {e}"))?;
+    if ws_meta.file_type().is_symlink() {
+        return Err("refused symlink workspace root".to_string());
+    }
+    if !ws_meta.is_dir() {
+        return Err("workspace root is not a directory".to_string());
+    }
+    let canonical_ws = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
+    WorkspaceRoot::open(&canonical_ws)
+        .map_err(|e| format!("failed to confine workspace root: {e}"))?;
+
+    if let Some(raw) = requested_path {
+        let req_path = validate_restore_path_str(raw, "workspace")?;
+        let req_meta = std::fs::symlink_metadata(&req_path)
+            .map_err(|e| format!("workspace path '{raw}' is not accessible: {e}"))?;
+        if req_meta.file_type().is_symlink() {
+            return Err(format!("refused symlink workspace path '{raw}'"));
+        }
+        if !req_meta.is_dir() {
+            return Err(format!("workspace path '{raw}' is not a directory"));
+        }
+        let canonical_req = std::fs::canonicalize(&req_path)
+            .map_err(|e| format!("failed to canonicalize workspace path '{raw}': {e}"))?;
+        if canonical_req != canonical_ws {
+            return Err(format!(
+                "refused workspace path '{raw}' outside active workspace root"
+            ));
+        }
+    }
+
+    Ok(canonical_ws)
+}
+
+fn is_custom_tool_explicitly_passive(tool: &CustomToolRecord) -> bool {
+    for raw in [&tool.schema_json, &tool.template_json] {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+            && (map.get("read_only").and_then(Value::as_bool) == Some(true)
+                || map.get("readOnly").and_then(Value::as_bool) == Some(true)
+                || map.get("passive").and_then(Value::as_bool) == Some(true)
+                || map.get("risk").and_then(Value::as_str).is_some_and(|r| {
+                    r.eq_ignore_ascii_case("passive") || r.eq_ignore_ascii_case("read_only")
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_value_matches_schema_type(val: &Value, expected: &str) -> bool {
+    match expected {
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "null" => val.is_null(),
+        "number" => val.is_number(),
+        "integer" => val.is_i64() || val.is_u64(),
+        _ => false,
+    }
+}
+
+fn validate_custom_tool_arguments(
+    schema_json: &str,
+    arguments: &Value,
+) -> Result<BTreeMap<String, Value>, String> {
+    let arg_obj = arguments
+        .as_object()
+        .ok_or_else(|| "custom tool arguments must be a JSON object".to_string())?;
+
+    let trimmed_schema = schema_json.trim();
+    let schema_val: Value = if trimmed_schema.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(trimmed_schema)
+            .map_err(|e| format!("invalid custom tool JSON schema: {e}"))?
+    };
+
+    if let Some(schema_obj) = schema_val.as_object() {
+        if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(key) = req.as_str()
+                    && !arg_obj.get(key).is_some_and(|v| !v.is_null())
+                {
+                    return Err(format!("missing required custom tool argument '{key}'"));
+                }
+            }
+        }
+
+        let props = schema_obj.get("properties").and_then(Value::as_object);
+        if schema_obj
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            for key in arg_obj.keys() {
+                if !props.is_some_and(|p| p.contains_key(key)) {
+                    return Err(format!(
+                        "unexpected custom tool argument '{key}' (additionalProperties is false)"
+                    ));
+                }
+            }
+        }
+
+        if let Some(props_map) = props {
+            for (key, prop_schema) in props_map {
+                let Some(val) = arg_obj.get(key) else {
+                    continue;
+                };
+                let Some(ps) = prop_schema.as_object() else {
+                    continue;
+                };
+                if let Some(type_val) = ps.get("type") {
+                    let type_ok = match type_val {
+                        Value::String(t) => json_value_matches_schema_type(val, t),
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| json_value_matches_schema_type(val, t)),
+                        _ => true,
+                    };
+                    if !type_ok {
+                        return Err(format!(
+                            "custom tool argument '{key}' does not match schema type {type_val}"
+                        ));
+                    }
+                }
+                if let Some(enum_vals) = ps.get("enum").and_then(Value::as_array)
+                    && !enum_vals.iter().any(|allowed| allowed == val)
+                {
+                    return Err(format!(
+                        "custom tool argument '{key}' is not in allowed enum values"
+                    ));
+                }
+                if let Some(s) = val.as_str() {
+                    if let Some(min_len) = ps.get("minLength").and_then(Value::as_u64)
+                        && (s.chars().count() as u64) < min_len
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' length is below minLength {min_len}"
+                        ));
+                    }
+                    if let Some(max_len) = ps.get("maxLength").and_then(Value::as_u64)
+                        && (s.chars().count() as u64) > max_len
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' length exceeds maxLength {max_len}"
+                        ));
+                    }
+                }
+                if let Some(num) = val.as_f64() {
+                    if let Some(min_v) = ps.get("minimum").and_then(Value::as_f64)
+                        && num < min_v
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' is below minimum {min_v}"
+                        ));
+                    }
+                    if let Some(max_v) = ps.get("maximum").and_then(Value::as_f64)
+                        && num > max_v
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' exceeds maximum {max_v}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut params = BTreeMap::new();
+    for (k, v) in arg_obj {
+        params.insert(k.clone(), v.clone());
+    }
+    Ok(params)
+}
+
+fn cap_output_utf8(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let mut end = 0;
+    for (idx, ch) in raw.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    (raw[..end].to_string(), true)
+}
+
+fn validate_custom_tool_execution(
+    workspace_dir: &Path,
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    tool_name: &str,
+    arguments: &Value,
+    requested_workspace_path: Option<&str>,
+) -> Result<ValidatedCustomTool, String> {
+    let canonical_workspace = resolve_workspace_root(workspace_dir, requested_workspace_path)?;
+    validate_custom_tool_name(tool_name)?;
+
+    let tools = store.list_custom_tools().map_err(|e| e.to_string())?;
+    let record = tools
+        .into_iter()
+        .find(|t| t.id == tool_name || t.name == tool_name)
+        .ok_or_else(|| format!("custom tool '{tool_name}' not found"))?;
+    if !record.enabled {
+        return Err(format!("custom tool '{tool_name}' is disabled"));
+    }
+
+    let template: CustomToolTemplate = serde_json::from_str(&record.template_json)
+        .map_err(|e| format!("invalid custom tool template JSON for '{tool_name}': {e}"))?;
+
+    if scope.passive_only_lock() {
+        if !is_custom_tool_explicitly_passive(&record) {
+            return Err(format!(
+                "passive_only_lock is active (NIST SP 800-82 safety lock): custom tool '{tool_name}' denied because it is not explicitly marked read-only/passive"
+            ));
+        }
+        if record.kind.eq_ignore_ascii_case("http")
+            && !matches!(
+                template.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            )
+        {
+            return Err(format!(
+                "passive_only_lock is active (NIST SP 800-82 safety lock): custom HTTP tool '{tool_name}' method '{}' is not read-only",
+                template.method
+            ));
+        }
+    }
+
+    let params = validate_custom_tool_arguments(&record.schema_json, arguments)?;
+    if record.kind.eq_ignore_ascii_case("command") {
+        for (key, val) in &params {
+            if let Some(s) = val.as_str()
+                && s.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+            {
+                return Err(format!(
+                    "custom tool argument '{key}' contains disallowed control or newline characters"
+                ));
+            }
+        }
+    }
+
+    let dry_run = dry_run_custom_tool(&record.kind, &template, &params, scope);
+    if dry_run.policy_decision != "allow" {
+        return Err(format!(
+            "custom tool '{tool_name}' blocked by policy ({}): {}",
+            dry_run.policy_decision, dry_run.policy_reason
+        ));
+    }
+
+    if record.kind.eq_ignore_ascii_case("http") {
+        validate_outbound_endpoint_against_scope(&dry_run.rendered_target, scope, "custom tool")?;
+    } else if record.kind.eq_ignore_ascii_case("command") {
+        let parsed = parse_shell_commands(&dry_run.rendered_target)
+            .map_err(|e| format!("failed to parse custom tool command '{tool_name}': {e}"))?;
+        if parsed.len() != 1 {
+            return Err(format!(
+                "custom command tool '{tool_name}' must resolve to a single simple command (found {})",
+                parsed.len()
+            ));
+        }
+    } else {
+        return Err(format!(
+            "unsupported custom tool kind '{}' for '{tool_name}'",
+            record.kind
+        ));
+    }
+
+    Ok(ValidatedCustomTool {
+        canonical_workspace,
+        record,
+        template,
+        dry_run,
+    })
+}
+
+async fn execute_custom_tool_in_workspace(
+    ctx: &CustomToolExecContext<'_>,
+    tool_name: &str,
+    arguments: &Value,
+    requested_workspace_path: Option<&str>,
+) -> Result<CustomToolExecutionResult, String> {
+    let validated = validate_custom_tool_execution(
+        ctx.workspace_dir,
+        ctx.store,
+        ctx.scope,
+        tool_name,
+        arguments,
+        requested_workspace_path,
+    )?;
+
+    if validated.record.kind.eq_ignore_ascii_case("http") {
+        if let Ok((host, _)) = parse_http_endpoint_host_and_port(&validated.dry_run.rendered_target)
+        {
+            ctx.pacer.acquire(&host).await;
+        }
+        let started = Instant::now();
+        let req = ReplayRequest {
+            method: validated.template.method,
+            url: validated.dry_run.rendered_target,
+            headers: BTreeMap::new(),
+            body: validated.dry_run.rendered_body.into_bytes(),
+        };
+        let resp = replay_request(
+            &req,
+            ctx.scope,
+            ctx.store,
+            Some(ctx.blobs),
+            Some(ctx.bus),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let raw_stdout = format!("HTTP {}\n{}", resp.status_code, resp.body_utf8);
+        let (stdout, truncated) = cap_output_utf8(&raw_stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(resp.duration_ms);
+        return Ok(CustomToolExecutionResult {
+            tool_name: tool_name.to_string(),
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+            duration_ms,
+            truncated,
+        });
+    }
+
+    let parsed = parse_shell_commands(&validated.dry_run.rendered_target)
+        .map_err(|e| format!("failed to parse custom tool command '{tool_name}': {e}"))?;
+    let Some(cmd) = parsed.into_iter().next() else {
+        return Err(format!(
+            "custom command tool '{tool_name}' resolved to empty command"
+        ));
+    };
+
+    let mut profile = SandboxProfile::for_workspace(
+        validated.canonical_workspace,
+        ctx.proxy_url.map(ToOwned::to_owned),
+    );
+    profile.allow_network = !ctx.scope.passive_only_lock();
+    profile.timeout_secs = CUSTOM_TOOL_TIMEOUT_SECS;
+    profile.max_output_bytes = MAX_CUSTOM_TOOL_OUTPUT_BYTES;
+
+    let outcome = run_sandboxed_command(&cmd.program, &cmd.args, &profile)
+        .await
+        .map_err(|e| format!("custom tool '{tool_name}' execution failed: {e}"))?;
+    let (stdout, out_trunc) = cap_output_utf8(&outcome.stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+    let (stderr, err_trunc) = cap_output_utf8(&outcome.stderr, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+    Ok(CustomToolExecutionResult {
+        tool_name: tool_name.to_string(),
+        exit_code: outcome.exit_code,
+        stdout,
+        stderr,
+        duration_ms: outcome.duration_ms,
+        truncated: outcome.truncated || out_trunc || err_trunc,
+    })
+}
 
 const fn clamp_ipc_limit(limit: usize, max_limit: usize) -> usize {
     if limit > max_limit { max_limit } else { limit }
@@ -1579,14 +2192,48 @@ async fn delete_rewrite_rule(
 
 #[tauri::command]
 async fn run_lab_assessment(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     base_url: String,
     scope_host: String,
 ) -> Result<AssessmentReport, String> {
+    let run_id = format!("lab-assessment-{}", now_ms());
     let scope = state.scope.lock().await.clone();
     let active_lab_addr = state.active_lab.lock().await.as_ref().map(|lab| lab.addr);
     let (lab_base_url, policy) =
-        validate_lab_assessment_target(&scope, active_lab_addr, &base_url, &scope_host)?;
+        match validate_lab_assessment_target(&scope, active_lab_addr, &base_url, &scope_host) {
+            Ok(v) => v,
+            Err(err) => {
+                emit_agent_stream(
+                    &app,
+                    &AgentStreamPayload {
+                        run_id,
+                        kind: "error".to_string(),
+                        delta: None,
+                        tool_name: Some("lab_assessment".to_string()),
+                        summary: None,
+                        error: Some(sanitize_stream_text(&err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                        provider: Some("lab".to_string()),
+                    },
+                );
+                return Err(err);
+            }
+        };
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("lab_assessment".to_string()),
+            summary: Some(sanitize_stream_text(
+                &format!("Starting two-phase assessment against {lab_base_url}"),
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some("lab".to_string()),
+        },
+    );
     let vault = state.vault.lock().await.clone();
 
     let proxy_url = state
@@ -1622,7 +2269,7 @@ async fn run_lab_assessment(
         .store
         .add_exploration_edge("goal:assessment", "intent:tier0", "decompose");
 
-    let report = run_two_phase_assessment(
+    let report = match run_two_phase_assessment(
         &lab_base_url,
         &policy,
         &state.store,
@@ -1631,7 +2278,25 @@ async fn run_lab_assessment(
         None,
         proxy_url.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id,
+                    kind: "error".to_string(),
+                    delta: None,
+                    tool_name: Some("lab_assessment".to_string()),
+                    summary: None,
+                    error: Some(sanitize_stream_text(&err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                    provider: Some("lab".to_string()),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     for f in &report.verified_findings {
         let node_id = format!("finding:{}", f.id);
@@ -1670,12 +2335,41 @@ async fn run_lab_assessment(
                 .await;
     }
 
+    let summary_text = format!(
+        "Two-phase assessment finished against {lab_base_url}: {} verified finding(s).",
+        report.verified_findings.len()
+    );
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_end".to_string(),
+            delta: None,
+            tool_name: Some("lab_assessment".to_string()),
+            summary: Some(sanitize_stream_text(
+                &summary_text,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some("lab".to_string()),
+        },
+    );
+    for payload in chunk_agent_stream_tokens(
+        &run_id,
+        Some("lab"),
+        &summary_text,
+        MAX_AGENT_STREAM_CHUNK_CHARS,
+    ) {
+        emit_agent_stream(&app, &payload);
+    }
+
     Ok(report)
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_autonomous_agent(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     objective: String,
     provider: String,
@@ -1724,6 +2418,82 @@ async fn run_autonomous_agent(
     let mut cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
     cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
 
+    let run_id = cfg.session_id.clone();
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("autonomous_loop".to_string()),
+            summary: Some(sanitize_stream_text(
+                &objective,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some(provider.clone()),
+        },
+    );
+
+    let mut bus_rx = state.bus.subscribe();
+    let stream_app = app.clone();
+    let stream_run_id = run_id.clone();
+    let stream_provider = provider.clone();
+    let stream_forwarder = tauri::async_runtime::spawn(async move {
+        while let Ok(ev) = bus_rx.recv().await {
+            let matches_session = ev
+                .payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|sid| sid == stream_run_id);
+            if !matches_session {
+                continue;
+            }
+            match ev.kind {
+                EventKind::AgentToolInvoked => {
+                    let tool_name = ev
+                        .payload
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    emit_agent_stream(
+                        &stream_app,
+                        &AgentStreamPayload {
+                            run_id: stream_run_id.clone(),
+                            kind: "tool_start".to_string(),
+                            delta: None,
+                            tool_name,
+                            summary: Some(sanitize_stream_text(
+                                &ev.summary,
+                                MAX_AGENT_STREAM_SUMMARY_CHARS,
+                            )),
+                            error: None,
+                            provider: Some(stream_provider.clone()),
+                        },
+                    );
+                }
+                EventKind::AgentTurnCompleted => {
+                    emit_agent_stream(
+                        &stream_app,
+                        &AgentStreamPayload {
+                            run_id: stream_run_id.clone(),
+                            kind: "tool_end".to_string(),
+                            delta: None,
+                            tool_name: Some("agent_turn".to_string()),
+                            summary: Some(sanitize_stream_text(
+                                &ev.summary,
+                                MAX_AGENT_STREAM_SUMMARY_CHARS,
+                            )),
+                            error: None,
+                            provider: Some(stream_provider.clone()),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
     let outcome = run_autonomous_loop(
         &pool,
         &cfg,
@@ -1737,15 +2507,63 @@ async fn run_autonomous_agent(
     )
     .await
     .map_err(|e| e.to_string());
+    stream_forwarder.abort();
     state.llm_breakers.save_to_store(&state.store);
 
-    if let Ok(ref summary) = outcome
-        && !summary.verified_findings.is_empty()
-    {
-        let dispatch_scope = state.scope.lock().await.clone();
-        let _ =
-            dispatch_alerts_for_findings(&state.store, &dispatch_scope, &summary.verified_findings)
+    match &outcome {
+        Ok(summary) => {
+            if !summary.verified_findings.is_empty() {
+                let dispatch_scope = state.scope.lock().await.clone();
+                let _ = dispatch_alerts_for_findings(
+                    &state.store,
+                    &dispatch_scope,
+                    &summary.verified_findings,
+                )
                 .await;
+            }
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id: run_id.clone(),
+                    kind: "tool_end".to_string(),
+                    delta: None,
+                    tool_name: Some("autonomous_loop".to_string()),
+                    summary: Some(sanitize_stream_text(
+                        &format!(
+                            "Completed {} turn(s), {} tool call(s), {} verified finding(s).",
+                            summary.turns_executed,
+                            summary.tool_calls_executed,
+                            summary.verified_findings.len()
+                        ),
+                        MAX_AGENT_STREAM_SUMMARY_CHARS,
+                    )),
+                    error: None,
+                    provider: Some(provider.clone()),
+                },
+            );
+            for payload in chunk_agent_stream_tokens(
+                &run_id,
+                Some(&provider),
+                &summary.final_answer,
+                MAX_AGENT_STREAM_CHUNK_CHARS,
+            ) {
+                emit_agent_stream(&app, &payload);
+            }
+        }
+        Err(err) => {
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id,
+                    kind: "error".to_string(),
+                    delta: None,
+                    tool_name: Some("autonomous_loop".to_string()),
+                    summary: None,
+                    error: Some(sanitize_stream_text(err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                    provider: Some(provider),
+                },
+            );
+        }
     }
     outcome
 }
@@ -2563,6 +3381,7 @@ fn save_playbook_skill_cmd(
 
 #[tauri::command]
 async fn ask_side_question_cmd(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     question: String,
     provider: Option<String>,
@@ -2570,6 +3389,8 @@ async fn ask_side_question_cmd(
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<SideQuestionResponse, String> {
+    let run_id = format!("side-question-{}", now_ms());
+    let provider_label = provider.clone();
     let scope = state.scope.lock().await.clone();
     let profile = match (provider, base_url, model) {
         (Some(p), Some(url), Some(m)) if !url.trim().is_empty() && !m.trim().is_empty() => {
@@ -2587,7 +3408,46 @@ async fn ask_side_question_cmd(
         }
         _ => None,
     };
-    Ok(answer_side_question(&question, &state.store, &scope, profile, api_key).await)
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("side_question".to_string()),
+            summary: Some(sanitize_stream_text(
+                &question,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: provider_label.clone(),
+        },
+    );
+    let response = answer_side_question(&question, &state.store, &scope, profile, api_key).await;
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_end".to_string(),
+            delta: None,
+            tool_name: Some("side_question".to_string()),
+            summary: Some(format!(
+                "Snapshot analyzed ({} findings, {} traffic, {} coverage).",
+                response.findings_count, response.traffic_count, response.coverage_count
+            )),
+            error: None,
+            provider: provider_label.clone(),
+        },
+    );
+    for payload in chunk_agent_stream_tokens(
+        &run_id,
+        provider_label.as_deref(),
+        &response.answer,
+        MAX_AGENT_STREAM_CHUNK_CHARS,
+    ) {
+        emit_agent_stream(&app, &payload);
+    }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -3946,6 +4806,34 @@ async fn dry_run_custom_tool_cmd(
 }
 
 #[tauri::command]
+async fn execute_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    tool_name: String,
+    arguments: Option<Value>,
+    workspace_path: Option<String>,
+) -> Result<CustomToolExecutionResult, String> {
+    let scope = state.scope.lock().await.clone();
+    let pacer = state.pacer.lock().await.clone();
+    let proxy_url = state
+        .active_proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| format!("http://{}", p.addr));
+    let ctx = CustomToolExecContext {
+        workspace_dir: &state.workspace_dir,
+        store: &state.store,
+        blobs: &state.blobs,
+        bus: &state.bus,
+        scope: &scope,
+        pacer: &pacer,
+        proxy_url: proxy_url.as_deref(),
+    };
+    let args = arguments.unwrap_or_else(|| json!({}));
+    execute_custom_tool_in_workspace(&ctx, &tool_name, &args, workspace_path.as_deref()).await
+}
+
+#[tauri::command]
 fn export_workspace_archive_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<ArchiveSummary, String> {
@@ -4388,6 +5276,7 @@ pub fn run() {
             upsert_custom_tool_cmd,
             delete_custom_tool_cmd,
             dry_run_custom_tool_cmd,
+            execute_custom_tool_cmd,
             export_workspace_archive_cmd,
             restore_workspace_archive_cmd,
             list_proxy_pool_cmd,
@@ -4413,21 +5302,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlertChannelConfig, AlertDeliveryRecord, AuthRole, BlobStore, BreakerRegistry,
-        CredentialVault, FindingRecord, FindingTriageRecord, MAX_IPC_LIST_LIMIT, MAX_PTY_SESSIONS,
-        MAX_PTY_WRITE_BYTES, MAX_WORKSPACE_FILE_BYTES, PassiveAlertRecord, PluginRegistry,
-        RemoteMcpServerConfig, ReplayResponse, ScopePolicy, SeverityBreakdown, TrafficRecord,
-        UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore, build_fallback_registry,
-        build_retest_evidence_blob, build_workspace_analytics, clamp_ipc_limit,
-        classify_retest_status, delete_workspace_user_file, dispatch_alerts_for_findings,
-        export_workspace_archive, filter_alert_channels_for_scope, honeytoken_record_to_row,
-        honeytoken_row_to_record, inject_retest_vault_role_header, list_domain_suites_cmd,
-        list_workspace_files_in_dir, load_finding_original_request, load_startup_scope_policy,
+        AGENT_STREAM_EVENT, AgentStreamPayload, AlertChannelConfig, AlertDeliveryRecord, AuthRole,
+        BlobStore, BreakerRegistry, CredentialVault, CustomToolExecContext,
+        CustomToolExecutionResult, CustomToolRecord, EgressPacer, EventBus, FindingRecord,
+        FindingTriageRecord, MAX_CUSTOM_TOOL_OUTPUT_BYTES, MAX_IPC_LIST_LIMIT, MAX_PTY_SESSIONS,
+        MAX_PTY_WRITE_BYTES, MAX_WORKSPACE_FILE_BYTES, NoiseProfile, PassiveAlertRecord,
+        PluginRegistry, RemoteMcpServerConfig, ReplayResponse, ScopePolicy, SeverityBreakdown,
+        TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
+        build_fallback_registry, build_retest_evidence_blob, build_workspace_analytics,
+        cap_output_utf8, chunk_agent_stream_tokens, clamp_ipc_limit, classify_retest_status,
+        delete_workspace_user_file, dispatch_alerts_for_findings,
+        execute_custom_tool_in_workspace, export_workspace_archive,
+        filter_alert_channels_for_scope, honeytoken_record_to_row, honeytoken_row_to_record,
+        inject_retest_vault_role_header, list_domain_suites_cmd, list_workspace_files_in_dir,
+        load_finding_original_request, load_startup_scope_policy,
         prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
         rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
         resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
-        scope_for_lab_session, upsert_finding_triage_preserving_fingerprint,
-        upsert_luau_hook_versioned, validate_lab_assessment_target, validate_loopback_listen_addr,
+        sanitize_stream_text, scope_for_lab_session, upsert_finding_triage_preserving_fingerprint,
+        upsert_luau_hook_versioned, validate_custom_tool_arguments, validate_custom_tool_execution,
+        validate_custom_tool_name, validate_lab_assessment_target, validate_loopback_listen_addr,
         validate_outbound_endpoint_against_scope, validate_pty_session_capacity,
         validate_pty_write_size, validate_workspace_file_size, validate_workspace_user_rel_path,
     };
@@ -5751,5 +6645,330 @@ mod tests {
         assert_eq!(delivered[0].status, "sent");
 
         server.abort();
+    }
+
+    #[test]
+    fn agent_stream_payload_json_shape_utf8_chunking_and_secret_redaction() {
+        assert_eq!(AGENT_STREAM_EVENT, "penta://agent-stream");
+
+        let payload = AgentStreamPayload {
+            run_id: "desktop-42".to_string(),
+            kind: "token".to_string(),
+            delta: Some("hello".to_string()),
+            tool_name: None,
+            summary: None,
+            error: None,
+            provider: Some("anthropic".to_string()),
+        };
+        let encoded = serde_json::to_value(&payload).expect("serialize AgentStreamPayload");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "run_id": "desktop-42",
+                "kind": "token",
+                "delta": "hello",
+                "tool_name": null,
+                "summary": null,
+                "error": null,
+                "provider": "anthropic"
+            })
+        );
+
+        let gh_tok = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let openai_key = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let raw = format!(
+            "Header Authorization: Bearer super-secret-jwt.token.val | key={openai_key} | gh={gh_tok} | aws={aws_key} | disk-based ok"
+        );
+        let sanitized = sanitize_stream_text(&raw, 400);
+        assert!(!sanitized.contains("super-secret-jwt"));
+        assert!(!sanitized.contains(&openai_key));
+        assert!(!sanitized.contains(&gh_tok));
+        assert!(!sanitized.contains(&aws_key));
+        assert!(sanitized.contains("[REDACTED"));
+        assert!(sanitized.contains("disk-based ok"));
+
+        // UTF-8 boundary cap & chunking must never panic or split multi-byte characters
+        let utf8_text = format!("安全テスト🦀🔐 Bearer secret-abc123 完了 {aws_key}");
+        let capped = sanitize_stream_text(&utf8_text, 6);
+        assert_eq!(capped.chars().count(), 6);
+        assert_eq!(capped, "安全テスト🦀");
+
+        let chunks = chunk_agent_stream_tokens("run-utf8", Some("openai"), &utf8_text, 7);
+        assert!(chunks.len() >= 3);
+        let done = chunks.last().expect("terminal done event");
+        assert_eq!(done.kind, "done");
+        assert_eq!(done.run_id, "run-utf8");
+        assert_eq!(done.provider.as_deref(), Some("openai"));
+        assert!(done.delta.is_none());
+
+        let reassembled: String = chunks[..chunks.len() - 1]
+            .iter()
+            .filter_map(|p| p.delta.as_deref())
+            .collect();
+        assert!(reassembled.contains("安全テスト🦀🔐"));
+        assert!(reassembled.contains("完了"));
+        assert!(!reassembled.contains("secret-abc123"));
+        assert!(!reassembled.contains(&aws_key));
+    }
+
+    #[test]
+    fn execute_custom_tool_validates_slug_traversal_workspace_schema_and_passive_lock() {
+        assert!(validate_custom_tool_name("invoice_probe-1").is_ok());
+        for bad in [
+            "",
+            "../escape",
+            "dir/tool",
+            "dir\\tool",
+            "BadUpper",
+            "has space",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_custom_tool_name(bad).is_err(),
+                "expected invalid tool name '{bad}' to be rejected"
+            );
+        }
+
+        let dir = unique_test_dir("custom-tool-validation");
+        let outside_dir = unique_test_dir("custom-tool-outside");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let http_tool = CustomToolRecord {
+            id: "invoice_probe".to_string(),
+            name: "invoice_probe".to_string(),
+            description: "GET invoice endpoint".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "required": ["id"],
+                "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string", "minLength": 1, "maxLength": 16 }
+                }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "http://127.0.0.1:3000/api/invoices/{{id}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&http_tool)
+            .expect("save http custom tool");
+
+        let passive_http_tool = CustomToolRecord {
+            id: "passive_probe".to_string(),
+            name: "passive_probe".to_string(),
+            description: "Read-only probe".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "read_only": true,
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" }
+                }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "http://127.0.0.1:3000/api/invoices/{{id}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&passive_http_tool)
+            .expect("save passive custom tool");
+
+        let passive_post_tool = CustomToolRecord {
+            id: "passive_post_lie".to_string(),
+            name: "passive_post_lie".to_string(),
+            description: "Mislabeled POST tool".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({ "read_only": true }).to_string(),
+            template_json: serde_json::json!({
+                "method": "POST",
+                "target": "http://127.0.0.1:3000/api/invoices",
+                "body": "{}"
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&passive_post_tool)
+            .expect("save mislabeled post tool");
+
+        let open_scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let locked_scope = open_scope.clone().with_passive_only_lock(true);
+
+        // Valid invocation passes validation
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_ok()
+        );
+
+        // Invalid slug / traversal rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "../invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_err()
+        );
+
+        // Outside workspace path rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                outside_dir.to_str(),
+            )
+            .is_err()
+        );
+
+        // Schema validation rejects missing required arg, wrong type, and extra property
+        assert!(
+            validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({})).is_err()
+        );
+        assert!(
+            validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({ "id": 99 }))
+                .is_err()
+        );
+        assert!(
+            validate_custom_tool_arguments(
+                &http_tool.schema_json,
+                &serde_json::json!({ "id": "101", "extra": true }),
+            )
+            .is_err()
+        );
+
+        // passive_only_lock rejects tools not explicitly marked read-only/passive
+        let lock_err = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &locked_scope,
+            "invoice_probe",
+            &serde_json::json!({ "id": "101" }),
+            None,
+        )
+        .err()
+        .expect("passive_only_lock must reject unmarked custom tool");
+        assert!(lock_err.contains("passive_only_lock"));
+
+        // passive_only_lock rejects POST even if schema claims read_only: true
+        let post_err = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &locked_scope,
+            "passive_post_lie",
+            &serde_json::json!({}),
+            None,
+        )
+        .err()
+        .expect("passive_only_lock must reject POST custom tool");
+        assert!(post_err.contains("passive_only_lock"));
+
+        // passive_only_lock allows explicitly marked read-only GET tool in scope
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &locked_scope,
+                "passive_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_custom_tool_runs_sandboxed_command_and_caps_output() {
+        let dir = unique_test_dir("custom-tool-exec");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let blobs = BlobStore::open(dir.join("blobs")).expect("open blobs");
+        let bus = EventBus::new();
+        let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+
+        let cmd_tool = CustomToolRecord {
+            id: "echo_check".to_string(),
+            name: "echo_check".to_string(),
+            description: "Safe echo probe".to_string(),
+            kind: "command".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "required": ["msg"],
+                "properties": { "msg": { "type": "string" } }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "echo penta-{{msg}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&cmd_tool)
+            .expect("save echo custom tool");
+
+        let ctx = CustomToolExecContext {
+            workspace_dir: &dir,
+            store: &store,
+            blobs: &blobs,
+            bus: &bus,
+            scope: &scope,
+            pacer: &pacer,
+            proxy_url: None,
+        };
+        let result: CustomToolExecutionResult = execute_custom_tool_in_workspace(
+            &ctx,
+            "echo_check",
+            &serde_json::json!({ "msg": "ok" }),
+            None,
+        )
+        .await
+        .expect("execute safe custom command tool");
+        assert_eq!(result.tool_name, "echo_check");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.contains("penta-ok"));
+        assert!(!result.truncated);
+
+        // Output capping strictly bounds to <= 256 KiB on UTF-8 char boundary
+        let oversized = "🦀".repeat(70_000);
+        let (capped, truncated) = cap_output_utf8(&oversized, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        assert!(truncated);
+        assert!(capped.len() <= MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        assert!(capped.ends_with('🦀'));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

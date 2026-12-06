@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { FindingsPane } from "./components/FindingsPane";
+import { FindingsPane, formatTrafficEntryForTemplateTest } from "./components/FindingsPane";
 import { ProtectionPane } from "./components/ProtectionPane";
 import { buildWorkflowCliCommand, WorkflowPane } from "./components/WorkflowPane";
-import type { FindingItem } from "./lib/types";
+import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
+import type { FindingItem, TrafficEntry } from "./lib/types";
 
 const FORBIDDEN_TAILWIND_OR_BROKEN_VARS = [
   "bg-[var(",
@@ -140,5 +141,73 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
     expect(filledHtml).toContain("F-009");
     expect(filledHtml).toContain("fixed");
     expect(filledHtml).toContain("Retest");
+  });
+
+  it("renders FindingsPane YAML template Traffic History picker for empty and populated traffic and formats entries accurately", () => {
+    const emptyTemplatesHtml = renderToStaticMarkup(
+      <FindingsPane
+        findings={[]}
+        initialView="templates"
+        trafficHistory={[]}
+        onSendToTerminal={() => {}}
+        onOpenInRepeater={() => {}}
+        onStartLab={() => {}}
+      />,
+    );
+    assertNoTailwindOrBrokenTokens(emptyTemplatesHtml, "FindingsPane (templates empty)");
+    assertCspSafeMarkup(emptyTemplatesHtml, "FindingsPane (templates empty)");
+    expect(emptyTemplatesHtml).toContain(
+      'aria-label="Select recorded traffic entry for template test"',
+    );
+    expect(emptyTemplatesHtml).toContain("No recorded traffic history available");
+
+    const populatedTemplatesHtml = renderToStaticMarkup(
+      <FindingsPane
+        findings={[]}
+        initialView="templates"
+        trafficHistory={LAB_SAMPLE_TRAFFIC}
+        onSendToTerminal={() => {}}
+        onOpenInRepeater={() => {}}
+        onStartLab={() => {}}
+      />,
+    );
+    assertNoTailwindOrBrokenTokens(populatedTemplatesHtml, "FindingsPane (templates populated)");
+    assertCspSafeMarkup(populatedTemplatesHtml, "FindingsPane (templates populated)");
+    expect(populatedTemplatesHtml).toContain("Select recorded traffic entry…");
+    expect(populatedTemplatesHtml).toContain("#1 GET 127.0.0.1:3000/api/invoices/101 (200)");
+    expect(populatedTemplatesHtml).toContain("#3 GET 127.0.0.1:3000/api/products/search?q=apple");
+
+    const firstSample = LAB_SAMPLE_TRAFFIC[0];
+    expect(firstSample).toBeDefined();
+    if (firstSample) {
+      const formattedRaw = formatTrafficEntryForTemplateTest(firstSample);
+      expect(formattedRaw.id).toBe(1);
+      expect(formattedRaw.method).toBe("GET");
+      expect(formattedRaw.url).toBe("http://127.0.0.1:3000/api/invoices/101");
+      expect(formattedRaw.statusCode).toBe(200);
+      expect(formattedRaw.headers["Content-Type"]).toBe("application/json");
+      expect(formattedRaw.bodyPreview).toContain('"owner":"alice"');
+      expect(formattedRaw.requestSummary).toBe(
+        "GET http://127.0.0.1:3000/api/invoices/101 -> HTTP 200",
+      );
+    }
+
+    const jsonHeaderEntry: TrafficEntry = {
+      id: 42,
+      method: "post",
+      host: "api.example.test:443",
+      path: "v2/debug",
+      statusCode: 500,
+      requestRaw: "POST /v2/debug\n{}",
+      responseRaw:
+        'HTTP 500\n{"server":"Werkzeug/3.0","x-debug":"true"}\n\nWerkzeug Debugger active',
+      headersJson: '{"server":"Werkzeug/3.0","x-debug":"true"}',
+    };
+    const formattedJson = formatTrafficEntryForTemplateTest(jsonHeaderEntry);
+    expect(formattedJson.method).toBe("POST");
+    expect(formattedJson.url).toBe("https://api.example.test:443/v2/debug");
+    expect(formattedJson.statusCode).toBe(500);
+    expect(formattedJson.headers).toEqual({ server: "Werkzeug/3.0", "x-debug": "true" });
+    expect(formattedJson.bodyPreview).toBe("Werkzeug Debugger active");
   });
 });
