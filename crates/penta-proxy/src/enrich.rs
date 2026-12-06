@@ -2,16 +2,32 @@
 //! inspired by ARTEX (`enrich/enrich.go`). Writes discovered IPs, origins, and security header
 //! posture directly back into the `penta-core` Asset Graph.
 
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use penta_core::{Actor, AssetKind, AssetNode, EventBus, EventKind, WorkspaceStore};
-use penta_policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
+
+/// Default TTL (seconds) before a previously enriched host is eligible for re-enrichment.
+pub const DEFAULT_AUTO_ENRICH_TTL_SECS: u64 = 300;
+/// Upper bound on `AutoEnricherConfig::ttl_secs` (24 hours).
+pub const MAX_AUTO_ENRICH_TTL_SECS: u64 = 86_400;
+/// Default maximum number of cached host timestamps held by `AutoEnricher`.
+pub const DEFAULT_AUTO_ENRICH_MAX_CACHE_ENTRIES: usize = 1024;
+/// Hard upper bound on `AutoEnricherConfig::max_cache_entries`.
+pub const MAX_AUTO_ENRICH_CACHE_ENTRIES: usize = 16_384;
+/// Default maximum concurrent enrichments permitted by `AutoEnricher`.
+pub const DEFAULT_AUTO_ENRICH_MAX_CONCURRENCY: usize = 4;
+/// Hard upper bound on `AutoEnricherConfig::max_concurrency`.
+pub const MAX_AUTO_ENRICH_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetEnrichmentResult {
@@ -24,6 +40,259 @@ pub struct AssetEnrichmentResult {
     pub missing_security_headers: Vec<String>,
     pub nodes_added: usize,
     pub edges_added: usize,
+}
+
+/// Alias for `AssetEnrichmentResult`.
+pub type EnrichmentResult = AssetEnrichmentResult;
+
+/// Bounded configuration for scope-gated background `AutoEnricher`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoEnricherConfig {
+    pub ttl_secs: u64,
+    pub max_cache_entries: usize,
+    pub max_concurrency: usize,
+}
+
+impl Default for AutoEnricherConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: DEFAULT_AUTO_ENRICH_TTL_SECS,
+            max_cache_entries: DEFAULT_AUTO_ENRICH_MAX_CACHE_ENTRIES,
+            max_concurrency: DEFAULT_AUTO_ENRICH_MAX_CONCURRENCY,
+        }
+    }
+}
+
+impl AutoEnricherConfig {
+    /// Clamp TTL, cache size, and concurrency strictly within safe operational bounds.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            ttl_secs: self.ttl_secs.min(MAX_AUTO_ENRICH_TTL_SECS),
+            max_cache_entries: self
+                .max_cache_entries
+                .clamp(1, MAX_AUTO_ENRICH_CACHE_ENTRIES),
+            max_concurrency: self.max_concurrency.clamp(1, MAX_AUTO_ENRICH_CONCURRENCY),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AutoEnricherCache {
+    last_enriched: HashMap<String, Instant>,
+    in_flight: HashSet<String>,
+}
+
+struct InFlightGuard {
+    cache: Arc<Mutex<AutoEnricherCache>>,
+    host_key: Option<String>,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.host_key = None;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.host_key.take() {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight.remove(&key);
+        }
+    }
+}
+
+/// Thread-safe, scope-gated, TTL-cached, and concurrency-bounded background asset enricher.
+#[derive(Debug, Clone)]
+pub struct AutoEnricher {
+    config: AutoEnricherConfig,
+    store: WorkspaceStore,
+    bus: Option<EventBus>,
+    cache: Arc<Mutex<AutoEnricherCache>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl AutoEnricher {
+    /// Construct a new bounded `AutoEnricher` backed by `store` and an optional `EventBus`.
+    #[must_use]
+    pub fn new(config: AutoEnricherConfig, store: WorkspaceStore, bus: Option<EventBus>) -> Self {
+        let clamped = config.clamped();
+        Self {
+            config: clamped,
+            store,
+            bus,
+            cache: Arc::new(Mutex::new(AutoEnricherCache::default())),
+            semaphore: Arc::new(Semaphore::new(clamped.max_concurrency)),
+        }
+    }
+
+    /// Return the clamped effective configuration.
+    #[must_use]
+    pub const fn config(&self) -> AutoEnricherConfig {
+        self.config
+    }
+
+    /// Return the current number of cached host entries.
+    #[must_use]
+    pub fn cached_host_count(&self) -> usize {
+        self.lock_cache().last_enriched.len()
+    }
+
+    /// Verify that `host` is allowed by `scope` (and not denied or blocked by SSRF IP rules)
+    /// and is either unseen or past `ttl_secs` and not currently being enriched.
+    #[must_use]
+    pub fn should_enrich(&self, host: &str, scope: &ScopePolicy) -> bool {
+        let key = normalize_host_key(host);
+        if key.is_empty() || !is_host_allowed_for_enrichment(&key, scope) {
+            return false;
+        }
+        let guard = self.lock_cache();
+        if guard.in_flight.contains(&key) {
+            return false;
+        }
+        let ttl = Duration::from_secs(self.config.ttl_secs);
+        match guard.last_enriched.get(&key) {
+            Some(ts) => ts.elapsed() >= ttl,
+            None => true,
+        }
+    }
+
+    /// Deduplicate concurrent/recent enrichments for the host in `url` and, when allowed by
+    /// `scope` and due past TTL, execute `enrich_asset_target` under the concurrency semaphore.
+    ///
+    /// Returns `None` if the target is invalid, out-of-scope/denied, recently enriched within
+    /// `ttl_secs`, or already being enriched concurrently.
+    pub async fn enrich_if_needed(
+        &self,
+        url: &str,
+        scope: &ScopePolicy,
+    ) -> Option<Result<AssetEnrichmentResult, String>> {
+        let (normalized, parsed) = normalize_target_url(url).ok()?;
+        let host_key = host_key_from_url(&parsed)?;
+        if !is_host_allowed_for_enrichment(&host_key, scope) {
+            return None;
+        }
+
+        let ttl = Duration::from_secs(self.config.ttl_secs);
+        {
+            let mut guard = self.lock_cache();
+            if guard.in_flight.contains(&host_key) {
+                return None;
+            }
+            if let Some(ts) = guard.last_enriched.get(&host_key)
+                && ts.elapsed() < ttl
+            {
+                return None;
+            }
+            guard.in_flight.insert(host_key.clone());
+        }
+
+        let mut in_flight_guard = InFlightGuard {
+            cache: Arc::clone(&self.cache),
+            host_key: Some(host_key.clone()),
+        };
+
+        let Ok(_permit) = self.semaphore.acquire().await else {
+            return None;
+        };
+
+        let result = enrich_asset_target(&normalized, scope, &self.store, self.bus.as_ref()).await;
+
+        {
+            let mut guard = self.lock_cache();
+            guard.in_flight.remove(&host_key);
+            in_flight_guard.disarm();
+            if result.is_ok() {
+                record_enriched_host(
+                    &mut guard,
+                    host_key,
+                    Instant::now(),
+                    ttl,
+                    self.config.max_cache_entries,
+                );
+            }
+        }
+
+        Some(result)
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, AutoEnricherCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn normalize_host_key(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_key_from_url(parsed: &Url) -> Option<String> {
+    let host = parsed.host_str()?;
+    let normalized = normalize_host_key(host);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{normalized}:{port}"),
+        None => normalized,
+    })
+}
+
+fn extract_bare_ip(host_key: &str) -> Option<IpAddr> {
+    if let Some(bracketed) = host_key.strip_prefix('[') {
+        let inner = bracketed.split(']').next()?;
+        return inner.parse::<IpAddr>().ok();
+    }
+    if let Ok(ip) = host_key.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (host_part, _port) = host_key.rsplit_once(':')?;
+    host_part.parse::<IpAddr>().ok()
+}
+
+fn is_host_allowed_for_enrichment(host_key: &str, scope: &ScopePolicy) -> bool {
+    if scope.evaluate_host(host_key, ActionRisk::Passive) != PolicyDecision::Allow {
+        return false;
+    }
+    if let Some(ip) = extract_bare_ip(host_key)
+        && !scope.is_dial_ip_allowed(ip)
+    {
+        return false;
+    }
+    true
+}
+
+fn record_enriched_host(
+    cache: &mut AutoEnricherCache,
+    host_key: String,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    if !cache.last_enriched.contains_key(&host_key) && cache.last_enriched.len() >= max_entries {
+        cache
+            .last_enriched
+            .retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+        while cache.last_enriched.len() >= max_entries {
+            let oldest_key = cache
+                .last_enriched
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    cache.last_enriched.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    cache.last_enriched.insert(host_key, now);
 }
 
 const RECOMMENDED_SECURITY_HEADERS: &[&str] = &[

@@ -12,10 +12,201 @@ use penta_core::{
     render_alert_payload, should_dispatch_alert,
 };
 use penta_policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of delivery attempts permitted by `AlertRetryPolicy`.
+pub const MAX_ALERT_RETRY_ATTEMPTS: usize = 4;
+/// Maximum backoff delay in milliseconds permitted by `AlertRetryPolicy`.
+pub const MAX_ALERT_RETRY_BACKOFF_MS: u64 = 5_000;
+
+/// Bounded exponential backoff retry policy for outbound alert webhook deliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRetryPolicy {
+    pub max_attempts: usize,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl Default for AlertRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 2_000,
+        }
+    }
+}
+
+impl AlertRetryPolicy {
+    /// Clamp retry attempts to `1..=4` and backoff bounds to `<= 5_000` ms so callers cannot hang.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        let max_attempts = self.max_attempts.clamp(1, MAX_ALERT_RETRY_ATTEMPTS);
+        let max_backoff_ms = self.max_backoff_ms.min(MAX_ALERT_RETRY_BACKOFF_MS);
+        let initial_backoff_ms = self.initial_backoff_ms.min(max_backoff_ms);
+        Self {
+            max_attempts,
+            initial_backoff_ms,
+            max_backoff_ms,
+        }
+    }
+
+    /// Compute the bounded exponential backoff delay before retry `retry_index` (0-based).
+    #[must_use]
+    pub fn backoff_duration(self, retry_index: usize) -> Duration {
+        let clamped = self.clamped();
+        let shift = u32::try_from(retry_index).unwrap_or(u32::MAX).min(16);
+        let factor = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let delay_ms = clamped
+            .initial_backoff_ms
+            .saturating_mul(factor)
+            .min(clamped.max_backoff_ms);
+        Duration::from_millis(delay_ms)
+    }
+}
+
+/// Summary report returned after attempting alert delivery with retries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertDeliveryAttemptReport {
+    pub delivered: bool,
+    pub attempts: usize,
+    pub final_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+
+enum WebhookAttemptError {
+    Permanent(String),
+    Transient(String),
+}
+
+impl WebhookAttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Permanent(msg) | Self::Transient(msg) => msg,
+        }
+    }
+
+    const fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+}
+
+const fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
+
+/// Retry delivery of a JSON webhook payload using bounded exponential backoff for transient
+/// failures only (HTTP 429, 5xx, or transport/timeout errors).
+///
+/// Never retries SSRF rejections, scope blocks, invalid URLs, redirects, or non-429 4xx errors.
+/// Enforces dial-time SSRF / `PinnedResolver` / `allow_local_webhook` checks on every attempt.
+pub async fn retry_alert_delivery(
+    endpoint_url: &str,
+    payload: &serde_json::Value,
+    allow_local_webhook: bool,
+    retry_policy: &AlertRetryPolicy,
+) -> AlertDeliveryAttemptReport {
+    let policy = retry_policy.clamped();
+    let mut attempts = 0_usize;
+    let mut final_status = None;
+    let mut last_error = None;
+
+    for attempt_idx in 0..policy.max_attempts {
+        attempts = attempt_idx + 1;
+        match send_pinned_webhook(endpoint_url, payload, allow_local_webhook).await {
+            Ok(status) if (200..300).contains(&status) => {
+                return AlertDeliveryAttemptReport {
+                    delivered: true,
+                    attempts,
+                    final_status: Some(status),
+                    last_error: None,
+                };
+            }
+            Ok(status) => {
+                final_status = Some(status);
+                last_error = Some(format!("Webhook returned HTTP {status}"));
+                if !is_transient_http_status(status) {
+                    break;
+                }
+            }
+            Err(err) => {
+                let transient = err.is_transient();
+                final_status = None;
+                last_error = Some(err.into_message());
+                if !transient {
+                    break;
+                }
+            }
+        }
+
+        if attempt_idx + 1 < policy.max_attempts {
+            let delay = policy.backoff_duration(attempt_idx);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    AlertDeliveryAttemptReport {
+        delivered: false,
+        attempts,
+        final_status,
+        last_error,
+    }
+}
+
+/// Deliver an `AlertSnapshot` to a single configured `AlertChannelConfig` with bounded retries
+/// for transient failures, enforcing SSRF checks on every attempt and optionally recording the
+/// final delivery outcome in `WorkspaceStore`.
+pub async fn deliver_alert_with_retry(
+    channel: &AlertChannelConfig,
+    alert: &AlertSnapshot,
+    allow_local_webhook: bool,
+    retry_policy: &AlertRetryPolicy,
+    store: Option<&WorkspaceStore>,
+) -> AlertDeliveryAttemptReport {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    let payload = render_alert_payload(channel.kind, alert);
+    let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let started = Instant::now();
+
+    let report = retry_alert_delivery(
+        &channel.endpoint_url,
+        &payload,
+        allow_local_webhook,
+        retry_policy,
+    )
+    .await;
+
+    if let Some(st) = store {
+        let latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        let record = AlertDeliveryRecord {
+            id: 0,
+            channel_id: channel.id.clone(),
+            channel_name: channel.name.clone(),
+            timestamp_ms: ts,
+            status: if report.delivered {
+                "sent".to_string()
+            } else {
+                "failed".to_string()
+            },
+            http_status: report.final_status,
+            latency_ms,
+            error_text: report.last_error.clone().unwrap_or_default(),
+            payload_json,
+        };
+        let _ = st.record_alert_delivery(&record);
+    }
+
+    report
+}
 
 /// Dispatch an `AlertSnapshot` to a single configured `AlertChannelConfig`, enforcing
 /// dial-time SSRF protection and recording the delivery outcome in `WorkspaceStore`.
@@ -67,7 +258,7 @@ pub async fn dispatch_alert_channel(
             status: "failed".to_string(),
             http_status: None,
             latency_ms,
-            error_text: err,
+            error_text: err.into_message(),
             payload_json,
         },
     };
@@ -110,16 +301,19 @@ async fn send_pinned_webhook(
     endpoint_url: &str,
     payload: &serde_json::Value,
     allow_local: bool,
-) -> Result<u16, String> {
+) -> Result<u16, WebhookAttemptError> {
     let masked_endpoint = mask_webhook_endpoint(endpoint_url);
-    let parsed = Url::parse(endpoint_url.trim())
-        .map_err(|e| format!("Invalid webhook URL ({masked_endpoint}): {e}"))?;
+    let parsed = Url::parse(endpoint_url.trim()).map_err(|e| {
+        WebhookAttemptError::Permanent(format!("Invalid webhook URL ({masked_endpoint}): {e}"))
+    })?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Only http/https alert webhooks are permitted".to_string());
+        return Err(WebhookAttemptError::Permanent(
+            "Only http/https alert webhooks are permitted".to_string(),
+        ));
     }
     let raw_host = parsed
         .host_str()
-        .ok_or_else(|| "Missing host in webhook URL".to_string())?;
+        .ok_or_else(|| WebhookAttemptError::Permanent("Missing host in webhook URL".to_string()))?;
     let bare_host = raw_host.trim_matches(['[', ']']);
     let is_ipv6 = bare_host.contains(':');
     let port = parsed.port_or_known_default().unwrap_or(443);
@@ -139,16 +333,21 @@ async fn send_pinned_webhook(
     };
 
     let policy = ScopePolicy::new(vec![scope_entry], vec![], allow_local);
-    let resolver =
-        PinnedResolver::from_system().map_err(|e| format!("DNS resolver init failed: {e}"))?;
+    let resolver = PinnedResolver::from_system()
+        .map_err(|e| WebhookAttemptError::Permanent(format!("DNS resolver init failed: {e}")))?;
     let pinned = resolver
         .resolve_and_pin(&policy, &resolve_host, port, ActionRisk::Passive)
         .await
-        .map_err(|e| format!("SSRF guard blocked webhook host ({masked_endpoint}): {e}"))?;
-    let addr = pinned
-        .first()
-        .copied()
-        .ok_or_else(|| format!("SSRF guard returned no addresses for {masked_endpoint}"))?;
+        .map_err(|e| {
+            WebhookAttemptError::Permanent(format!(
+                "SSRF guard blocked webhook host ({masked_endpoint}): {e}"
+            ))
+        })?;
+    let addr = pinned.first().copied().ok_or_else(|| {
+        WebhookAttemptError::Permanent(format!(
+            "SSRF guard returned no addresses for {masked_endpoint}"
+        ))
+    })?;
 
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -158,19 +357,19 @@ async fn send_pinned_webhook(
     if bare_host.parse::<IpAddr>().is_err() {
         builder = builder.resolve(bare_host, addr);
     }
-    let client = builder
-        .build()
-        .map_err(|e| format!("HTTP client build failed: {}", e.without_url()))?;
+    let client = builder.build().map_err(|e| {
+        WebhookAttemptError::Permanent(format!("HTTP client build failed: {}", e.without_url()))
+    })?;
     let resp = client
         .post(parsed.as_str())
         .json(payload)
         .send()
         .await
         .map_err(|e| {
-            format!(
+            WebhookAttemptError::Transient(format!(
                 "Webhook delivery to {masked_endpoint} failed: {}",
                 e.without_url()
-            )
+            ))
         })?;
     Ok(resp.status().as_u16())
 }
