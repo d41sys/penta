@@ -25,6 +25,8 @@ struct MockMcpServerState {
     call_hits: AtomicUsize,
     mutate_schema: AtomicBool,
     oversized_response: AtomicBool,
+    oversized_padding_response: AtomicBool,
+    call_jsonrpc_error: AtomicBool,
     too_many_tools: AtomicBool,
     duplicate_tools: AtomicBool,
 }
@@ -36,6 +38,8 @@ impl MockMcpServerState {
             call_hits: AtomicUsize::new(0),
             mutate_schema: AtomicBool::new(false),
             oversized_response: AtomicBool::new(false),
+            oversized_padding_response: AtomicBool::new(false),
+            call_jsonrpc_error: AtomicBool::new(false),
             too_many_tools: AtomicBool::new(false),
             duplicate_tools: AtomicBool::new(false),
         })
@@ -151,7 +155,21 @@ async fn spawn_mock_mcp_server(
                     "tools/call" => {
                         state.call_hits.fetch_add(1, Ordering::SeqCst);
                         let tool_name = rpc["params"]["name"].as_str().unwrap_or("");
-                        if state.oversized_response.load(Ordering::SeqCst) {
+                        if state.call_jsonrpc_error.load(Ordering::SeqCst) {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "tool execution failed" }
+                            })
+                        } else if state.oversized_padding_response.load(Ordering::SeqCst) {
+                            let giant_pad = "P".repeat(MAX_REMOTE_MCP_RESPONSE_BYTES + 8192);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "padding": giant_pad,
+                                "result": { "ok": true }
+                            })
+                        } else if state.oversized_response.load(Ordering::SeqCst) {
                             let giant = "A".repeat(MAX_REMOTE_MCP_RESPONSE_BYTES + 4096);
                             json!({
                                 "jsonrpc": "2.0",
@@ -622,6 +640,105 @@ async fn remote_mcp_enforces_scope_caps_and_pin_limits_fail_closed()
         reg_err,
         Err(RemoteMcpError::RugPullDetected { .. })
     ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_mcp_streaming_padding_cap_jsonrpc_error_live_dups_and_header_injection_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = MockMcpServerState::new();
+    let addr = spawn_mock_mcp_server(Arc::clone(&state)).await?;
+    let endpoint_url = format!("http://{addr}/mcp");
+    let lab_policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+
+    // 1. Reject auth_header containing CR/LF or NUL and server_name with whitespace/CR/LF BEFORE dial.
+    state.total_hits.store(0, Ordering::SeqCst);
+    let mut bad_cfg_agent = AutonomousAgent::new(AutonomousConfig::new("sess-invalid-cfg"));
+    for invalid_cfg in [
+        RemoteMcpEndpointConfig::new("valid_srv", &endpoint_url)
+            .with_auth_header("Bearer tok\r\nX-Injected: evil"),
+        RemoteMcpEndpointConfig::new("valid_srv", &endpoint_url)
+            .with_auth_header("Bearer tok\0nul"),
+        RemoteMcpEndpointConfig::new(" leading_space", &endpoint_url),
+        RemoteMcpEndpointConfig::new("trailing_space ", &endpoint_url),
+        RemoteMcpEndpointConfig::new("bad\r\nname", &endpoint_url),
+    ] {
+        let err = bad_cfg_agent
+            .discover_and_pin_remote_mcp_tools(invalid_cfg, &lab_policy)
+            .await;
+        assert!(
+            matches!(err, Err(RemoteMcpError::InvalidConfig(_))),
+            "expected InvalidConfig, got {err:?}"
+        );
+    }
+    assert_eq!(
+        state.total_hits.load(Ordering::SeqCst),
+        0,
+        "invalid endpoint configs must fail before any HTTP dial"
+    );
+
+    // Pin cleanly on a valid server config.
+    let cfg = RemoteMcpEndpointConfig::new("strict_srv", &endpoint_url)
+        .with_read_only_tools(vec!["lookup_cve".to_string()]);
+    let mut agent = AutonomousAgent::new(AutonomousConfig::new("sess-strict-call"));
+    agent
+        .discover_and_pin_remote_mcp_tools(cfg, &lab_policy)
+        .await?;
+    let qualified = qualified_remote_mcp_tool_name("strict_srv", "lookup_cve");
+
+    // 2. >256 KiB `tools/call` HTTP body with non-`result` JSON padding must be rejected at
+    //    the streaming HTTP layer with `ResponseTooLarge` (even though `result` is tiny).
+    state
+        .oversized_padding_response
+        .store(true, Ordering::SeqCst);
+    let pad_err = agent
+        .invoke_remote_mcp_tool_guarded(
+            &qualified,
+            &json!({ "cve_id": "CVE-2026-5001" }),
+            &lab_policy,
+        )
+        .await;
+    assert!(matches!(
+        pad_err,
+        Err(RemoteMcpError::ResponseTooLarge { .. })
+    ));
+    state
+        .oversized_padding_response
+        .store(false, Ordering::SeqCst);
+
+    // 3. JSON-RPC `"error"` from `tools/call` must return `Err(RemoteMcpError::Protocol(_))`, never `Ok(null)`.
+    state.call_jsonrpc_error.store(true, Ordering::SeqCst);
+    let rpc_err = agent
+        .invoke_remote_mcp_tool_guarded(
+            &qualified,
+            &json!({ "cve_id": "CVE-2026-5002" }),
+            &lab_policy,
+        )
+        .await;
+    assert!(matches!(rpc_err, Err(RemoteMcpError::Protocol(_))));
+    state.call_jsonrpc_error.store(false, Ordering::SeqCst);
+
+    // 4. Duplicate tool names injected on live `tools/list` re-check must be rejected before `tools/call`.
+    state.duplicate_tools.store(true, Ordering::SeqCst);
+    state.call_hits.store(0, Ordering::SeqCst);
+    let live_dup_err = agent
+        .invoke_remote_mcp_tool_guarded(
+            &qualified,
+            &json!({ "cve_id": "CVE-2026-5003" }),
+            &lab_policy,
+        )
+        .await;
+    assert!(matches!(
+        live_dup_err,
+        Err(RemoteMcpError::DuplicateToolPin { .. })
+    ));
+    assert_eq!(
+        state.call_hits.load(Ordering::SeqCst),
+        0,
+        "tools/call must not execute when live tools/list contains duplicates"
+    );
+    state.duplicate_tools.store(false, Ordering::SeqCst);
 
     Ok(())
 }
