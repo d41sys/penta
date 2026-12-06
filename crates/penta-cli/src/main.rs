@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,7 +23,7 @@ use penta_core::{
     load_manifest, redact_enriched_findings,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
-use penta_plugins::{JsonRpcRequest, PluginRegistry, handle_mcp_server_request};
+use penta_plugins::{JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request};
 use penta_policy::ScopePolicy;
 use penta_protect::keychain::EncryptedFileKeySealer;
 use penta_protect::{
@@ -36,6 +37,13 @@ use penta_workflow::{
     load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
+
+const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WORKFLOW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HAR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -500,21 +508,216 @@ impl ExportRedactor for CliExportRedactor {
     }
 }
 
+fn is_rfc9110_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     for raw in raw_headers {
+        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(format!(
+                "invalid --header {raw:?}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
+            ));
+        }
         let Some((name, value)) = raw.split_once(':') else {
             return Err(format!(
-                "invalid --header '{raw}': expected 'Name: Value' format"
+                "invalid --header {raw:?}: expected 'Name: Value' format"
             ));
         };
-        let key = name.trim();
-        if key.is_empty() {
-            return Err(format!("invalid --header '{raw}': header name is empty"));
+        if name.trim().is_empty() {
+            return Err(format!("invalid --header {raw:?}: header name is empty"));
         }
-        map.insert(key.to_string(), value.trim().to_string());
+        if !name.bytes().all(is_rfc9110_tchar) {
+            return Err(format!(
+                "invalid --header {raw:?}: header name '{name}' contains invalid RFC 9110 §5.6.2 token character(s)"
+            ));
+        }
+        map.insert(
+            name.to_string(),
+            value.trim_matches([' ', '\t']).to_string(),
+        );
     }
     Ok(map)
+}
+
+fn validate_loopback_listen_addr(raw: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw.parse().map_err(|e| {
+        format!("invalid --listen address '{raw}': expected <ip>:<port> socket address ({e})")
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback --listen address '{addr}': proxy must bind to a loopback interface (e.g., 127.0.0.1:8788 or [::1]:8788)"
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write to symlink output path '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to write to directory output path '{}'",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect output path '{}': {err}",
+                path.display()
+            ));
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open output path '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "failed to set 0o600 permissions on '{}': {e}",
+                    path.display()
+                )
+            })?;
+    }
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write output path '{}': {e}", path.display()))?;
+    file.flush()
+        .map_err(|e| format!("failed to flush output path '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect metadata for '{}': {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "refusing to read directory '{}' as a file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+
+    let capacity = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
 }
 
 fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
@@ -573,13 +776,14 @@ fn open_workspace_vault(
 fn resolve_cli_secret_value(
     value_env: Option<&str>,
     value: Option<String>,
-) -> Result<String, String> {
+) -> Result<Zeroizing<String>, String> {
+    let value = value.map(Zeroizing::new);
     match (value_env, value) {
         (Some(_), Some(_)) => Err("specify either --value-env or --value, not both".to_string()),
         (Some(env_var), None) => {
-            let val = std::env::var(env_var).map_err(|_| {
+            let val = Zeroizing::new(std::env::var(env_var).map_err(|_| {
                 format!("secret environment variable '{env_var}' is not set or not valid UTF-8")
-            })?;
+            })?);
             if val.is_empty() {
                 return Err(format!("secret environment variable '{env_var}' is empty"));
             }
@@ -630,11 +834,12 @@ fn execute_vault_cmd(
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
-            let plaintext = resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let plaintext: Zeroizing<String> =
+                resolve_cli_secret_value(value_env.as_deref(), value)?;
             let mut bundle = AccessBundle::for_http(allow_hosts, allow_methods, allow_paths);
             bundle.max_uses = max_uses;
             let summary = vault
-                .put_secret(&env, &folder, &name, &plaintext, bundle)
+                .put_secret(&env, &folder, &name, plaintext.as_str(), bundle)
                 .map_err(|e| e.to_string())?;
             drop(plaintext);
             vault.save_to_store(&store).map_err(|e| e.to_string())?;
@@ -672,9 +877,10 @@ fn execute_vault_cmd(
                 .ok_or_else(|| format!("secret '{key}' not found in workspace vault"))?
                 .bundle
                 .clone();
-            let plaintext = resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let plaintext: Zeroizing<String> =
+                resolve_cli_secret_value(value_env.as_deref(), value)?;
             let summary = vault
-                .put_secret(&env, &folder, &name, &plaintext, existing_bundle)
+                .put_secret(&env, &folder, &name, plaintext.as_str(), existing_bundle)
                 .map_err(|e| e.to_string())?;
             drop(plaintext);
             vault.save_to_store(&store).map_err(|e| e.to_string())?;
@@ -780,7 +986,7 @@ fn execute_vault_cmd(
                     workspace.display()
                 ));
             }
-            let raw = fs::read_to_string(&file)
+            let raw = read_bounded_utf8_file(&file, MAX_AUDIT_FILE_BYTES)
                 .map_err(|e| format!("failed to read audit log '{}': {e}", file.display()))?;
             let entries: Vec<ProtectionAuditEntry> = serde_json::from_str(&raw).map_err(|e| {
                 format!(
@@ -973,6 +1179,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             lab,
         } => run_assessment_cmd(&workspace, target.as_deref(), lab).await,
         Commands::Proxy { workspace, listen } => {
+            let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
@@ -981,7 +1188,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let policy = scope_policy_from_manifest(&manifest);
             let running = start_proxy(
                 ProxyConfig {
-                    listen_addr: listen,
+                    listen_addr: listen_addr.to_string(),
                     ..ProxyConfig::default()
                 },
                 policy,
@@ -1050,7 +1257,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Vec::new(),
             )?;
             if let Some(out_path) = out {
-                fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
+                write_private_no_symlink(&out_path, rendered.as_bytes())?;
                 if redacted_count > 0 {
                     println!(
                         "Exported report to {} ({redacted_count} secret/PII item(s) auto-redacted)",
@@ -1134,18 +1341,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
             headers,
             body,
         } => {
+            let hdr_map = parse_cli_headers(&headers)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let policy = scope_policy_from_manifest(&manifest);
-            let mut hdr_map = BTreeMap::new();
-            for h in headers {
-                if let Some((k, v)) = h.split_once(':') {
-                    hdr_map.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
             let req = ReplayRequest {
                 method,
                 url,
@@ -1165,7 +1367,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
-            let raw = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let raw = read_bounded_utf8_file(&file, MAX_HAR_FILE_BYTES)?;
             let imported =
                 import_traffic_har(&raw, &store, Some(&blobs)).map_err(|e| e.to_string())?;
             println!(
@@ -1309,10 +1511,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
             ProtectCommands::Redact { file, out } => {
-                let raw = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+                let raw = read_bounded_utf8_file(&file, MAX_REDACT_FILE_BYTES)?;
                 let (redacted, count) = SecretScanner::new().redact_text_for_export(&raw);
                 if let Some(out_path) = out {
-                    fs::write(&out_path, &redacted).map_err(|e| e.to_string())?;
+                    write_private_no_symlink(&out_path, redacted.as_bytes())?;
                     println!(
                         "Wrote redacted file to {} ({count} secret/PII item(s) scrubbed)",
                         out_path.display()
@@ -1412,9 +1614,12 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let spec = if let Some(builtin) = find_builtin_workflow(&workflow) {
                     builtin
                 } else {
-                    let raw = fs::read_to_string(&workflow).map_err(|e| {
-                        format!("workflow '{workflow}' not found in built-ins or disk: {e}")
-                    })?;
+                    let raw = read_bounded_utf8_file(Path::new(&workflow), MAX_WORKFLOW_FILE_BYTES)
+                        .map_err(|e| {
+                            format!(
+                                "workflow '{workflow}' not found in built-ins or could not be read from disk: {e}"
+                            )
+                        })?;
                     WorkflowSpec::from_yaml(&raw).map_err(|e| e.to_string())?
                 };
                 let layout = WorkspaceLayout::from_root(&workspace);
@@ -1583,6 +1788,15 @@ async fn run_assessment_cmd(
         init_workspace(workspace, name, &seed).map_err(|e| e.to_string())?
     };
 
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let base_policy = scope_policy_from_manifest(&manifest);
+    if base_policy.passive_only_lock() {
+        return Err(
+            "passive_only_lock is active (NIST SP 800-82 safety lock): active two-phase assessment (`penta run`) is denied"
+                .to_string(),
+        );
+    }
+
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     let bus = EventBus::new();
     let mut vault = CredentialVault::generate_ephemeral();
@@ -1590,11 +1804,8 @@ async fn run_assessment_cmd(
     let (base_url, policy, running_lab) = if lab_mode {
         let lab = start_practice_lab(0).await.map_err(|e| e.to_string())?;
         let url = lab.base_url();
-        let passive_locked = load_manifest(&layout)
-            .map(|m| m.scope.passive_only_lock)
-            .unwrap_or(false);
         let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true)
-            .with_passive_only_lock(passive_locked);
+            .with_passive_only_lock(base_policy.passive_only_lock());
         vault
             .store_role_secret(
                 "alice",
@@ -1608,9 +1819,7 @@ async fn run_assessment_cmd(
         let url = target
             .ok_or_else(|| "either --target <url> or --lab must be specified".to_string())?
             .to_string();
-        let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        let pol = scope_policy_from_manifest(&manifest);
-        (url, pol, None)
+        (url, base_policy, None)
     };
 
     let report =
@@ -1638,23 +1847,126 @@ async fn run_assessment_cmd(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut read_any = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if !read_any {
+                return Ok(BoundedLine::Eof);
+            }
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+
+        read_any = true;
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk = &available[..newline_pos];
+            let to_consume = newline_pos + 1;
+            if !oversized {
+                if buf.len().saturating_add(line_chunk.len()) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                    buf.shrink_to_fit();
+                } else {
+                    buf.extend_from_slice(line_chunk);
+                }
+            }
+            reader.consume(to_consume);
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+
+        let chunk_len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+fn json_rpc_error_response(id: Value, code: i64, message: impl Into<String>) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(serde_json::json!({
+            "code": code,
+            "message": message.into(),
+        })),
+    }
+}
+
+fn serve_mcp_stream<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    store: &WorkspaceStore,
+) -> Result<(), String> {
+    loop {
+        let resp =
+            match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES).map_err(|e| e.to_string())? {
+                BoundedLine::Eof => break,
+                BoundedLine::Oversized => json_rpc_error_response(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: frame exceeds {MCP_MAX_LINE_BYTES} byte limit"),
+                ),
+                BoundedLine::Line(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+                    Err(err) => {
+                        json_rpc_error_response(Value::Null, -32700, format!("Parse error: {err}"))
+                    }
+                    Ok(line) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<JsonRpcRequest>(line) {
+                            Ok(req) => handle_mcp_server_request(&req, store),
+                            Err(err) => json_rpc_error_response(
+                                Value::Null,
+                                -32700,
+                                format!("Parse error: {err}"),
+                            ),
+                        }
+                    }
+                },
+            };
+        let serialized = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
+        writeln!(writer, "{serialized}").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: JsonRpcRequest = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        let resp = handle_mcp_server_request(&req, &store);
-        let serialized = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
-        writeln!(stdout, "{serialized}").map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let stdout = io::stdout();
+    serve_mcp_stream(stdin.lock(), stdout.lock(), &store)
 }
 
 #[tokio::main]
@@ -1874,6 +2186,190 @@ mod tests {
             other => panic!("unexpected parsed command: {other:?}"),
         }
         assert!(parse_cli_headers(&["MalformedHeader".to_string()]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cli_headers_enforces_rfc9110_tokens_and_rejects_crlf_nul()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid = parse_cli_headers(&[
+            "Authorization: Bearer tok:123".to_string(),
+            "X-Token_!#$%&'*+-.^_`|~9: \t val \t ".to_string(),
+            "X-Empty:".to_string(),
+        ])
+        .map_err(io::Error::other)?;
+        assert_eq!(
+            valid.get("Authorization").map(String::as_str),
+            Some("Bearer tok:123")
+        );
+        assert_eq!(
+            valid.get("X-Token_!#$%&'*+-.^_`|~9").map(String::as_str),
+            Some("val")
+        );
+        assert_eq!(valid.get("X-Empty").map(String::as_str), Some(""));
+
+        let invalid_cases = [
+            "MissingColon",
+            ": empty-name",
+            "   : whitespace-name",
+            "Bad Name: space-in-name",
+            "X-Space : trailing-space-in-name",
+            "X-Bad@Name: delimiter",
+            "X-Bad(Name): paren",
+            "X-Test: val\r\nInjected: 1",
+            "X-Test: val\n",
+            "X-Test: val\r",
+            "X-Test\r: val",
+            "X-Test\n: val",
+            "X-Test: val\0null",
+            "X-Test\0: val",
+        ];
+        for raw in invalid_cases {
+            assert!(
+                parse_cli_headers(&[raw.to_string()]).is_err(),
+                "expected parse_cli_headers to reject {raw:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_loopback_listen_addr_enforces_loopback_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let v4 = validate_loopback_listen_addr("127.0.0.1:8788").map_err(io::Error::other)?;
+        assert!(v4.ip().is_loopback());
+        let v6 = validate_loopback_listen_addr("[::1]:8788").map_err(io::Error::other)?;
+        assert!(v6.ip().is_loopback());
+
+        for bad in [
+            "0.0.0.0:8788",
+            "[::]:8788",
+            "192.0.2.10:8788",
+            "localhost:8788",
+            "not-a-socket",
+        ] {
+            assert!(
+                validate_loopback_listen_addr(bad).is_err(),
+                "expected validate_loopback_listen_addr to reject {bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_mcp_stream_handles_parse_error_oversized_frame_and_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{not-valid-json\n");
+        input.extend_from_slice(b"   \n");
+        input.extend_from_slice(&vec![b'a'; MCP_MAX_LINE_BYTES + 256]);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}"#);
+        input.push(b'\n');
+        // Oversized line at EOF without trailing newline
+        input.extend_from_slice(&vec![b'b'; MCP_MAX_LINE_BYTES + 1]);
+
+        let reader = io::BufReader::new(io::Cursor::new(input));
+        let mut output = Vec::new();
+        serve_mcp_stream(reader, &mut output, &store).map_err(io::Error::other)?;
+
+        let out_str = String::from_utf8(output)?;
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "expected 4 JSON-RPC responses, got: {lines:?}"
+        );
+
+        let r0: Value = serde_json::from_str(lines[0])?;
+        assert_eq!(r0["jsonrpc"], "2.0");
+        assert!(r0["id"].is_null());
+        assert_eq!(r0["error"]["code"], -32700);
+
+        let r1: Value = serde_json::from_str(lines[1])?;
+        assert_eq!(r1["jsonrpc"], "2.0");
+        assert!(r1["id"].is_null());
+        assert_eq!(r1["error"]["code"], -32600);
+
+        let r2: Value = serde_json::from_str(lines[2])?;
+        assert_eq!(r2["jsonrpc"], "2.0");
+        assert_eq!(r2["id"], 42);
+        assert!(r2["error"].is_null());
+        let tools_json = serde_json::to_string(&r2["result"])?;
+        assert!(tools_json.contains("list_assets"));
+
+        let r3: Value = serde_json::from_str(lines[3])?;
+        assert_eq!(r3["jsonrpc"], "2.0");
+        assert!(r3["id"].is_null());
+        assert_eq!(r3["error"]["code"], -32600);
+        Ok(())
+    }
+
+    #[test]
+    fn write_private_no_symlink_and_read_bounded_utf8_file_enforce_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "penta-cli-fs-bounds-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        let regular = dir.join("private-report.md");
+        write_private_no_symlink(&regular, b"confidential-report").map_err(io::Error::other)?;
+        assert_eq!(
+            read_bounded_utf8_file(&regular, 64).map_err(io::Error::other)?,
+            "confidential-report"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&regular)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Overwriting an existing looser-permission file must tighten it to 0o600
+            fs::set_permissions(&regular, fs::Permissions::from_mode(0o644))?;
+            write_private_no_symlink(&regular, b"updated-secret").map_err(io::Error::other)?;
+            let tightened = fs::metadata(&regular)?.permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+
+            // Existing symlink pointing to victim file must be refused
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"do-not-overwrite")?;
+            let link = dir.join("out-link.md");
+            std::os::unix::fs::symlink(&victim, &link)?;
+            let err = write_private_no_symlink(&link, b"overwrite-attempt");
+            assert!(err.is_err(), "expected symlink write to fail");
+            assert_eq!(fs::read_to_string(&victim)?, "do-not-overwrite");
+
+            // Dangling symlink must also be refused
+            let dangling = dir.join("dangling-link.md");
+            std::os::unix::fs::symlink(dir.join("nonexistent-target.txt"), &dangling)?;
+            assert!(
+                write_private_no_symlink(&dangling, b"overwrite-attempt").is_err(),
+                "expected dangling symlink write to fail"
+            );
+        }
+
+        // Bounded UTF-8 file read enforces exact limit and rejects oversized/invalid UTF-8
+        let exact = dir.join("exact-64.txt");
+        let payload = "A".repeat(64);
+        fs::write(&exact, &payload)?;
+        assert_eq!(
+            read_bounded_utf8_file(&exact, 64).map_err(io::Error::other)?,
+            payload
+        );
+        assert!(read_bounded_utf8_file(&exact, 63).is_err());
+
+        let invalid_utf8 = dir.join("invalid-utf8.bin");
+        fs::write(&invalid_utf8, [0xff_u8, 0xfe, 0xfd])?;
+        assert!(read_bounded_utf8_file(&invalid_utf8, 64).is_err());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
