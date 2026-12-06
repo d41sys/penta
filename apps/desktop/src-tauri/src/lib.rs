@@ -31,7 +31,7 @@ use penta_core::{
     WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
     export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
-    load_manifest, render_alert_payload,
+    load_manifest, render_alert_payload, restore_workspace_archive,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
@@ -124,7 +124,10 @@ fn is_reserved_workspace_segment(segment: &str, is_first: bool) -> bool {
         || lower.ends_with(".db")
         || lower.ends_with("-wal")
         || lower.ends_with("-shm")
+        || lower.ends_with("-journal")
+        || lower.contains(".db-")
         || lower.ends_with(".sqlite")
+        || lower.contains(".sqlite-")
 }
 
 fn validate_workspace_user_rel_path(rel_path: &str) -> Result<PathBuf, String> {
@@ -240,6 +243,127 @@ fn delete_workspace_user_file(workspace_dir: &Path, rel_path: &str) -> Result<bo
 
     std::fs::remove_file(&current).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+fn list_workspace_files_in_dir(
+    workspace_dir: &Path,
+    subpath: Option<&str>,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let canonical_root = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+
+    let (target_dir, prefix) = match subpath {
+        None | Some("") => (canonical_root.clone(), None),
+        Some(rel) => {
+            let clean_rel = validate_workspace_user_rel_path(rel)?;
+            let mut current = canonical_root.clone();
+            for comp in clean_rel.components() {
+                current.push(comp.as_os_str());
+                let meta = std::fs::symlink_metadata(&current)
+                    .map_err(|e| format!("workspace directory '{rel}' not accessible: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refused symlink in workspace path '{rel}'"));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("workspace path '{rel}' is not a directory"));
+                }
+            }
+            let canonical_target = std::fs::canonicalize(&current)
+                .map_err(|e| format!("failed to resolve workspace directory '{rel}': {e}"))?;
+            if !canonical_target.starts_with(&canonical_root) {
+                return Err(format!(
+                    "refused workspace path outside workspace root '{rel}'"
+                ));
+            }
+            (canonical_target, Some(rel.to_string()))
+        }
+    };
+
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&target_dir) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel_path = match &prefix {
+            Some(p) => format!("{p}/{name}"),
+            None => name,
+        };
+        if validate_workspace_user_rel_path(&rel_path).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        out.push(WorkspaceFileEntry {
+            path: rel_path,
+            is_dir: meta.is_dir(),
+            bytes: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn validate_restore_path_str(raw: &str, label: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(format!("refused empty {label} path"));
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!(
+            "refused {label} path containing control or NUL characters"
+        ));
+    }
+    let path = PathBuf::from(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refused {label} path containing parent traversal ('..')"
+        ));
+    }
+    Ok(path)
+}
+
+fn restore_workspace_archive_safe(
+    archive_path: &str,
+    dest_dir: &str,
+) -> Result<ArchiveSummary, String> {
+    let archive = validate_restore_path_str(archive_path, "archive")?;
+    let dest = validate_restore_path_str(dest_dir, "destination")?;
+
+    let archive_meta = std::fs::symlink_metadata(&archive)
+        .map_err(|e| format!("archive path '{archive_path}' is not accessible: {e}"))?;
+    if archive_meta.file_type().is_symlink() {
+        return Err(format!("refused symlink archive target '{archive_path}'"));
+    }
+    if !archive_meta.is_file() {
+        return Err(format!(
+            "archive path '{archive_path}' is not a regular file"
+        ));
+    }
+
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refused symlink destination target '{dest_dir}'"));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "destination path '{dest_dir}' exists and is not a directory"
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "destination path '{dest_dir}' is not accessible: {e}"
+            ));
+        }
+    }
+
+    restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())
 }
 
 fn parse_http_endpoint_host_and_port(raw_url: &str) -> Result<(String, u16), String> {
@@ -363,6 +487,205 @@ fn filter_alert_channels_for_scope(
         })
         .cloned()
         .collect()
+}
+
+async fn dispatch_alerts_for_findings(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    findings: &[FindingRecord],
+) -> Vec<AlertDeliveryRecord> {
+    if findings.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Some(ch_raw)) = store.get_kv("alert_channels_json") else {
+        return Vec::new();
+    };
+    let Ok(channels) = serde_json::from_str::<Vec<AlertChannelConfig>>(&ch_raw) else {
+        return Vec::new();
+    };
+    let permitted_channels = filter_alert_channels_for_scope(&channels, scope);
+    if permitted_channels.is_empty() {
+        return Vec::new();
+    }
+    let allow_local_webhook = scope.allow_loopback_lab();
+    let mut delivered = Vec::new();
+    for finding in findings {
+        let snap = AlertSnapshot {
+            title: finding.title.clone(),
+            severity: finding.severity.clone(),
+            vuln_class: finding.vuln_class.clone(),
+            asset: finding
+                .asset_id
+                .clone()
+                .unwrap_or_else(|| "workspace".to_string()),
+            summary: finding.summary.clone(),
+        };
+        let mut recs =
+            dispatch_matching_alerts(&permitted_channels, &snap, allow_local_webhook, store).await;
+        delivered.append(&mut recs);
+    }
+    delivered
+}
+
+fn parse_penta_alert_header_line(line: &str) -> Option<(String, String, String, String)> {
+    let rest = line.trim().strip_prefix("[Penta · ")?;
+    let (sev, after_sev) = rest.split_once("] ")?;
+    let (before_on, asset) = after_sev.rsplit_once(" on ")?;
+    let (title, vuln_class) = before_on
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))?;
+    Some((
+        sev.trim().to_ascii_lowercase(),
+        title.trim().to_string(),
+        vuln_class.trim().to_string(),
+        asset.trim().to_string(),
+    ))
+}
+
+fn reconstruct_alert_snapshot_from_delivery(
+    delivery: &AlertDeliveryRecord,
+    channel: &AlertChannelConfig,
+) -> AlertSnapshot {
+    let default_sev = if channel.min_severity.trim().is_empty() {
+        "high".to_string()
+    } else {
+        channel.min_severity.clone()
+    };
+
+    if let Ok(payload) = serde_json::from_str::<Value>(&delivery.payload_json) {
+        if let Some(finding_val) = payload.get("finding")
+            && let Ok(snap) = serde_json::from_value::<AlertSnapshot>(finding_val.clone())
+        {
+            return snap;
+        }
+        if let Some(embed) = payload.pointer("/embeds/0").and_then(Value::as_object) {
+            let title = embed
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Retried Penta Alert")
+                .to_string();
+            let summary = embed
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut severity = default_sev.clone();
+            let mut vuln_class = "retry".to_string();
+            let mut asset = "workspace".to_string();
+            if let Some(fields) = embed.get("fields").and_then(Value::as_array) {
+                for field in fields {
+                    let name = field
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let val = field
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if name.eq_ignore_ascii_case("severity") && !val.is_empty() {
+                        severity = val.to_ascii_lowercase();
+                    } else if name.eq_ignore_ascii_case("class") && !val.is_empty() {
+                        vuln_class = val.to_string();
+                    } else if name.eq_ignore_ascii_case("asset") && !val.is_empty() {
+                        asset = val.to_string();
+                    }
+                }
+            }
+            return AlertSnapshot {
+                title,
+                severity,
+                vuln_class,
+                asset,
+                summary,
+            };
+        }
+
+        let header_line = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|s| s.lines().next())
+            .or_else(|| payload.pointer("/markdown/title").and_then(Value::as_str))
+            .or_else(|| {
+                payload
+                    .pointer("/content/post/en_us/title")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                payload
+                    .pointer("/markdown/content")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.lines().next())
+                    .map(|s| s.trim_matches('*'))
+            });
+        if let Some(line) = header_line
+            && let Some((severity, title, vuln_class, asset)) = parse_penta_alert_header_line(line)
+        {
+            let summary = payload
+                .pointer("/blocks/0/text/text")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once('\n').map(|(_, tail)| tail.trim().to_string()))
+                .or_else(|| {
+                    payload.get("text").and_then(Value::as_str).and_then(|s| {
+                        s.split_once("\n\n")
+                            .map(|(_, tail)| tail.trim().to_string())
+                    })
+                })
+                .unwrap_or_else(|| format!("Retried alert delivery #{}.", delivery.id));
+            return AlertSnapshot {
+                title,
+                severity,
+                vuln_class,
+                asset,
+                summary,
+            };
+        }
+    }
+
+    AlertSnapshot {
+        title: format!("Retried Alert Delivery #{}", delivery.id),
+        severity: default_sev,
+        vuln_class: "retry".to_string(),
+        asset: "workspace".to_string(),
+        summary: format!(
+            "Retry of alert delivery #{} for channel '{}'.",
+            delivery.id, channel.name
+        ),
+    }
+}
+
+async fn retry_alert_delivery(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    delivery_id: i64,
+) -> Result<AlertDeliveryRecord, String> {
+    let deliveries = store
+        .list_alert_deliveries(MAX_IPC_LIST_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let delivery = deliveries
+        .into_iter()
+        .find(|d| d.id == delivery_id)
+        .ok_or_else(|| format!("alert delivery #{delivery_id} not found"))?;
+
+    let raw_channels = store
+        .get_kv("alert_channels_json")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no configured alert channels found".to_string())?;
+    let channels: Vec<AlertChannelConfig> =
+        serde_json::from_str(&raw_channels).map_err(|e| e.to_string())?;
+    let channel = channels
+        .into_iter()
+        .find(|ch| ch.id == delivery.channel_id)
+        .ok_or_else(|| {
+            format!(
+                "configured alert channel '{}' for delivery #{delivery_id} not found",
+                delivery.channel_id
+            )
+        })?;
+
+    validate_outbound_endpoint_against_scope(&channel.endpoint_url, scope, "alert webhook")?;
+    let snapshot = reconstruct_alert_snapshot_from_delivery(&delivery, &channel);
+    let rec = dispatch_alert_channel(&channel, &snapshot, scope.allow_loopback_lab(), store).await;
+    Ok(rec)
 }
 
 fn prepare_remote_mcp_server_for_scope(
@@ -821,6 +1144,121 @@ fn load_finding_original_request(
     (headers, body)
 }
 
+fn build_retest_evidence_blob(resp: &ReplayResponse) -> Vec<u8> {
+    let payload = json!({
+        "traffic_id": resp.traffic_id,
+        "status_code": resp.status_code,
+        "duration_ms": resp.duration_ms,
+        "headers": resp.headers,
+        "body_utf8": resp.body_utf8,
+    });
+    let rendered =
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| resp.body_utf8.clone());
+    redact_export_payload(&rendered).into_bytes()
+}
+
+fn finding_target_matches_url(finding: Option<&FindingRecord>, url: &str) -> bool {
+    let Ok((url_host, url_port)) = parse_http_endpoint_host_and_port(url) else {
+        return false;
+    };
+    let Some(asset_id) = finding.and_then(|f| f.asset_id.as_deref()) else {
+        return true;
+    };
+    let Some(rest) = asset_id.strip_prefix("origin:") else {
+        return true;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.contains("://") {
+        if let Ok((asset_host, asset_port)) = parse_http_endpoint_host_and_port(rest) {
+            return asset_host == url_host && asset_port == url_port;
+        }
+        return false;
+    }
+    host_matches_deny_rule(&url_host, url_port, rest)
+}
+
+fn select_retest_vault_role(
+    finding: Option<&FindingRecord>,
+    explicit_role: Option<&str>,
+) -> Vec<AuthRole> {
+    if let Some(raw_role) = explicit_role.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = parse_auth_role(raw_role)
+    {
+        return vec![parsed];
+    }
+
+    let mut preferred = Vec::new();
+    if let Some(f) = finding {
+        let haystack = format!(
+            "{} {} {}",
+            f.title,
+            f.summary,
+            f.poc_script.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if haystack.contains("usera") || haystack.contains("user_a") {
+            preferred.push(AuthRole::UserA);
+        }
+        if haystack.contains("userb") || haystack.contains("user_b") {
+            preferred.push(AuthRole::UserB);
+        }
+        if haystack.contains("admin") {
+            preferred.push(AuthRole::Admin);
+        }
+    }
+    for fallback in [AuthRole::UserA, AuthRole::UserB, AuthRole::Admin] {
+        if !preferred.contains(&fallback) {
+            preferred.push(fallback);
+        }
+    }
+    preferred
+}
+
+fn inject_retest_vault_role_header(
+    headers: &mut BTreeMap<String, String>,
+    vault: &CredentialVault,
+    scope: &ScopePolicy,
+    url: &str,
+    finding: Option<&FindingRecord>,
+    explicit_role: Option<&str>,
+) -> Option<AuthRole> {
+    if !matches!(
+        scope.evaluate_url(url, ActionRisk::Active),
+        PolicyDecision::Allow
+    ) {
+        return None;
+    }
+    if !finding_target_matches_url(finding, url) {
+        return None;
+    }
+
+    let candidates = select_retest_vault_role(finding, explicit_role);
+    let force_override = explicit_role.is_some_and(|r| !r.trim().is_empty());
+
+    for role in candidates {
+        if role == AuthRole::Anon {
+            continue;
+        }
+        if let Ok((hdr_name, hdr_val)) = vault.header_for_role(role) {
+            let already_present = headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&hdr_name));
+            if already_present && !force_override {
+                return None;
+            }
+            if force_override {
+                headers.retain(|k, _| !k.eq_ignore_ascii_case(&hdr_name));
+            }
+            headers.insert(hdr_name, hdr_val);
+            return Some(role);
+        }
+    }
+    None
+}
+
 const fn honeytoken_kind_to_str(kind: penta_protect::HoneytokenKind) -> &'static str {
     match kind {
         penta_protect::HoneytokenKind::GenericCanary => "generic_canary",
@@ -1225,6 +1663,13 @@ async fn run_lab_assessment(
         now_ms(),
     );
 
+    if !report.verified_findings.is_empty() {
+        let dispatch_scope = state.scope.lock().await.clone();
+        let _ =
+            dispatch_alerts_for_findings(&state.store, &dispatch_scope, &report.verified_findings)
+                .await;
+    }
+
     Ok(report)
 }
 
@@ -1296,31 +1741,11 @@ async fn run_autonomous_agent(
 
     if let Ok(ref summary) = outcome
         && !summary.verified_findings.is_empty()
-        && let Ok(Some(ch_raw)) = state.store.get_kv("alert_channels_json")
-        && let Ok(channels) = serde_json::from_str::<Vec<AlertChannelConfig>>(&ch_raw)
     {
         let dispatch_scope = state.scope.lock().await.clone();
-        let permitted_channels = filter_alert_channels_for_scope(&channels, &dispatch_scope);
-        let allow_local_webhook = dispatch_scope.allow_loopback_lab();
-        for finding in &summary.verified_findings {
-            let snap = AlertSnapshot {
-                title: finding.title.clone(),
-                severity: finding.severity.clone(),
-                vuln_class: finding.vuln_class.clone(),
-                asset: finding
-                    .asset_id
-                    .clone()
-                    .unwrap_or_else(|| "workspace".to_string()),
-                summary: finding.summary.clone(),
-            };
-            let _ = dispatch_matching_alerts(
-                &permitted_channels,
-                &snap,
-                allow_local_webhook,
-                &state.store,
-            )
-            .await;
-        }
+        let _ =
+            dispatch_alerts_for_findings(&state.store, &dispatch_scope, &summary.verified_findings)
+                .await;
     }
     outcome
 }
@@ -2022,9 +2447,25 @@ async fn retest_finding(
     finding_id: String,
     method: String,
     url: String,
+    role: Option<String>,
 ) -> Result<FindingRetestRecord, String> {
     let scope = state.scope.lock().await.clone();
-    let (headers, body) = load_finding_original_request(&state.store, &state.blobs, &finding_id);
+    let vault = state.vault.lock().await.clone();
+    let finding = state
+        .store
+        .list_findings()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|f| f.id == finding_id));
+    let (mut headers, body) =
+        load_finding_original_request(&state.store, &state.blobs, &finding_id);
+    let _ = inject_retest_vault_role_header(
+        &mut headers,
+        &vault,
+        &scope,
+        &url,
+        finding.as_ref(),
+        role.as_deref(),
+    );
     let req = ReplayRequest {
         method,
         url,
@@ -2044,7 +2485,8 @@ async fn retest_finding(
         Ok(resp) => {
             let (verdict_str, summary_str) =
                 classify_retest_status(resp.status_code, resp.body_utf8.len(), resp.duration_ms);
-            let blob_hash = state.blobs.put(resp.body_utf8.as_bytes()).ok();
+            let evidence_bytes = build_retest_evidence_blob(&resp);
+            let blob_hash = state.blobs.put(&evidence_bytes).ok();
             (
                 verdict_str.to_string(),
                 Some(resp.status_code),
@@ -2183,10 +2625,19 @@ fn list_llm_breaker_status(
     state.llm_breakers.snapshot(&profile_ids, now_ms())
 }
 
+fn reset_and_persist_llm_breaker(
+    breakers: &BreakerRegistry,
+    store: &WorkspaceStore,
+    profile_id: &str,
+) -> bool {
+    breakers.reset(profile_id);
+    breakers.save_to_store(store);
+    true
+}
+
 #[tauri::command]
 fn reset_llm_breaker(state: tauri::State<'_, Arc<DesktopState>>, profile_id: String) -> bool {
-    state.llm_breakers.reset(&profile_id);
-    true
+    reset_and_persist_llm_breaker(&state.llm_breakers, &state.store, &profile_id)
 }
 
 #[tauri::command]
@@ -2411,6 +2862,34 @@ fn list_luau_hooks_cmd(
     state.store.list_luau_hooks().map_err(|e| e.to_string())
 }
 
+fn upsert_luau_hook_versioned(
+    store: &WorkspaceStore,
+    id: String,
+    name: String,
+    phase: String,
+    enabled: bool,
+    script: String,
+) -> Result<LuauHookRecord, String> {
+    let existing_version = store
+        .list_luau_hooks()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|h| h.id == id)
+        .map(|h| h.version);
+    let version = existing_version.map_or(1, |v| v.saturating_add(1));
+    let rec = LuauHookRecord {
+        id,
+        name,
+        phase,
+        enabled,
+        version,
+        script,
+        updated_at_ms: now_ms(),
+    };
+    store.upsert_luau_hook(&rec).map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
 #[tauri::command]
 fn upsert_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -2420,20 +2899,7 @@ fn upsert_luau_hook_cmd(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
-    let rec = LuauHookRecord {
-        id,
-        name,
-        phase,
-        enabled,
-        version: 1,
-        script,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_luau_hook(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+    upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)
 }
 
 #[tauri::command]
@@ -2552,6 +3018,15 @@ fn list_alert_deliveries_cmd(
 }
 
 #[tauri::command]
+async fn retry_alert_delivery_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    delivery_id: i64,
+) -> Result<AlertDeliveryRecord, String> {
+    let scope = state.scope.lock().await.clone();
+    retry_alert_delivery(&state.store, &scope, delivery_id).await
+}
+
+#[tauri::command]
 fn bind_finding_evidence_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     finding_id: String,
@@ -2586,6 +3061,35 @@ fn list_finding_evidence_cmd(
         .map_err(|e| e.to_string())
 }
 
+fn upsert_finding_triage_preserving_fingerprint(
+    store: &WorkspaceStore,
+    finding_id: String,
+    poe_level: String,
+    triage_status: String,
+    verification_note: String,
+) -> Result<FindingTriageRecord, String> {
+    let existing_fp = store
+        .list_finding_triages()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|t| t.finding_id == finding_id)
+        .map(|t| t.fingerprint)
+        .filter(|fp| !fp.is_empty())
+        .unwrap_or_default();
+    let rec = FindingTriageRecord {
+        finding_id,
+        fingerprint: existing_fp,
+        poe_level,
+        triage_status,
+        verification_note,
+        updated_at_ms: now_ms(),
+    };
+    store
+        .upsert_finding_triage(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
 #[tauri::command]
 fn upsert_finding_triage_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -2594,19 +3098,13 @@ fn upsert_finding_triage_cmd(
     triage_status: String,
     verification_note: String,
 ) -> Result<FindingTriageRecord, String> {
-    let rec = FindingTriageRecord {
+    upsert_finding_triage_preserving_fingerprint(
+        &state.store,
         finding_id,
-        fingerprint: String::new(),
         poe_level,
         triage_status,
         verification_note,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_finding_triage(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+    )
 }
 
 #[tauri::command]
@@ -2664,25 +3162,37 @@ fn list_passive_alerts_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn promote_passive_alert_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
+fn promote_passive_alert_in_store(
+    store: &WorkspaceStore,
     alert_id: i64,
-) -> Result<FindingRecord, String> {
-    let alerts = state
-        .store
-        .list_passive_alerts(500)
+) -> Result<(FindingRecord, bool), String> {
+    let alerts = store
+        .list_passive_alerts(MAX_IPC_LIST_LIMIT)
         .map_err(|e| e.to_string())?;
     let alert = alerts
         .into_iter()
         .find(|a| a.id == alert_id)
         .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
+    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
+
+    if let Some(existing_fid) = store
+        .find_finding_by_fingerprint(&fp)
+        .map_err(|e| e.to_string())?
+        && let Some(existing_finding) = store
+            .list_findings()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|f| f.id == existing_fid)
+    {
+        let _ = store.mark_passive_alert_promoted(alert_id, &existing_finding.id);
+        return Ok((existing_finding, false));
+    }
+
     let fid = format!(
         "passive-{}-{}",
         alert.rule_id.to_ascii_lowercase(),
         alert.id
     );
-    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
     let rec = FindingRecord {
         id: fid.clone(),
         title: alert.title.clone(),
@@ -2695,11 +3205,8 @@ fn promote_passive_alert_cmd(
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    state
-        .store
-        .upsert_finding(&rec)
-        .map_err(|e| e.to_string())?;
-    let _ = state.store.upsert_finding_triage(&FindingTriageRecord {
+    store.upsert_finding(&rec).map_err(|e| e.to_string())?;
+    let _ = store.upsert_finding_triage(&FindingTriageRecord {
         finding_id: fid.clone(),
         fingerprint: fp,
         poe_level: "L2".to_string(),
@@ -2708,7 +3215,7 @@ fn promote_passive_alert_cmd(
         updated_at_ms: now_ms(),
     });
     if let Some(tid) = alert.traffic_id {
-        let _ = state.store.bind_finding_evidence(&FindingEvidenceRecord {
+        let _ = store.bind_finding_evidence(&FindingEvidenceRecord {
             id: 0,
             finding_id: fid.clone(),
             traffic_id: tid,
@@ -2717,7 +3224,22 @@ fn promote_passive_alert_cmd(
             created_at_ms: now_ms(),
         });
     }
-    let _ = state.store.mark_passive_alert_promoted(alert_id, &fid);
+    let _ = store.mark_passive_alert_promoted(alert_id, &fid);
+    Ok((rec, true))
+}
+
+#[tauri::command]
+async fn promote_passive_alert_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    alert_id: i64,
+) -> Result<FindingRecord, String> {
+    let (rec, created) = promote_passive_alert_in_store(&state.store, alert_id)?;
+    if created {
+        let dispatch_scope = state.scope.lock().await.clone();
+        let _ =
+            dispatch_alerts_for_findings(&state.store, &dispatch_scope, std::slice::from_ref(&rec))
+                .await;
+    }
     Ok(rec)
 }
 
@@ -2772,27 +3294,9 @@ pub struct WorkspaceFileEntry {
 #[tauri::command]
 fn list_workspace_files_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
+    subpath: Option<String>,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&state.workspace_dir) else {
-        return Ok(out);
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if validate_workspace_user_rel_path(&name).is_err() {
-            continue;
-        }
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-        let bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
-        out.push(WorkspaceFileEntry {
-            path: name,
-            is_dir,
-            bytes,
-        });
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    list_workspace_files_in_dir(&state.workspace_dir, subpath.as_deref())
 }
 
 #[tauri::command]
@@ -2879,11 +3383,21 @@ async fn call_remote_mcp_tool_cmd(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SeverityBreakdown {
+    pub critical: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub info: usize,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkspaceAnalyticsPayload {
     pub traffic_count: usize,
     pub findings_total: usize,
     pub findings_verified: usize,
+    pub findings_by_severity: SeverityBreakdown,
     pub passive_alerts_count: usize,
     pub coverage_count: usize,
     pub hypotheses_open: usize,
@@ -2893,28 +3407,41 @@ pub struct WorkspaceAnalyticsPayload {
     pub command_audits_count: usize,
 }
 
-#[tauri::command]
-fn get_workspace_analytics_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<WorkspaceAnalyticsPayload, String> {
-    let traffic = state.store.list_traffic(1000).unwrap_or_default();
-    let findings = state.store.list_findings().unwrap_or_default();
+fn count_findings_by_severity(findings: &[FindingRecord]) -> SeverityBreakdown {
+    let mut counts = SeverityBreakdown::default();
+    for finding in findings {
+        match finding.severity.trim().to_ascii_lowercase().as_str() {
+            "critical" | "crit" => counts.critical += 1,
+            "high" => counts.high += 1,
+            "medium" | "med" => counts.medium += 1,
+            "low" => counts.low += 1,
+            _ => counts.info += 1,
+        }
+    }
+    counts
+}
+
+fn build_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalyticsPayload {
+    let traffic = store.list_traffic(1000).unwrap_or_default();
+    let findings = store.list_findings().unwrap_or_default();
     let findings_verified = findings
         .iter()
         .filter(|f| f.status.eq_ignore_ascii_case("verified"))
         .count();
-    let passive = state.store.list_passive_alerts(500).unwrap_or_default();
-    let coverage = state.store.list_coverage_entries().unwrap_or_default();
-    let hyps = state.store.list_hypotheses().unwrap_or_default();
+    let findings_by_severity = count_findings_by_severity(&findings);
+    let passive = store.list_passive_alerts(500).unwrap_or_default();
+    let coverage = store.list_coverage_entries().unwrap_or_default();
+    let hyps = store.list_hypotheses().unwrap_or_default();
     let hypotheses_open = hyps.iter().filter(|h| h.status == "open").count();
-    let turns = state.store.list_all_llm_turns(500).unwrap_or_default();
+    let turns = store.list_all_llm_turns(500).unwrap_or_default();
     let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
     let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
-    let audits = state.store.list_command_audits(500).unwrap_or_default();
-    Ok(WorkspaceAnalyticsPayload {
+    let audits = store.list_command_audits(500).unwrap_or_default();
+    WorkspaceAnalyticsPayload {
         traffic_count: traffic.len(),
         findings_total: findings.len(),
         findings_verified,
+        findings_by_severity,
         passive_alerts_count: passive.len(),
         coverage_count: coverage.len(),
         hypotheses_open,
@@ -2922,7 +3449,14 @@ fn get_workspace_analytics_cmd(
         llm_prompt_tokens,
         llm_completion_tokens,
         command_audits_count: audits.len(),
-    })
+    }
+}
+
+#[tauri::command]
+fn get_workspace_analytics_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<WorkspaceAnalyticsPayload, String> {
+    Ok(build_workspace_analytics(&state.store))
 }
 
 #[tauri::command]
@@ -3423,6 +3957,14 @@ fn export_workspace_archive_cmd(
 }
 
 #[tauri::command]
+fn restore_workspace_archive_cmd(
+    archive_path: String,
+    dest_dir: String,
+) -> Result<ArchiveSummary, String> {
+    restore_workspace_archive_safe(&archive_path, &dest_dir)
+}
+
+#[tauri::command]
 fn list_proxy_pool_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Vec<ProxyPoolRecord>, String> {
@@ -3792,6 +4334,7 @@ pub fn run() {
             list_command_audits_cmd,
             dispatch_alert_channel_cmd,
             list_alert_deliveries_cmd,
+            retry_alert_delivery_cmd,
             bind_finding_evidence_cmd,
             list_finding_evidence_cmd,
             upsert_finding_triage_cmd,
@@ -3846,6 +4389,7 @@ pub fn run() {
             delete_custom_tool_cmd,
             dry_run_custom_tool_cmd,
             export_workspace_archive_cmd,
+            restore_workspace_archive_cmd,
             list_proxy_pool_cmd,
             upsert_proxy_pool_cmd,
             delete_proxy_pool_cmd,
@@ -3869,18 +4413,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlertChannelConfig, BlobStore, FindingRecord, MAX_IPC_LIST_LIMIT, MAX_PTY_SESSIONS,
-        MAX_PTY_WRITE_BYTES, MAX_WORKSPACE_FILE_BYTES, PluginRegistry, RemoteMcpServerConfig,
-        ScopePolicy, TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
-        build_fallback_registry, clamp_ipc_limit, classify_retest_status,
-        delete_workspace_user_file, filter_alert_channels_for_scope, honeytoken_record_to_row,
-        honeytoken_row_to_record, list_domain_suites_cmd, load_finding_original_request,
-        load_startup_scope_policy, prepare_remote_mcp_server_for_scope,
-        rebuild_scope_preserving_safety, redact_export_payload, resolve_registry_path,
-        scope_for_lab_session, validate_lab_assessment_target, validate_loopback_listen_addr,
+        AlertChannelConfig, AlertDeliveryRecord, AuthRole, BlobStore, BreakerRegistry,
+        CredentialVault, FindingRecord, FindingTriageRecord, MAX_IPC_LIST_LIMIT, MAX_PTY_SESSIONS,
+        MAX_PTY_WRITE_BYTES, MAX_WORKSPACE_FILE_BYTES, PassiveAlertRecord, PluginRegistry,
+        RemoteMcpServerConfig, ReplayResponse, ScopePolicy, SeverityBreakdown, TrafficRecord,
+        UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore, build_fallback_registry,
+        build_retest_evidence_blob, build_workspace_analytics, clamp_ipc_limit,
+        classify_retest_status, delete_workspace_user_file, dispatch_alerts_for_findings,
+        export_workspace_archive, filter_alert_channels_for_scope, honeytoken_record_to_row,
+        honeytoken_row_to_record, inject_retest_vault_role_header, list_domain_suites_cmd,
+        list_workspace_files_in_dir, load_finding_original_request, load_startup_scope_policy,
+        prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
+        rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
+        resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
+        scope_for_lab_session, upsert_finding_triage_preserving_fingerprint,
+        upsert_luau_hook_versioned, validate_lab_assessment_target, validate_loopback_listen_addr,
         validate_outbound_endpoint_against_scope, validate_pty_session_capacity,
         validate_pty_write_size, validate_workspace_file_size, validate_workspace_user_rel_path,
     };
+    use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -4574,5 +5125,631 @@ mod tests {
         assert_eq!(clamp_ipc_limit(2_000, MAX_IPC_LIST_LIMIT), 2_000);
         assert_eq!(clamp_ipc_limit(2_001, MAX_IPC_LIST_LIMIT), 2_000);
         assert_eq!(clamp_ipc_limit(usize::MAX, MAX_IPC_LIST_LIMIT), 2_000);
+    }
+
+    #[test]
+    fn reset_llm_breaker_persists_reset_across_store_reload() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let breakers = BreakerRegistry::new();
+        let now = 1_700_000_000_000_i64;
+        breakers.record_failure("primary", "429 quota exceeded", true, now);
+        breakers.record_failure("fallback", "401 invalid key", true, now);
+        breakers.save_to_store(&store);
+
+        assert!(breakers.is_open_at("primary", now + 1_000));
+        assert!(breakers.is_open_at("fallback", now + 1_000));
+
+        assert!(reset_and_persist_llm_breaker(&breakers, &store, "primary"));
+
+        let reloaded = BreakerRegistry::new();
+        reloaded.load_from_store(&store);
+        assert!(
+            !reloaded.is_open_at("primary", now + 1_000),
+            "reset breaker must remain closed after reload from store"
+        );
+        assert!(
+            reloaded.is_open_at("fallback", now + 1_000),
+            "unreset sibling breaker must remain persisted after reload"
+        );
+    }
+
+    #[test]
+    fn upsert_luau_hook_increments_version_across_updates() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let v1 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header".to_string(),
+            "request".to_string(),
+            true,
+            "function on_request(r) return r end".to_string(),
+        )
+        .expect("insert v1");
+        assert_eq!(v1.version, 1);
+
+        let v2 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header v2".to_string(),
+            "request".to_string(),
+            true,
+            "function on_request(r) return r end -- v2".to_string(),
+        )
+        .expect("update v2");
+        assert_eq!(v2.version, 2);
+
+        let v3 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header v3".to_string(),
+            "request".to_string(),
+            false,
+            "function on_request(r) return r end -- v3".to_string(),
+        )
+        .expect("update v3");
+        assert_eq!(v3.version, 3);
+
+        let stored = store.list_luau_hooks().expect("list hooks");
+        let persisted = stored
+            .iter()
+            .find(|h| h.id == "hook-auth")
+            .expect("hook persisted");
+        assert_eq!(persisted.version, 3);
+
+        let sibling = upsert_luau_hook_versioned(
+            &store,
+            "hook-other".to_string(),
+            "Other".to_string(),
+            "response".to_string(),
+            true,
+            "function on_response(r) return r end".to_string(),
+        )
+        .expect("insert sibling v1");
+        assert_eq!(sibling.version, 1);
+    }
+
+    #[test]
+    fn upsert_finding_triage_preserves_existing_non_empty_fingerprint() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        store
+            .upsert_finding_triage(&FindingTriageRecord {
+                finding_id: "F-TRIAGE-1".to_string(),
+                fingerprint: "fp-cwe639-invoice-102".to_string(),
+                poe_level: "L2".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: "initial".to_string(),
+                updated_at_ms: 1_000,
+            })
+            .expect("seed triage");
+
+        let updated = upsert_finding_triage_preserving_fingerprint(
+            &store,
+            "F-TRIAGE-1".to_string(),
+            "L3".to_string(),
+            "confirmed".to_string(),
+            "reproduced with user_a token".to_string(),
+        )
+        .expect("update triage");
+        assert_eq!(updated.fingerprint, "fp-cwe639-invoice-102");
+        assert_eq!(updated.poe_level, "L3");
+        assert_eq!(updated.triage_status, "confirmed");
+
+        let triages = store.list_finding_triages().expect("list triages");
+        let persisted = triages
+            .iter()
+            .find(|t| t.finding_id == "F-TRIAGE-1")
+            .expect("persisted triage");
+        assert_eq!(persisted.fingerprint, "fp-cwe639-invoice-102");
+        assert_eq!(persisted.triage_status, "confirmed");
+    }
+
+    #[test]
+    fn promote_passive_alert_deduplicates_by_fingerprint_and_avoids_duplicate_rows() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(10),
+                rule_id: "SEC-HDR-CSP".to_string(),
+                severity: "medium".to_string(),
+                title: "Missing Content-Security-Policy".to_string(),
+                host: "app.example.com".to_string(),
+                path: "/dashboard?tab=overview&page=1".to_string(),
+                evidence: "First observation".to_string(),
+                promoted_finding_id: None,
+                created_at_ms: 1_000,
+            })
+            .expect("record alert 1");
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(11),
+                rule_id: "SEC-HDR-CSP".to_string(),
+                severity: "medium".to_string(),
+                title: "Missing Content-Security-Policy".to_string(),
+                host: "app.example.com".to_string(),
+                path: "/dashboard?page=2&tab=overview".to_string(),
+                evidence: "Second observation".to_string(),
+                promoted_finding_id: None,
+                created_at_ms: 2_000,
+            })
+            .expect("record alert 2");
+
+        let alerts = store.list_passive_alerts(10).expect("list passive alerts");
+        assert_eq!(alerts.len(), 2);
+        let first_alert_id = alerts[1].id;
+        let second_alert_id = alerts[0].id;
+
+        let (first_finding, first_created) =
+            promote_passive_alert_in_store(&store, first_alert_id).expect("promote first");
+        assert!(first_created);
+        assert_eq!(store.list_findings().expect("list findings").len(), 1);
+
+        let (second_finding, second_created) =
+            promote_passive_alert_in_store(&store, second_alert_id).expect("promote second");
+        assert!(!second_created);
+        assert_eq!(second_finding.id, first_finding.id);
+        assert_eq!(
+            store.list_findings().expect("list findings").len(),
+            1,
+            "promoting duplicate passive alert must not create duplicate finding rows"
+        );
+
+        let updated_alerts = store
+            .list_passive_alerts(10)
+            .expect("list updated passive alerts");
+        assert!(
+            updated_alerts
+                .iter()
+                .all(|a| a.promoted_finding_id.as_deref() == Some(first_finding.id.as_str()))
+        );
+    }
+
+    #[test]
+    fn retest_evidence_blob_and_vault_role_header_injection() {
+        let blob_dir = unique_test_dir("retest-blob");
+        let blobs = BlobStore::open(&blob_dir).expect("open blob store");
+        let mut resp_headers = BTreeMap::new();
+        resp_headers.insert("content-type".to_string(), "application/json".to_string());
+        let resp = ReplayResponse {
+            traffic_id: 42,
+            status_code: 200,
+            headers: resp_headers,
+            body: b"{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
+                .to_vec(),
+            body_utf8: "{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
+                .to_string(),
+            duration_ms: 17,
+        };
+        let evidence_bytes = build_retest_evidence_blob(&resp);
+        let hash = blobs.put(&evidence_bytes).expect("store evidence blob");
+        let stored_text =
+            String::from_utf8(blobs.get(&hash).expect("read evidence blob")).expect("utf8");
+        assert!(stored_text.contains("\"status_code\": 200"));
+        assert!(stored_text.contains("\"content-type\": \"application/json\""));
+        assert!(!stored_text.contains("ghp_1234567890abcdef1234567890abcdef1234"));
+
+        let mut vault = CredentialVault::generate_ephemeral();
+        vault
+            .store_role_secret(
+                "role-user_a",
+                AuthRole::UserA,
+                "Authorization",
+                "Bearer alice-secret",
+            )
+            .expect("store user_a");
+        vault
+            .store_role_secret(
+                "role-user_b",
+                AuthRole::UserB,
+                "Authorization",
+                "Bearer bob-secret",
+            )
+            .expect("store user_b");
+
+        let scope = ScopePolicy::new(vec!["127.0.0.1:41234".to_string()], vec![], true);
+        let finding = FindingRecord {
+            id: "F-001".to_string(),
+            title: "IDOR on /api/invoices/{id}".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:http://127.0.0.1:41234".to_string()),
+            traffic_id: None,
+            summary: "UserB token retrieved UserA invoice #101".to_string(),
+            poc_script: None,
+            created_at_ms: 1_000,
+        };
+
+        // Injects matching role header for in-scope matching target
+        let mut headers = BTreeMap::new();
+        let injected = inject_retest_vault_role_header(
+            &mut headers,
+            &vault,
+            &scope,
+            "http://127.0.0.1:41234/api/invoices/101",
+            Some(&finding),
+            None,
+        );
+        assert!(injected.is_some());
+        assert!(headers.contains_key("Authorization"));
+
+        // Explicit role override replaces existing Authorization header
+        let overridden = inject_retest_vault_role_header(
+            &mut headers,
+            &vault,
+            &scope,
+            "http://127.0.0.1:41234/api/invoices/101",
+            Some(&finding),
+            Some("user_b"),
+        );
+        assert_eq!(overridden, Some(AuthRole::UserB));
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer bob-secret")
+        );
+
+        // Out-of-scope target receives NO vault credential injection
+        let mut oos_headers = BTreeMap::new();
+        assert_eq!(
+            inject_retest_vault_role_header(
+                &mut oos_headers,
+                &vault,
+                &scope,
+                "https://evil.example/leak",
+                Some(&finding),
+                None,
+            ),
+            None
+        );
+        assert!(oos_headers.is_empty());
+
+        // Mismatched origin target receives NO vault credential injection
+        let wider_scope = ScopePolicy::new(
+            vec!["127.0.0.1:41234".to_string(), "127.0.0.1:49999".to_string()],
+            vec![],
+            true,
+        );
+        let mut mismatch_headers = BTreeMap::new();
+        assert_eq!(
+            inject_retest_vault_role_header(
+                &mut mismatch_headers,
+                &vault,
+                &wider_scope,
+                "http://127.0.0.1:49999/api/invoices/101",
+                Some(&finding),
+                None,
+            ),
+            None
+        );
+        assert!(mismatch_headers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&blob_dir);
+    }
+
+    #[test]
+    fn list_workspace_files_in_dir_browses_nested_folders_and_blocks_traversal_symlinks_reserved() {
+        let ws = unique_test_dir("explorer-ws");
+        let outside = unique_test_dir("explorer-outside");
+
+        std::fs::write(ws.join("notes.md"), "# notes").expect("write notes");
+        std::fs::write(ws.join("workspace.db"), "sqlite").expect("write db");
+        std::fs::write(ws.join("workspace.db-wal"), "wal").expect("write wal");
+        std::fs::write(ws.join("workspace.db-shm"), "shm").expect("write shm");
+        std::fs::write(ws.join("penta.yaml"), "name: test").expect("write yaml");
+        std::fs::write(ws.join(".penta-vault"), "secret").expect("write vault");
+        std::fs::create_dir_all(ws.join("blobs/ab")).expect("create blobs");
+        std::fs::write(ws.join("blobs/ab/cd"), "blob").expect("write blob");
+
+        std::fs::create_dir_all(ws.join("reports/2026")).expect("create nested dir");
+        std::fs::write(ws.join("reports/2026/summary.md"), "summary").expect("write summary");
+        std::fs::write(ws.join("reports/penta.yaml"), "hidden").expect("write nested yaml");
+        std::fs::write(ws.join("reports/local.db"), "hidden").expect("write nested db");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = outside.join("secret.txt");
+            std::fs::write(&secret, "outside").expect("write outside");
+            symlink(&secret, ws.join("link-file.txt")).expect("symlink file");
+            symlink(&outside, ws.join("link-dir")).expect("symlink dir");
+        }
+
+        // Root listing shows only non-reserved user files/dirs and hides symlinks
+        let root_entries = list_workspace_files_in_dir(&ws, None).expect("list root");
+        let root_paths: Vec<&str> = root_entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(root_paths, vec!["notes.md", "reports"]);
+        assert!(!root_entries[0].is_dir);
+        assert!(root_entries[1].is_dir);
+
+        // Nested directory browsing works and hides reserved files inside subdirs
+        let reports_entries =
+            list_workspace_files_in_dir(&ws, Some("reports")).expect("list reports");
+        assert_eq!(reports_entries.len(), 1);
+        assert_eq!(reports_entries[0].path, "reports/2026");
+        assert!(reports_entries[0].is_dir);
+
+        let leaf_entries =
+            list_workspace_files_in_dir(&ws, Some("reports/2026")).expect("list reports/2026");
+        assert_eq!(leaf_entries.len(), 1);
+        assert_eq!(leaf_entries[0].path, "reports/2026/summary.md");
+        assert!(!leaf_entries[0].is_dir);
+
+        // Traversal, reserved dirs, and non-directories are rejected
+        assert!(list_workspace_files_in_dir(&ws, Some("..")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("reports/..")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("blobs")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("notes.md")).is_err());
+
+        #[cfg(unix)]
+        {
+            assert!(list_workspace_files_in_dir(&ws, Some("link-dir")).is_err());
+            assert!(list_workspace_files_in_dir(&ws, Some("link-file.txt")).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_analytics_reports_findings_by_severity_breakdown() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let sample = [
+            ("F-1", "critical", "verified"),
+            ("F-2", "HIGH", "verified"),
+            ("F-3", "high", "candidate"),
+            ("F-4", "medium", "verified"),
+            ("F-5", "low", "candidate"),
+            ("F-6", "info", "candidate"),
+            ("F-7", "informational", "candidate"),
+        ];
+        for (id, severity, status) in sample {
+            store
+                .upsert_finding(&FindingRecord {
+                    id: id.to_string(),
+                    title: format!("Finding {id}"),
+                    severity: severity.to_string(),
+                    vuln_class: "CWE-200".to_string(),
+                    status: status.to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: "test".to_string(),
+                    poc_script: None,
+                    created_at_ms: 1_000,
+                })
+                .expect("insert finding");
+        }
+
+        let analytics = build_workspace_analytics(&store);
+        assert_eq!(analytics.findings_total, 7);
+        assert_eq!(analytics.findings_verified, 3);
+        assert_eq!(
+            analytics.findings_by_severity,
+            SeverityBreakdown {
+                critical: 1,
+                high: 2,
+                medium: 1,
+                low: 1,
+                info: 2,
+            }
+        );
+        let serialized = serde_json::to_value(&analytics).expect("serialize analytics");
+        assert_eq!(serialized["findings_by_severity"]["critical"], 1);
+        assert_eq!(serialized["findings_by_severity"]["high"], 2);
+        assert_eq!(serialized["findings_by_severity"]["medium"], 1);
+        assert_eq!(serialized["findings_by_severity"]["low"], 1);
+        assert_eq!(serialized["findings_by_severity"]["info"], 2);
+    }
+
+    #[test]
+    fn restore_workspace_archive_safe_roundtrips_and_rejects_unsafe_paths() {
+        let src = unique_test_dir("archive-src");
+        let dst = unique_test_dir("archive-dst");
+        let archive_path = src.join("workspace-backup.tar.gz");
+
+        std::fs::write(src.join("notes.md"), "# Restored notes").expect("write notes");
+        std::fs::write(src.join("penta.yaml"), "apiVersion: penta/v1\nname: demo\n")
+            .expect("write yaml");
+
+        let exported =
+            export_workspace_archive(&src, &archive_path, 1_700_000_000_000).expect("export");
+        assert_eq!(exported.file_count, 2);
+
+        let restored = restore_workspace_archive_safe(
+            &archive_path.display().to_string(),
+            &dst.display().to_string(),
+        )
+        .expect("restore archive");
+        assert_eq!(restored.file_count, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("notes.md")).expect("read restored notes"),
+            "# Restored notes"
+        );
+
+        // Reject empty, whitespace, NUL, parent traversal
+        assert!(restore_workspace_archive_safe("", &dst.display().to_string()).is_err());
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "   ").is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe("bad\0.tar.gz", &dst.display().to_string()).is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "bad\0dir")
+                .is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe("../escape.tar.gz", &dst.display().to_string()).is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "../escape")
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_archive = src.join("link.tar.gz");
+            symlink(&archive_path, &link_archive).expect("symlink archive");
+            assert!(
+                restore_workspace_archive_safe(
+                    &link_archive.display().to_string(),
+                    &dst.display().to_string(),
+                )
+                .is_err()
+            );
+
+            let link_dst = src.join("link-dst");
+            symlink(&dst, &link_dst).expect("symlink dst");
+            assert!(
+                restore_workspace_archive_safe(
+                    &archive_path.display().to_string(),
+                    &link_dst.display().to_string(),
+                )
+                .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn retry_alert_delivery_enforces_scope_and_records_new_attempt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback webhook");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let channels = vec![
+            AlertChannelConfig {
+                id: "ch-local".to_string(),
+                name: "Local Webhook".to_string(),
+                kind: penta_core::AlertChannelKind::Webhook,
+                endpoint_url: format!("http://{addr}/hook"),
+                min_severity: "medium".to_string(),
+                enabled: true,
+            },
+            AlertChannelConfig {
+                id: "ch-denied".to_string(),
+                name: "Denied Webhook".to_string(),
+                kind: penta_core::AlertChannelKind::Webhook,
+                endpoint_url: "https://ops.internal.corp/hook".to_string(),
+                min_severity: "low".to_string(),
+                enabled: true,
+            },
+        ];
+        store
+            .set_kv(
+                "alert_channels_json",
+                &serde_json::to_string(&channels).expect("serialize channels"),
+                1_000,
+            )
+            .expect("save alert channels");
+
+        let failed_id = store
+            .record_alert_delivery(&AlertDeliveryRecord {
+                id: 0,
+                channel_id: "ch-local".to_string(),
+                channel_name: "Local Webhook".to_string(),
+                timestamp_ms: 1_000,
+                status: "failed".to_string(),
+                http_status: Some(503),
+                latency_ms: 12,
+                error_text: "Webhook returned HTTP 503".to_string(),
+                payload_json: serde_json::json!({
+                    "source": "penta",
+                    "event": "finding_alert",
+                    "finding": {
+                        "title": "Verified IDOR",
+                        "severity": "high",
+                        "vuln_class": "CWE-639",
+                        "asset": "127.0.0.1",
+                        "summary": "Confirmed cross-tenant read."
+                    }
+                })
+                .to_string(),
+            })
+            .expect("record failed delivery");
+        let denied_id = store
+            .record_alert_delivery(&AlertDeliveryRecord {
+                id: 0,
+                channel_id: "ch-denied".to_string(),
+                channel_name: "Denied Webhook".to_string(),
+                timestamp_ms: 1_100,
+                status: "failed".to_string(),
+                http_status: None,
+                latency_ms: 0,
+                error_text: "timeout".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .expect("record denied delivery");
+
+        let lab_scope = ScopePolicy::new(vec![], vec!["*.internal.corp".to_string()], true);
+        let retried = retry_alert_delivery(&store, &lab_scope, failed_id)
+            .await
+            .expect("retry local webhook succeeds");
+        assert!(retried.id > failed_id);
+        assert_eq!(retried.status, "sent");
+        assert_eq!(retried.http_status, Some(200));
+
+        // Denylisted channel is rejected before network I/O
+        assert!(
+            retry_alert_delivery(&store, &lab_scope, denied_id)
+                .await
+                .is_err()
+        );
+
+        // Missing delivery ID is rejected
+        assert!(
+            retry_alert_delivery(&store, &lab_scope, 999_999)
+                .await
+                .is_err()
+        );
+
+        // Disallowing loopback fails closed at SSRF guard
+        let no_loopback_scope =
+            ScopePolicy::new(vec![], vec!["*.internal.corp".to_string()], false);
+        let blocked_retry = retry_alert_delivery(&store, &no_loopback_scope, failed_id)
+            .await
+            .expect("returns failed delivery record when SSRF guard blocks loopback");
+        assert_eq!(blocked_retry.status, "failed");
+        assert!(blocked_retry.error_text.contains("SSRF"));
+
+        // dispatch_alerts_for_findings delivers to permitted local channel and skips denied channel
+        let finding = FindingRecord {
+            id: "F-ALERT-1".to_string(),
+            title: "SQLi".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-89".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:127.0.0.1".to_string()),
+            traffic_id: None,
+            summary: "Confirmed SQL injection".to_string(),
+            poc_script: None,
+            created_at_ms: 2_000,
+        };
+        let delivered =
+            dispatch_alerts_for_findings(&store, &lab_scope, std::slice::from_ref(&finding)).await;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].channel_id, "ch-local");
+        assert_eq!(delivered[0].status, "sent");
+
+        server.abort();
     }
 }
