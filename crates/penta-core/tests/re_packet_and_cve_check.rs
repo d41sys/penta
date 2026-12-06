@@ -2,6 +2,7 @@
 //! and `cve_patch_check` (Kraftwerk dpkg/rpm/semver backport comparator + guard heuristics).
 
 use std::cmp::Ordering;
+use std::time::{Duration, Instant};
 
 use penta_core::{
     BinaryFormat, CvePatchAdvisory, CvePatchVerdict, DistroEcosystem, MAX_ANSWER_JSON_BYTES,
@@ -336,6 +337,37 @@ Let me know if you need anything else!
     );
 
     Ok(())
+}
+
+#[test]
+fn validate_structured_re_answer_handles_adversarial_braces_in_linear_time() {
+    let raw_unmatched = "{".repeat(MAX_ANSWER_JSON_BYTES);
+    let fenced_unmatched = format!("```\n{}```", "{".repeat(MAX_ANSWER_JSON_BYTES - 7));
+    let repeated_empty = "{}".repeat(MAX_ANSWER_JSON_BYTES / 2);
+    let distinct_invalid: String = (0..2_000).map(|i| format!(r#"{{"k":{i}}}"#)).collect();
+
+    let start = Instant::now();
+    assert_eq!(
+        validate_structured_re_answer(&raw_unmatched),
+        Err(RePacketError::MissingJsonObject)
+    );
+    assert_eq!(
+        validate_structured_re_answer(&fenced_unmatched),
+        Err(RePacketError::MissingJsonObject)
+    );
+    assert!(matches!(
+        validate_structured_re_answer(&repeated_empty),
+        Err(RePacketError::InvalidJson(_))
+    ));
+    assert!(matches!(
+        validate_structured_re_answer(&distinct_invalid),
+        Err(RePacketError::InvalidJson(_))
+    ));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "adversarial brace extraction took {elapsed:?}, expected < 100ms"
+    );
 }
 
 #[test]

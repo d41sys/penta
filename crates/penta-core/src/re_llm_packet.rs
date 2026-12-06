@@ -7,7 +7,7 @@
 //! preview with BLAKE3 cache key, validates structured JSON answers while stripping extraneous
 //! prose, and caches validated answers in a bounded LRU replay cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ const MAX_YARA_RULE_CHARS: usize = 4_096;
 const MAX_ANSWER_SUMMARY_CHARS: usize = 2_000;
 const MAX_ANSWER_LIST_ITEMS: usize = 64;
 const MAX_ANSWER_ITEM_CHARS: usize = 400;
+const MAX_JSON_CANDIDATES: usize = 128;
 
 const POSIX_SENSITIVE_ROOTS: &[&str] = &[
     "/Users/",
@@ -910,75 +911,85 @@ fn render_evidence(evidence: &[RePacketEvidence], truncated: &mut bool) -> (Stri
 
 fn extract_json_object_candidates(raw: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && seen.insert(trimmed) {
         candidates.push(trimmed);
     }
 
-    // Prefer fenced code block contents if present.
+    // Prefer fenced code block contents if present; `search_from` advances monotonically (O(N)).
     let mut search_from = 0;
-    while let Some(fence_rel) = raw[search_from..].find("```") {
+    while candidates.len() < MAX_JSON_CANDIDATES {
+        let Some(fence_rel) = raw[search_from..].find("```") else {
+            break;
+        };
         let fence_start = search_from + fence_rel + 3;
-        let line_end = match raw[fence_start..].find('\n') {
-            Some(off) => fence_start + off + 1,
-            None => break,
+        let Some(off) = raw[fence_start..].find('\n') else {
+            break;
         };
-        let block_end = match raw[line_end..].find("```") {
-            Some(off) => line_end + off,
-            None => break,
+        let line_end = fence_start + off + 1;
+        let Some(end_off) = raw[line_end..].find("```") else {
+            break;
         };
-        collect_balanced_objects(&raw[line_end..block_end], &mut candidates);
+        let block_end = line_end + end_off;
+        let block = &raw[line_end..block_end];
+        let block_trimmed = block.trim();
+        if block_trimmed.starts_with('{')
+            && block_trimmed.ends_with('}')
+            && candidates.len() < MAX_JSON_CANDIDATES
+            && seen.insert(block_trimmed)
+        {
+            candidates.push(block_trimmed);
+        }
+        collect_balanced_objects(block, &mut candidates, &mut seen);
         search_from = block_end + 3;
     }
 
-    // Fall back to scanning balanced top-level `{ ... }` objects across the whole response.
-    collect_balanced_objects(raw, &mut candidates);
+    // Fall back to a single linear pass across the full response.
+    if candidates.len() < MAX_JSON_CANDIDATES {
+        collect_balanced_objects(raw, &mut candidates, &mut seen);
+    }
     candidates
 }
 
-fn collect_balanced_objects<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+fn collect_balanced_objects<'a>(
+    text: &'a str,
+    out: &mut Vec<&'a str>,
+    seen: &mut HashSet<&'a str>,
+) {
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'{' {
-            i += 1;
+    let mut open_braces: Vec<usize> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if out.len() >= MAX_JSON_CANDIDATES {
+            break;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
             continue;
         }
-        let start = i;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut j = i;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-            } else {
-                match b {
-                    b'"' => in_string = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            let candidate = &text[start..=j];
-                            if !out.contains(&candidate) {
-                                out.push(candidate);
-                            }
-                            i = j;
-                            break;
-                        }
+
+        match b {
+            b'"' => in_string = true,
+            b'{' => open_braces.push(idx),
+            b'}' => {
+                if let Some(start) = open_braces.pop() {
+                    let candidate = &text[start..=idx];
+                    if seen.insert(candidate) {
+                        out.push(candidate);
                     }
-                    _ => {}
                 }
             }
-            j += 1;
+            _ => {}
         }
-        i += 1;
     }
 }
