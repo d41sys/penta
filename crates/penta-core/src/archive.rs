@@ -8,14 +8,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use flate2::Compression;
 use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
+use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Expected `manifest.json` schema identifier.
 pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
+
+/// Domain separation prefix for [`canonical_archive_receipt_bytes`].
+pub const ARCHIVE_RECEIPT_DOMAIN: &str = "penta-archive-receipt-v1";
 
 /// Maximum number of entries allowed in a workspace archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
@@ -91,6 +93,19 @@ pub struct ArchiveVerificationReport {
     pub archive_format_version: Option<String>,
 }
 
+/// Deterministic integrity receipt over a verified workspace `.tar.gz` archive, suitable for
+/// detached Ed25519 signing via [`canonical_archive_receipt_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveIntegrityReceipt {
+    pub archive_blake3: String,
+    pub manifest_blake3: String,
+    pub file_count: usize,
+    /// Total uncompressed bytes across all verified files declared in `manifest.json`.
+    pub total_bytes: u64,
+    pub signed_at_ms: i64,
+    pub key_id: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExtractionLimits {
     max_entries: usize,
@@ -110,25 +125,31 @@ impl Default for ExtractionLimits {
     }
 }
 
-/// Export workspace files (`workspace.db`, `notes.md`, `penta.yaml`, and `blobs/`) into a
-/// portable `.tar.gz` archive containing a BLAKE3 `manifest.json`.
+/// Export workspace files (`workspace.sqlite`, legacy `workspace.db`, `notes.md`, `penta.yaml`,
+/// and `blobs/`) into a deterministic, portable `.tar.gz` archive containing a BLAKE3
+/// `manifest.json`.
 ///
-/// Symlinks inside the workspace are never followed so host files outside the workspace
-/// cannot be exfiltrated into exported archives.
+/// Files are archived in lexicographical path order with normalized tar headers (`mtime = 0`,
+/// `uid = 0`, `gid = 0`, mode `0o600`) and a normalized gzip header so identical workspace
+/// contents yield reproducible digests. Symlinks inside the workspace are never followed so host
+/// files outside the workspace cannot be exfiltrated into exported archives.
 pub fn export_workspace_archive(
     workspace_dir: &Path,
     output_tar_gz: &Path,
     created_at_ms: i64,
 ) -> Result<ArchiveSummary, ArchiveError> {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut digests = BTreeMap::new();
 
-    for name in ["workspace.db", "notes.md", "penta.yaml"] {
+    for name in ["workspace.sqlite", "workspace.db", "notes.md", "penta.yaml"] {
         let full = workspace_dir.join(name);
         if is_regular_non_symlink_file(&full) {
+            if matches!(name, "workspace.sqlite" | "workspace.db") {
+                checkpoint_sqlite_wal_if_present(&full);
+            }
             let bytes = fs::read(&full)?;
             digests.insert(name.to_string(), blake3::hash(&bytes).to_hex().to_string());
-            files.push((name.to_string(), bytes));
+            files.insert(name.to_string(), bytes);
         }
     }
 
@@ -153,7 +174,7 @@ pub fn export_workspace_archive(
                 validate_archive_rel_path(Path::new(&rel), false)?;
                 let bytes = fs::read(&e_path)?;
                 digests.insert(rel.clone(), blake3::hash(&bytes).to_hex().to_string());
-                files.push((rel, bytes));
+                files.insert(rel, bytes);
             }
         }
     }
@@ -171,7 +192,10 @@ pub fn export_workspace_archive(
         fs::create_dir_all(parent)?;
     }
     let out_file = File::create(output_tar_gz)?;
-    let encoder = GzEncoder::new(out_file, Compression::default());
+    let encoder = GzBuilder::new()
+        .mtime(0)
+        .operating_system(255)
+        .write(out_file, Compression::default());
     let mut builder = tar::Builder::new(encoder);
 
     append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
@@ -191,6 +215,74 @@ pub fn export_workspace_archive(
     })
 }
 
+/// Verify a workspace `.tar.gz` archive via [`verify_workspace_archive`], hash the archive file
+/// with BLAKE3, and return an [`ArchiveIntegrityReceipt`] ready for Ed25519 signing.
+pub fn compute_archive_integrity_receipt(
+    archive_path: &Path,
+    key_id: &str,
+    signed_at_ms: i64,
+) -> Result<ArchiveIntegrityReceipt, ArchiveError> {
+    let verified = verify_workspace_archive_internal(archive_path, ExtractionLimits::default())?;
+    let (_archive_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
+    Ok(ArchiveIntegrityReceipt {
+        archive_blake3,
+        manifest_blake3: verified.manifest_blake3,
+        file_count: verified.report.file_count,
+        total_bytes: verified.report.total_bytes,
+        signed_at_ms,
+        key_id: key_id.to_string(),
+    })
+}
+
+/// Build deterministic, domain-separated, length-framed canonical bytes for signing an
+/// [`ArchiveIntegrityReceipt`].
+#[must_use]
+pub fn canonical_archive_receipt_bytes(receipt: &ArchiveIntegrityReceipt) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(ARCHIVE_RECEIPT_DOMAIN.as_bytes());
+    out.push(0);
+    push_len_prefixed_str(&mut out, &receipt.archive_blake3);
+    push_len_prefixed_str(&mut out, &receipt.manifest_blake3);
+    let file_count = u64::try_from(receipt.file_count).unwrap_or(u64::MAX);
+    out.extend_from_slice(&file_count.to_be_bytes());
+    out.extend_from_slice(&receipt.total_bytes.to_be_bytes());
+    out.extend_from_slice(&receipt.signed_at_ms.to_be_bytes());
+    push_len_prefixed_str(&mut out, &receipt.key_id);
+    out
+}
+
+fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(value.as_bytes());
+}
+
+fn checkpoint_sqlite_wal_if_present(db_path: &Path) {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let wal_non_empty = fs::symlink_metadata(&wal_path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !wal_non_empty {
+        return;
+    }
+    let is_sqlite = File::open(db_path)
+        .and_then(|mut f| {
+            let mut magic = [0_u8; 16];
+            f.read_exact(&mut magic)?;
+            Ok(&magic == b"SQLite format 3\0")
+        })
+        .unwrap_or(false);
+    if !is_sqlite {
+        return;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) {
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
 /// Non-destructively verify a `.tar.gz` workspace archive strictly in memory without creating
 /// or modifying any files or directories on disk.
 ///
@@ -205,10 +297,22 @@ pub fn verify_workspace_archive(
     verify_workspace_archive_with_limits(archive_path, ExtractionLimits::default())
 }
 
+struct VerifiedArchiveInternal {
+    report: ArchiveVerificationReport,
+    manifest_blake3: String,
+}
+
 fn verify_workspace_archive_with_limits(
     archive_path: &Path,
     limits: ExtractionLimits,
 ) -> Result<ArchiveVerificationReport, ArchiveError> {
+    verify_workspace_archive_internal(archive_path, limits).map(|verified| verified.report)
+}
+
+fn verify_workspace_archive_internal(
+    archive_path: &Path,
+    limits: ExtractionLimits,
+) -> Result<VerifiedArchiveInternal, ArchiveError> {
     let file = File::open(archive_path)?;
     let compressed_len = file.metadata()?.len();
     if compressed_len > limits.max_compressed_bytes {
@@ -237,6 +341,7 @@ fn verify_workspace_archive_with_limits(
     let mut archive = tar::Archive::new(dec);
 
     let mut manifest_raw: Option<Vec<u8>> = None;
+    let mut manifest_digest: Option<String> = None;
     let mut penta_yaml_raw: Option<Vec<u8>> = None;
     let mut actual_files: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
@@ -337,6 +442,7 @@ fn verify_workspace_archive_with_limits(
 
         if rel_str == "manifest.json" {
             manifest_raw = captured;
+            manifest_digest = Some(digest);
         } else {
             if rel_str == "penta.yaml" {
                 penta_yaml_raw = captured;
@@ -359,6 +465,7 @@ fn verify_workspace_archive_with_limits(
     }
 
     let manifest_bytes = manifest_raw.ok_or(ArchiveError::MissingManifest)?;
+    let manifest_blake3 = manifest_digest.ok_or(ArchiveError::MissingManifest)?;
     let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.schema != EXPECTED_ARCHIVE_SCHEMA {
         return Err(ArchiveError::UnsupportedSchema(manifest.schema));
@@ -394,14 +501,17 @@ fn verify_workspace_archive_with_limits(
         None
     };
 
-    Ok(ArchiveVerificationReport {
-        valid: true,
-        file_count: verified_files.len(),
-        total_bytes: verified_bytes,
-        verified_files,
-        workspace_name,
-        created_at_ms: Some(manifest.created_at_ms),
-        archive_format_version: Some(manifest.schema),
+    Ok(VerifiedArchiveInternal {
+        report: ArchiveVerificationReport {
+            valid: true,
+            file_count: verified_files.len(),
+            total_bytes: verified_bytes,
+            verified_files,
+            workspace_name,
+            created_at_ms: Some(manifest.created_at_ms),
+            archive_format_version: Some(manifest.schema),
+        },
+        manifest_blake3,
     })
 }
 
@@ -748,8 +858,12 @@ fn append_bytes<W: std::io::Write>(
     data: &[u8],
 ) -> Result<(), ArchiveError> {
     let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
     header.set_size(u64::try_from(data.len()).unwrap_or(0));
     header.set_mode(0o600);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
     header.set_cksum();
     builder.append_data(&mut header, rel_path, data)?;
     Ok(())
@@ -799,6 +913,7 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, Archiv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 

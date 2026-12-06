@@ -32,7 +32,11 @@ pub use sandbox::{
 };
 pub use scope::{ActionRisk, PolicyDecision, ScopePolicy};
 pub use shell_ast::{ExtractedCommand, evaluate_shell_command, parse_shell_commands};
-pub use signing::{SignatureError, SigningKeyPair, verify_ed25519_hex};
+pub use signing::{
+    ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
+    SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,
+    verify_ed25519_hex, verify_engagement_scope_strict,
+};
 
 #[cfg(test)]
 mod tests {
