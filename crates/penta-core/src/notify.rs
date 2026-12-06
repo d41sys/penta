@@ -2,6 +2,8 @@
 //! rendering for Slack, Discord, Telegram, DingTalk, Feishu/Lark, WeCom, and generic webhooks
 //! inspired by ARTEX (`notify/`).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,7 +24,7 @@ pub enum AlertChannelKind {
     Webhook,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertChannelConfig {
     pub id: String,
     pub name: String,
@@ -32,6 +34,178 @@ pub struct AlertChannelConfig {
     pub min_severity: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_vault_ref: Option<String>,
+}
+
+/// Alias for [`AlertChannelConfig`].
+pub type AlertChannel = AlertChannelConfig;
+
+impl fmt::Debug for AlertChannelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_endpoint = mask_alert_endpoint_or_vault(&self.endpoint_url);
+        let masked_vault_ref = self
+            .webhook_vault_ref
+            .as_deref()
+            .map(sanitize_vault_ref_for_debug);
+        f.debug_struct("AlertChannelConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("endpoint_url", &masked_endpoint)
+            .field("min_severity", &self.min_severity)
+            .field("enabled", &self.enabled)
+            .field("webhook_vault_ref", &masked_vault_ref)
+            .finish()
+    }
+}
+
+impl AlertChannelConfig {
+    /// Return a safe, non-secret display target for UI tables and audit logs:
+    /// `vault:<ref>` when backed by a Vault secret handle, or `{scheme}://{host}[:{port}]/•••`
+    /// so webhook tokens in Slack/Discord/Telegram paths and queries are never exposed.
+    #[must_use]
+    pub fn masked_target(&self) -> String {
+        if let Some(raw_ref) = self
+            .webhook_vault_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return match normalize_vault_ref_field(raw_ref) {
+                Some(key) => format!("vault:{key}"),
+                None => "vault:•••".to_string(),
+            };
+        }
+        mask_alert_endpoint_or_vault(&self.endpoint_url)
+    }
+
+    /// Resolve the live webhook URL just-in-time at delivery time via `resolver`,
+    /// preferring `webhook_vault_ref`, then any `{{vault:...}}` / `vault://...` handle
+    /// embedded in `endpoint_url`, and rejecting empty or masked (`***` / `•••`) placeholders.
+    pub fn resolve_webhook_url_with<F, E>(&self, resolver: F) -> Result<String, E>
+    where
+        F: FnOnce(&str) -> Result<String, E>,
+        E: From<String>,
+    {
+        if let Some(raw_ref) = self
+            .webhook_vault_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(key) = normalize_vault_ref_field(raw_ref) else {
+                return Err(E::from(
+                    "Invalid webhook_vault_ref handle format".to_string(),
+                ));
+            };
+            let resolved = resolver(key)?;
+            return validate_resolved_webhook_url(&resolved).map_err(E::from);
+        }
+
+        let trimmed = self.endpoint_url.trim();
+        if trimmed.is_empty() {
+            return Err(E::from("Alert webhook URL cannot be empty".to_string()));
+        }
+        if let Some(key) = extract_vault_secret_key(trimmed) {
+            let resolved = resolver(key)?;
+            return validate_resolved_webhook_url(&resolved).map_err(E::from);
+        }
+        if is_masked_webhook_placeholder(trimmed) {
+            return Err(E::from(
+                "Alert webhook URL is a masked placeholder; configure webhook_vault_ref or a live URL"
+                    .to_string(),
+            ));
+        }
+        validate_resolved_webhook_url(trimmed).map_err(E::from)
+    }
+}
+
+/// Detect whether `value` is a Vault secret handle (`{{vault:<key>}}` or `vault://<key>`).
+#[must_use]
+pub fn is_vault_secret_ref(value: &str) -> bool {
+    extract_vault_secret_key(value).is_some()
+}
+
+fn is_valid_vault_key(key: &str) -> bool {
+    if key.is_empty() || key.starts_with('/') || key.ends_with('/') || key.contains("..") {
+        return false;
+    }
+    key.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+}
+
+fn extract_vault_secret_key(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("{{vault:")
+        .and_then(|rest| rest.strip_suffix("}}"))
+    {
+        return is_valid_vault_key(inner).then_some(inner);
+    }
+    if let Some(inner) = trimmed.strip_prefix("vault://") {
+        return is_valid_vault_key(inner).then_some(inner);
+    }
+    None
+}
+
+fn normalize_vault_ref_field(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(key) = extract_vault_secret_key(trimmed) {
+        return Some(key);
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    is_valid_vault_key(trimmed).then_some(trimmed)
+}
+
+fn sanitize_vault_ref_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match normalize_vault_ref_field(trimmed) {
+        Some(key) => format!("vault:{key}"),
+        None => "vault:•••".to_string(),
+    }
+}
+
+fn mask_alert_endpoint_or_vault(url: &str) -> String {
+    if let Some(key) = extract_vault_secret_key(url) {
+        return format!("vault:{key}");
+    }
+    mask_alert_endpoint(url)
+}
+
+fn is_masked_webhook_placeholder(raw: &str) -> bool {
+    raw.contains("***")
+        || raw.contains("•••")
+        || raw
+            .to_ascii_uppercase()
+            .contains("%E2%80%A2%E2%80%A2%E2%80%A2")
+}
+
+fn validate_resolved_webhook_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Resolved alert webhook URL cannot be empty".to_string());
+    }
+    if is_masked_webhook_placeholder(trimmed) {
+        return Err("Resolved alert webhook URL contains a masked placeholder".to_string());
+    }
+    if is_vault_secret_ref(trimmed) || trimmed.contains("{{vault:") {
+        return Err(
+            "Resolved alert webhook URL still contains an unresolved Vault handle".to_string(),
+        );
+    }
+    let Some((scheme, _host, _port)) = parse_endpoint_origin(trimmed) else {
+        return Err("Resolved alert webhook URL is malformed".to_string());
+    };
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Err("Only http/https alert webhooks are permitted".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn default_true() -> bool {
@@ -368,6 +542,7 @@ mod tests {
             endpoint_url: "https://hooks.slack.com/services/T000/B000/SECRETTOKEN".to_string(),
             min_severity: "high".to_string(),
             enabled: true,
+            webhook_vault_ref: None,
         };
         let high = sample_alert();
         let low = AlertSnapshot {

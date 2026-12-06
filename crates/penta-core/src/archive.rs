@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -23,6 +25,15 @@ pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum cumulative decompressed bytes across an entire archive (256 MiB).
 pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Alias for [`MAX_TOTAL_EXTRACTED_BYTES`], bounding total uncompressed bytes during verification.
+pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = MAX_TOTAL_EXTRACTED_BYTES;
+
+/// Maximum compressed `.tar.gz` archive file size accepted for verification (256 MiB).
+pub const MAX_ARCHIVE_COMPRESSED_BYTES: u64 = MAX_TOTAL_EXTRACTED_BYTES;
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PENTA_YAML_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -46,6 +57,10 @@ pub enum ArchiveError {
     SizeLimitExceeded { detail: String },
     #[error("symlink detected in destination path: '{0}'")]
     SymlinkDetected(String),
+    #[error("unlisted archive entry not declared in manifest.json: '{0}'")]
+    UnlistedEntry(String),
+    #[error("manifest.json references missing archive entry: '{0}'")]
+    MissingEntry(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,11 +78,25 @@ pub struct ArchiveSummary {
     pub archive_blake3: String,
 }
 
+/// Result of non-destructive in-memory verification of a `.tar.gz` workspace archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveVerificationReport {
+    pub valid: bool,
+    pub file_count: usize,
+    /// Total uncompressed bytes across all verified files declared in `manifest.json`.
+    pub total_bytes: u64,
+    pub verified_files: Vec<String>,
+    pub workspace_name: Option<String>,
+    pub created_at_ms: Option<i64>,
+    pub archive_format_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExtractionLimits {
     max_entries: usize,
     max_single_file_bytes: u64,
     max_total_bytes: u64,
+    max_compressed_bytes: u64,
 }
 
 impl Default for ExtractionLimits {
@@ -76,6 +105,7 @@ impl Default for ExtractionLimits {
             max_entries: MAX_ARCHIVE_ENTRIES,
             max_single_file_bytes: MAX_SINGLE_FILE_BYTES,
             max_total_bytes: MAX_TOTAL_EXTRACTED_BYTES,
+            max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
         }
     }
 }
@@ -159,6 +189,323 @@ pub fn export_workspace_archive(
         total_bytes,
         archive_blake3,
     })
+}
+
+/// Non-destructively verify a `.tar.gz` workspace archive strictly in memory without creating
+/// or modifying any files or directories on disk.
+///
+/// Enforces the exact same security guards as [`restore_workspace_archive`]: compressed and
+/// decompressed bomb limits, entry count and per-file byte limits, path traversal/backslash/
+/// absolute-path rejection, symlink/hardlink/device/FIFO rejection, duplicate entry rejection,
+/// `manifest.json` schema validation, per-file BLAKE3 digest verification, and strict rejection
+/// of both missing declared files and unexpected unlisted files.
+pub fn verify_workspace_archive(
+    archive_path: &Path,
+) -> Result<ArchiveVerificationReport, ArchiveError> {
+    verify_workspace_archive_with_limits(archive_path, ExtractionLimits::default())
+}
+
+fn verify_workspace_archive_with_limits(
+    archive_path: &Path,
+    limits: ExtractionLimits,
+) -> Result<ArchiveVerificationReport, ArchiveError> {
+    let file = File::open(archive_path)?;
+    let compressed_len = file.metadata()?.len();
+    if compressed_len > limits.max_compressed_bytes {
+        return Err(ArchiveError::SizeLimitExceeded {
+            detail: format!(
+                "compressed archive size {compressed_len} exceeds limit {}",
+                limits.max_compressed_bytes
+            ),
+        });
+    }
+
+    let stream_limit = limits
+        .max_total_bytes
+        .saturating_add(
+            u64::try_from(limits.max_entries)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2048),
+        )
+        .saturating_add(64 * 1024);
+    let stream_exceeded = Arc::new(AtomicBool::new(false));
+    let dec = BoundedStreamReader::new(
+        GzDecoder::new(file),
+        stream_limit,
+        Arc::clone(&stream_exceeded),
+    );
+    let mut archive = tar::Archive::new(dec);
+
+    let mut manifest_raw: Option<Vec<u8>> = None;
+    let mut penta_yaml_raw: Option<Vec<u8>> = None;
+    let mut actual_files: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut entry_count: usize = 0;
+    let mut total_uncompressed_bytes: u64 = 0;
+
+    let entries = archive
+        .entries()
+        .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
+
+    for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "archive exceeds maximum entry count ({})",
+                    limits.max_entries
+                ),
+            });
+        }
+
+        let mut entry = entry_res
+            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?
+            .into_owned();
+
+        if entry_type.is_dir() {
+            let norm = validate_archive_rel_path(&raw_path, true)?;
+            if !seen_paths.insert(norm.clone()) {
+                return Err(ArchiveError::DuplicateEntry(norm));
+            }
+            continue;
+        }
+
+        if !entry_type.is_file() {
+            return Err(ArchiveError::UnsupportedEntryType {
+                path: raw_path.display().to_string(),
+                entry_type: format!("{entry_type:?}"),
+            });
+        }
+
+        let rel_str = validate_archive_rel_path(&raw_path, false)?;
+        if !seen_paths.insert(rel_str.clone()) {
+            return Err(ArchiveError::DuplicateEntry(rel_str));
+        }
+
+        let declared_size = entry.size();
+        if declared_size > limits.max_single_file_bytes {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "entry '{rel_str}' declared size {declared_size} exceeds limit {}",
+                    limits.max_single_file_bytes
+                ),
+            });
+        }
+
+        let remaining_total = limits
+            .max_total_bytes
+            .saturating_sub(total_uncompressed_bytes);
+        if declared_size > remaining_total {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "entry '{rel_str}' declared size {declared_size} exceeds remaining archive limit {remaining_total}"
+                ),
+            });
+        }
+
+        let capture_cap = if rel_str == "manifest.json" {
+            Some(MAX_MANIFEST_BYTES.min(limits.max_single_file_bytes))
+        } else if rel_str == "penta.yaml" {
+            Some(MAX_PENTA_YAML_BYTES.min(limits.max_single_file_bytes))
+        } else {
+            None
+        };
+
+        let (digest, byte_len, captured) = stream_hash_entry_bounded(
+            &mut entry,
+            limits.max_single_file_bytes,
+            remaining_total,
+            capture_cap,
+            &rel_str,
+            &stream_exceeded,
+            limits.max_total_bytes,
+        )?;
+
+        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(byte_len);
+        if total_uncompressed_bytes > limits.max_total_bytes {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "cumulative decompressed bytes exceed limit {}",
+                    limits.max_total_bytes
+                ),
+            });
+        }
+
+        if rel_str == "manifest.json" {
+            manifest_raw = captured;
+        } else {
+            if rel_str == "penta.yaml" {
+                penta_yaml_raw = captured;
+            }
+            actual_files.insert(rel_str, (digest, byte_len));
+        }
+    }
+
+    // Drain any remaining gzip stream bytes (bounded) so GzDecoder validates the CRC32/ISIZE
+    // trailer and catches trailing multi-member gzip bombs after tar EOF.
+    let mut trailing = archive.into_inner();
+    let mut drain_buf = [0_u8; 8 * 1024];
+    loop {
+        let n = trailing
+            .read(&mut drain_buf)
+            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
+        if n == 0 {
+            break;
+        }
+    }
+
+    let manifest_bytes = manifest_raw.ok_or(ArchiveError::MissingManifest)?;
+    let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.schema != EXPECTED_ARCHIVE_SCHEMA {
+        return Err(ArchiveError::UnsupportedSchema(manifest.schema));
+    }
+
+    // Reject any archived file not declared in manifest.json.
+    for rel in actual_files.keys() {
+        if !manifest.file_digests.contains_key(rel) {
+            return Err(ArchiveError::UnlistedEntry(rel.clone()));
+        }
+    }
+
+    let mut verified_files = Vec::with_capacity(manifest.file_digests.len());
+    let mut verified_bytes: u64 = 0;
+
+    for (rel, expected_hash) in &manifest.file_digests {
+        validate_archive_rel_path(Path::new(rel), false)?;
+        let Some((actual_hash, byte_len)) = actual_files.get(rel) else {
+            return Err(ArchiveError::MissingEntry(rel.clone()));
+        };
+        if actual_hash != expected_hash {
+            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
+        }
+        verified_bytes = verified_bytes.saturating_add(*byte_len);
+        verified_files.push(rel.clone());
+    }
+
+    let workspace_name = if manifest.file_digests.contains_key("penta.yaml") {
+        penta_yaml_raw
+            .as_deref()
+            .and_then(extract_workspace_name_from_yaml)
+    } else {
+        None
+    };
+
+    Ok(ArchiveVerificationReport {
+        valid: true,
+        file_count: verified_files.len(),
+        total_bytes: verified_bytes,
+        verified_files,
+        workspace_name,
+        created_at_ms: Some(manifest.created_at_ms),
+        archive_format_version: Some(manifest.schema),
+    })
+}
+
+#[derive(Deserialize)]
+struct PartialWorkspaceYaml {
+    name: Option<String>,
+}
+
+fn extract_workspace_name_from_yaml(bytes: &[u8]) -> Option<String> {
+    let parsed: PartialWorkspaceYaml = serde_yaml_ng::from_slice(bytes).ok()?;
+    let trimmed = parsed.name?.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+struct BoundedStreamReader<R> {
+    inner: R,
+    read_bytes: u64,
+    max_bytes: u64,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl<R> BoundedStreamReader<R> {
+    fn new(inner: R, max_bytes: u64, exceeded: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            max_bytes,
+            exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self
+            .read_bytes
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.read_bytes > self.max_bytes {
+            self.exceeded.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("decompressed stream limit exceeded"));
+        }
+        Ok(n)
+    }
+}
+
+fn map_stream_io_error(err: io::Error, exceeded: &AtomicBool, max_total: u64) -> ArchiveError {
+    if exceeded.load(Ordering::Relaxed) {
+        ArchiveError::SizeLimitExceeded {
+            detail: format!("decompressed archive stream exceeds limit ({max_total} bytes)"),
+        }
+    } else {
+        ArchiveError::Io(err)
+    }
+}
+
+fn stream_hash_entry_bounded(
+    entry: &mut impl Read,
+    max_single_file_bytes: u64,
+    remaining_total_bytes: u64,
+    capture_cap: Option<u64>,
+    path: &str,
+    stream_exceeded: &AtomicBool,
+    max_total_bytes: u64,
+) -> Result<(String, u64, Option<Vec<u8>>), ArchiveError> {
+    let cap = max_single_file_bytes.min(remaining_total_bytes);
+    let mut limited = entry.take(cap.saturating_add(1));
+    let mut hasher = blake3::Hasher::new();
+    let mut captured = capture_cap.map(|_| Vec::new());
+    let mut total = 0_u64;
+    let mut chunk = [0_u8; 16 * 1024];
+
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|err| map_stream_io_error(err, stream_exceeded, max_total_bytes))?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > cap {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!("entry '{path}' exceeds verification size limit ({cap} bytes)"),
+            });
+        }
+        hasher.update(slice);
+        if let (Some(buf), Some(max_cap)) = (captured.as_mut(), capture_cap) {
+            if total > max_cap {
+                return Err(ArchiveError::SizeLimitExceeded {
+                    detail: format!(
+                        "metadata entry '{path}' exceeds maximum size ({max_cap} bytes)"
+                    ),
+                });
+            }
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    Ok((hasher.finalize().to_hex().to_string(), total, captured))
 }
 
 /// Safely verify and restore a `.tar.gz` workspace archive into `target_dir`,
@@ -663,6 +1010,7 @@ mod tests {
                     max_entries: 2,
                     max_single_file_bytes: 1024,
                     max_total_bytes: 4096,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
                 }
             ),
             Err(ArchiveError::SizeLimitExceeded { .. })
@@ -677,6 +1025,7 @@ mod tests {
                     max_entries: 10,
                     max_single_file_bytes: 32,
                     max_total_bytes: 4096,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
                 }
             ),
             Err(ArchiveError::SizeLimitExceeded { .. })
@@ -691,6 +1040,7 @@ mod tests {
                     max_entries: 10,
                     max_single_file_bytes: 1024,
                     max_total_bytes: 100,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
                 }
             ),
             Err(ArchiveError::SizeLimitExceeded { .. })
@@ -749,6 +1099,88 @@ mod tests {
         let bare = Path::new("backup.tar.gz");
         let parent = bare.parent();
         assert!(parent.is_some_and(|p| p.as_os_str().is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_enforces_compressed_entry_single_file_and_total_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tar_path = unique_tmp("verify-limits.tar.gz");
+        let d1 = vec![b'A'; 64];
+        let d2 = vec![b'B'; 64];
+        let manifest = ArchiveManifest {
+            schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
+            created_at_ms: 42,
+            file_digests: BTreeMap::from([
+                ("a.txt".to_string(), blake3::hash(&d1).to_hex().to_string()),
+                ("b.txt".to_string(), blake3::hash(&d2).to_hex().to_string()),
+            ]),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        write_raw_tar_gz(&tar_path, |b| {
+            append_bytes(b, "manifest.json", &manifest_bytes)?;
+            append_bytes(b, "a.txt", &d1)?;
+            append_bytes(b, "b.txt", &d2)?;
+            Ok(())
+        })?;
+
+        // Compressed file size limit exceeded
+        assert!(matches!(
+            verify_workspace_archive_with_limits(
+                &tar_path,
+                ExtractionLimits {
+                    max_entries: 10,
+                    max_single_file_bytes: 1024,
+                    max_total_bytes: 4096,
+                    max_compressed_bytes: 16,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        // Entry count limit exceeded
+        assert!(matches!(
+            verify_workspace_archive_with_limits(
+                &tar_path,
+                ExtractionLimits {
+                    max_entries: 2,
+                    max_single_file_bytes: 1024,
+                    max_total_bytes: 4096,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        // Single-file limit exceeded
+        assert!(matches!(
+            verify_workspace_archive_with_limits(
+                &tar_path,
+                ExtractionLimits {
+                    max_entries: 10,
+                    max_single_file_bytes: 32,
+                    max_total_bytes: 4096,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        // Cumulative total limit exceeded
+        assert!(matches!(
+            verify_workspace_archive_with_limits(
+                &tar_path,
+                ExtractionLimits {
+                    max_entries: 10,
+                    max_single_file_bytes: 1024,
+                    max_total_bytes: 100,
+                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        let _ = fs::remove_file(&tar_path);
         Ok(())
     }
 }
