@@ -122,7 +122,8 @@ mod tests {
                 "0005_full_security_workbench",
                 "0006_round3_workbench",
                 "0007_protect_and_workflow",
-                "0008_kms_and_pam"
+                "0008_kms_and_pam",
+                "0009_referential_integrity"
             ]
         );
 
