@@ -189,6 +189,48 @@ export const STARTER_PLUGINS: PluginItem[] = [
     guideMarkdown:
       "# Plugin guide: `yara-x`\n\n**Tier 1 pure-Rust offline binary (passive)**\n\nScans binaries, firmware dumps, and incident artifacts with zero network egress.\n\n```bash\nyr scan --output-format ndjson ./workspace/rules/triage.yar ./workspace/artifacts/sample.bin\n```",
   },
+  {
+    id: "kraftwerk",
+    name: "kraftwerk",
+    version: "0.1.0",
+    summary:
+      "Offline MLIR-based binary, DEX, JS, and Wasm lifter and deobfuscator for static reverse engineering.",
+    tier: 1,
+    risk: "passive",
+    capabilities: ["binary-lift", "deobfuscate", "static-binary-re"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `kraftwerk`\n\n**Tier 1 offline CLI (passive)**\n\nLifts and deobfuscates native ELF/PE/Mach-O functions, Android DEX, JS, and Wasm via MLIR without executing sample code.\n\n```bash\nkraftwerk-server --tool=lift --address 0x4012a0 ./workspace/artifacts/target-lib.so\n```",
+  },
+  {
+    id: "floss",
+    name: "floss",
+    version: "3.1.1",
+    summary:
+      "Mandiant FLARE Obfuscated String Solver for extracting static, stack, tight, and decoded strings offline.",
+    tier: 1,
+    risk: "passive",
+    capabilities: ["string-deobfuscate", "dfir-triage", "malware-strings"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `floss`\n\n**Tier 1 offline CLI (passive)**\n\nExtracts static, stack, tight, and decoded obfuscated strings in JSON format with zero network egress.\n\n```bash\nfloss --json --only stack tight decoded ./workspace/artifacts/sample.bin\n```",
+  },
+  {
+    id: "capa",
+    name: "capa",
+    version: "9.1.0",
+    summary:
+      "Mandiant Capa capability detector mapping PE, ELF, and .NET binaries to MITRE ATT&CK and MBC behaviors.",
+    tier: 1,
+    risk: "passive",
+    capabilities: ["capability-detect", "attack-mapping", "dfir-triage"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `capa`\n\n**Tier 1 offline CLI (passive)**\n\nExtracts binary capabilities and maps them to MITRE ATT&CK and MBC behaviors for Penta findings and Purple Team graphs.\n\n```bash\ncapa -j ./workspace/artifacts/sample.exe\n```",
+  },
 ];
 
 export const LAB_SAMPLE_TRAFFIC: TrafficExchangeItem[] = [

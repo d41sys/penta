@@ -21,14 +21,14 @@ describe("Desktop IPC runtime & plugin registry parity", () => {
     unlisten();
   });
 
-  it("syncs STARTER_PLUGINS with all 11 plugins in registry/registry.json", () => {
+  it("syncs STARTER_PLUGINS with all 14 plugins in registry/registry.json", () => {
     const registry = registryJson as PluginRegistryView;
     expect(registry.suites).toHaveLength(6);
-    expect(registry.plugins).toHaveLength(11);
-    expect(STARTER_PLUGINS).toHaveLength(11);
+    expect(registry.plugins).toHaveLength(14);
+    expect(STARTER_PLUGINS).toHaveLength(14);
 
     const byId = new Map(STARTER_PLUGINS.map((p) => [p.id, p]));
-    expect(byId.size).toBe(11);
+    expect(byId.size).toBe(14);
 
     for (const regEntry of registry.plugins) {
       const starter = byId.get(regEntry.id);
