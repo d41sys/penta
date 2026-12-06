@@ -30,12 +30,8 @@ pub use agent_vault::{
     AgentVaultBroker, AgentVaultError, InjectedHttpRequest, McpBrokerDecision, ResponseRedactor,
     extract_vault_handles,
 };
-pub use audit::{
-    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
-};
-pub use honeytokens::{
-    HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger,
-};
+pub use audit::{AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries};
+pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
 pub use pam::{
@@ -44,8 +40,8 @@ pub use pam::{
 };
 pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa};
 pub use scanner::{
-    FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner,
-    iban_mod97_valid, luhn_valid, shannon_entropy,
+    FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
+    luhn_valid, shannon_entropy,
 };
 pub use topology::{
     BlastRadiusNode, InfisicalSyncConfig, InfisicalSyncError, InfisicalSyncOutcome,

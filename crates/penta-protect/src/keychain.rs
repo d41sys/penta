@@ -39,11 +39,7 @@ pub struct InMemoryKeySealer {
 
 impl std::fmt::Debug for InMemoryKeySealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self
-            .keys
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let count = self.keys.lock().map(|m| m.len()).unwrap_or(0);
         f.debug_struct("InMemoryKeySealer")
             .field("sealed_workspace_count", &count)
             .finish_non_exhaustive()
@@ -222,8 +218,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn in_memory_sealer_roundtrips_and_deletes_master_key()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn in_memory_sealer_roundtrips_and_deletes_master_key() -> Result<(), Box<dyn std::error::Error>>
+    {
         let sealer = InMemoryKeySealer::new();
         let key = [0xAB_u8; 32];
         assert!(matches!(

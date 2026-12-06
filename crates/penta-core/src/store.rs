@@ -3145,7 +3145,10 @@ pub struct PamElevationRow {
 impl WorkspaceStore {
     /// Persist a sealed Vault secret record (ciphertext + AccessBundle metadata only; zero plaintext).
     pub fn upsert_vault_secret_row(&self, row: &VaultSecretRow) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -3168,7 +3171,10 @@ impl WorkspaceStore {
     }
 
     pub fn list_vault_secret_rows(&self) -> Result<Vec<VaultSecretRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT canonical_key, env, folder, name, sealed_record_json, updated_at_ms
              FROM vault_secrets ORDER BY canonical_key ASC",
@@ -3189,7 +3195,10 @@ impl WorkspaceStore {
     }
 
     pub fn append_protection_audit_row(&self, row: &ProtectionAuditRow) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO protection_audit_log
              (seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash)
@@ -3209,8 +3218,14 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    pub fn list_protection_audit_rows(&self, limit: usize) -> Result<Vec<ProtectionAuditRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn list_protection_audit_rows(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ProtectionAuditRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash
              FROM protection_audit_log ORDER BY seq ASC LIMIT ?1",
@@ -3234,7 +3249,10 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_honeytoken_row(&self, row: &HoneytokenRow) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO honeytokens (id, label, kind, decoy_value, placement, created_at_ms, trigger_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -3253,7 +3271,10 @@ impl WorkspaceStore {
     }
 
     pub fn list_honeytoken_rows(&self) -> Result<Vec<HoneytokenRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, label, kind, decoy_value, placement, created_at_ms, trigger_count
              FROM honeytokens ORDER BY created_at_ms DESC",
@@ -3275,7 +3296,10 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_pki_cert_row(&self, row: &PkiCertificateRow) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO pki_certificates
              (serial, common_name, template, issued_at_ms, expires_at_ms, revoked, fingerprint_blake3, cert_pem)
@@ -3296,7 +3320,10 @@ impl WorkspaceStore {
     }
 
     pub fn list_pki_cert_rows(&self) -> Result<Vec<PkiCertificateRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT serial, common_name, template, issued_at_ms, expires_at_ms, revoked, fingerprint_blake3, cert_pem
              FROM pki_certificates ORDER BY issued_at_ms DESC",
@@ -3321,7 +3348,10 @@ impl WorkspaceStore {
 
     /// Persist a resumable `penta-workflow` DAG run checkpoint into SQLite WAL.
     pub fn upsert_workflow_run_row(&self, row: &WorkflowRunRow) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO workflow_runs (run_id, workflow_id, status, state_json, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -3341,7 +3371,10 @@ impl WorkspaceStore {
     }
 
     pub fn get_workflow_run_row(&self, run_id: &str) -> Result<Option<WorkflowRunRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT run_id, workflow_id, status, state_json, updated_at_ms
              FROM workflow_runs WHERE run_id = ?1",
@@ -3363,7 +3396,10 @@ impl WorkspaceStore {
     }
 
     pub fn list_workflow_run_rows(&self, limit: usize) -> Result<Vec<WorkflowRunRow>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT run_id, workflow_id, status, state_json, updated_at_ms
              FROM workflow_runs ORDER BY updated_at_ms DESC LIMIT ?1",

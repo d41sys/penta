@@ -178,7 +178,13 @@ mod tests {
     #[test]
     fn hash_chain_verifies_and_detects_tampering() {
         let log = ProtectionAuditLog::new();
-        log.record("agent", "vault_inject", "engagement/api_token", AuditDecision::Allowed, "ok");
+        log.record(
+            "agent",
+            "vault_inject",
+            "engagement/api_token",
+            AuditDecision::Allowed,
+            "ok",
+        );
         log.record(
             "agent",
             "vault_inject",

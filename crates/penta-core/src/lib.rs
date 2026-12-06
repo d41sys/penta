@@ -40,13 +40,13 @@ pub use notify::{
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
-    FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord,
-    HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow, LlmTurnRecord, LuauHookRecord,
+    FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, HoneytokenRow,
+    HypothesisRecord, IntegrityReport, KmsKeyRow, LlmTurnRecord, LuauHookRecord,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
-    PocReplayRecord, ProtectionAuditRow, ProxyPoolRecord, RsiLessonRecord, SessionCookieRecord,
-    SseEventRecord, StoreError, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
-    TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
+    ProtectionAuditRow, ProxyPoolRecord, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
+    StoreError, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit,
+    VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,

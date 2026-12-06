@@ -101,8 +101,7 @@ pub async fn run_race_burst(
         req.method.to_ascii_uppercase().as_str(),
         "GET" | "HEAD" | "OPTIONS"
     );
-    let potential_race_condition =
-        (is_mutating && success_2xx_count > 1) || histogram.len() > 1;
+    let potential_race_condition = (is_mutating && success_2xx_count > 1) || histogram.len() > 1;
 
     Ok(RaceBurstReport {
         target_url: req.url.clone(),
@@ -165,8 +164,7 @@ pub async fn probe_workflow_step_skip(
     };
 
     let resp = replay_request(&step.request, policy, store, blobs, bus).await?;
-    let potential_workflow_bypass =
-        target_step_idx > 0 && (200..300).contains(&resp.status_code);
+    let potential_workflow_bypass = target_step_idx > 0 && (200..300).contains(&resp.status_code);
 
     Ok(StepSkipOutcome {
         skipped_step_label: skipped_label,

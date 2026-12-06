@@ -278,8 +278,10 @@ pub async fn run_workflow_with_runtime(
                         repo_dir.display()
                     ))
                 } else {
-                    Ok("No local source repo attached; skipped white-box route correlation"
-                        .to_string())
+                    Ok(
+                        "No local source repo attached; skipped white-box route correlation"
+                            .to_string(),
+                    )
                 }
             }
             WorkflowNodeKind::BaselineDiff => {
@@ -287,9 +289,14 @@ pub async fn run_workflow_with_runtime(
                     let delta = compute_recon_delta(base, cur, Some(bus));
                     let signals = delta.total_signals();
                     state.delta_report = Some(delta);
-                    Ok(format!("Computed recon delta: {signals} high-signal change(s)"))
+                    Ok(format!(
+                        "Computed recon delta: {signals} high-signal change(s)"
+                    ))
                 } else {
-                    Ok("No baseline/current snapshot pair supplied; delta diff skipped".to_string())
+                    Ok(
+                        "No baseline/current snapshot pair supplied; delta diff skipped"
+                            .to_string(),
+                    )
                 }
             }
             WorkflowNodeKind::ProtectScan => {
@@ -347,12 +354,8 @@ pub async fn run_workflow_with_runtime(
             }
             WorkflowNodeKind::Tier0Probe => {
                 if let Some(ref target) = ctx.target_url {
-                    match run_tier0_http_probe(
-                        &effective_policy,
-                        target,
-                        ctx.proxy_url.as_deref(),
-                    )
-                    .await
+                    match run_tier0_http_probe(&effective_policy, target, ctx.proxy_url.as_deref())
+                        .await
                     {
                         Ok(probe) => {
                             let origin_id = format!("origin:{}", target.trim_end_matches('/'));
@@ -469,7 +472,10 @@ pub async fn run_workflow_with_runtime(
                     bus.publish_with_payload(
                         Actor::System,
                         EventKind::WorkflowPausedForApproval,
-                        format!("Workflow '{}' paused at approval gate '{}'", spec.id, node.id),
+                        format!(
+                            "Workflow '{}' paused at approval gate '{}'",
+                            spec.id, node.id
+                        ),
                         json!({ "run_id": state.run_id, "node_id": node.id }),
                     );
                     break;
@@ -785,8 +791,10 @@ mod tests {
 
         // First run pauses at ApprovalGate
         let ctx1 = WorkflowRunContext::default();
-        let paused =
-            run_workflow(&spec, &ctx1, &policy, &store, None, &bus, &vault, None, None).await?;
+        let paused = run_workflow(
+            &spec, &ctx1, &policy, &store, None, &bus, &vault, None, None,
+        )
+        .await?;
         assert_eq!(paused.status, WorkflowRunStatus::WaitingApproval);
         assert_eq!(paused.pending_approval_node.as_deref(), Some("gate"));
         assert!(!paused.cleanup_executed);

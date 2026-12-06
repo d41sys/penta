@@ -700,7 +700,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 fail_on_hit,
             } => {
                 let scanner = SecretScanner::new();
-                let hits = scanner.scan_path(&path, None, None).map_err(|e| e.to_string())?;
+                let hits = scanner
+                    .scan_path(&path, None, None)
+                    .map_err(|e| e.to_string())?;
                 if as_json {
                     let text = serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?;
                     println!("{text}");
@@ -813,8 +815,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             WorkflowCommands::Inspect { id } => {
                 let wf = find_builtin_workflow(&id)
                     .ok_or_else(|| format!("unknown built-in workflow '{id}'"))?;
-                let json_out =
-                    serde_json::to_string_pretty(&wf).map_err(|e| e.to_string())?;
+                let json_out = serde_json::to_string_pretty(&wf).map_err(|e| e.to_string())?;
                 println!("{json_out}");
                 Ok(())
             }
@@ -918,9 +919,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     headers: BTreeMap::new(),
                     body: body.unwrap_or_default().into_bytes(),
                 };
-                let report = run_race_burst(&req, count, &policy, &store, blobs.as_ref(), Some(&bus))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let report =
+                    run_race_burst(&req, count, &policy, &store, blobs.as_ref(), Some(&bus))
+                        .await
+                        .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
                 Ok(())
@@ -1096,7 +1098,10 @@ mod tests {
         }];
         let sarif = render_sarif(&findings);
         assert_eq!(sarif["version"], "2.1.0");
-        assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"], "CWE-639");
+        assert_eq!(
+            sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"],
+            "CWE-639"
+        );
         assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "CWE-639");
         assert_eq!(sarif["runs"][0]["results"][0]["ruleIndex"], 0);
         assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");

@@ -108,9 +108,9 @@ impl EnrichedFinding {
     /// Return the explicit CVSS v4.0 score if attached, or compute the canonical class/severity default.
     #[must_use]
     pub fn resolved_cvss4(&self) -> CvssV4Score {
-        self.cvss4
-            .clone()
-            .unwrap_or_else(|| default_cvss4_for_finding(&self.finding.vuln_class, &self.finding.severity))
+        self.cvss4.clone().unwrap_or_else(|| {
+            default_cvss4_for_finding(&self.finding.vuln_class, &self.finding.severity)
+        })
     }
 }
 
@@ -806,10 +806,8 @@ mod tests {
             cvss4: None,
         };
 
-        let deduped = deduplicate_enriched_findings(&[
-            mk("F-1", "medium", 10),
-            mk("F-2", "high", 11),
-        ]);
+        let deduped =
+            deduplicate_enriched_findings(&[mk("F-1", "medium", 10), mk("F-2", "high", 11)]);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].finding.severity, "high");
         assert_eq!(deduped[0].evidence.len(), 2);
@@ -864,7 +862,10 @@ mod tests {
         let sarif_str = export_findings_sarif(&enriched);
         let sarif: Value = serde_json::from_str(&sarif_str).unwrap_or(Value::Null);
         assert_eq!(sarif["version"], "2.1.0");
-        assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"], "CWE-639");
+        assert_eq!(
+            sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"],
+            "CWE-639"
+        );
         assert_eq!(
             sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"],
             "https://cwe.mitre.org/data/definitions/639.html"
@@ -888,7 +889,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_scores_first_cvss_v4_vectors_strictly() -> Result<(), Box<dyn std::error::Error>> {
+    fn parses_and_scores_first_cvss_v4_vectors_strictly() -> Result<(), Box<dyn std::error::Error>>
+    {
         // Official FIRST CVSS v4.0 high-impact network base vector (score 9.3, Critical, CVSS-B)
         let crit = parse_and_score_cvss4(
             "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",

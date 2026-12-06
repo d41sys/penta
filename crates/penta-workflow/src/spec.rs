@@ -55,10 +55,14 @@ impl SuiteId {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::AppWeb => "App & Web Suite (Recon · Web · API · Identity)",
-            Self::AppsecSupplyChain => "AppSec & Supply Chain Suite (SAST · Secrets · SBOM · CI/CD)",
+            Self::AppsecSupplyChain => {
+                "AppSec & Supply Chain Suite (SAST · Secrets · SBOM · CI/CD)"
+            }
             Self::InfraAdCloud => "Infra, AD & Cloud Suite (Network · AD/ADCS · Cloud · K8s)",
             Self::ClientBinary => "Client & Binary Suite (Mobile · Desktop · Reverse · Crypto/PQC)",
-            Self::FrontierSpecialists => "Frontier Specialist Suite (AI/MCP · Web3 · Hardware · OT-ICS)",
+            Self::FrontierSpecialists => {
+                "Frontier Specialist Suite (AI/MCP · Web3 · Hardware · OT-ICS)"
+            }
             Self::DfirPurple => "DFIR & Purple Team Suite (Forensics · eBPF · ATT&CK↔D3FEND)",
         }
     }

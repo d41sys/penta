@@ -112,13 +112,21 @@ impl AccessBundle {
         if let Some(limit) = self.max_uses
             && uses_so_far >= limit
         {
-            return Err(format!("secret use budget exhausted ({uses_so_far}/{limit})"));
+            return Err(format!(
+                "secret use budget exhausted ({uses_so_far}/{limit})"
+            ));
         }
         if self.allowed_hosts.is_empty() {
             return Err("access bundle has no allowed_hosts (fail-closed)".to_string());
         }
-        if !self.allowed_hosts.iter().any(|pat| host_matches_pattern(host, pat)) {
-            return Err(format!("host '{host}' is not permitted by secret access bundle"));
+        if !self
+            .allowed_hosts
+            .iter()
+            .any(|pat| host_matches_pattern(host, pat))
+        {
+            return Err(format!(
+                "host '{host}' is not permitted by secret access bundle"
+            ));
         }
         if self.allowed_methods.is_empty() {
             return Err("access bundle has no allowed_methods (fail-closed)".to_string());
@@ -160,7 +168,9 @@ impl AccessBundle {
         if let Some(limit) = self.max_uses
             && uses_so_far >= limit
         {
-            return Err(format!("secret use budget exhausted ({uses_so_far}/{limit})"));
+            return Err(format!(
+                "secret use budget exhausted ({uses_so_far}/{limit})"
+            ));
         }
         if self.allowed_mcp_tools.is_empty() {
             return Err("access bundle does not authorize any MCP tools (fail-closed)".to_string());
@@ -419,7 +429,10 @@ impl SecretVault {
     }
 
     /// Persist all sealed Vault records into `WorkspaceStore` (`vault_secrets` table, zero plaintext).
-    pub fn save_to_store(&self, store: &penta_core::WorkspaceStore) -> Result<usize, ProtectVaultError> {
+    pub fn save_to_store(
+        &self,
+        store: &penta_core::WorkspaceStore,
+    ) -> Result<usize, ProtectVaultError> {
         let ts = i64::try_from(now_ms()).unwrap_or(0);
         for rec in self.entries.values() {
             let sealed_json = serde_json::to_string(rec)?;
@@ -652,14 +665,23 @@ mod tests {
         );
         let m1 = vault.put_secret("engagement", "api", "token", "secret-v1", bundle.clone())?;
         assert_eq!(m1.active_version, 1);
-        assert_eq!(vault.unseal_active("engagement/api/token")?.as_str(), "secret-v1");
+        assert_eq!(
+            vault.unseal_active("engagement/api/token")?.as_str(),
+            "secret-v1"
+        );
 
         let m2 = vault.put_secret("engagement", "api", "token", "secret-v2", bundle)?;
         assert_eq!(m2.active_version, 2);
-        assert_eq!(vault.unseal_active("engagement/api/token")?.as_str(), "secret-v2");
+        assert_eq!(
+            vault.unseal_active("engagement/api/token")?.as_str(),
+            "secret-v2"
+        );
 
         vault.rollback_secret("engagement/api/token", 1)?;
-        assert_eq!(vault.unseal_active("engagement/api/token")?.as_str(), "secret-v1");
+        assert_eq!(
+            vault.unseal_active("engagement/api/token")?.as_str(),
+            "secret-v1"
+        );
 
         let snap = vault.export_sealed_snapshot()?;
         let restored = SecretVault::import_sealed_snapshot(key, snap)?;
@@ -676,17 +698,37 @@ mod tests {
     #[test]
     fn access_bundle_fails_closed_and_enforces_host_method_path() {
         let empty = AccessBundle::deny_all();
-        assert!(empty.evaluate_http("api.example.com", "GET", "/", 100, 0).is_err());
+        assert!(
+            empty
+                .evaluate_http("api.example.com", "GET", "/", 100, 0)
+                .is_err()
+        );
 
         let bundle = AccessBundle::for_http(
             vec!["*.example.com".to_string()],
             vec!["GET".to_string()],
             vec!["/v1/".to_string()],
         );
-        assert!(bundle.evaluate_http("api.example.com:443", "GET", "/v1/users", 100, 0).is_ok());
-        assert!(bundle.evaluate_http("evil.com", "GET", "/v1/users", 100, 0).is_err());
-        assert!(bundle.evaluate_http("api.example.com", "DELETE", "/v1/users", 100, 0).is_err());
-        assert!(bundle.evaluate_http("api.example.com", "GET", "/admin/", 100, 0).is_err());
+        assert!(
+            bundle
+                .evaluate_http("api.example.com:443", "GET", "/v1/users", 100, 0)
+                .is_ok()
+        );
+        assert!(
+            bundle
+                .evaluate_http("evil.com", "GET", "/v1/users", 100, 0)
+                .is_err()
+        );
+        assert!(
+            bundle
+                .evaluate_http("api.example.com", "DELETE", "/v1/users", 100, 0)
+                .is_err()
+        );
+        assert!(
+            bundle
+                .evaluate_http("api.example.com", "GET", "/admin/", 100, 0)
+                .is_err()
+        );
     }
 
     #[test]
@@ -701,7 +743,11 @@ mod tests {
             "api",
             "stripe_key",
             "sk_live_test_secret_value",
-            AccessBundle::for_http(vec!["api.stripe.com".to_string()], vec!["POST".to_string()], vec![]),
+            AccessBundle::for_http(
+                vec!["api.stripe.com".to_string()],
+                vec!["POST".to_string()],
+                vec![],
+            ),
         )?;
         assert_eq!(v1.save_to_store(&store)?, 1);
 

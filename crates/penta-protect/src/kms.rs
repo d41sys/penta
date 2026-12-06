@@ -222,7 +222,11 @@ impl LocalKms {
             "envelope_encrypt",
             key_id,
             AuditDecision::Allowed,
-            format!("Envelope-encrypted {} bytes with v{}", plaintext.len(), km.active_version),
+            format!(
+                "Envelope-encrypted {} bytes with v{}",
+                plaintext.len(),
+                km.active_version
+            ),
         );
 
         Ok(EnvelopeCiphertext {
@@ -248,10 +252,9 @@ impl LocalKms {
         if !km.enabled {
             return Err(KmsError::KeyDisabled(envelope.key_id.clone()));
         }
-        let kek = km
-            .versions
-            .get(&envelope.key_version)
-            .ok_or_else(|| KmsError::KeyVersionNotFound(envelope.key_id.clone(), envelope.key_version))?;
+        let kek = km.versions.get(&envelope.key_version).ok_or_else(|| {
+            KmsError::KeyVersionNotFound(envelope.key_id.clone(), envelope.key_version)
+        })?;
 
         let wrapped_dek = STANDARD.decode(&envelope.wrapped_dek_b64)?;
         let wrap_nonce = STANDARD.decode(&envelope.wrap_nonce_b64)?;

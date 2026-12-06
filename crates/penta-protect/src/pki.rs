@@ -335,7 +335,7 @@ impl PrivatePkiCa {
 mod tests {
     use super::*;
     use x509_parser::pem::parse_x509_pem;
-    use x509_parser::prelude::{FromDer, CertificateRevocationList};
+    use x509_parser::prelude::{CertificateRevocationList, FromDer};
 
     #[test]
     fn private_ca_is_path_constrained_and_emits_signed_rfc5280_crl()
@@ -364,7 +364,10 @@ mod tests {
         assert!(ca.list_revoked_serials().is_empty());
 
         ca.revoke_cert(&issued.record.serial)?;
-        assert_eq!(ca.list_revoked_serials(), vec![issued.record.serial.clone()]);
+        assert_eq!(
+            ca.list_revoked_serials(),
+            vec![issued.record.serial.clone()]
+        );
         assert_eq!(ca.crl_number(), 1);
 
         let crl_pem = ca.latest_crl_pem().ok_or("missing signed CRL PEM")?;

@@ -15,9 +15,7 @@ use penta_core::{
 use penta_lab::start_practice_lab;
 use penta_plugins::PluginRegistry;
 use penta_policy::ScopePolicy;
-use penta_workflow::{
-    WorkflowRunContext, WorkflowRunStatus, find_builtin_workflow, run_workflow,
-};
+use penta_workflow::{WorkflowRunContext, WorkflowRunStatus, find_builtin_workflow, run_workflow};
 
 #[tokio::test]
 async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
@@ -95,7 +93,11 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
     let assets = store.load_asset_graph()?;
     let snap = assets.export_snapshot();
     assert!(snap.nodes.iter().any(|n| n.kind == AssetKind::Repository));
-    assert!(snap.nodes.iter().any(|n| n.kind == AssetKind::ExposedSecret));
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.kind == AssetKind::ExposedSecret)
+    );
     assert!(snap.nodes.iter().any(|n| n.kind == AssetKind::Origin));
     assert!(snap.nodes.iter().any(|n| n.kind == AssetKind::Endpoint));
 
@@ -123,7 +125,11 @@ fn six_suite_registry_and_data_packs_load_cleanly() -> Result<(), Box<dyn std::e
     assert_eq!(reg.registry_version, "2.0.0");
     assert_eq!(reg.suites.len(), 6);
     assert_eq!(reg.data_packs.len(), 4);
-    assert!(reg.data_packs.iter().all(|d| d.layer == 0 && d.air_gap_safe));
+    assert!(
+        reg.data_packs
+            .iter()
+            .all(|d| d.layer == 0 && d.air_gap_safe)
+    );
     assert_eq!(reg.plugins_in_suite("app-web").len(), 5);
     assert_eq!(reg.plugins_in_suite("appsec-supply-chain").len(), 1);
     assert_eq!(reg.plugins_in_suite("infra-ad-cloud").len(), 2);
