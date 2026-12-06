@@ -30,6 +30,36 @@ interface Props {
 }
 
 type ToolFilter = "all" | "installed" | "tier1";
+type NoticeBanner = { tone: "info" | "danger"; text: string };
+
+/**
+ * Validate a remote MCP server endpoint URL.
+ * Allows only well-formed `http:` and `https:` URLs without embedded control characters.
+ */
+export function validateMcpServerUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return null;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.hostname) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export function PluginSidebar({
   plugins,
@@ -56,7 +86,9 @@ export function PluginSidebar({
   const [mcpCallToolName, setMcpCallToolName] = useState("");
   const [mcpCallArgsJson, setMcpCallArgsJson] = useState("{}");
   const [mcpCallOutput, setMcpCallOutput] = useState<string | null>(null);
-  const [mcpNotice, setMcpNotice] = useState<string | null>(null);
+  const [mcpNotice, setMcpNotice] = useState<NoticeBanner | null>(null);
+  const [customNotice, setCustomNotice] = useState<NoticeBanner | null>(null);
+  const mountedRef = useRef(true);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const rowSliderRef = useRef<HTMLSpanElement | null>(null);
   const rowHoverSliderRef = useRef<HTMLSpanElement | null>(null);
@@ -65,24 +97,59 @@ export function PluginSidebar({
   const q = query.trim().toLowerCase();
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     if (tab === "mcp") {
-      void invokeNative<RemoteMcpServerItem[]>("list_remote_mcp_servers").then((rows) => {
-        if (rows) {
-          setMcpServers(rows);
+      void (async () => {
+        try {
+          const rows = await invokeNative<RemoteMcpServerItem[]>("list_remote_mcp_servers");
+          if (!cancelled && rows) {
+            setMcpServers(rows);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setMcpNotice({
+              tone: "danger",
+              text: `Failed to load remote MCP servers: ${String(err)}`,
+            });
+          }
         }
-      });
+      })();
     } else if (tab === "custom") {
-      void invokeNative<CustomToolItem[]>("list_custom_tools_cmd").then((rows) => {
-        if (rows) {
-          setCustomTools(rows);
+      void (async () => {
+        try {
+          const rows = await invokeNative<CustomToolItem[]>("list_custom_tools_cmd");
+          if (!cancelled && rows) {
+            setCustomTools(rows);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setCustomNotice({
+              tone: "danger",
+              text: `Failed to load custom tools: ${String(err)}`,
+            });
+          }
         }
-      });
+      })();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [tab]);
 
   const handleAddMcpServer = async () => {
-    const endpoint = mcpUrl.trim();
+    const endpoint = validateMcpServerUrl(mcpUrl);
     if (!endpoint) {
+      setMcpNotice({
+        tone: "danger",
+        text: "Remote MCP URL must be a valid http:// or https:// endpoint.",
+      });
       return;
     }
     const next: RemoteMcpServerItem = {
@@ -94,32 +161,69 @@ export function PluginSidebar({
       enabled: true,
     };
     const updated = [next, ...mcpServers];
-    setMcpServers(updated);
-    await invokeNative("save_remote_mcp_servers", { servers: updated });
-    setMcpName("");
-    setMcpUrl("");
-    setMcpNotice(`Saved remote MCP server "${next.name}".`);
+    try {
+      await invokeNative("save_remote_mcp_servers", { servers: updated });
+      if (!mountedRef.current) {
+        return;
+      }
+      setMcpServers(updated);
+      setMcpName("");
+      setMcpUrl("");
+      setMcpNotice({ tone: "info", text: `Saved remote MCP server "${next.name}".` });
+    } catch (err) {
+      if (mountedRef.current) {
+        setMcpNotice({
+          tone: "danger",
+          text: `Failed to save remote MCP server: ${String(err)}`,
+        });
+      }
+    }
   };
 
   const handleRemoveMcpServer = async (id: string) => {
     const updated = mcpServers.filter((s) => s.id !== id);
-    setMcpServers(updated);
-    await invokeNative("save_remote_mcp_servers", { servers: updated });
+    try {
+      await invokeNative("save_remote_mcp_servers", { servers: updated });
+      if (!mountedRef.current) {
+        return;
+      }
+      setMcpServers(updated);
+      setMcpNotice(null);
+    } catch (err) {
+      if (mountedRef.current) {
+        setMcpNotice({
+          tone: "danger",
+          text: `Failed to remove remote MCP server: ${String(err)}`,
+        });
+      }
+    }
   };
 
   const handleProbeMcp = async (server: RemoteMcpServerItem) => {
     try {
       const res = await invokeNative<RemoteMcpProbeItem>("probe_remote_mcp_server_cmd", { server });
+      if (!mountedRef.current) {
+        return;
+      }
       if (res) {
         setMcpProbeResults((prev) => ({ ...prev, [server.id]: res }));
-        setMcpNotice(
-          `Connected to ${server.name} via ${res.protocol} (${res.tools.length} tool(s)).`,
-        );
+        setMcpNotice({
+          tone: "info",
+          text: `Connected to ${server.name} via ${res.protocol} (${res.tools.length} tool(s)).`,
+        });
       } else {
-        setMcpNotice("Live SSRF-guarded remote MCP probing runs inside Penta.app.");
+        setMcpNotice({
+          tone: "info",
+          text: "Live SSRF-guarded remote MCP probing runs inside Penta.app.",
+        });
       }
     } catch (err) {
-      setMcpNotice(`Remote MCP probe blocked/failed: ${String(err)}`);
+      if (mountedRef.current) {
+        setMcpNotice({
+          tone: "danger",
+          text: `Remote MCP probe blocked/failed: ${String(err)}`,
+        });
+      }
     }
   };
 
@@ -225,7 +329,9 @@ export function PluginSidebar({
         <RuneBadge variant="subtle" mono>
           {tab === "tools"
             ? `${detectedCount}/${plugins.length} installed`
-            : "SSRF-guarded HTTP/SSE"}
+            : tab === "mcp"
+              ? "SSRF-guarded HTTP/SSE"
+              : `${customTools.length} template${customTools.length === 1 ? "" : "s"}`}
         </RuneBadge>
       </div>
 
@@ -260,7 +366,7 @@ export function PluginSidebar({
                 { value: "http", label: "HTTP" },
                 { value: "command", label: "Command" },
               ]}
-              onChange={(v) => setCtKind(v as "http" | "command")}
+              onChange={setCtKind}
             />
             <input
               aria-label="Custom tool template"
@@ -280,6 +386,9 @@ export function PluginSidebar({
                     template: { method: "GET", target: ctTarget, body: "" },
                     params,
                   });
+                  if (!mountedRef.current) {
+                    return;
+                  }
                   setCtDryRun(
                     res ?? {
                       kind: ctKind,
@@ -289,8 +398,14 @@ export function PluginSidebar({
                       policy_reason: "Preview mode: policy check passed.",
                     },
                   );
+                  setCustomNotice(null);
                 } catch (err) {
-                  setMcpNotice(`Dry-run error: ${String(err)}`);
+                  if (mountedRef.current) {
+                    setCustomNotice({
+                      tone: "danger",
+                      text: `Dry-run error: ${String(err)}`,
+                    });
+                  }
                 }
               }}
             >
@@ -311,18 +426,35 @@ export function PluginSidebar({
                   enabled: true,
                   updated_at_ms: Date.now(),
                 };
-                const saved = await invokeNative<CustomToolItem>("upsert_custom_tool_cmd", {
-                  payload: {
-                    id: draft.id,
-                    name: draft.name,
-                    description: draft.description,
-                    kind: draft.kind,
-                    schemaJson: draft.schema_json,
-                    templateJson: draft.template_json,
-                    enabled: true,
-                  },
-                });
-                setCustomTools((prev) => [saved ?? draft, ...prev]);
+                try {
+                  const saved = await invokeNative<CustomToolItem>("upsert_custom_tool_cmd", {
+                    payload: {
+                      id: draft.id,
+                      name: draft.name,
+                      description: draft.description,
+                      kind: draft.kind,
+                      schemaJson: draft.schema_json,
+                      templateJson: draft.template_json,
+                      enabled: true,
+                    },
+                  });
+                  if (!mountedRef.current) {
+                    return;
+                  }
+                  const committed = saved ?? draft;
+                  setCustomTools((prev) => [committed, ...prev]);
+                  setCustomNotice({
+                    tone: "info",
+                    text: `Saved custom tool "${committed.name}".`,
+                  });
+                } catch (err) {
+                  if (mountedRef.current) {
+                    setCustomNotice({
+                      tone: "danger",
+                      text: `Failed to save custom tool: ${String(err)}`,
+                    });
+                  }
+                }
               }}
             >
               <AddIcon size={13} />
@@ -336,6 +468,13 @@ export function PluginSidebar({
             onChange={(e) => setCtParams(e.target.value)}
             placeholder='{"id":"101"}'
           />
+          {customNotice && (
+            <RuneCallout
+              tone={customNotice.tone}
+              description={customNotice.text}
+              onDismiss={() => setCustomNotice(null)}
+            />
+          )}
           {ctDryRun && (
             <RuneCallout
               tone={ctDryRun.policy_decision === "allow" ? "ok" : "warn"}
@@ -369,8 +508,21 @@ export function PluginSidebar({
                         className="wb-btn wb-btn-xs wb-btn-ghost"
                         aria-label={`Delete custom tool ${t.name}`}
                         onClick={async () => {
-                          await invokeNative("delete_custom_tool_cmd", { id: t.id });
-                          setCustomTools((prev) => prev.filter((x) => x.id !== t.id));
+                          try {
+                            await invokeNative("delete_custom_tool_cmd", { id: t.id });
+                            if (!mountedRef.current) {
+                              return;
+                            }
+                            setCustomTools((prev) => prev.filter((x) => x.id !== t.id));
+                            setCustomNotice(null);
+                          } catch (err) {
+                            if (mountedRef.current) {
+                              setCustomNotice({
+                                tone: "danger",
+                                text: `Failed to delete custom tool: ${String(err)}`,
+                              });
+                            }
+                          }
                         }}
                       >
                         <TrashBinMinimalisticIcon size={12} />
@@ -422,8 +574,8 @@ export function PluginSidebar({
           {mcpNotice && (
             <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
               <RuneCallout
-                tone="info"
-                description={mcpNotice}
+                tone={mcpNotice.tone}
+                description={mcpNotice.text}
                 onDismiss={() => setMcpNotice(null)}
               />
             </div>
@@ -488,13 +640,18 @@ export function PluginSidebar({
                                     "call_remote_mcp_tool_cmd",
                                     { server: s, toolName, arguments: parsedArgs },
                                   );
+                                  if (!mountedRef.current) {
+                                    return;
+                                  }
                                   setMcpCallOutput(
                                     res
                                       ? JSON.stringify(res.result, null, 2)
                                       : `Preview mode: invoked ${toolName} on ${s.name}.`,
                                   );
                                 } catch (err) {
-                                  setMcpCallOutput(`MCP call error: ${String(err)}`);
+                                  if (mountedRef.current) {
+                                    setMcpCallOutput(`MCP call error: ${String(err)}`);
+                                  }
                                 }
                               }}
                             >
@@ -647,49 +804,6 @@ export function PluginSidebar({
                   })}
                 </tbody>
               </table>
-              <div
-                style={{
-                  padding: "var(--space-sm) var(--space-md)",
-                  borderTop: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "var(--space-xs)",
-                }}
-              >
-                <div className="wb-toolbar-group">
-                  <input
-                    aria-label="Remote MCP tool name"
-                    className="wb-input mono"
-                    style={{ width: 170 }}
-                    value={mcpCallToolName}
-                    onChange={(e) => setMcpCallToolName(e.target.value)}
-                    placeholder="Tool name (e.g., lookup_cve)"
-                  />
-                  <input
-                    aria-label="Remote MCP JSON arguments"
-                    className="wb-input mono"
-                    style={{ flex: 1 }}
-                    value={mcpCallArgsJson}
-                    onChange={(e) => setMcpCallArgsJson(e.target.value)}
-                    placeholder='{"id":"CVE-2025-0001"}'
-                  />
-                </div>
-                {mcpCallOutput && (
-                  <pre
-                    className="mono"
-                    style={{
-                      fontSize: "var(--text-xs)",
-                      color: "var(--ink-secondary)",
-                      background: "var(--bg-surface)",
-                      padding: "var(--space-xs)",
-                      borderRadius: "var(--radius-sm)",
-                      overflowX: "auto",
-                    }}
-                  >
-                    {mcpCallOutput}
-                  </pre>
-                )}
-              </div>
             </div>
           </div>
 

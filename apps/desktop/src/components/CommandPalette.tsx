@@ -1,4 +1,12 @@
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useFlipIndicator } from "../lib/useFlipSlide";
 import { MagnifierIcon } from "./PentaIcons";
 import { RuneKeybind } from "./RunePrimitives";
@@ -78,20 +86,82 @@ function renderHighlighted(label: string, query: string): ReactNode {
 }
 
 export function CommandPalette({ open, actions, onClose }: Props) {
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const sliderRef = useRef<HTMLSpanElement | null>(null);
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     if (open) {
+      wasOpenRef.current = true;
+      if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+        prevFocusRef.current = document.activeElement;
+      }
       setQuery("");
       setCursor(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      const rafId = requestAnimationFrame(() => inputRef.current?.focus());
+      return () => cancelAnimationFrame(rafId);
     }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = prevFocusRef.current;
+      prevFocusRef.current = null;
+      target?.focus();
+    }
+    return undefined;
   }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === "Tab") {
+        const container = dialogRef.current;
+        if (!container) {
+          return;
+        }
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'input:not([disabled]), button:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!first || !last) {
+          return;
+        }
+        if (e.shiftKey) {
+          if (active === first || !container.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !container.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
+  }, [open, onClose]);
 
   const filtered = useMemo(() => {
     const q = query.trim();
@@ -123,6 +193,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
 
   const clampedCursor = Math.min(cursor, Math.max(0, filtered.length - 1));
   const activeActionId = filtered[clampedCursor]?.id ?? null;
+  const activeDescendantId = activeActionId ? `${baseId}-opt-${activeActionId}` : undefined;
 
   useLayoutEffect(() => {
     if (!open || filtered.length === 0) {
@@ -163,12 +234,17 @@ export function CommandPalette({ open, actions, onClose }: Props) {
         }
       }}
     >
-      <div className="wb-palette">
+      <div ref={dialogRef} className="wb-palette">
         <div className="wb-palette-input-row">
-          <MagnifierIcon size={15} style={{ color: "var(--ink-muted)" }} />
+          <MagnifierIcon size={15} style={{ color: "var(--ink-muted)" }} aria-hidden="true" />
           <input
             ref={inputRef}
+            role="combobox"
             aria-label="Command palette search"
+            aria-expanded={open}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={activeDescendantId}
             className="wb-palette-input"
             value={query}
             onChange={(e) => {
@@ -181,7 +257,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                 onClose();
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setCursor((c) => Math.min(filtered.length - 1, c + 1));
+                setCursor((c) => Math.min(Math.max(0, filtered.length - 1), c + 1));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setCursor((c) => Math.max(0, c - 1));
@@ -192,13 +268,26 @@ export function CommandPalette({ open, actions, onClose }: Props) {
             }}
             placeholder="Search views, splits, daemons, or actions…"
           />
-          <span className="wb-palette-count">{filtered.length}</span>
-          <button type="button" className="wb-palette-esc" onClick={onClose}>
+          <span className="wb-palette-count" aria-live="polite">
+            {filtered.length}
+          </span>
+          <button
+            type="button"
+            className="wb-palette-esc"
+            aria-label="Close command palette"
+            onClick={onClose}
+          >
             Esc
           </button>
         </div>
 
-        <div ref={listRef} className="wb-palette-list">
+        <div
+          ref={listRef}
+          id={listboxId}
+          role="listbox"
+          aria-label="Command palette results"
+          className="wb-palette-list"
+        >
           <span ref={sliderRef} aria-hidden="true" className="tern-list-slider" />
           {grouped.length === 0 ? (
             <div
@@ -213,6 +302,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                 {entries.map(({ action, flatIndex }) => (
                   <button
                     key={action.id}
+                    id={`${baseId}-opt-${action.id}`}
                     ref={(node) => {
                       if (node) {
                         itemRefs.current.set(flatIndex, node);
@@ -221,6 +311,9 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                       }
                     }}
                     type="button"
+                    role="option"
+                    aria-selected={flatIndex === clampedCursor}
+                    tabIndex={-1}
                     className={`wb-palette-item ${flatIndex === clampedCursor ? "selected" : ""}`}
                     onMouseEnter={() => setCursor(flatIndex)}
                     onClick={() => execute(action)}

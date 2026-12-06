@@ -42,6 +42,22 @@ interface Props {
   onOpenInRepeater?: (method: string, url: string) => void;
 }
 
+/**
+ * Build a normalized endpoint URL from a site-map host and path:
+ * - Preserves an existing `http://` or `https://` scheme (lowercased), defaulting to `http://`.
+ * - Trims trailing slashes on the host and ensures a single leading `/` on the path.
+ */
+export function buildSiteMapEndpointUrl(host: string, path: string): string {
+  const trimmedHost = host.trim().replace(/\/+$/, "");
+  const schemeMatch = /^(https?):\/\/(.*)$/i.exec(trimmedHost);
+  const normalizedHost = schemeMatch
+    ? `${(schemeMatch[1] ?? "http").toLowerCase()}://${schemeMatch[2] ?? ""}`
+    : `http://${trimmedHost}`;
+  const trimmedPath = path.trim();
+  const normalizedPath = `/${trimmedPath.replace(/^\/+/, "")}`;
+  return `${normalizedHost}${normalizedPath}`;
+}
+
 function buildNodeStyle(highlighted: boolean) {
   return {
     background: highlighted ? "var(--accent-tint)" : "var(--bg-surface)",
@@ -151,26 +167,42 @@ export function DualGraphPane({
   const userEdges = customEdges[canvasView];
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
         const loaded = await invokeNative<HypothesisItem[]>("list_hypotheses_cmd");
-        if (loaded) {
+        if (!cancelled && loaded) {
           setHypotheses(loaded);
         }
       } catch {
         // Keep empty local state when running outside Tauri
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (graphView === "sitemap") {
-      void invokeNative<SiteMapHostItem[]>("get_site_map_cmd").then((res) => {
-        if (res) {
+    if (graphView !== "sitemap") {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await invokeNative<SiteMapHostItem[]>("get_site_map_cmd");
+        if (!cancelled && res) {
           setSiteMap(res);
         }
-      });
-    }
+      } catch (err) {
+        if (!cancelled) {
+          setNotice(`Failed to load site map: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [graphView]);
 
   useEffect(() => {
@@ -565,7 +597,7 @@ export function DualGraphPane({
                                 onClick={() =>
                                   onOpenInRepeater(
                                     ep.methods[0] ?? "GET",
-                                    `http://${h.host}${ep.path}`,
+                                    buildSiteMapEndpointUrl(h.host, ep.path),
                                   )
                                 }
                               >
@@ -603,7 +635,7 @@ export function DualGraphPane({
                 { value: "ffuf_json", label: "ffuf JSON (-of json)" },
                 { value: "nmap_xml", label: "Nmap XML (-oX)" },
               ]}
-              onChange={(v) => setImportKind(v as typeof importKind)}
+              onChange={setImportKind}
             />
             {importKind === "api_schema" && (
               <input

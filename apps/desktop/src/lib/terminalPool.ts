@@ -60,6 +60,7 @@ interface PooledTerminal {
   fit: FitAddon;
   previewLine: string;
   sawFirstPrompt: boolean;
+  initRafId: number | null;
   unlisten: (() => void) | null;
   dataDispose: () => void;
   disposed: boolean;
@@ -67,9 +68,67 @@ interface PooledTerminal {
 
 const ESC = String.fromCharCode(0x1b);
 const BEL = String.fromCharCode(0x07);
+const C1_CSI = String.fromCharCode(0x9b);
+const C1_ST = String.fromCharCode(0x9c);
+const C1_OSC = String.fromCharCode(0x9d);
 const RE_CLEAR_THEN_NL = new RegExp(`(${ESC}\\[[0-9;?]*J)(?:\\r?\\n)+`);
 const RE_OSC = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
+const RE_C1_OSC = new RegExp(
+  `${C1_OSC}[^${BEL}${C1_ST}${ESC}]*(?:${BEL}|${C1_ST}|${ESC}\\\\)`,
+  "g",
+);
 const RE_CSI = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+const RE_C1_CSI = new RegExp(`${C1_CSI}[0-9;?]*[ -/]*[@-~]`, "g");
+const RE_DCS = new RegExp(`${ESC}[PX^_][^${ESC}${BEL}]*(?:${ESC}\\\\|${BEL})`, "g");
+const RE_BARE_ESC = new RegExp(ESC, "g");
+
+/**
+ * Sanitize untrusted text before pasting or submitting to a PTY:
+ * - Strips ANSI OSC, CSI, DCS/PM/APC/SOS (7-bit and 8-bit) and bare ESC bytes.
+ * - Strips NUL, C0 control chars (except CR/LF), DEL (0x7f), and C1 controls (0x80-0x9f).
+ * - Collapses embedded CR/LF runs into single spaces and trims outer line breaks so pasted text
+ *   cannot inject multi-line commands or spoof terminal output.
+ */
+export function sanitizeTerminalPaste(raw: string): string {
+  const withoutEsc = raw
+    .replace(RE_OSC, "")
+    .replace(RE_C1_OSC, "")
+    .replace(RE_CSI, "")
+    .replace(RE_C1_CSI, "")
+    .replace(RE_DCS, "")
+    .replace(RE_BARE_ESC, "");
+
+  let filtered = "";
+  for (let i = 0; i < withoutEsc.length; i += 1) {
+    const code = withoutEsc.charCodeAt(i);
+    const isLineBreak = code === 0x0a || code === 0x0d;
+    const isControl =
+      (code <= 0x1f && !isLineBreak) || code === 0x7f || (code >= 0x80 && code <= 0x9f);
+    if (!isControl) {
+      filtered += withoutEsc[i];
+    }
+  }
+
+  return filtered.replace(/^[\r\n]+|[\r\n]+$/g, "").replace(/[\r\n]+/g, " ");
+}
+
+/**
+ * Attach a `pty://output` listener while closing the race where `disposeTerminal`
+ * runs before `listenNative` resolves: if disposed mid-await, immediately unlisten.
+ */
+export async function bindTerminalOutputListener(
+  entry: Pick<PooledTerminal, "disposed" | "unlisten">,
+  subscribe: () => Promise<() => void>,
+): Promise<boolean> {
+  const unlisten = await subscribe();
+  if (entry.disposed) {
+    unlisten();
+    return false;
+  }
+  entry.unlisten?.();
+  entry.unlisten = unlisten;
+  return true;
+}
 
 /**
  * Guarantee fresh terminals start at exact (row 0, col 0):
@@ -203,22 +262,25 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     fit,
     previewLine: "",
     sawFirstPrompt: false,
+    initRafId: null,
     unlisten: null,
     dataDispose: () => {},
     disposed: false,
   };
 
   if (typeof document !== "undefined" && document.fonts?.ready) {
-    void document.fonts.ready.then(() => {
-      if (!entry.disposed) {
-        fitTerminal(sessionId);
-      }
-    });
+    void document.fonts.ready
+      .then(() => {
+        if (!entry.disposed) {
+          fitTerminal(sessionId);
+        }
+      })
+      .catch(() => {});
   }
 
   const sub = term.onData((data) => {
     if (isTauriRuntime()) {
-      void invokeNative("pty_write", { sessionId, data });
+      void invokeNative("pty_write", { sessionId, data }).catch(() => {});
       return;
     }
     if (data === "\r") {
@@ -256,39 +318,51 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
 
   if (isTauriRuntime()) {
     // Wait one animation frame after mount so FitAddon measures real cols/rows before spawning PTY
-    requestAnimationFrame(() => {
+    entry.initRafId = requestAnimationFrame(() => {
+      entry.initRafId = null;
       if (entry.disposed) {
         return;
       }
       fitTerminal(sessionId);
       void (async () => {
-        entry.unlisten = await listenNative<PtyOutputEvent>("pty://output", (payload) => {
-          if (entry.disposed || payload.session_id !== sessionId) {
+        try {
+          const attached = await bindTerminalOutputListener(entry, () =>
+            listenNative<PtyOutputEvent>("pty://output", (payload) => {
+              if (entry.disposed || payload.session_id !== sessionId) {
+                return;
+              }
+              if (!entry.sawFirstPrompt) {
+                const cleaned = stripInitialLeadingBlankLine(payload.data);
+                if (cleaned.sawContent) {
+                  entry.sawFirstPrompt = true;
+                }
+                if (cleaned.out) {
+                  term.write(cleaned.out);
+                }
+              } else {
+                term.write(payload.data);
+              }
+            }),
+          );
+          if (!attached || entry.disposed) {
             return;
           }
-          if (!entry.sawFirstPrompt) {
-            const cleaned = stripInitialLeadingBlankLine(payload.data);
-            if (cleaned.sawContent) {
-              entry.sawFirstPrompt = true;
-            }
-            if (cleaned.out) {
-              term.write(cleaned.out);
-            }
-          } else {
-            term.write(payload.data);
+          const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
+            sessionId,
+            cols: term.cols,
+            rows: term.rows,
+          });
+          if (!entry.disposed && ensured?.existed && ensured.replay_utf8) {
+            entry.sawFirstPrompt = true;
+            term.write(ensured.replay_utf8);
           }
-        });
-        const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
-          sessionId,
-          cols: term.cols,
-          rows: term.rows,
-        });
-        if (!entry.disposed && ensured?.existed && ensured.replay_utf8) {
-          entry.sawFirstPrompt = true;
-          term.write(ensured.replay_utf8);
-        }
-        if (!entry.disposed) {
-          fitTerminal(sessionId);
+          if (!entry.disposed) {
+            fitTerminal(sessionId);
+          }
+        } catch (err) {
+          if (!entry.disposed) {
+            term.write(`\r\n[terminal IPC error: ${sanitizeTerminalPaste(String(err))}]\r\n`);
+          }
         }
       })();
     });
@@ -320,7 +394,7 @@ export function fitTerminal(sessionId: string): void {
             sessionId,
             cols: dims.cols,
             rows: dims.rows,
-          });
+          }).catch(() => {});
         }
       }
     }
@@ -352,23 +426,31 @@ export function getTerminalSelection(sessionId: string): string {
 }
 
 export function pasteToTerminal(sessionId: string, command: string): void {
+  const safe = sanitizeTerminalPaste(command);
+  if (!safe) {
+    return;
+  }
   const entry = getOrCreateTerminal(sessionId);
   if (isTauriRuntime()) {
-    void invokeNative("pty_paste_for_review", { sessionId, command });
+    void invokeNative("pty_paste_for_review", { sessionId, command: safe }).catch(() => {});
   } else {
-    entry.previewLine += command;
-    entry.term.write(command);
+    entry.previewLine += safe;
+    entry.term.write(safe);
   }
   entry.term.focus();
 }
 
 export function sendLineToTerminal(sessionId: string, command: string): void {
+  const safe = sanitizeTerminalPaste(command);
+  if (!safe) {
+    return;
+  }
   const entry = getOrCreateTerminal(sessionId);
   if (isTauriRuntime()) {
-    void invokeNative("pty_write", { sessionId, data: `${command}\r` });
+    void invokeNative("pty_write", { sessionId, data: `${safe}\r` }).catch(() => {});
   } else {
-    entry.previewLine += command;
-    entry.term.write(command);
+    entry.previewLine += safe;
+    entry.term.write(safe);
   }
   entry.term.focus();
 }
@@ -379,12 +461,18 @@ export function disposeTerminal(sessionId: string): void {
     return;
   }
   entry.disposed = true;
+  if (entry.initRafId !== null) {
+    cancelAnimationFrame(entry.initRafId);
+    entry.initRafId = null;
+  }
   entry.dataDispose();
-  entry.unlisten?.();
+  const unlisten = entry.unlisten;
+  entry.unlisten = null;
+  unlisten?.();
   entry.term.dispose();
   entry.hostEl.remove();
   pool.delete(sessionId);
   if (isTauriRuntime()) {
-    void invokeNative("pty_close", { sessionId });
+    void invokeNative("pty_close", { sessionId }).catch(() => {});
   }
 }
