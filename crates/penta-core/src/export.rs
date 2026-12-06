@@ -1308,7 +1308,10 @@ fn redact_pem_private_keys(input: &str) -> (String, usize) {
             continue;
         }
         let header_end = start + BEGIN.len() + hdr_end_rel + PRIV_SUFFIX.len();
-        let search_limit = (header_end + 16_384).min(input.len());
+        let mut search_limit = (header_end + 16_384).min(input.len());
+        while search_limit > header_end && !input.is_char_boundary(search_limit) {
+            search_limit -= 1;
+        }
         let tail = &input[header_end..search_limit];
         let block_end = if let Some(end_rel) = tail.find(END) {
             let after_end = &tail[end_rel + END.len()..];
@@ -2144,6 +2147,49 @@ mod tests {
         for secret in &forbidden {
             assert!(!direct.contains(secret), "direct helper leaked '{secret}'");
         }
+    }
+
+    #[test]
+    fn redact_pem_handles_multibyte_utf8_straddling_16kb_window_boundary() {
+        // Place multi-byte em-dashes (`—`, 3 bytes each) directly across `header_end + 16_384`
+        let header = format!("-----BEGIN RSA {}-----\n", "PRIVATE KEY");
+        let padding_1 = "a".repeat(16_383);
+        let payload_straddling = format!("{header}{padding_1}——— trailing text without end");
+        let (redacted_1, count_1) = redact_export_text(&payload_straddling, &[]);
+        assert_eq!(count_1, 1);
+        assert!(redacted_1.contains("[REDACTED:SEC-PRIVATE-KEY]"));
+        assert!(redacted_1.contains("trailing text without end"));
+
+        // Also test 4-byte emoji straddling every possible offset mod 4 around 16_384
+        for offset in 16_380..=16_385 {
+            let pad = "x".repeat(offset);
+            let sample = format!("{header}{pad}🔥🔥🔥 tail");
+            let (out, count) = redact_export_text(&sample, &[]);
+            assert_eq!(count, 1);
+            assert!(out.contains("[REDACTED:SEC-PRIVATE-KEY]"));
+        }
+
+        // Also verify `deduplicate_enriched_findings` with `asset_id: None` and em-dash title
+        let finding_emdash = EnrichedFinding {
+            finding: FindingRecord {
+                id: "F-UTF8".to_string(),
+                title: "IDOR — Invoice API".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-639".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Summary — with em-dash and 🔥".to_string(),
+                poc_script: None,
+                created_at_ms: 1000,
+            },
+            triage: None,
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        let deduped = deduplicate_enriched_findings(&[finding_emdash.clone(), finding_emdash]);
+        assert_eq!(deduped.len(), 1);
     }
 
     #[test]

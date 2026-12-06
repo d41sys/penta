@@ -134,7 +134,9 @@ fn canonicalize_target(asset: &str, path_or_url: &str) -> (String, String, Strin
 
 fn strip_asset_prefix(raw: &str) -> &str {
     for prefix in ["endpoint:ffuf:", "endpoint:", "origin:", "service:"] {
-        if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if raw.len() >= prefix.len()
+            && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             return &raw[prefix.len()..];
         }
     }
@@ -194,7 +196,9 @@ fn strip_known_scheme(raw: &str) -> Option<(&'static str, &str)> {
         ("wss", "wss://"),
         ("ws", "ws://"),
     ] {
-        if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if raw.len() >= prefix.len()
+            && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             return Some((scheme, &raw[prefix.len()..]));
         }
     }
@@ -460,5 +464,21 @@ mod tests {
         let fp1 = compute_finding_fingerprint("xss", "", "https://app.example.com:443/");
         let fp2 = compute_finding_fingerprint("CWE-79", "app.example.com", "///#frag");
         assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_titles_assets_and_paths_without_panicking() {
+        // Em-dash (`—`) spans bytes 5..8, straddling `origin:` (7 bytes) and `http://` (7 bytes)
+        let fp_emdash = compute_finding_fingerprint("CWE-639", "", "IDOR — Invoice API");
+        assert_eq!(fp_emdash.len(), 64);
+
+        let fp_emoji = compute_finding_fingerprint("xss", "🔥🔥🔥", "🔥🔥🔥/路径/123?键=值#锚");
+        assert_eq!(fp_emoji.len(), 64);
+
+        // Same title with em-dash deduplicates deterministically
+        assert_eq!(
+            fp_emdash,
+            compute_finding_fingerprint("idor", "", "IDOR — Invoice API")
+        );
     }
 }
