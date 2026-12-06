@@ -3,6 +3,7 @@
 //! and evidence storage into `penta-core` SQLite + FTS5 + BLAKE3 blobs.
 
 pub mod alerts;
+pub mod api_audit;
 pub mod api_import;
 pub mod audit_config;
 pub mod ca;
@@ -51,6 +52,16 @@ use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
+pub use api_audit::{
+    API4_ARRAY_ITEM_THRESHOLD, API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditFinding,
+    ApiAuditSeverity, ApiExchange, ApiProbeConfig, ApiProbeReport, DEFAULT_API_PROBE_TIMEOUT_MS,
+    DEFAULT_GRAPHQL_MAX_ALIASES, DEFAULT_GRAPHQL_MAX_BATCH_SIZE, DEFAULT_GRAPHQL_MAX_DEPTH,
+    DEFAULT_GRAPHQL_MAX_DOCUMENT_BYTES, DEFAULT_GRAPHQL_MAX_TOKENS, GraphQlAnalysis,
+    GraphQlAuditLimits, MAX_API_AUDIT_BODY_BYTES, MAX_API_JSON_DEPTH, MAX_API_JSON_NODES,
+    MAX_API_PROBE_RESPONSE_BYTES, MAX_API_PROBE_TIMEOUT_MS, MIN_API_PROBE_TIMEOUT_MS,
+    OwaspApiCategory, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
+    analyze_graphql_document, run_api_active_probes, run_api_active_probes_with_resolver,
+};
 pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
 pub use audit_config::{
     AuditConfigError, AuditExecutionConfig, AuditStrategy, AuthMacroRefreshEngine, AuthMacroStep,
