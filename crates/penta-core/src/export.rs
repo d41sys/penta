@@ -3,7 +3,7 @@
 //! fingerprints, Living Remediation guidance, retest history, bound traffic evidence,
 //! and the universal Export Redaction Gate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -243,6 +243,159 @@ impl EnrichedFinding {
             default_cvss4_for_finding(&self.finding.vuln_class, &self.finding.severity)
         })
     }
+
+    /// Compute the staleness classification for this enriched finding using its attached retest
+    /// history (including any retests merged by cross-tool deduplication).
+    #[must_use]
+    pub fn staleness(&self, now_ms: i64, stale_after_days: u64) -> FindingStaleness {
+        compute_finding_staleness_inner(
+            &self.finding,
+            &self.retests,
+            false,
+            now_ms,
+            stale_after_days,
+        )
+    }
+}
+
+/// Default threshold (in days) after which a verified finding is considered [`StalenessStatus::Stale`].
+pub const DEFAULT_STALE_AFTER_DAYS: u64 = 30;
+
+const MS_PER_DAY: i128 = 86_400_000;
+
+/// Freshness / staleness classification for a security finding relative to its latest verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StalenessStatus {
+    Fresh,
+    Aging,
+    Stale,
+    Unverified,
+}
+
+impl StalenessStatus {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Aging => "aging",
+            Self::Stale => "stale",
+            Self::Unverified => "unverified",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Fresh => "Fresh",
+            Self::Aging => "Aging",
+            Self::Stale => "Stale",
+            Self::Unverified => "Unverified",
+        }
+    }
+}
+
+impl fmt::Display for StalenessStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deterministic staleness metadata computed for a finding against a reference timestamp (`now_ms`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingStaleness {
+    pub status: StalenessStatus,
+    pub age_days: Option<u64>,
+    pub last_verified_at_ms: Option<i64>,
+    pub stale_after_days: u64,
+}
+
+/// Compute finding staleness from persisted retest history and finding verification state.
+///
+/// Uses the newest retest matching `finding.id` with a `verified` or `reproduced` verdict; if none
+/// exist and the finding itself has status `verified`, falls back to `finding.created_at_ms`.
+/// Otherwise returns [`StalenessStatus::Unverified`].
+///
+/// Classification thresholds:
+/// - `age_days <= stale_after_days / 2` -> [`StalenessStatus::Fresh`]
+/// - `age_days <= stale_after_days` -> [`StalenessStatus::Aging`]
+/// - `age_days > stale_after_days` -> [`StalenessStatus::Stale`]
+#[must_use]
+pub fn compute_finding_staleness(
+    finding: &FindingRecord,
+    retests: &[FindingRetestRecord],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> FindingStaleness {
+    compute_finding_staleness_inner(finding, retests, true, now_ms, stale_after_days)
+}
+
+fn compute_finding_staleness_inner(
+    finding: &FindingRecord,
+    retests: &[FindingRetestRecord],
+    filter_by_finding_id: bool,
+    now_ms: i64,
+    stale_after_days: u64,
+) -> FindingStaleness {
+    let newest_verified_retest_ms = retests
+        .iter()
+        .filter(|rt| !filter_by_finding_id || rt.finding_id == finding.id)
+        .filter(|rt| is_verified_retest_verdict(&rt.verdict))
+        .map(|rt| rt.timestamp_ms)
+        .max();
+
+    let last_verified_at_ms = newest_verified_retest_ms.or_else(|| {
+        if is_verified_finding_status(&finding.status) {
+            Some(finding.created_at_ms)
+        } else {
+            None
+        }
+    });
+
+    let Some(verified_ts) = last_verified_at_ms else {
+        return FindingStaleness {
+            status: StalenessStatus::Unverified,
+            age_days: None,
+            last_verified_at_ms: None,
+            stale_after_days,
+        };
+    };
+
+    let elapsed_ms = (i128::from(now_ms) - i128::from(verified_ts)).max(0);
+    let age_days = u64::try_from(elapsed_ms / MS_PER_DAY).unwrap_or(u64::MAX);
+    let status = if age_days <= stale_after_days / 2 {
+        StalenessStatus::Fresh
+    } else if age_days <= stale_after_days {
+        StalenessStatus::Aging
+    } else {
+        StalenessStatus::Stale
+    };
+
+    FindingStaleness {
+        status,
+        age_days: Some(age_days),
+        last_verified_at_ms: Some(verified_ts),
+        stale_after_days,
+    }
+}
+
+fn is_verified_retest_verdict(verdict: &str) -> bool {
+    matches!(
+        verdict.trim().to_ascii_lowercase().as_str(),
+        "verified" | "reproduced"
+    )
+}
+
+fn is_verified_finding_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "verified")
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Merge raw findings with their triage metadata, bound traffic evidence links, and CVSS v4.0 scores.
@@ -330,17 +483,33 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
     out
 }
 
-/// Export enriched findings as structured pretty JSON (automatically deduplicated).
+#[derive(Serialize)]
+struct JsonExportFinding {
+    #[serde(flatten)]
+    enriched: EnrichedFinding,
+    staleness: FindingStaleness,
+}
+
+/// Export enriched findings as structured pretty JSON (automatically deduplicated) with finding
+/// staleness metadata evaluated at `now_ms` against `stale_after_days`.
 #[must_use]
-pub fn export_findings_json(items: &[EnrichedFinding]) -> String {
+pub fn export_findings_json_with_staleness(
+    items: &[EnrichedFinding],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> String {
     let deduped = deduplicate_enriched_findings(items);
-    let enriched: Vec<EnrichedFinding> = deduped
+    let enriched: Vec<JsonExportFinding> = deduped
         .into_iter()
         .map(|mut item| {
             if item.cvss4.is_none() {
                 item.cvss4 = Some(item.resolved_cvss4());
             }
-            item
+            let staleness = item.staleness(now_ms, stale_after_days);
+            JsonExportFinding {
+                enriched: item,
+                staleness,
+            }
         })
         .collect();
     serde_json::to_string_pretty(&json!({
@@ -351,10 +520,21 @@ pub fn export_findings_json(items: &[EnrichedFinding]) -> String {
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Export enriched findings as a clean Markdown report (automatically deduplicated,
-/// with Living Findings Library remediation and retest history).
+/// Export enriched findings as structured pretty JSON (automatically deduplicated).
 #[must_use]
-pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
+pub fn export_findings_json(items: &[EnrichedFinding]) -> String {
+    export_findings_json_with_staleness(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS)
+}
+
+/// Export enriched findings as a clean Markdown report (automatically deduplicated,
+/// with Living Findings Library remediation, retest history, and staleness indicators evaluated at
+/// `now_ms` against `stale_after_days`).
+#[must_use]
+pub fn export_findings_markdown_with_staleness(
+    items: &[EnrichedFinding],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let mut out = String::from("# Penta Security Findings Report\n\n");
     out.push_str(&format!("Total findings: **{}**\n\n", deduped.len()));
@@ -366,6 +546,7 @@ pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
             .map_or("pending", |t| t.triage_status.as_str());
         let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
         let cvss = item.resolved_cvss4();
+        let staleness = item.staleness(now_ms, stale_after_days);
         let rem = lookup_living_remediation(&f.vuln_class);
         out.push_str(&format!(
             "## [{}] {} (`{}`)\n\n",
@@ -377,6 +558,19 @@ pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
             "- **Status:** {} | **Triage:** {} | **PoE Level:** {}\n",
             f.status, triage, poe
         ));
+        if let Some(days) = staleness.age_days {
+            out.push_str(&format!(
+                "- **Staleness:** {} ({days}d since last verification; stale after {}d)\n",
+                staleness.status.label(),
+                staleness.stale_after_days
+            ));
+        } else {
+            out.push_str(&format!(
+                "- **Staleness:** {} (never verified; stale after {}d)\n",
+                staleness.status.label(),
+                staleness.stale_after_days
+            ));
+        }
         out.push_str(&format!(
             "- **CVSS v4.0:** {:.1} ({} · {}) — `{}`\n",
             cvss.score,
@@ -436,14 +630,23 @@ pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
     out
 }
 
-/// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value`, populating
-/// `taxonomies` (MITRE CWE 4.16), `automationDetails`, `invocations`, `tool.driver.semanticVersion`,
-/// deduplicated `tool.driver.rules` (with CWE `relationships`, max `security-severity`, and
-/// `LivingRemediation` help text), `ruleIndex`, `taxa`, `rank` (`0.0..=100.0`), `suppressions`,
-/// RFC 3986 relative `artifactLocation.uri`, chronological `codeFlows`, CVSS v4.0 properties,
-/// retest history, and `partialFingerprints.primaryLocationLineHash`.
+/// Export enriched findings as a clean Markdown report (automatically deduplicated,
+/// with Living Findings Library remediation and retest history).
 #[must_use]
-pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
+pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
+    export_findings_markdown_with_staleness(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS)
+}
+
+/// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value` with explicit
+/// staleness evaluation parameters (`now_ms`, `stale_after_days`), emitting
+/// `result.properties.staleness` and `result.properties.stalenessAgeDays` alongside all SARIF
+/// 2.1.0 taxonomies, rules, CVSS v4.0 scores, suppressions, and chronological `codeFlows`.
+#[must_use]
+pub fn export_findings_sarif_value_with_staleness(
+    items: &[EnrichedFinding],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> Value {
     let deduped = deduplicate_enriched_findings(items);
     let mut rule_indices: HashMap<String, usize> = HashMap::new();
     let mut rule_max_scores: Vec<f64> = Vec::new();
@@ -457,6 +660,7 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
         let f = &item.finding;
         let level = sarif_level(&f.severity);
         let cvss = item.resolved_cvss4();
+        let staleness = item.staleness(now_ms, stale_after_days);
         let rule_id = canonical_sarif_rule_id(&f.vuln_class);
 
         let taxon_ref = if let Some(num) = cwe_digits(&rule_id) {
@@ -557,7 +761,11 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
                 "cvss4_score": cvss.score,
                 "cvss4_vector": cvss.vector,
                 "cvss4_nomenclature": cvss.nomenclature,
-                "poc": f.poc_script
+                "poc": f.poc_script,
+                "staleness": staleness.status.as_str(),
+                "stalenessAgeDays": staleness.age_days,
+                "stalenessLastVerifiedAtMs": staleness.last_verified_at_ms,
+                "stalenessThresholdDays": staleness.stale_after_days
             }
         });
 
@@ -605,6 +813,33 @@ pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
             "results": results
         }]
     })
+}
+
+/// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value`, populating
+/// `taxonomies` (MITRE CWE 4.16), `automationDetails`, `invocations`, `tool.driver.semanticVersion`,
+/// deduplicated `tool.driver.rules` (with CWE `relationships`, max `security-severity`, and
+/// `LivingRemediation` help text), `ruleIndex`, `taxa`, `rank` (`0.0..=100.0`), `suppressions`,
+/// RFC 3986 relative `artifactLocation.uri`, chronological `codeFlows`, CVSS v4.0 properties,
+/// retest history, staleness properties, and `partialFingerprints.primaryLocationLineHash`.
+#[must_use]
+pub fn export_findings_sarif_value(items: &[EnrichedFinding]) -> Value {
+    export_findings_sarif_value_with_staleness(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS)
+}
+
+/// Export enriched findings as a strict GitHub-compatible SARIF 2.1.0 JSON string with explicit
+/// staleness evaluation parameters (`now_ms`, `stale_after_days`).
+#[must_use]
+pub fn export_findings_sarif_with_staleness(
+    items: &[EnrichedFinding],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> String {
+    serde_json::to_string_pretty(&export_findings_sarif_value_with_staleness(
+        items,
+        now_ms,
+        stale_after_days,
+    ))
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Export enriched findings as strict GitHub-compatible SARIF 2.1.0 JSON string.
@@ -1072,14 +1307,17 @@ fn html_escape(raw: &str) -> String {
 }
 
 /// Generate a standalone, zero-external-asset, print-ready HTML/PDF Executive Security Report
-/// with an inline SVG severity distribution chart, PoE quality badges, Living Remediation guidance,
-/// retest history, coverage summary, passive alert count, and bound HTTP evidence.
+/// with an inline SVG severity distribution chart, PoE quality badges, staleness indicators
+/// evaluated at `now_ms` against `stale_after_days`, Living Remediation guidance, retest history,
+/// coverage summary, passive alert count, and bound HTTP evidence.
 #[must_use]
-pub fn export_executive_report_html(
+pub fn export_executive_report_html_with_staleness(
     workspace_name: &str,
     items: &[EnrichedFinding],
     coverage: &[CoverageEntryRecord],
     passive_alerts: &[PassiveAlertRecord],
+    now_ms: i64,
+    stale_after_days: u64,
 ) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let active_findings: Vec<&EnrichedFinding> = deduped
@@ -1114,6 +1352,20 @@ pub fn export_executive_report_html(
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
         let cvss = item.resolved_cvss4();
+        let staleness = item.staleness(now_ms, stale_after_days);
+        let staleness_badge = if let Some(days) = staleness.age_days {
+            format!(
+                "<span class=\"badge stale-{cls}\">Staleness: {label} ({days}d)</span>",
+                cls = staleness.status.as_str(),
+                label = staleness.status.label(),
+            )
+        } else {
+            format!(
+                "<span class=\"badge stale-{cls}\">Staleness: {label}</span>",
+                cls = staleness.status.as_str(),
+                label = staleness.status.label(),
+            )
+        };
         let rem = lookup_living_remediation(&f.vuln_class);
         let ev_ids: Vec<String> = item
             .evidence
@@ -1155,6 +1407,7 @@ pub fn export_executive_report_html(
                 <span class=\"badge\">PoE {poe}</span>
                 <span class=\"badge\">{triage}</span>
                 <span class=\"badge\">{status}</span>
+                {staleness_badge}
               </div>
               <h3>{title}</h3>
               <p>{summary}</p>
@@ -1172,6 +1425,7 @@ pub fn export_executive_report_html(
             poe = html_escape(poe),
             triage = html_escape(triage),
             status = html_escape(&f.status),
+            staleness_badge = staleness_badge,
             title = html_escape(&f.title),
             summary = html_escape(&f.summary),
             asset = html_escape(f.asset_id.as_deref().unwrap_or("workspace")),
@@ -1208,6 +1462,10 @@ pub fn export_executive_report_html(
   .sev-high {{ background: #ffedd5; color: #9a3412; border-color: #fdba74; }}
   .sev-medium {{ background: #fef3c7; color: #92400e; border-color: #fcd34d; }}
   .sev-low {{ background: #e0f2fe; color: #075985; border-color: #7dd3fc; }}
+  .stale-fresh {{ background: #dcfce7; color: #166534; border-color: #86efac; }}
+  .stale-aging {{ background: #fef3c7; color: #92400e; border-color: #fcd34d; }}
+  .stale-stale {{ background: #fee2e2; color: #991b1b; border-color: #fca5a5; }}
+  .stale-unverified {{ background: #f3f4f6; color: #374151; border-color: #d1d5db; }}
   .sub {{ font-size: 12px; color: #5b6270; }}
   .remediation {{ margin-top: 10px; padding: 8px 10px; background: #f8fafc; border-left: 3px solid #2563eb; font-size: 13px; }}
   .retests {{ margin-top: 8px; font-size: 12px; }}
@@ -1251,6 +1509,27 @@ pub fn export_executive_report_html(
         } else {
             finding_rows
         },
+    )
+}
+
+/// Generate a standalone, zero-external-asset, print-ready HTML/PDF Executive Security Report
+/// with an inline SVG severity distribution chart, PoE quality badges, staleness indicators,
+/// Living Remediation guidance, retest history, coverage summary, passive alert count, and bound
+/// HTTP evidence.
+#[must_use]
+pub fn export_executive_report_html(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+) -> String {
+    export_executive_report_html_with_staleness(
+        workspace_name,
+        items,
+        coverage,
+        passive_alerts,
+        current_unix_ms(),
+        DEFAULT_STALE_AFTER_DAYS,
     )
 }
 
@@ -2452,6 +2731,768 @@ fn iban_mod97_valid(iban: &str) -> bool {
         }
     }
     rem == 1
+}
+
+/// Compliance frameworks supported by the Unified Compliance Coverage Matrix Exporter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceFramework {
+    MitreAttack,
+    OwaspWstg,
+    OwaspAsvs,
+    Cwe,
+}
+
+impl ComplianceFramework {
+    /// Canonical ordered list of all supported compliance frameworks.
+    pub const ALL: [Self; 4] = [
+        Self::MitreAttack,
+        Self::OwaspWstg,
+        Self::OwaspAsvs,
+        Self::Cwe,
+    ];
+
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::MitreAttack => "mitre_attack",
+            Self::OwaspWstg => "owasp_wstg",
+            Self::OwaspAsvs => "owasp_asvs",
+            Self::Cwe => "cwe",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::MitreAttack => "MITRE ATT&CK",
+            Self::OwaspWstg => "OWASP WSTG",
+            Self::OwaspAsvs => "OWASP ASVS",
+            Self::Cwe => "MITRE CWE",
+        }
+    }
+}
+
+impl fmt::Display for ComplianceFramework {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Aggregated coverage and open-finding state for a single compliance control identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplianceControlRow {
+    pub framework: ComplianceFramework,
+    pub control_id: String,
+    pub reported: usize,
+    pub no_issue_found: usize,
+    pub ruled_out: usize,
+    pub not_applicable: usize,
+    pub needs_followup: usize,
+    pub open_findings: usize,
+    pub max_severity: Option<String>,
+    pub covered: bool,
+}
+
+/// Per-framework rollup across all classified compliance controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameworkSummary {
+    pub framework: ComplianceFramework,
+    pub total_controls: usize,
+    pub covered_controls: usize,
+    pub open_findings: usize,
+    pub coverage_pct: f64,
+}
+
+/// Unified compliance coverage matrix spanning MITRE ATT&CK, OWASP WSTG, OWASP ASVS, and CWE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceMatrix {
+    pub generated_at_ms: i64,
+    pub frameworks: Vec<FrameworkSummary>,
+    pub controls: Vec<ComplianceControlRow>,
+}
+
+/// Deterministically classify a single compliance control identifier into its framework and
+/// normalized ID (`T1xxx` / `T0xxx` / `TAxxxx` -> `MitreAttack`, `WSTG-*` -> `OwaspWstg`,
+/// `ASVS-*` / `V\d+\.\d+` -> `OwaspAsvs`, `CWE-*` -> `Cwe`).
+#[must_use]
+pub fn classify_compliance_control(raw: &str) -> Option<(ComplianceFramework, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = extract_controls_from_text(trimmed, true);
+    if let Some(first) = extracted.into_iter().next() {
+        return Some(first);
+    }
+    classify_control_prefix_fallback(trimmed)
+}
+
+/// Build a deterministic compliance coverage matrix combining workspace findings and persisted
+/// assessment coverage ledger entries across MITRE ATT&CK, OWASP WSTG, OWASP ASVS, and CWE.
+#[must_use]
+pub fn build_compliance_matrix(
+    findings: &[FindingRecord],
+    coverage: &[CoverageEntryRecord],
+    now_ms: i64,
+) -> ComplianceMatrix {
+    struct ControlAccum {
+        row: ComplianceControlRow,
+        had_finding: bool,
+    }
+
+    let mut controls_map: BTreeMap<(ComplianceFramework, String), ControlAccum> = BTreeMap::new();
+
+    for entry in coverage {
+        let matched = extract_controls_from_coverage(entry);
+        let outcome = entry.outcome.trim().to_ascii_lowercase().replace('-', "_");
+        for (framework, control_id) in matched {
+            let acc = controls_map
+                .entry((framework, control_id.clone()))
+                .or_insert_with(|| ControlAccum {
+                    row: ComplianceControlRow {
+                        framework,
+                        control_id,
+                        reported: 0,
+                        no_issue_found: 0,
+                        ruled_out: 0,
+                        not_applicable: 0,
+                        needs_followup: 0,
+                        open_findings: 0,
+                        max_severity: None,
+                        covered: false,
+                    },
+                    had_finding: false,
+                });
+            match outcome.as_str() {
+                "reported" => acc.row.reported += 1,
+                "no_issue_found" => acc.row.no_issue_found += 1,
+                "ruled_out" => acc.row.ruled_out += 1,
+                "not_applicable" => acc.row.not_applicable += 1,
+                _ => acc.row.needs_followup += 1,
+            }
+        }
+    }
+
+    for finding in findings {
+        let matched = extract_controls_from_finding(finding);
+        let is_open = is_open_finding_status(&finding.status);
+        let sev_norm = finding.severity.trim().to_ascii_lowercase();
+        for (framework, control_id) in matched {
+            let acc = controls_map
+                .entry((framework, control_id.clone()))
+                .or_insert_with(|| ControlAccum {
+                    row: ComplianceControlRow {
+                        framework,
+                        control_id,
+                        reported: 0,
+                        no_issue_found: 0,
+                        ruled_out: 0,
+                        not_applicable: 0,
+                        needs_followup: 0,
+                        open_findings: 0,
+                        max_severity: None,
+                        covered: false,
+                    },
+                    had_finding: false,
+                });
+            acc.had_finding = true;
+            if is_open {
+                acc.row.open_findings += 1;
+                let replace = acc
+                    .row
+                    .max_severity
+                    .as_deref()
+                    .is_none_or(|cur| sev_weight(&sev_norm) > sev_weight(cur));
+                if replace && !sev_norm.is_empty() {
+                    acc.row.max_severity = Some(sev_norm.clone());
+                }
+            }
+        }
+    }
+
+    let controls: Vec<ComplianceControlRow> = controls_map
+        .into_values()
+        .map(|mut acc| {
+            acc.row.covered = acc.had_finding
+                || acc.row.reported > 0
+                || acc.row.no_issue_found > 0
+                || acc.row.ruled_out > 0
+                || acc.row.not_applicable > 0
+                || acc.row.open_findings > 0;
+            acc.row
+        })
+        .collect();
+
+    let frameworks: Vec<FrameworkSummary> = ComplianceFramework::ALL
+        .iter()
+        .map(|&framework| {
+            let mut total_controls = 0usize;
+            let mut covered_controls = 0usize;
+            let mut open_findings = 0usize;
+            for row in controls.iter().filter(|r| r.framework == framework) {
+                total_controls += 1;
+                if row.covered {
+                    covered_controls += 1;
+                }
+                open_findings += row.open_findings;
+            }
+            let coverage_pct = if total_controls == 0 {
+                0.0
+            } else {
+                ((covered_controls as f64 / total_controls as f64) * 1000.0).round() / 10.0
+            };
+            FrameworkSummary {
+                framework,
+                total_controls,
+                covered_controls,
+                open_findings,
+                coverage_pct,
+            }
+        })
+        .collect();
+
+    ComplianceMatrix {
+        generated_at_ms: now_ms,
+        frameworks,
+        controls,
+    }
+}
+
+/// Export a [`ComplianceMatrix`] as pretty JSON scrubbed through [`ExportRedactionGate`]
+/// with `known_secrets`.
+#[must_use]
+pub fn export_compliance_matrix_json(
+    matrix: &ComplianceMatrix,
+    known_secrets: &[String],
+) -> String {
+    let gate = ExportRedactionGate::with_known_secrets(known_secrets.iter().cloned());
+    let scrubbed = redact_compliance_matrix(matrix, &gate);
+    let rendered = serde_json::to_string_pretty(&json!({
+        "schema": "penta.compliance_matrix.v1",
+        "generated_at_ms": scrubbed.generated_at_ms,
+        "frameworks": scrubbed.frameworks,
+        "controls": scrubbed.controls,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    gate.redact(&rendered).0
+}
+
+/// Export a [`ComplianceMatrix`] as a clean Markdown report scrubbed through
+/// [`ExportRedactionGate`] with `known_secrets`.
+#[must_use]
+pub fn export_compliance_matrix_markdown(
+    matrix: &ComplianceMatrix,
+    known_secrets: &[String],
+) -> String {
+    let gate = ExportRedactionGate::with_known_secrets(known_secrets.iter().cloned());
+    let scrubbed = redact_compliance_matrix(matrix, &gate);
+
+    let mut out = String::from("# Penta Compliance Coverage Matrix\n\n");
+    out.push_str(&format!(
+        "Generated at: `{}` | Total controls: **{}**\n\n",
+        scrubbed.generated_at_ms,
+        scrubbed.controls.len()
+    ));
+
+    out.push_str("## Framework Summary\n\n");
+    out.push_str("| Framework | Covered / Total | Coverage | Open Findings |\n");
+    out.push_str("| --- | ---: | ---: | ---: |\n");
+    for fw in &scrubbed.frameworks {
+        out.push_str(&format!(
+            "| {} | {} / {} | {:.1}% | {} |\n",
+            fw.framework.display_name(),
+            fw.covered_controls,
+            fw.total_controls,
+            fw.coverage_pct,
+            fw.open_findings
+        ));
+    }
+
+    out.push_str("\n## Control Coverage Matrix\n\n");
+    if scrubbed.controls.is_empty() {
+        out.push_str("No classified compliance controls recorded.\n");
+    } else {
+        out.push_str(
+            "| Framework | Control ID | Reported | No Issue | Ruled Out | N/A | Follow-up | Open Findings | Max Severity | Covered |\n",
+        );
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n");
+        for row in &scrubbed.controls {
+            let sev = row.max_severity.as_deref().unwrap_or("none");
+            let covered_str = if row.covered { "Yes" } else { "No" };
+            out.push_str(&format!(
+                "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                row.framework.display_name(),
+                md_table_escape(&row.control_id),
+                row.reported,
+                row.no_issue_found,
+                row.ruled_out,
+                row.not_applicable,
+                row.needs_followup,
+                row.open_findings,
+                md_table_escape(sev),
+                covered_str
+            ));
+        }
+    }
+
+    gate.redact(&out).0
+}
+
+/// Export a standalone, 100% offline, zero-external-asset HTML Compliance Coverage Matrix
+/// scrubbed through [`ExportRedactionGate`] with `known_secrets` and strict HTML escaping.
+#[must_use]
+pub fn export_compliance_matrix_html(
+    workspace_name: &str,
+    matrix: &ComplianceMatrix,
+    known_secrets: &[String],
+) -> String {
+    let gate = ExportRedactionGate::with_known_secrets(known_secrets.iter().cloned());
+    let scrubbed = redact_compliance_matrix(matrix, &gate);
+    let scrubbed_ws = gate.redact(workspace_name).0;
+    let ws_html = html_escape(&scrubbed_ws);
+
+    let mut summary_cards = String::new();
+    let mut svg_bars = String::new();
+    for (idx, fw) in scrubbed.frameworks.iter().enumerate() {
+        let y_text = 18 + idx * 28;
+        let y_rect = 6 + idx * 28;
+        let bar_w = ((fw.coverage_pct.clamp(0.0, 100.0) / 100.0) * 220.0).round() as usize;
+        summary_cards.push_str(&format!(
+            "<div class=\"kpi\">
+              <div class=\"kpi-label\">{name}</div>
+              <div class=\"kpi-val\">{pct:.1}%</div>
+              <div class=\"sub\">{cov}/{tot} controls &bull; {open} open</div>
+            </div>",
+            name = html_escape(fw.framework.display_name()),
+            pct = fw.coverage_pct,
+            cov = fw.covered_controls,
+            tot = fw.total_controls,
+            open = fw.open_findings,
+        ));
+        svg_bars.push_str(&format!(
+            "<text x=\"0\" y=\"{y_text}\" font-size=\"12\" fill=\"#374151\">{name} ({pct:.1}%)</text>\
+             <rect x=\"165\" y=\"{y_rect}\" width=\"220\" height=\"14\" rx=\"3\" fill=\"#e5e7eb\" />\
+             <rect x=\"165\" y=\"{y_rect}\" width=\"{bar_w}\" height=\"14\" rx=\"3\" fill=\"#2563eb\" />\n",
+            name = html_escape(fw.framework.display_name()),
+            pct = fw.coverage_pct,
+        ));
+    }
+
+    let mut control_rows = String::new();
+    for row in &scrubbed.controls {
+        let sev_label = row.max_severity.as_deref().unwrap_or("none");
+        let sev_cls = match sev_label.trim().to_ascii_lowercase().as_str() {
+            "critical" => "sev-critical",
+            "high" => "sev-high",
+            "medium" => "sev-medium",
+            "low" => "sev-low",
+            _ => "sev-none",
+        };
+        let cov_badge = if row.covered {
+            "<span class=\"badge cov-yes\">Covered</span>"
+        } else {
+            "<span class=\"badge cov-no\">Gap</span>"
+        };
+        control_rows.push_str(&format!(
+            "<tr>
+              <td>{fw}</td>
+              <td><code>{cid}</code></td>
+              <td class=\"num\">{rep}</td>
+              <td class=\"num\">{nif}</td>
+              <td class=\"num\">{ro}</td>
+              <td class=\"num\">{na}</td>
+              <td class=\"num\">{nf}</td>
+              <td class=\"num\">{open}</td>
+              <td><span class=\"badge {sev_cls}\">{sev}</span></td>
+              <td>{cov_badge}</td>
+            </tr>",
+            fw = html_escape(row.framework.display_name()),
+            cid = html_escape(&row.control_id),
+            rep = row.reported,
+            nif = row.no_issue_found,
+            ro = row.ruled_out,
+            na = row.not_applicable,
+            nf = row.needs_followup,
+            open = row.open_findings,
+            sev = html_escape(&sev_label.to_ascii_uppercase()),
+        ));
+    }
+
+    let table_section = if control_rows.is_empty() {
+        "<p class=\"sub\">No classified compliance controls recorded.</p>".to_string()
+    } else {
+        format!(
+            "<table>
+              <thead>
+                <tr>
+                  <th>Framework</th>
+                  <th>Control ID</th>
+                  <th class=\"num\">Reported</th>
+                  <th class=\"num\">No Issue</th>
+                  <th class=\"num\">Ruled Out</th>
+                  <th class=\"num\">N/A</th>
+                  <th class=\"num\">Follow-up</th>
+                  <th class=\"num\">Open Findings</th>
+                  <th>Max Severity</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>{control_rows}</tbody>
+            </table>"
+        )
+    };
+
+    let rendered = format!(
+        "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\" />
+<title>Penta Compliance Coverage Matrix — {ws_html}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #16181d; background: #fff; margin: 32px auto; max-width: 1024px; line-height: 1.5; }}
+  h1, h2 {{ margin: 0 0 10px; letter-spacing: -0.02em; }}
+  .sub {{ font-size: 12px; color: #5b6270; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 20px 0; }}
+  .kpi {{ border: 1px solid #d9dde5; border-radius: 8px; padding: 12px 14px; }}
+  .kpi-label {{ font-size: 12px; color: #5b6270; font-weight: 600; }}
+  .kpi-val {{ font-size: 24px; font-weight: 700; margin: 4px 0; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
+  th, td {{ border: 1px solid #d9dde5; padding: 8px 10px; text-align: left; }}
+  th {{ background: #f8fafc; font-weight: 600; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .badge {{ font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; border: 1px solid #d9dde5; background: #f5f7fa; display: inline-block; }}
+  .sev-critical {{ background: #fee2e2; color: #991b1b; border-color: #fca5a5; }}
+  .sev-high {{ background: #ffedd5; color: #9a3412; border-color: #fdba74; }}
+  .sev-medium {{ background: #fef3c7; color: #92400e; border-color: #fcd34d; }}
+  .sev-low {{ background: #e0f2fe; color: #075985; border-color: #7dd3fc; }}
+  .sev-none {{ background: #f3f4f6; color: #374151; border-color: #d1d5db; }}
+  .cov-yes {{ background: #dcfce7; color: #166534; border-color: #86efac; }}
+  .cov-no {{ background: #fee2e2; color: #991b1b; border-color: #fca5a5; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }}
+  @media print {{ body {{ margin: 0; max-width: none; }} }}
+</style>
+</head>
+<body>
+  <h1>Penta Compliance Coverage Matrix</h1>
+  <div class=\"sub\">Workspace: <strong>{ws_html}</strong> &bull; Generated: <code>{gen}</code> &bull; Controls: {total}</div>
+  <div class=\"kpi-grid\">{summary_cards}</div>
+  <h2>Framework Coverage Overview</h2>
+  <svg width=\"420\" height=\"124\" viewBox=\"0 0 420 124\" role=\"img\" aria-label=\"Framework coverage chart\">
+    {svg_bars}
+  </svg>
+  <h2>Control Coverage Matrix</h2>
+  {table_section}
+</body>
+</html>",
+        gen = scrubbed.generated_at_ms,
+        total = scrubbed.controls.len(),
+    );
+
+    gate.redact(&rendered).0
+}
+
+fn redact_compliance_matrix<R: ExportRedactor + ?Sized>(
+    matrix: &ComplianceMatrix,
+    redactor: &R,
+) -> ComplianceMatrix {
+    let controls = matrix
+        .controls
+        .iter()
+        .map(|row| {
+            let mut cloned = row.clone();
+            cloned.control_id = redactor.redact(&cloned.control_id).0;
+            if let Some(sev) = cloned.max_severity.as_mut() {
+                *sev = redactor.redact(sev).0;
+            }
+            cloned
+        })
+        .collect();
+    ComplianceMatrix {
+        generated_at_ms: matrix.generated_at_ms,
+        frameworks: matrix.frameworks.clone(),
+        controls,
+    }
+}
+
+fn md_table_escape(raw: &str) -> String {
+    raw.replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .replace('`', "'")
+}
+
+fn is_open_finding_status(status: &str) -> bool {
+    !matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "fixed"
+            | "closed"
+            | "resolved"
+            | "false_positive"
+            | "duplicate"
+            | "ignored"
+            | "wont_fix"
+            | "mitigated"
+    )
+}
+
+fn extract_controls_from_coverage(
+    entry: &CoverageEntryRecord,
+) -> BTreeSet<(ComplianceFramework, String)> {
+    let mut set: BTreeSet<(ComplianceFramework, String)> = BTreeSet::new();
+
+    for item in extract_controls_from_text(&entry.risk_area, true) {
+        set.insert(item);
+    }
+    if set.is_empty()
+        && let Some(fallback) = classify_control_prefix_fallback(entry.risk_area.trim())
+    {
+        set.insert(fallback);
+    }
+    if set.is_empty() {
+        let norm = normalize_vuln_class(&entry.risk_area);
+        if cwe_digits(&norm).is_some() {
+            set.insert((ComplianceFramework::Cwe, norm.to_ascii_uppercase()));
+        }
+    }
+    if set.is_empty() {
+        for item in extract_controls_from_text(&entry.id, true) {
+            set.insert(item);
+        }
+    }
+    set
+}
+
+fn extract_controls_from_finding(
+    finding: &FindingRecord,
+) -> BTreeSet<(ComplianceFramework, String)> {
+    let mut set: BTreeSet<(ComplianceFramework, String)> = BTreeSet::new();
+
+    let vuln_matches = extract_controls_from_text(&finding.vuln_class, true);
+    if vuln_matches.is_empty() {
+        if let Some(fallback) = classify_control_prefix_fallback(finding.vuln_class.trim()) {
+            set.insert(fallback);
+        }
+    } else {
+        for item in vuln_matches {
+            set.insert(item);
+        }
+    }
+
+    let norm_class = normalize_vuln_class(&finding.vuln_class);
+    if cwe_digits(&norm_class).is_some() {
+        set.insert((ComplianceFramework::Cwe, norm_class.to_ascii_uppercase()));
+    }
+
+    for item in extract_controls_from_text(&finding.title, false) {
+        set.insert(item);
+    }
+    for item in extract_controls_from_text(&finding.summary, false) {
+        set.insert(item);
+    }
+
+    set
+}
+
+fn classify_control_prefix_fallback(trimmed: &str) -> Option<(ComplianceFramework, String)> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if strip_ascii_prefix_ci(trimmed, "WSTG-").is_some() {
+        return Some((ComplianceFramework::OwaspWstg, trimmed.to_string()));
+    }
+    if strip_ascii_prefix_ci(trimmed, "ASVS-").is_some() {
+        return Some((ComplianceFramework::OwaspAsvs, trimmed.to_string()));
+    }
+    if strip_ascii_prefix_ci(trimmed, "CWE-").is_some() {
+        return Some((ComplianceFramework::Cwe, trimmed.to_string()));
+    }
+    if strip_ascii_prefix_ci(trimmed, "TA").is_some() && trimmed.len() >= 6 {
+        let bytes = trimmed.as_bytes();
+        if bytes[2..6].iter().all(u8::is_ascii_digit) {
+            return Some((ComplianceFramework::MitreAttack, trimmed.to_string()));
+        }
+    }
+    if strip_ascii_prefix_ci(trimmed, "T").is_some() && trimmed.len() >= 5 {
+        let bytes = trimmed.as_bytes();
+        if matches!(bytes[1], b'0' | b'1') && bytes[2..5].iter().all(u8::is_ascii_digit) {
+            return Some((ComplianceFramework::MitreAttack, trimmed.to_string()));
+        }
+    }
+    None
+}
+
+fn is_control_boundary_before(bytes: &[u8], i: usize) -> bool {
+    i == 0
+        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'-')
+}
+
+fn is_control_boundary_after(bytes: &[u8], end: usize) -> bool {
+    end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+}
+
+fn extract_controls_from_text(
+    text: &str,
+    allow_lowercase_asvs_v: bool,
+) -> Vec<(ComplianceFramework, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if is_control_boundary_before(bytes, i) {
+            // 1. OWASP WSTG: WSTG-<segments>
+            if let Some(rest) = strip_ascii_prefix_ci(&text[i..], "WSTG-") {
+                let mut tail_len = 0usize;
+                for &b in rest.as_bytes() {
+                    if b.is_ascii_alphanumeric() || b == b'-' {
+                        tail_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let trimmed_tail = rest[..tail_len].trim_end_matches('-');
+                if !trimmed_tail.is_empty()
+                    && trimmed_tail.bytes().any(|b| b.is_ascii_alphanumeric())
+                {
+                    let end = i + 5 + trimmed_tail.len();
+                    out.push((
+                        ComplianceFramework::OwaspWstg,
+                        format!("WSTG-{}", trimmed_tail.to_ascii_uppercase()),
+                    ));
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 2. OWASP ASVS prefixed: ASVS-<segments>
+            if let Some(rest) = strip_ascii_prefix_ci(&text[i..], "ASVS-") {
+                let mut tail_len = 0usize;
+                for &b in rest.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+                        tail_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let trimmed_tail = rest[..tail_len].trim_end_matches(['.', '-', '_']);
+                if !trimmed_tail.is_empty()
+                    && trimmed_tail.bytes().any(|b| b.is_ascii_alphanumeric())
+                {
+                    let end = i + 5 + trimmed_tail.len();
+                    out.push((
+                        ComplianceFramework::OwaspAsvs,
+                        format!("ASVS-{}", trimmed_tail.to_ascii_uppercase()),
+                    ));
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 3. MITRE CWE: CWE-<digits>
+            if let Some(rest) = strip_ascii_prefix_ci(&text[i..], "CWE-") {
+                let mut digit_len = 0usize;
+                for &b in rest.as_bytes() {
+                    if b.is_ascii_digit() {
+                        digit_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digit_len > 0 {
+                    let end = i + 4 + digit_len;
+                    if is_control_boundary_after(bytes, end) {
+                        out.push((
+                            ComplianceFramework::Cwe,
+                            format!("CWE-{}", &rest[..digit_len]),
+                        ));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+
+            // 4. MITRE ATT&CK Tactic: TA\d{4}
+            if i + 6 <= bytes.len()
+                && bytes[i..i + 2].eq_ignore_ascii_case(b"TA")
+                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_digit)
+                && is_control_boundary_after(bytes, i + 6)
+            {
+                out.push((
+                    ComplianceFramework::MitreAttack,
+                    text[i..i + 6].to_ascii_uppercase(),
+                ));
+                i += 6;
+                continue;
+            }
+
+            // 5. MITRE ATT&CK Technique / Sub-technique: T[01]\d{3}(\.\d{3})?
+            if i + 5 <= bytes.len()
+                && bytes[i].eq_ignore_ascii_case(&b'T')
+                && matches!(bytes[i + 1], b'0' | b'1')
+                && bytes[i + 2..i + 5].iter().all(u8::is_ascii_digit)
+            {
+                let mut end = i + 5;
+                if end + 4 <= bytes.len()
+                    && bytes[end] == b'.'
+                    && bytes[end + 1..end + 4].iter().all(u8::is_ascii_digit)
+                {
+                    end += 4;
+                }
+                if is_control_boundary_after(bytes, end) {
+                    out.push((
+                        ComplianceFramework::MitreAttack,
+                        text[i..end].to_ascii_uppercase(),
+                    ));
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 6. OWASP ASVS requirement shorthand: V\d+\.\d+(\.\d+)*
+            let v_ok = bytes[i] == b'V' || (allow_lowercase_asvs_v && bytes[i] == b'v');
+            let not_url_path = i == 0 || bytes[i - 1] != b'/';
+            if v_ok && not_url_path {
+                let mut pos = i + 1;
+                let major_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos > major_start && pos < bytes.len() && bytes[pos] == b'.' {
+                    let mut segments = 0usize;
+                    let mut valid_end = pos;
+                    while pos < bytes.len() && bytes[pos] == b'.' {
+                        pos += 1;
+                        let seg_start = pos;
+                        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                        if pos > seg_start {
+                            segments += 1;
+                            valid_end = pos;
+                        } else {
+                            break;
+                        }
+                    }
+                    if segments >= 1 && is_control_boundary_after(bytes, valid_end) {
+                        out.push((
+                            ComplianceFramework::OwaspAsvs,
+                            text[i..valid_end].to_ascii_uppercase(),
+                        ));
+                        i = valid_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = text[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
