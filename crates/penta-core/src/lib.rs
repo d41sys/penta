@@ -4,6 +4,7 @@ pub mod apk_axml;
 pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
+pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
 pub mod export;
@@ -13,6 +14,7 @@ pub mod har;
 pub mod httpql;
 pub mod js_deobf;
 pub mod notify;
+pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
 pub mod workspace;
@@ -36,6 +38,12 @@ pub use binary_diff::{
     SectionDiff, diff_binary_reports,
 };
 pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use cve_patch_check::{
+    CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
+    MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
+    compare_dpkg_versions, compare_ecosystem_versions, compare_rpm_versions,
+    compare_semver_versions, evaluate_cve_patch_status,
+};
 pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
 };
@@ -65,6 +73,13 @@ pub use js_deobf::{
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
+};
+pub use re_llm_packet::{
+    BoundedReLlmPacket, MAX_ANSWER_JSON_BYTES, MAX_EVIDENCE_VALUE_CHARS, MAX_PACKET_BLOB_BYTES,
+    MAX_PACKET_DISASM_LINES, MAX_PACKET_EVIDENCE_RECORDS, MAX_PACKET_RANGE_BYTES,
+    MAX_REPLAY_CACHE_ENTRIES, PacketDryRunPreview, PacketReplayCache, RePacketError,
+    RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
+    redact_local_paths, validate_structured_re_answer,
 };
 pub use static_re::{
     BinaryFormat, BinaryMitigations, ChaffCorpus, DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary,
