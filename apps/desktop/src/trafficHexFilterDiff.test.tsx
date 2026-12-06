@@ -148,15 +148,25 @@ describe("Repeater Structured JSON Role-Diff Field Highlights (#179)", () => {
       accessToken: "eyJhbGciOiJIUzI1NiJ9.payload.sig",
       privateKey: "-----BEGIN PRIVATE KEY-----",
       ssn: "123-45-6789",
+      SSN: "111-11-1111",
+      Ssn: "222-22-2222",
+      USER_SSN: "333-33-3333",
+      SSN_LAST4: "6789",
+      ssnLast4: "4321",
+      ssnNumber: "444-44-4444",
       cookie: "session=admin-sid",
       authorization: "Bearer top-secret",
       jwt: "jwt-secret-value",
+      secrets: { nested: "nested-db-secret" },
+      tokens: ["tok-array-secret-1", "tok-array-secret-2"],
       className: "badge-primary",
+      assistant: "mentor-helper",
       description: longDesc,
     });
     const roleB = JSON.stringify({
       apiKey: "sk-live-111111",
       className: "badge-secondary",
+      assistant: "mentor-basic",
       description: "short",
     });
 
@@ -170,18 +180,36 @@ describe("Repeater Structured JSON Role-Diff Field Highlights (#179)", () => {
     expect(serialized).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(serialized).not.toContain("BEGIN PRIVATE KEY");
     expect(serialized).not.toContain("123-45-6789");
+    expect(serialized).not.toContain("111-11-1111");
+    expect(serialized).not.toContain("222-22-2222");
+    expect(serialized).not.toContain("333-33-3333");
+    expect(serialized).not.toContain("6789");
+    expect(serialized).not.toContain("4321");
+    expect(serialized).not.toContain("444-44-4444");
     expect(serialized).not.toContain("admin-sid");
     expect(serialized).not.toContain("top-secret");
     expect(serialized).not.toContain("jwt-secret-value");
+    expect(serialized).not.toContain("nested-db-secret");
+    expect(serialized).not.toContain("tok-array-secret-1");
+    expect(serialized).not.toContain("tok-array-secret-2");
 
     const leakedByPath = new Map(diff.onlyInRoleA.map((c) => [c.path, c.roleAValue]));
     expect(leakedByPath.get("$.passwordHash")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.accessToken")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.privateKey")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.ssn")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.SSN")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.Ssn")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.USER_SSN")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.SSN_LAST4")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.ssnLast4")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.ssnNumber")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.cookie")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.authorization")).toBe("[REDACTED]");
     expect(leakedByPath.get("$.jwt")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.secrets.nested")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.tokens[0]")).toBe("[REDACTED]");
+    expect(leakedByPath.get("$.tokens[1]")).toBe("[REDACTED]");
 
     const changedByPath = new Map(diff.changedFields.map((c) => [c.path, c]));
     expect(changedByPath.get("$.apiKey")).toEqual({
@@ -189,11 +217,16 @@ describe("Repeater Structured JSON Role-Diff Field Highlights (#179)", () => {
       roleAValue: "[REDACTED]",
       roleBValue: "[REDACTED]",
     });
-    // Non-sensitive "className" (contains "ssn" substring) must not be falsely redacted
+    // Non-sensitive lookalikes must not be falsely redacted
     expect(changedByPath.get("$.className")).toEqual({
       path: "$.className",
       roleAValue: "badge-primary",
       roleBValue: "badge-secondary",
+    });
+    expect(changedByPath.get("$.assistant")).toEqual({
+      path: "$.assistant",
+      roleAValue: "mentor-helper",
+      roleBValue: "mentor-basic",
     });
     // Non-sensitive long value preview capped at 80 chars
     const descChange = changedByPath.get("$.description");

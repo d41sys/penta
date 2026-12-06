@@ -292,7 +292,7 @@ const MAX_ROLE_DIFF_VALUE_PREVIEW = 80;
 const SIMPLE_JSON_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const SENSITIVE_KEY_RE =
   /password|secret|token|api[_-]?key|private[_-]?key|cookie|authorization|jwt/i;
-const SENSITIVE_SSN_RE = /(?:^|[^a-zA-Z])ssn(?:$|[^a-zA-Z])|[a-z](?:Ssn|SSN)(?:$|[^a-z])/;
+const SENSITIVE_SSN_RE = /(?:^|[^a-zA-Z])(?:ssn|Ssn|SSN)(?:$|[^a-z])|[a-z](?:Ssn|SSN)(?:$|[^a-z])/;
 
 function isSensitiveRoleDiffKey(key: string): boolean {
   return SENSITIVE_KEY_RE.test(key) || SENSITIVE_SSN_RE.test(key);
