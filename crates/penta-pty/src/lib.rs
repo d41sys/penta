@@ -1,5 +1,14 @@
 //! Cross-OS PTY terminal session bridge powered by `portable-pty` (Unix PTY + Windows ConPTY).
 
+pub mod transcript;
+
+pub use transcript::{
+    BoundedTranscriptLog, MAX_ESCAPE_SEQ_BYTES, MAX_SINGLE_ENTRY_BYTES, MAX_TRANSCRIPT_ENTRIES,
+    MAX_TRANSCRIPT_TOTAL_BYTES, MIN_TRANSCRIPT_TOTAL_BYTES, SanitizeMode, SanitizeStats,
+    TerminalStreamSanitizer, TranscriptDirection, TranscriptEntry, TranscriptLogStats,
+    redact_terminal_secrets, sanitize_terminal_text,
+};
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
