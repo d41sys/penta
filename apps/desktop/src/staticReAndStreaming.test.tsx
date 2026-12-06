@@ -6,6 +6,8 @@ import {
   attachAgentStreamSubscription,
   defaultSubscribeAgentStream,
   INITIAL_AGENT_STREAM_STATE,
+  MAX_STREAM_DRAFT_CHARS,
+  MAX_STREAM_TOOLS,
   MentorPane,
   reduceAgentStreamEvent,
 } from "./components/MentorPane";
@@ -13,6 +15,7 @@ import {
   copyTextToClipboard,
   filterAndSortSections,
   filterStaticStrings,
+  getNextStaticReTab,
   isCommonChaffString,
   isHighEntropySection,
   isRwxSection,
@@ -334,6 +337,106 @@ describe("MentorPane live penta://agent-stream listener (#28)", () => {
     expect(typeof unlisten).toBe("function");
     expect(() => unlisten()).not.toThrow();
   });
+
+  it("ignores malformed IPC payloads without throwing and normalizes non-string fields", () => {
+    const activeState = reduceAgentStreamEvent(INITIAL_AGENT_STREAM_STATE, {
+      run_id: "run-safe",
+      kind: "token",
+      delta: "seed",
+      provider: "openai",
+    });
+
+    expect(() => reduceAgentStreamEvent(activeState, null)).not.toThrow();
+    expect(reduceAgentStreamEvent(activeState, null)).toBe(activeState);
+    expect(reduceAgentStreamEvent(activeState, undefined)).toBe(activeState);
+    expect(reduceAgentStreamEvent(activeState, 42)).toBe(activeState);
+    expect(reduceAgentStreamEvent(activeState, [])).toBe(activeState);
+    expect(reduceAgentStreamEvent(activeState, { kind: "unknown_kind" })).toBe(activeState);
+
+    const numericTool = reduceAgentStreamEvent(activeState, {
+      kind: "tool_start",
+      tool_name: 123,
+      summary: 456,
+    });
+    expect(numericTool.tools).toHaveLength(1);
+    expect(numericTool.tools[0]?.toolName).toBe("tool");
+    expect(numericTool.tools[0]?.summary).toBeUndefined();
+
+    const numericError = reduceAgentStreamEvent(activeState, {
+      kind: "error",
+      error: 42,
+    });
+    expect(numericError.active).toBe(false);
+    expect(numericError.error).toBe("Agent stream failed.");
+
+    const numericToken = reduceAgentStreamEvent(activeState, {
+      kind: "token",
+      delta: 999,
+      provider: 123,
+      run_id: 777,
+    });
+    expect(numericToken.draftText).toBe("seed");
+    expect(numericToken.provider).toBe("openai");
+    expect(numericToken.runId).toBe("run-safe");
+  });
+
+  it("ignores stale done/error events from an older run_id while a newer run is active", () => {
+    let state = reduceAgentStreamEvent(INITIAL_AGENT_STREAM_STATE, {
+      run_id: "run-2",
+      kind: "token",
+      delta: "fresh stream output",
+      provider: "anthropic",
+    });
+
+    state = reduceAgentStreamEvent(state, {
+      run_id: "run-1",
+      kind: "done",
+    });
+    expect(state.active).toBe(true);
+    expect(state.runId).toBe("run-2");
+    expect(state.draftText).toBe("fresh stream output");
+
+    state = reduceAgentStreamEvent(state, {
+      run_id: "run-1",
+      kind: "error",
+      error: "stale failure",
+    });
+    expect(state.active).toBe(true);
+    expect(state.runId).toBe("run-2");
+    expect(state.error).toBeNull();
+    expect(state.draftText).toBe("fresh stream output");
+
+    // Matching run_id still finishes cleanly
+    const finished = reduceAgentStreamEvent(state, {
+      run_id: "run-2",
+      kind: "done",
+    });
+    expect(finished).toEqual(INITIAL_AGENT_STREAM_STATE);
+  });
+
+  it("bounds accumulated draftText and tool chip lists to prevent unbounded growth", () => {
+    let state = INITIAL_AGENT_STREAM_STATE;
+    const chunk = "A".repeat(40_000);
+    for (let i = 0; i < 5; i++) {
+      state = reduceAgentStreamEvent(state, {
+        run_id: "run-bound",
+        kind: "token",
+        delta: `${chunk}${i}`,
+      });
+    }
+    expect(state.draftText.length).toBe(MAX_STREAM_DRAFT_CHARS);
+    expect(state.draftText.endsWith("4")).toBe(true);
+
+    for (let i = 0; i < MAX_STREAM_TOOLS + 15; i++) {
+      state = reduceAgentStreamEvent(state, {
+        run_id: "run-bound",
+        kind: "tool_start",
+        tool_name: `tool_${i}`,
+      });
+    }
+    expect(state.tools.length).toBe(MAX_STREAM_TOOLS);
+    expect(state.tools[state.tools.length - 1]?.toolName).toBe(`tool_${MAX_STREAM_TOOLS + 14}`);
+  });
 });
 
 describe("StaticReTriagePane workbench UI", () => {
@@ -529,5 +632,34 @@ describe("StaticReTriagePane workbench UI", () => {
     expect(viHtml).toContain(t("vi", "staticRe.offlineBadge"));
     expect(viHtml).toContain(t("vi", "staticRe.mitigations"));
     expect(viHtml).toContain(t("vi", "staticRe.alert.llmInjectionTitle"));
+  });
+
+  it("renders a single ARIA tablist with roving tabIndex and supports ArrowLeft/ArrowRight/Home/End navigation", () => {
+    const html = renderToStaticMarkup(
+      <StaticReTriagePane report={SAMPLE_STATIC_RE_REPORT} initialTab="strings" />,
+    );
+
+    // Exactly one role="tablist" (no nested SlidingSeg tablist wrapper)
+    expect((html.match(/role="tablist"/g) ?? []).length).toBe(1);
+    expect(html).toContain('role="tablist" aria-label="Static RE Triage" class="wb-seg"');
+
+    // Active tab gets aria-selected="true" and tabindex="0"; others get aria-selected="false" and tabindex="-1"
+    expect((html.match(/role="tab"/g) ?? []).length).toBe(5);
+    expect((html.match(/aria-selected="true"/g) ?? []).length).toBe(1);
+    expect((html.match(/aria-selected="false"/g) ?? []).length).toBe(4);
+    expect((html.match(/tabindex="0"/g) ?? []).length).toBe(1);
+    expect((html.match(/tabindex="-1"/g) ?? []).length).toBe(4);
+    expect(html).toContain(
+      'id="static-re-tab-strings" type="button" role="tab" aria-selected="true" aria-controls="static-re-panel-strings" tabindex="0"',
+    );
+
+    // Keyboard navigation helper (WAI-ARIA APG Tabs pattern)
+    expect(getNextStaticReTab("sections", "ArrowRight")).toBe("strings");
+    expect(getNextStaticReTab("llm_packet", "ArrowRight")).toBe("sections");
+    expect(getNextStaticReTab("sections", "ArrowLeft")).toBe("llm_packet");
+    expect(getNextStaticReTab("yara", "ArrowLeft")).toBe("strings");
+    expect(getNextStaticReTab("yara", "Home")).toBe("sections");
+    expect(getNextStaticReTab("sections", "End")).toBe("llm_packet");
+    expect(getNextStaticReTab("sections", "Enter")).toBeNull();
   });
 });

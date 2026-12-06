@@ -12,7 +12,6 @@ import {
   ShieldWarningIcon,
 } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
-import { SlidingSeg } from "./SlidingSeg";
 
 export type BinaryFormat = "ELF" | "PE" | "Mach-O" | "Wasm" | "DEX" | "APK" | "JS";
 
@@ -103,6 +102,37 @@ export interface StaticReTriagePaneProps {
 }
 
 export const HIGH_ENTROPY_THRESHOLD = 7.2;
+
+export const STATIC_RE_TAB_ORDER: readonly StaticReTriageTab[] = [
+  "sections",
+  "strings",
+  "yara",
+  "cves",
+  "llm_packet",
+];
+
+export function getNextStaticReTab(
+  current: StaticReTriageTab,
+  key: string,
+  order: readonly StaticReTriageTab[] = STATIC_RE_TAB_ORDER,
+): StaticReTriageTab | null {
+  const idx = order.indexOf(current);
+  if (idx < 0 || order.length === 0) {
+    return null;
+  }
+  switch (key) {
+    case "ArrowRight":
+      return order[(idx + 1) % order.length] ?? null;
+    case "ArrowLeft":
+      return order[(idx - 1 + order.length) % order.length] ?? null;
+    case "Home":
+      return order[0] ?? null;
+    case "End":
+      return order[order.length - 1] ?? null;
+    default:
+      return null;
+  }
+}
 
 const COMMON_CHAFF_PATTERNS: readonly RegExp[] = [
   /^GCC:\s*\(/i,
@@ -272,9 +302,13 @@ export function StaticReTriagePane({
   const [hideChaff, setHideChaff] = useState(initialHideChaff);
   const [copiedTarget, setCopiedTarget] = useState<"sha256" | "yara" | "blake3" | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const tabRefs = useRef<Partial<Record<StaticReTriageTab, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null && typeof window !== "undefined") {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -283,7 +317,7 @@ export function StaticReTriagePane({
 
   const handleCopy = async (target: "sha256" | "yara" | "blake3", value: string) => {
     const ok = await copyTextToClipboard(value, onCopyText);
-    if (!ok) {
+    if (!ok || !mountedRef.current) {
       return;
     }
     setCopiedTarget(target);
@@ -292,6 +326,9 @@ export function StaticReTriagePane({
         window.clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) {
+          return;
+        }
         setCopiedTarget((prev) => (prev === target ? null : prev));
         copyTimerRef.current = null;
       }, 1500);
@@ -650,24 +687,34 @@ export function StaticReTriagePane({
 
       {/* Interactive Tab Bar */}
       <div className="wb-toolbar" style={{ borderBottom: "1px solid var(--border-subtle)" }}>
-        <div role="tablist" aria-label={t(locale, "staticRe.title")}>
-          <SlidingSeg activeKey={activeTab}>
-            {tabs.map((tab) => (
-              <button
-                key={tab.id}
-                id={`static-re-tab-${tab.id}`}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === tab.id}
-                aria-controls={`static-re-panel-${tab.id}`}
-                className={`wb-seg-btn ${activeTab === tab.id ? "active" : ""}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {tab.label}
-                {typeof tab.count === "number" ? ` (${tab.count})` : ""}
-              </button>
-            ))}
-          </SlidingSeg>
+        <div role="tablist" aria-label={t(locale, "staticRe.title")} className="wb-seg">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el;
+              }}
+              id={`static-re-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              aria-controls={`static-re-panel-${tab.id}`}
+              tabIndex={activeTab === tab.id ? 0 : -1}
+              className={`wb-seg-btn ${activeTab === tab.id ? "active" : ""}`}
+              onClick={() => setActiveTab(tab.id)}
+              onKeyDown={(e) => {
+                const next = getNextStaticReTab(tab.id, e.key);
+                if (next) {
+                  e.preventDefault();
+                  setActiveTab(next);
+                  tabRefs.current[next]?.focus();
+                }
+              }}
+            >
+              {tab.label}
+              {typeof tab.count === "number" ? ` (${tab.count})` : ""}
+            </button>
+          ))}
         </div>
       </div>
 

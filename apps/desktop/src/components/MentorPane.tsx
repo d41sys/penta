@@ -62,6 +62,9 @@ export type AgentStreamSubscriber = (
   handler: (event: AgentStreamEvent) => void,
 ) => Promise<() => void>;
 
+export const MAX_STREAM_DRAFT_CHARS = 128_000;
+export const MAX_STREAM_TOOLS = 64;
+
 export const INITIAL_AGENT_STREAM_STATE: AgentStreamState = {
   active: false,
   runId: null,
@@ -77,45 +80,101 @@ export function defaultSubscribeAgentStream(
   return listenNative<AgentStreamEvent>("penta://agent-stream", handler);
 }
 
-export function reduceAgentStreamEvent(
-  state: AgentStreamState,
-  event: AgentStreamEvent,
-): AgentStreamState {
-  const isNewRun = Boolean(event.run_id && state.runId && event.run_id !== state.runId);
+function readStringField(obj: object, key: string): string | undefined {
+  if (!Object.hasOwn(obj, key)) {
+    return undefined;
+  }
+  const value: unknown = Reflect.get(obj, key);
+  return typeof value === "string" ? value : undefined;
+}
+
+function appendBoundedDraft(base: string, delta: string): string {
+  const combined = `${base}${delta}`;
+  if (combined.length <= MAX_STREAM_DRAFT_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STREAM_DRAFT_CHARS);
+}
+
+function appendBoundedTool(
+  tools: readonly AgentStreamToolChip[],
+  nextChip: AgentStreamToolChip,
+): AgentStreamToolChip[] {
+  const next = [...tools, nextChip];
+  if (next.length <= MAX_STREAM_TOOLS) {
+    return next;
+  }
+  return next.slice(next.length - MAX_STREAM_TOOLS);
+}
+
+export function reduceAgentStreamEvent(state: AgentStreamState, event: unknown): AgentStreamState {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return state;
+  }
+
+  const kind = readStringField(event, "kind");
+  if (
+    kind !== "token" &&
+    kind !== "tool_start" &&
+    kind !== "tool_end" &&
+    kind !== "done" &&
+    kind !== "error"
+  ) {
+    return state;
+  }
+
+  const runId = readStringField(event, "run_id");
+  const delta = readStringField(event, "delta");
+  const toolNameRaw = readStringField(event, "tool_name");
+  const summary = readStringField(event, "summary");
+  const errorMsg = readStringField(event, "error");
+  const provider = readStringField(event, "provider");
+
+  if (
+    (kind === "done" || kind === "error") &&
+    state.active &&
+    state.runId &&
+    runId &&
+    runId !== state.runId
+  ) {
+    return state;
+  }
+
+  const isNewRun = Boolean(runId && state.runId && runId !== state.runId);
   const baseDraft = isNewRun ? "" : state.draftText;
   const baseTools = isNewRun ? [] : state.tools;
-  const nextRunId = event.run_id ?? state.runId;
-  const nextProvider = event.provider ?? (isNewRun ? null : state.provider);
+  const nextRunId = runId ?? state.runId;
+  const nextProvider = provider ?? (isNewRun ? null : state.provider);
 
-  switch (event.kind) {
+  switch (kind) {
     case "token":
       return {
         active: true,
         runId: nextRunId,
         provider: nextProvider,
-        draftText: `${baseDraft}${event.delta ?? ""}`,
+        draftText: appendBoundedDraft(baseDraft, delta ?? ""),
         tools: baseTools,
         error: null,
       };
     case "tool_start": {
-      const toolName = event.tool_name?.trim() || "tool";
+      const toolName = toolNameRaw?.trim() || "tool";
       const nextChip: AgentStreamToolChip = {
         id: `${nextRunId ?? "run"}-${toolName}-${baseTools.length + 1}`,
         toolName,
         status: "running",
-        summary: event.summary,
+        summary,
       };
       return {
         active: true,
         runId: nextRunId,
         provider: nextProvider,
         draftText: baseDraft,
-        tools: [...baseTools, nextChip],
+        tools: appendBoundedTool(baseTools, nextChip),
         error: null,
       };
     }
     case "tool_end": {
-      const toolName = event.tool_name?.trim() || "tool";
+      const toolName = toolNameRaw?.trim() || "tool";
       let updatedIndex = -1;
       for (let i = baseTools.length - 1; i >= 0; i--) {
         const chip = baseTools[i];
@@ -131,19 +190,16 @@ export function reduceAgentStreamEvent(
                 ? {
                     ...chip,
                     status: "completed",
-                    summary: event.summary ?? chip.summary,
+                    summary: summary ?? chip.summary,
                   }
                 : chip,
             )
-          : [
-              ...baseTools,
-              {
-                id: `${nextRunId ?? "run"}-${toolName}-${baseTools.length + 1}`,
-                toolName,
-                status: "completed",
-                summary: event.summary,
-              },
-            ];
+          : appendBoundedTool(baseTools, {
+              id: `${nextRunId ?? "run"}-${toolName}-${baseTools.length + 1}`,
+              toolName,
+              status: "completed",
+              summary,
+            });
       return {
         active: true,
         runId: nextRunId,
@@ -162,10 +218,10 @@ export function reduceAgentStreamEvent(
         provider: nextProvider,
         draftText: "",
         tools: [],
-        error: event.error?.trim() || "Agent stream failed.",
+        error: errorMsg?.trim() || "Agent stream failed.",
       };
     default: {
-      const _exhaustive: never = event.kind;
+      const _exhaustive: never = kind;
       void _exhaustive;
       return state;
     }
