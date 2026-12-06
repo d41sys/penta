@@ -4,9 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use penta_policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
+use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::runner::render_template_single_pass;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomToolTemplate {
@@ -33,6 +35,21 @@ pub struct CustomToolDryRunResult {
     pub policy_reason: String,
 }
 
+fn deny_result(
+    kind: &str,
+    rendered_target: String,
+    rendered_body: String,
+    reason: String,
+) -> CustomToolDryRunResult {
+    CustomToolDryRunResult {
+        kind: kind.to_string(),
+        rendered_target,
+        rendered_body,
+        policy_decision: "deny".to_string(),
+        policy_reason: reason,
+    }
+}
+
 /// Render `{{param}}` placeholders in a custom tool template and check policy before execution.
 pub fn dry_run_custom_tool(
     kind: &str,
@@ -40,10 +57,47 @@ pub fn dry_run_custom_tool(
     params: &BTreeMap<String, Value>,
     scope: &ScopePolicy,
 ) -> CustomToolDryRunResult {
-    let rendered_target = render_placeholders(&template.target, params);
-    let rendered_body = render_placeholders(&template.body, params);
+    let normalized_kind = kind.to_ascii_lowercase();
+    if !matches!(normalized_kind.as_str(), "command" | "http") {
+        return deny_result(
+            kind,
+            String::new(),
+            String::new(),
+            format!("Unsupported custom tool kind '{kind}' (expected 'command' or 'http')."),
+        );
+    }
 
-    let (decision, reason) = if kind.eq_ignore_ascii_case("command") {
+    let lookup = |key: &str| {
+        params.get(key).map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    };
+
+    let rendered_target = match render_template_single_pass(&template.target, lookup) {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            return deny_result(
+                kind,
+                String::new(),
+                String::new(),
+                format!("Target template rendering failed: {err}."),
+            );
+        }
+    };
+    let rendered_body = match render_template_single_pass(&template.body, lookup) {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            return deny_result(
+                kind,
+                rendered_target,
+                String::new(),
+                format!("Body template rendering failed: {err}."),
+            );
+        }
+    };
+
+    let (decision, reason) = if normalized_kind == "command" {
         match evaluate_shell_command_with_policy(&rendered_target, scope) {
             PolicyDecision::Allow => (
                 "allow".to_string(),
@@ -52,26 +106,46 @@ pub fn dry_run_custom_tool(
             PolicyDecision::RequireApproval { reason } => ("ask".to_string(), reason),
             PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
         }
+    } else if !is_valid_http_method_token(&template.method) {
+        (
+            "deny".to_string(),
+            "Invalid HTTP method token (must be non-empty RFC 9110 tchar token).".to_string(),
+        )
+    } else if authority_has_userinfo_or_backslash(&rendered_target) {
+        (
+            "deny".to_string(),
+            "URL authority must not contain userinfo ('@') or backslash characters.".to_string(),
+        )
     } else {
         match url::Url::parse(&rendered_target) {
             Ok(parsed) if matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") => {
-                let host = match (parsed.host_str(), parsed.port()) {
-                    (Some(h), Some(p)) => format!("{h}:{p}"),
-                    (Some(h), None) => h.to_string(),
-                    _ => String::new(),
-                };
-                if host.is_empty() {
+                if !parsed.username().is_empty() || parsed.password().is_some() {
                     (
                         "deny".to_string(),
-                        "Rendered URL is missing a valid host.".to_string(),
+                        "URL userinfo ('@') is not permitted in custom HTTP tools.".to_string(),
                     )
                 } else {
-                    match scope.evaluate_http_method(&host, &template.method) {
-                        PolicyDecision::Allow => {
-                            ("allow".to_string(), format!("In-scope target '{host}'."))
+                    let host = match (parsed.host_str(), parsed.port()) {
+                        (Some(h), Some(p)) => format!("{h}:{p}"),
+                        (Some(h), None) => h.to_string(),
+                        _ => String::new(),
+                    };
+                    if host.is_empty() {
+                        (
+                            "deny".to_string(),
+                            "Rendered URL is missing a valid host.".to_string(),
+                        )
+                    } else {
+                        let risk = ActionRisk::from_http_method(&template.method);
+                        match scope.evaluate_url(&rendered_target, risk) {
+                            PolicyDecision::Allow => {
+                                ("allow".to_string(), format!("In-scope target '{host}'."))
+                            }
+                            PolicyDecision::RequireApproval { reason } => {
+                                ("ask".to_string(), reason)
+                            }
+                            PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
                         }
-                        PolicyDecision::RequireApproval { reason } => ("ask".to_string(), reason),
-                        PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
                     }
                 }
             }
@@ -95,16 +169,38 @@ pub fn dry_run_custom_tool(
     }
 }
 
-fn render_placeholders(template: &str, params: &BTreeMap<String, Value>) -> String {
-    let mut out = template.to_string();
-    for (k, v) in params {
-        let val_str = match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        out = out.replace(&format!("{{{{{k}}}}}"), &val_str);
-    }
-    out
+/// RFC 9110 Section 5.6.2 `token = 1*tchar`.
+fn is_valid_http_method_token(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 32
+        && method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn authority_has_userinfo_or_backslash(raw_url: &str) -> bool {
+    let Some((_, after_scheme)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@') || authority.contains('\\')
 }
 
 #[cfg(test)]
