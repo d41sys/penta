@@ -979,7 +979,7 @@ fn collect_balanced_objects<'a>(
         }
 
         match b {
-            b'"' => in_string = true,
+            b'"' if !open_braces.is_empty() => in_string = true,
             b'{' => open_braces.push(idx),
             b'}' => {
                 if let Some(start) = open_braces.pop() {

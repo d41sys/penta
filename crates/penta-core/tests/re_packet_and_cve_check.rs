@@ -371,6 +371,18 @@ fn validate_structured_re_answer_handles_adversarial_braces_in_linear_time() {
 }
 
 #[test]
+fn validate_structured_re_answer_ignores_unmatched_quote_in_leading_prose()
+-> Result<(), Box<dyn std::error::Error>> {
+    let raw = r#"Found unterminated string "http://evil.example in .rodata. {"summary": "C2 beacon", "confidence": 0.9, "indicators": ["http://evil.example"], "recommended_next_steps": ["block host"]}"#;
+    let parsed = validate_structured_re_answer(raw)?;
+    assert_eq!(parsed.summary, "C2 beacon");
+    assert_eq!(parsed.confidence, 0.9);
+    assert_eq!(parsed.indicators, vec!["http://evil.example"]);
+    assert_eq!(parsed.recommended_next_steps, vec!["block host"]);
+    Ok(())
+}
+
+#[test]
 fn dpkg_version_comparator_matches_debian_policy_5_6_12() -> Result<(), Box<dyn std::error::Error>>
 {
     // Primary ordered chain from issue #148
