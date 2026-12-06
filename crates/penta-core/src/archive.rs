@@ -1,16 +1,28 @@
 //! Portable checksum-verified `.tar.gz` Workspace Archive export and safe path-traversal-guarded
 //! verification/restore inspired by ARTEX (`traffic/archive.go`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Expected `manifest.json` schema identifier.
+pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
+
+/// Maximum number of entries allowed in a workspace archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+
+/// Maximum decompressed byte size of a single archived file (64 MiB).
+pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum cumulative decompressed bytes across an entire archive (256 MiB).
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -24,6 +36,16 @@ pub enum ArchiveError {
     ChecksumMismatch { path: String },
     #[error("archive missing manifest.json")]
     MissingManifest,
+    #[error("unsupported archive entry type '{entry_type}' for '{path}'")]
+    UnsupportedEntryType { path: String, entry_type: String },
+    #[error("duplicate archive entry path rejected: '{0}'")]
+    DuplicateEntry(String),
+    #[error("unsupported archive manifest schema: '{0}'")]
+    UnsupportedSchema(String),
+    #[error("archive extraction limit exceeded: {detail}")]
+    SizeLimitExceeded { detail: String },
+    #[error("symlink detected in destination path: '{0}'")]
+    SymlinkDetected(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,8 +63,28 @@ pub struct ArchiveSummary {
     pub archive_blake3: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExtractionLimits {
+    max_entries: usize,
+    max_single_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl Default for ExtractionLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_ARCHIVE_ENTRIES,
+            max_single_file_bytes: MAX_SINGLE_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_EXTRACTED_BYTES,
+        }
+    }
+}
+
 /// Export workspace files (`workspace.db`, `notes.md`, `penta.yaml`, and `blobs/`) into a
 /// portable `.tar.gz` archive containing a BLAKE3 `manifest.json`.
+///
+/// Symlinks inside the workspace are never followed so host files outside the workspace
+/// cannot be exfiltrated into exported archives.
 pub fn export_workspace_archive(
     workspace_dir: &Path,
     output_tar_gz: &Path,
@@ -53,7 +95,7 @@ pub fn export_workspace_archive(
 
     for name in ["workspace.db", "notes.md", "penta.yaml"] {
         let full = workspace_dir.join(name);
-        if full.is_file() {
+        if is_regular_non_symlink_file(&full) {
             let bytes = fs::read(&full)?;
             digests.insert(name.to_string(), blake3::hash(&bytes).to_hex().to_string());
             files.push((name.to_string(), bytes));
@@ -61,20 +103,24 @@ pub fn export_workspace_archive(
     }
 
     let blobs_dir = workspace_dir.join("blobs");
-    if blobs_dir.is_dir() {
+    if is_real_non_symlink_dir(&blobs_dir) {
         for pref in fs::read_dir(&blobs_dir)?.flatten() {
             let p_path = pref.path();
-            if !p_path.is_dir() {
+            if !is_real_non_symlink_dir(&p_path) {
                 continue;
             }
             let pref_name = pref.file_name().to_string_lossy().to_string();
             for entry in fs::read_dir(&p_path)?.flatten() {
                 let e_path = entry.path();
-                if !e_path.is_file() {
+                if !is_regular_non_symlink_file(&e_path) {
                     continue;
                 }
                 let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.contains(".tmp.") || fname.ends_with(".tmp") {
+                    continue;
+                }
                 let rel = format!("blobs/{pref_name}/{fname}");
+                validate_archive_rel_path(Path::new(&rel), false)?;
                 let bytes = fs::read(&e_path)?;
                 digests.insert(rel.clone(), blake3::hash(&bytes).to_hex().to_string());
                 files.push((rel, bytes));
@@ -83,13 +129,15 @@ pub fn export_workspace_archive(
     }
 
     let manifest = ArchiveManifest {
-        schema: "penta.archive.v1".to_string(),
+        schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
         created_at_ms,
         file_digests: digests,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
-    if let Some(parent) = output_tar_gz.parent() {
+    if let Some(parent) = output_tar_gz.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let out_file = File::create(output_tar_gz)?;
@@ -103,9 +151,7 @@ pub fn export_workspace_archive(
     let gz = builder.into_inner()?;
     gz.finish()?;
 
-    let archive_bytes = fs::read(output_tar_gz)?;
-    let total_bytes = u64::try_from(archive_bytes.len()).unwrap_or(0);
-    let archive_blake3 = blake3::hash(&archive_bytes).to_hex().to_string();
+    let (total_bytes, archive_blake3) = hash_file_streaming(output_tar_gz)?;
 
     Ok(ArchiveSummary {
         archive_path: output_tar_gz.display().to_string(),
@@ -116,26 +162,92 @@ pub fn export_workspace_archive(
 }
 
 /// Safely verify and restore a `.tar.gz` workspace archive into `target_dir`,
-/// blocking path traversal, absolute paths, symlinks, and tampered file digests.
+/// blocking path traversal, absolute paths, symlinks, hardlinks, duplicate entries,
+/// archive bombs, unknown schemas, and tampered file digests.
 pub fn restore_workspace_archive(
     archive_path: &Path,
     target_dir: &Path,
+) -> Result<ArchiveSummary, ArchiveError> {
+    restore_workspace_archive_with_limits(archive_path, target_dir, ExtractionLimits::default())
+}
+
+fn restore_workspace_archive_with_limits(
+    archive_path: &Path,
+    target_dir: &Path,
+    limits: ExtractionLimits,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let file = File::open(archive_path)?;
     let dec = GzDecoder::new(file);
     let mut archive = tar::Archive::new(dec);
 
     let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut entry_count: usize = 0;
+    let mut total_extracted_bytes: u64 = 0;
+
     for entry_res in archive.entries()? {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "archive exceeds maximum entry count ({})",
+                    limits.max_entries
+                ),
+            });
+        }
+
         let mut entry = entry_res?;
-        if !entry.header().entry_type().is_file() {
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry.path()?.into_owned();
+
+        if entry_type.is_dir() {
+            let norm = validate_archive_rel_path(&raw_path, true)?;
+            if !seen_paths.insert(norm.clone()) {
+                return Err(ArchiveError::DuplicateEntry(norm));
+            }
             continue;
         }
-        let path = entry.path()?.into_owned();
-        validate_archive_rel_path(&path)?;
-        let rel_str = path.to_string_lossy().replace('\\', "/");
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+
+        if !entry_type.is_file() {
+            return Err(ArchiveError::UnsupportedEntryType {
+                path: raw_path.display().to_string(),
+                entry_type: format!("{entry_type:?}"),
+            });
+        }
+
+        let rel_str = validate_archive_rel_path(&raw_path, false)?;
+        if !seen_paths.insert(rel_str.clone()) {
+            return Err(ArchiveError::DuplicateEntry(rel_str));
+        }
+
+        let declared_size = entry.size();
+        if declared_size > limits.max_single_file_bytes {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "entry '{rel_str}' declared size {declared_size} exceeds limit {}",
+                    limits.max_single_file_bytes
+                ),
+            });
+        }
+
+        let remaining_total = limits.max_total_bytes.saturating_sub(total_extracted_bytes);
+        let buf = read_entry_bounded(
+            &mut entry,
+            limits.max_single_file_bytes,
+            remaining_total,
+            &rel_str,
+        )?;
+        let buf_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        total_extracted_bytes = total_extracted_bytes.saturating_add(buf_len);
+        if total_extracted_bytes > limits.max_total_bytes {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "cumulative extracted bytes exceed limit {}",
+                    limits.max_total_bytes
+                ),
+            });
+        }
+
         extracted.insert(rel_str, buf);
     }
 
@@ -144,7 +256,12 @@ pub fn restore_workspace_archive(
         .ok_or(ArchiveError::MissingManifest)?;
     let manifest: ArchiveManifest = serde_json::from_slice(&manifest_raw)?;
 
+    if manifest.schema != EXPECTED_ARCHIVE_SCHEMA {
+        return Err(ArchiveError::UnsupportedSchema(manifest.schema));
+    }
+
     for (rel, expected_hash) in &manifest.file_digests {
+        validate_archive_rel_path(Path::new(rel), false)?;
         let Some(data) = extracted.get(rel) else {
             return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
         };
@@ -154,25 +271,128 @@ pub fn restore_workspace_archive(
         }
     }
 
-    fs::create_dir_all(target_dir)?;
-    for (rel, data) in &extracted {
-        if !manifest.file_digests.contains_key(rel) {
-            continue;
-        }
-        let dest = target_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+    ensure_safe_target_root(target_dir)?;
+
+    for rel in manifest.file_digests.keys() {
+        let Some(data) = extracted.get(rel) else {
+            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
+        };
+        let dest = prepare_safe_destination(target_dir, rel)?;
         fs::write(&dest, data)?;
     }
 
-    let archive_bytes = fs::read(archive_path)?;
+    let (total_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
     Ok(ArchiveSummary {
         archive_path: archive_path.display().to_string(),
         file_count: manifest.file_digests.len(),
-        total_bytes: u64::try_from(archive_bytes.len()).unwrap_or(0),
-        archive_blake3: blake3::hash(&archive_bytes).to_hex().to_string(),
+        total_bytes,
+        archive_blake3,
     })
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn ensure_safe_target_root(target_dir: &Path) -> Result<(), ArchiveError> {
+    if let Ok(meta) = fs::symlink_metadata(target_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ArchiveError::SymlinkDetected(
+                target_dir.display().to_string(),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(ArchiveError::UnsafePath(target_dir.display().to_string()));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(target_dir)?;
+    Ok(())
+}
+
+fn prepare_safe_destination(target_dir: &Path, rel: &str) -> Result<PathBuf, ArchiveError> {
+    let mut current = target_dir.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments.is_empty() {
+        return Err(ArchiveError::UnsafePath(rel.to_string()));
+    }
+    for dir_seg in &segments[..segments.len() - 1] {
+        current.push(dir_seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ArchiveError::SymlinkDetected(current.display().to_string()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(ArchiveError::UnsafePath(current.display().to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(err) => return Err(ArchiveError::Io(err)),
+        }
+    }
+
+    current.push(segments[segments.len() - 1]);
+    if let Ok(meta) = fs::symlink_metadata(&current) {
+        if meta.file_type().is_symlink() {
+            return Err(ArchiveError::SymlinkDetected(current.display().to_string()));
+        }
+        if meta.file_type().is_dir() {
+            return Err(ArchiveError::UnsafePath(current.display().to_string()));
+        }
+    }
+    Ok(current)
+}
+
+fn read_entry_bounded(
+    entry: &mut impl Read,
+    max_single_file_bytes: u64,
+    remaining_total_bytes: u64,
+    path: &str,
+) -> Result<Vec<u8>, ArchiveError> {
+    let cap = max_single_file_bytes.min(remaining_total_bytes);
+    let mut limited = entry.take(cap.saturating_add(1));
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let n = limited.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > cap {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!("entry '{path}' exceeds extraction size limit ({cap} bytes)"),
+            });
+        }
+    }
+    Ok(buf)
+}
+
+fn hash_file_streaming(path: &Path) -> Result<(u64, String), ArchiveError> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(u64::try_from(n).unwrap_or(0));
+    }
+    Ok((total, hasher.finalize().to_hex().to_string()))
 }
 
 fn append_bytes<W: std::io::Write>(
@@ -188,33 +408,103 @@ fn append_bytes<W: std::io::Write>(
     Ok(())
 }
 
-fn validate_archive_rel_path(path: &Path) -> Result<(), ArchiveError> {
-    if path.is_absolute() {
+fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, ArchiveError> {
+    let Some(raw) = path.to_str() else {
         return Err(ArchiveError::UnsafePath(path.display().to_string()));
+    };
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(ArchiveError::UnsafePath(raw.to_string()));
     }
-    for comp in path.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(ArchiveError::UnsafePath(path.display().to_string()));
+    if path.is_absolute() {
+        return Err(ArchiveError::UnsafePath(raw.to_string()));
+    }
+
+    let trimmed = if is_dir {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        if raw.ends_with('/') {
+            return Err(ArchiveError::UnsafePath(raw.to_string()));
+        }
+        raw
+    };
+    if trimmed.is_empty() {
+        return Err(ArchiveError::UnsafePath(raw.to_string()));
+    }
+
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ArchiveError::UnsafePath(raw.to_string()));
         }
     }
-    Ok(())
+
+    for comp in Path::new(trimmed).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            return Err(ArchiveError::UnsafePath(raw.to_string()));
+        }
+    }
+
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("penta-arch-{label}-{nanos}-{seq}"))
+    }
+
+    fn write_raw_tar_gz(
+        tar_path: &Path,
+        build: impl FnOnce(&mut tar::Builder<GzEncoder<File>>) -> Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let out_file = File::create(tar_path)?;
+        let enc = GzEncoder::new(out_file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        build(&mut builder)?;
+        let gz = builder.into_inner()?;
+        gz.finish()?;
+        Ok(())
+    }
+
+    /// Write a tar.gz entry whose header name bypasses `tar::Builder`'s path normalization
+    /// so we can test adversarial raw paths like `../evil`, `/etc/passwd`, `a\b`, `./notes.md`.
+    fn append_raw_path_entry(
+        builder: &mut tar::Builder<GzEncoder<File>>,
+        raw_name: &[u8],
+        entry_type: tar::EntryType,
+        data: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(u64::try_from(data.len())?);
+        header.set_mode(0o600);
+        let name_field = &mut header.as_gnu_mut().ok_or("expected gnu header")?.name;
+        name_field.fill(0);
+        name_field[..raw_name.len()].copy_from_slice(raw_name);
+        header.set_cksum();
+        builder.append(&header, data)?;
+        Ok(())
+    }
 
     #[test]
     fn exports_and_restores_workspace_archive_with_blake3_verification()
     -> Result<(), Box<dyn std::error::Error>> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let src = std::env::temp_dir().join(format!("penta-arch-src-{nanos}"));
-        let dst = std::env::temp_dir().join(format!("penta-arch-dst-{nanos}"));
-        let tar_path = std::env::temp_dir().join(format!("penta-arch-{nanos}.tar.gz"));
+        let src = unique_tmp("src");
+        let dst = unique_tmp("dst");
+        let tar_path = unique_tmp("valid.tar.gz");
 
         fs::create_dir_all(src.join("blobs/ab"))?;
         fs::write(src.join("notes.md"), b"# Engagement Notes\n")?;
@@ -233,6 +523,232 @@ mod tests {
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_backslashes_curdir_and_leading_slash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for bad_path in [
+            b"..\\evil.txt".as_slice(),
+            b"blobs\\ab\\file".as_slice(),
+            b"/etc/passwd".as_slice(),
+            b"../escape.txt".as_slice(),
+            b"./notes.md".as_slice(),
+            b"blobs/./ab/file".as_slice(),
+            b"blobs//ab/file".as_slice(),
+        ] {
+            let tar_path = unique_tmp("badpath.tar.gz");
+            let dst = unique_tmp("badpath-dst");
+            write_raw_tar_gz(&tar_path, |b| {
+                append_raw_path_entry(b, bad_path, tar::EntryType::Regular, b"pwn")
+            })?;
+            let err = restore_workspace_archive(&tar_path, &dst);
+            assert!(
+                matches!(err, Err(ArchiveError::UnsafePath(_))),
+                "expected UnsafePath for {:?}, got {err:?}",
+                String::from_utf8_lossy(bad_path)
+            );
+            assert!(!dst.exists(), "must not create target_dir on rejected path");
+            let _ = fs::remove_file(&tar_path);
+            let _ = fs::remove_dir_all(&dst);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlink_hardlink_duplicate_entries_and_bad_schema()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Symlink entry explicitly rejected (not silently skipped)
+        let sym_tar = unique_tmp("symlink.tar.gz");
+        let dst = unique_tmp("sym-dst");
+        write_raw_tar_gz(&sym_tar, |b| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            b.append_link(&mut hdr, "evil-link", "/etc/passwd")?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            restore_workspace_archive(&sym_tar, &dst),
+            Err(ArchiveError::UnsupportedEntryType { .. })
+        ));
+        let _ = fs::remove_file(&sym_tar);
+
+        // 2. Hardlink entry explicitly rejected
+        let link_tar = unique_tmp("hardlink.tar.gz");
+        write_raw_tar_gz(&link_tar, |b| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o600);
+            b.append_link(&mut hdr, "evil-hardlink", "notes.md")?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            restore_workspace_archive(&link_tar, &dst),
+            Err(ArchiveError::UnsupportedEntryType { .. })
+        ));
+        let _ = fs::remove_file(&link_tar);
+
+        // 3. Duplicate entry path rejected
+        let dup_tar = unique_tmp("dup.tar.gz");
+        write_raw_tar_gz(&dup_tar, |b| {
+            append_bytes(b, "notes.md", b"first")?;
+            append_bytes(b, "notes.md", b"second")?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            restore_workspace_archive(&dup_tar, &dst),
+            Err(ArchiveError::DuplicateEntry(ref p)) if p == "notes.md"
+        ));
+        let _ = fs::remove_file(&dup_tar);
+
+        // 4. Unexpected manifest schema rejected before any disk write
+        let bad_schema_tar = unique_tmp("badschema.tar.gz");
+        let manifest = ArchiveManifest {
+            schema: "penta.archive.v999".to_string(),
+            created_at_ms: 1,
+            file_digests: BTreeMap::from([(
+                "notes.md".to_string(),
+                blake3::hash(b"ok").to_hex().to_string(),
+            )]),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        write_raw_tar_gz(&bad_schema_tar, |b| {
+            append_bytes(b, "manifest.json", &manifest_bytes)?;
+            append_bytes(b, "notes.md", b"ok")?;
+            Ok(())
+        })?;
+        assert!(matches!(
+            restore_workspace_archive(&bad_schema_tar, &dst),
+            Err(ArchiveError::UnsupportedSchema(ref s)) if s == "penta.archive.v999"
+        ));
+        assert!(!dst.exists());
+        let _ = fs::remove_file(&bad_schema_tar);
+        let _ = fs::remove_dir_all(&dst);
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_bounded_extraction_limits_entries_single_file_and_total()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tar_path = unique_tmp("limits.tar.gz");
+        let dst = unique_tmp("limits-dst");
+        let d1 = vec![b'A'; 64];
+        let d2 = vec![b'B'; 64];
+        let manifest = ArchiveManifest {
+            schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
+            created_at_ms: 1,
+            file_digests: BTreeMap::from([
+                ("a.txt".to_string(), blake3::hash(&d1).to_hex().to_string()),
+                ("b.txt".to_string(), blake3::hash(&d2).to_hex().to_string()),
+            ]),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        write_raw_tar_gz(&tar_path, |b| {
+            append_bytes(b, "manifest.json", &manifest_bytes)?;
+            append_bytes(b, "a.txt", &d1)?;
+            append_bytes(b, "b.txt", &d2)?;
+            Ok(())
+        })?;
+
+        // Entry count exceeded
+        assert!(matches!(
+            restore_workspace_archive_with_limits(
+                &tar_path,
+                &dst,
+                ExtractionLimits {
+                    max_entries: 2,
+                    max_single_file_bytes: 1024,
+                    max_total_bytes: 4096,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        // Single-file byte limit exceeded
+        assert!(matches!(
+            restore_workspace_archive_with_limits(
+                &tar_path,
+                &dst,
+                ExtractionLimits {
+                    max_entries: 10,
+                    max_single_file_bytes: 32,
+                    max_total_bytes: 4096,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        // Total cumulative byte limit exceeded
+        assert!(matches!(
+            restore_workspace_archive_with_limits(
+                &tar_path,
+                &dst,
+                ExtractionLimits {
+                    max_entries: 10,
+                    max_single_file_bytes: 1024,
+                    max_total_bytes: 100,
+                }
+            ),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        let _ = fs::remove_file(&tar_path);
+        let _ = fs::remove_dir_all(&dst);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_skips_symlinks_and_restore_blocks_preexisting_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let src = unique_tmp("sym-export-src");
+        let outside = unique_tmp("sym-outside");
+        let tar_path = unique_tmp("sym-export.tar.gz");
+        let dst = unique_tmp("sym-restore-dst");
+
+        fs::create_dir_all(src.join("blobs/ab"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.txt"), b"HOST-SECRET")?;
+        fs::write(src.join("notes.md"), b"real note")?;
+        symlink(outside.join("secret.txt"), src.join("penta.yaml"))?;
+        symlink(outside.join("secret.txt"), src.join("blobs/ab/deadbeef"))?;
+        symlink(&outside, src.join("blobs/cd"))?;
+
+        let exported = export_workspace_archive(&src, &tar_path, 99)?;
+        assert_eq!(
+            exported.file_count, 1,
+            "symlinks must never be exported into archive"
+        );
+
+        // Pre-existing symlink in target_dir must be rejected during restore
+        fs::create_dir_all(&dst)?;
+        symlink(outside.join("secret.txt"), dst.join("notes.md"))?;
+        let err = restore_workspace_archive(&tar_path, &dst);
+        assert!(matches!(err, Err(ArchiveError::SymlinkDetected(_))));
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt"))?,
+            "HOST-SECRET"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn export_handles_relative_bare_filename_parent() -> Result<(), Box<dyn std::error::Error>> {
+        // Verify parent guard directly: Path::new("backup.tar.gz").parent() is Some("")
+        let bare = Path::new("backup.tar.gz");
+        let parent = bare.parent();
+        assert!(parent.is_some_and(|p| p.as_os_str().is_empty()));
         Ok(())
     }
 }

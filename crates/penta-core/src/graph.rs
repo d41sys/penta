@@ -57,6 +57,19 @@ pub struct GraphSnapshot<N> {
     pub edges: Vec<GraphEdgeView>,
 }
 
+/// Length-prefixed canonical edge ID that is injective even when node IDs or relations
+/// contain `:` or `->`.
+fn canonical_edge_id(source: &str, target: &str, relation: &str) -> String {
+    format!(
+        "{}:{}->{}:{}:{}",
+        source.len(),
+        source,
+        target.len(),
+        target,
+        relation
+    )
+}
+
 /// Directed Asset Graph with automatic deduplication by `id` and shortest attack-path lookup.
 #[derive(Debug, Default, Clone)]
 pub struct AssetGraph {
@@ -131,7 +144,7 @@ impl AssetGraph {
                 )
             {
                 edges.push(GraphEdgeView {
-                    id: format!("{}->{}:{}", s.id, d.id, rel),
+                    id: canonical_edge_id(&s.id, &d.id, rel),
                     source: s.id.clone(),
                     target: d.id.clone(),
                     relation: rel.clone(),
@@ -214,16 +227,18 @@ impl ExplorationGraph {
         true
     }
 
-    /// Count open (Pending or Running) goals/intents to detect quiet/stagnation states.
+    /// Count open (`Pending` or `Running`) `Goal` and `Intent` nodes to detect
+    /// quiet/stagnation states.
     #[must_use]
     pub fn open_work_count(&self) -> usize {
         self.graph
             .node_weights()
             .filter(|n| {
-                matches!(
-                    n.status,
-                    ExplorationStatus::Pending | ExplorationStatus::Running
-                )
+                matches!(n.kind, ExplorationKind::Goal | ExplorationKind::Intent)
+                    && matches!(
+                        n.status,
+                        ExplorationStatus::Pending | ExplorationStatus::Running
+                    )
             })
             .count()
     }
@@ -241,7 +256,7 @@ impl ExplorationGraph {
                 )
             {
                 edges.push(GraphEdgeView {
-                    id: format!("{}->{}:{}", s.id, d.id, rel),
+                    id: canonical_edge_id(&s.id, &d.id, rel),
                     source: s.id.clone(),
                     target: d.id.clone(),
                     relation: rel.clone(),
@@ -249,5 +264,134 @@ impl ExplorationGraph {
             }
         }
         GraphSnapshot { nodes, edges }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn asset_graph_deduplicates_nodes_edges_computes_shortest_path_and_unique_edge_ids() {
+        let mut g = AssetGraph::new();
+        assert!(g.upsert_node(AssetNode {
+            id: "a".to_string(),
+            kind: AssetKind::Origin,
+            label: "origin".to_string(),
+            metadata: json!({}),
+        }));
+        // Upsert updates existing node in place
+        assert!(!g.upsert_node(AssetNode {
+            id: "a".to_string(),
+            kind: AssetKind::Origin,
+            label: "origin-v2".to_string(),
+            metadata: json!({"updated": true}),
+        }));
+        assert_eq!(g.node_count(), 1);
+
+        // Two distinct edges whose naive `source->target:rel` strings would collide:
+        // ("a", "b:c", "d") vs ("a", "b", "c:d")
+        assert!(g.upsert_node(AssetNode {
+            id: "b:c".to_string(),
+            kind: AssetKind::Endpoint,
+            label: "ep1".to_string(),
+            metadata: json!({}),
+        }));
+        assert!(g.upsert_node(AssetNode {
+            id: "b".to_string(),
+            kind: AssetKind::Endpoint,
+            label: "ep2".to_string(),
+            metadata: json!({}),
+        }));
+        assert!(g.upsert_node(AssetNode {
+            id: "target".to_string(),
+            kind: AssetKind::DatabaseInstance,
+            label: "db".to_string(),
+            metadata: json!({}),
+        }));
+
+        assert!(g.connect("a", "b:c", "d"));
+        assert!(!g.connect("a", "b:c", "d")); // duplicate rejected
+        assert!(g.connect("a", "b", "c:d"));
+        assert!(g.connect("b", "target", "queries"));
+        assert!(!g.connect("missing", "target", "nope"));
+
+        assert_eq!(
+            g.shortest_path("a", "target"),
+            Some(vec!["a".to_string(), "b".to_string(), "target".to_string()])
+        );
+        assert_eq!(g.shortest_path("target", "a"), None);
+
+        let snap = g.export_snapshot();
+        assert_eq!(snap.nodes.len(), 4);
+        assert_eq!(snap.edges.len(), 3);
+        let unique_ids: HashSet<&str> = snap.edges.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            snap.edges.len(),
+            "edge IDs must be unambiguous even with ':' in node IDs or relations"
+        );
+    }
+
+    #[test]
+    fn exploration_graph_counts_only_open_goals_and_intents() {
+        let mut g = ExplorationGraph::new();
+        assert!(g.upsert_node(ExplorationNode {
+            id: "goal-1".to_string(),
+            kind: ExplorationKind::Goal,
+            title: "Map authz".to_string(),
+            status: ExplorationStatus::Pending,
+            asset_anchor: Some("origin:1".to_string()),
+        }));
+        assert!(g.upsert_node(ExplorationNode {
+            id: "intent-1".to_string(),
+            kind: ExplorationKind::Intent,
+            title: "Probe IDOR".to_string(),
+            status: ExplorationStatus::Running,
+            asset_anchor: Some("endpoint:/invoices".to_string()),
+        }));
+        assert!(g.upsert_node(ExplorationNode {
+            id: "goal-done".to_string(),
+            kind: ExplorationKind::Goal,
+            title: "Done goal".to_string(),
+            status: ExplorationStatus::Completed,
+            asset_anchor: None,
+        }));
+        // Non-Goal/Intent nodes in Pending/Running must NOT inflate open_work_count
+        assert!(g.upsert_node(ExplorationNode {
+            id: "action-1".to_string(),
+            kind: ExplorationKind::Action,
+            title: "curl".to_string(),
+            status: ExplorationStatus::Running,
+            asset_anchor: None,
+        }));
+        assert!(g.upsert_node(ExplorationNode {
+            id: "finding-1".to_string(),
+            kind: ExplorationKind::Finding,
+            title: "Candidate IDOR".to_string(),
+            status: ExplorationStatus::Pending,
+            asset_anchor: None,
+        }));
+
+        assert_eq!(g.open_work_count(), 2);
+
+        // Transitioning intent-1 to Blocked drops open_work_count to 1
+        assert!(!g.upsert_node(ExplorationNode {
+            id: "intent-1".to_string(),
+            kind: ExplorationKind::Intent,
+            title: "Probe IDOR".to_string(),
+            status: ExplorationStatus::Blocked,
+            asset_anchor: Some("endpoint:/invoices".to_string()),
+        }));
+        assert_eq!(g.open_work_count(), 1);
+
+        assert!(g.connect("goal-1", "intent-1", "spawns"));
+        assert!(!g.connect("goal-1", "intent-1", "spawns"));
+        let snap = g.export_snapshot();
+        assert_eq!(snap.edges.len(), 1);
+        assert_eq!(snap.edges[0].source, "goal-1");
+        assert_eq!(snap.edges[0].target, "intent-1");
     }
 }

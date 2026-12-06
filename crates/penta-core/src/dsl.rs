@@ -9,7 +9,10 @@ use thiserror::Error;
 use crate::graph::AssetNode;
 use crate::store::TrafficRecord;
 
-#[derive(Debug, Error)]
+/// Maximum parenthesized nesting depth permitted in DSL expressions.
+pub const MAX_PARSE_DEPTH: usize = 64;
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum DslError {
     #[error("empty search expression")]
     Empty,
@@ -17,6 +20,14 @@ pub enum DslError {
     UnexpectedToken(String),
     #[error("unclosed parenthesis in search expression")]
     UnclosedParen,
+    #[error("unclosed quoted string in search expression")]
+    UnclosedQuote,
+    #[error("search expression exceeds maximum nesting depth ({MAX_PARSE_DEPTH})")]
+    MaxDepthExceeded,
+    #[error("unknown search field '{0}'")]
+    UnknownField(String),
+    #[error("invalid value '{value}' for field '{field}'")]
+    InvalidValue { field: String, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,18 +52,40 @@ enum CmpOp {
 
 #[derive(Debug, Clone)]
 enum Expr {
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Predicate {
-        field: String,
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    NumericPredicate {
+        field: NumericField,
         op: CmpOp,
-        value: String,
+        target: i64,
+    },
+    StringPredicate {
+        field: StringField,
+        op: CmpOp,
+        value_lower: String,
     },
     FreeText(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumericField {
+    StatusCode,
+    Port,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringField {
+    Domain,
+    Ip,
+    Kind,
+    Method,
+    Technology,
+    Label,
+    Id,
+}
+
 /// Flattened searchable row representing an asset or endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchableAsset {
     pub id: String,
     pub kind: String,
@@ -127,7 +160,7 @@ pub fn filter_assets_dsl(
     }
     let tokens = tokenize(trimmed)?;
     let mut pos = 0;
-    let ast = parse_or(&tokens, &mut pos)?;
+    let ast = parse_or(&tokens, &mut pos, 0)?;
     if pos < tokens.len() {
         return Err(DslError::UnexpectedToken(format!("{:?}", tokens[pos])));
     }
@@ -158,10 +191,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             i += 1;
             continue;
         }
-        if ch == '!' && chars.get(i + 1) == Some(&'=') {
-            out.push(Token::Op(CmpOp::NotEq));
-            i += 2;
-            continue;
+        if ch == '!' {
+            if chars.get(i + 1) == Some(&'=') {
+                out.push(Token::Op(CmpOp::NotEq));
+                i += 2;
+                continue;
+            }
+            return Err(DslError::UnexpectedToken("!".to_string()));
         }
         if ch == '=' {
             if chars.get(i + 1) == Some(&'=') {
@@ -196,23 +232,34 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             let quote = ch;
             i += 1;
             let mut buf = String::new();
-            while i < chars.len() && chars[i] != quote {
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
                 buf.push(chars[i]);
                 i += 1;
             }
-            if i < chars.len() {
-                i += 1;
+            if !closed {
+                return Err(DslError::UnclosedQuote);
             }
             out.push(Token::Word(buf));
             continue;
         }
+
+        let start = i;
         let mut buf = String::new();
         while i < chars.len()
             && !chars[i].is_whitespace()
-            && !matches!(chars[i], '(' | ')' | '=' | '!' | '>' | '<')
+            && !matches!(chars[i], '(' | ')' | '=' | '!' | '>' | '<' | '"' | '\'')
         {
             buf.push(chars[i]);
             i += 1;
+        }
+        if i == start {
+            return Err(DslError::UnexpectedToken(ch.to_string()));
         }
         if buf.eq_ignore_ascii_case("AND") || buf == "&&" {
             out.push(Token::And);
@@ -228,31 +275,48 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
     Ok(out)
 }
 
-fn parse_or(tokens: &[Token], pos: &mut usize) -> Result<Expr, DslError> {
-    let mut left = parse_and(tokens, pos)?;
+fn parse_or(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Expr, DslError> {
+    let first = parse_and(tokens, pos, depth)?;
+    let mut terms = Vec::new();
     while matches!(tokens.get(*pos), Some(Token::Or)) {
         *pos += 1;
-        let right = parse_and(tokens, pos)?;
-        left = Expr::Or(Box::new(left), Box::new(right));
+        if terms.is_empty() {
+            terms.push(first.clone());
+        }
+        terms.push(parse_and(tokens, pos, depth)?);
     }
-    Ok(left)
+    if terms.is_empty() {
+        Ok(first)
+    } else {
+        Ok(Expr::Or(terms))
+    }
 }
 
-fn parse_and(tokens: &[Token], pos: &mut usize) -> Result<Expr, DslError> {
-    let mut left = parse_primary(tokens, pos)?;
+fn parse_and(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Expr, DslError> {
+    let first = parse_primary(tokens, pos, depth)?;
+    let mut terms = Vec::new();
     while matches!(tokens.get(*pos), Some(Token::And)) {
         *pos += 1;
-        let right = parse_primary(tokens, pos)?;
-        left = Expr::And(Box::new(left), Box::new(right));
+        if terms.is_empty() {
+            terms.push(first.clone());
+        }
+        terms.push(parse_primary(tokens, pos, depth)?);
     }
-    Ok(left)
+    if terms.is_empty() {
+        Ok(first)
+    } else {
+        Ok(Expr::And(terms))
+    }
 }
 
-fn parse_primary(tokens: &[Token], pos: &mut usize) -> Result<Expr, DslError> {
+fn parse_primary(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Expr, DslError> {
     match tokens.get(*pos) {
         Some(Token::LParen) => {
+            if depth >= MAX_PARSE_DEPTH {
+                return Err(DslError::MaxDepthExceeded);
+            }
             *pos += 1;
-            let inner = parse_or(tokens, pos)?;
+            let inner = parse_or(tokens, pos, depth + 1)?;
             if !matches!(tokens.get(*pos), Some(Token::RParen)) {
                 return Err(DslError::UnclosedParen);
             }
@@ -268,11 +332,7 @@ fn parse_primary(tokens: &[Token], pos: &mut usize) -> Result<Expr, DslError> {
                 if let Some(Token::Word(val)) = tokens.get(*pos) {
                     let value = val.clone();
                     *pos += 1;
-                    return Ok(Expr::Predicate {
-                        field: word.to_ascii_lowercase(),
-                        op,
-                        value,
-                    });
+                    return build_predicate(&word.to_ascii_lowercase(), op, value);
                 }
                 return Err(DslError::UnexpectedToken(word));
             }
@@ -283,10 +343,73 @@ fn parse_primary(tokens: &[Token], pos: &mut usize) -> Result<Expr, DslError> {
     }
 }
 
+fn build_predicate(field: &str, op: CmpOp, value: String) -> Result<Expr, DslError> {
+    match field {
+        "status_code" | "status" => {
+            let target = value.parse::<i64>().map_err(|_| DslError::InvalidValue {
+                field: field.to_string(),
+                value,
+            })?;
+            Ok(Expr::NumericPredicate {
+                field: NumericField::StatusCode,
+                op,
+                target,
+            })
+        }
+        "port" => {
+            let target = value.parse::<i64>().map_err(|_| DslError::InvalidValue {
+                field: field.to_string(),
+                value,
+            })?;
+            Ok(Expr::NumericPredicate {
+                field: NumericField::Port,
+                op,
+                target,
+            })
+        }
+        "domain" | "host" | "root_domain" => Ok(Expr::StringPredicate {
+            field: StringField::Domain,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "ip" => Ok(Expr::StringPredicate {
+            field: StringField::Ip,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "kind" | "category" => Ok(Expr::StringPredicate {
+            field: StringField::Kind,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "method" => Ok(Expr::StringPredicate {
+            field: StringField::Method,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "technology" | "tech" | "service" => Ok(Expr::StringPredicate {
+            field: StringField::Technology,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "label" => Ok(Expr::StringPredicate {
+            field: StringField::Label,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        "id" => Ok(Expr::StringPredicate {
+            field: StringField::Id,
+            op,
+            value_lower: value.to_ascii_lowercase(),
+        }),
+        _ => Err(DslError::UnknownField(field.to_string())),
+    }
+}
+
 fn eval_expr(expr: &Expr, item: &SearchableAsset) -> bool {
     match expr {
-        Expr::And(a, b) => eval_expr(a, item) && eval_expr(b, item),
-        Expr::Or(a, b) => eval_expr(a, item) || eval_expr(b, item),
+        Expr::And(terms) => terms.iter().all(|t| eval_expr(t, item)),
+        Expr::Or(terms) => terms.iter().any(|t| eval_expr(t, item)),
         Expr::FreeText(q) => {
             item.label.to_ascii_lowercase().contains(q)
                 || item.domain.to_ascii_lowercase().contains(q)
@@ -294,43 +417,42 @@ fn eval_expr(expr: &Expr, item: &SearchableAsset) -> bool {
                 || item.technology.to_ascii_lowercase().contains(q)
                 || item.kind.to_ascii_lowercase().contains(q)
         }
-        Expr::Predicate { field, op, value } => {
-            if matches!(field.as_str(), "status_code" | "status" | "port") {
-                let actual = if field == "port" {
-                    item.port
-                } else {
-                    item.status_code
-                };
-                let target = value.parse::<i64>().ok();
-                return match (actual, target) {
-                    (Some(a), Some(t)) => match op {
-                        CmpOp::Eq => a == t,
-                        CmpOp::NotEq => a != t,
-                        CmpOp::Gt => a > t,
-                        CmpOp::Gte => a >= t,
-                        CmpOp::Lt => a < t,
-                        CmpOp::Lte => a <= t,
-                    },
-                    _ => false,
-                };
-            }
-            let hay = match field.as_str() {
-                "domain" | "host" | "root_domain" => &item.domain,
-                "ip" => &item.ip,
-                "kind" | "category" => &item.kind,
-                "method" => &item.method,
-                "technology" | "tech" | "service" => &item.technology,
-                _ => &item.label,
+        Expr::NumericPredicate { field, op, target } => {
+            let actual = match field {
+                NumericField::StatusCode => item.status_code,
+                NumericField::Port => item.port,
+            };
+            actual.is_some_and(|a| match op {
+                CmpOp::Eq => a == *target,
+                CmpOp::NotEq => a != *target,
+                CmpOp::Gt => a > *target,
+                CmpOp::Gte => a >= *target,
+                CmpOp::Lt => a < *target,
+                CmpOp::Lte => a <= *target,
+            })
+        }
+        Expr::StringPredicate {
+            field,
+            op,
+            value_lower,
+        } => {
+            let hay = match field {
+                StringField::Domain => &item.domain,
+                StringField::Ip => &item.ip,
+                StringField::Kind => &item.kind,
+                StringField::Method => &item.method,
+                StringField::Technology => &item.technology,
+                StringField::Label => &item.label,
+                StringField::Id => &item.id,
             };
             let h = hay.to_ascii_lowercase();
-            let v = value.to_ascii_lowercase();
             match op {
-                CmpOp::Eq => h.contains(&v),
-                CmpOp::NotEq => !h.contains(&v),
-                CmpOp::Gt => h > v,
-                CmpOp::Gte => h >= v,
-                CmpOp::Lt => h < v,
-                CmpOp::Lte => h <= v,
+                CmpOp::Eq => h.contains(value_lower.as_str()),
+                CmpOp::NotEq => !h.contains(value_lower.as_str()),
+                CmpOp::Gt => h.as_str() > value_lower.as_str(),
+                CmpOp::Gte => h.as_str() >= value_lower.as_str(),
+                CmpOp::Lt => h.as_str() < value_lower.as_str(),
+                CmpOp::Lte => h.as_str() <= value_lower.as_str(),
             }
         }
     }
@@ -366,7 +488,12 @@ pub fn build_site_map(traffic: &[TrafficRecord]) -> Vec<SiteMapHost> {
         } else {
             rec.host.trim().to_ascii_lowercase()
         };
-        let path_only = rec.path.split('?').next().unwrap_or(&rec.path).to_string();
+        let path_only = rec
+            .path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&rec.path)
+            .to_string();
         *host_counts.entry(host.clone()).or_insert(0) += 1;
         let ep = by_host
             .entry(host)
@@ -386,7 +513,7 @@ pub fn build_site_map(traffic: &[TrafficRecord]) -> Vec<SiteMapHost> {
             ep.status_codes.push(rec.status_code);
         }
         ep.exchange_count += 1;
-        ep.latest_traffic_id = Some(rec.id);
+        ep.latest_traffic_id = Some(ep.latest_traffic_id.map_or(rec.id, |prev| prev.max(rec.id)));
     }
 
     by_host
@@ -403,9 +530,8 @@ pub fn build_site_map(traffic: &[TrafficRecord]) -> Vec<SiteMapHost> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dsl_evaluates_boolean_and_numeric_predicates() -> Result<(), Box<dyn std::error::Error>> {
-        let items = vec![
+    fn sample_assets() -> Vec<SearchableAsset> {
+        vec![
             SearchableAsset {
                 id: "1".to_string(),
                 kind: "origin".to_string(),
@@ -428,8 +554,12 @@ mod tests {
                 status_code: Some(403),
                 port: Some(8080),
             },
-        ];
+        ]
+    }
 
+    #[test]
+    fn dsl_evaluates_boolean_and_numeric_predicates() -> Result<(), Box<dyn std::error::Error>> {
+        let items = sample_assets();
         let res = filter_assets_dsl(&items, "(domain=api OR status_code>=400) AND ip!=10.0.0.1")?;
         assert_eq!(res.len(), 2);
         let only_403 = filter_assets_dsl(&items, "status_code>=400 AND method=POST")?;
@@ -439,27 +569,79 @@ mod tests {
     }
 
     #[test]
-    fn site_map_groups_traffic_by_host_and_path() {
+    fn dsl_rejects_standalone_bang_deep_parens_unclosed_quotes_and_unknown_fields() {
+        let items = sample_assets();
+
+        // Standalone '!' must return an error immediately (never spin at 100% CPU)
+        assert_eq!(
+            filter_assets_dsl(&items, "!"),
+            Err(DslError::UnexpectedToken("!".to_string()))
+        );
+        assert_eq!(
+            filter_assets_dsl(&items, "!domain=api"),
+            Err(DslError::UnexpectedToken("!".to_string()))
+        );
+
+        // Extreme parenthesis nesting must fail cleanly instead of overflowing the stack
+        let deep = format!("{}domain=api{}", "(".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(
+            filter_assets_dsl(&items, &deep),
+            Err(DslError::MaxDepthExceeded)
+        );
+        assert_eq!(
+            filter_assets_dsl(&items, &"(".repeat(50_000)),
+            Err(DslError::MaxDepthExceeded)
+        );
+
+        // Unclosed quotes must be rejected
+        assert_eq!(
+            filter_assets_dsl(&items, "domain=\"api.lab.local"),
+            Err(DslError::UnclosedQuote)
+        );
+        assert_eq!(
+            filter_assets_dsl(&items, "domain='api"),
+            Err(DslError::UnclosedQuote)
+        );
+
+        // Unknown predicate fields must be rejected (never silently fallback to label)
+        assert_eq!(
+            filter_assets_dsl(&items, "bogus_field=api"),
+            Err(DslError::UnknownField("bogus_field".to_string()))
+        );
+
+        // Invalid numeric field values must be rejected
+        assert_eq!(
+            filter_assets_dsl(&items, "status_code=notanumber"),
+            Err(DslError::InvalidValue {
+                field: "status_code".to_string(),
+                value: "notanumber".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn site_map_groups_traffic_strips_fragments_and_tracks_max_traffic_id() {
+        // Records ordered DESC (as returned by SQLite `ORDER BY id DESC`)
         let traffic = vec![
             TrafficRecord {
-                id: 1,
-                timestamp_ms: 1,
-                method: "GET".to_string(),
+                id: 42,
+                timestamp_ms: 20,
+                method: "POST".to_string(),
                 host: "api.lab.local".to_string(),
-                path: "/api/invoices?page=1".to_string(),
-                status_code: 200,
+                path: "/api/invoices#section-top".to_string(),
+                status_code: 201,
                 request_blob_hash: None,
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
             },
             TrafficRecord {
-                id: 2,
-                timestamp_ms: 2,
-                method: "POST".to_string(),
+                id: 7,
+                timestamp_ms: 10,
+                method: "GET".to_string(),
                 host: "api.lab.local".to_string(),
-                path: "/api/invoices".to_string(),
-                status_code: 201,
+                path: "/api/invoices?page=1#frag".to_string(),
+                status_code: 200,
                 request_blob_hash: None,
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
@@ -469,7 +651,13 @@ mod tests {
         let map = build_site_map(&traffic);
         assert_eq!(map.len(), 1);
         assert_eq!(map[0].endpoints.len(), 1);
-        assert_eq!(map[0].endpoints[0].methods, vec!["GET", "POST"]);
+        assert_eq!(map[0].endpoints[0].path, "/api/invoices");
+        assert_eq!(map[0].endpoints[0].methods, vec!["POST", "GET"]);
         assert_eq!(map[0].endpoints[0].exchange_count, 2);
+        assert_eq!(
+            map[0].endpoints[0].latest_traffic_id,
+            Some(42),
+            "latest_traffic_id must track max id regardless of slice ordering"
+        );
     }
 }
