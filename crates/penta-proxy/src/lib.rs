@@ -7,6 +7,7 @@ pub mod api_import;
 pub mod ca;
 pub mod codegen;
 pub mod comparer;
+pub mod crawler;
 pub mod decoder;
 pub mod egress;
 pub mod encoding;
@@ -53,6 +54,17 @@ pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
 pub use ca::{CaError, WorkspaceCa};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
+pub use crawler::{
+    CrawlConfig, CrawlError, CrawlOptions, CrawlReport, CrawlStrategy, Crawler,
+    DEFAULT_CRAWL_MAX_BODY_BYTES, DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_HIDDEN_LINKS,
+    DEFAULT_CRAWL_MAX_PAGES, DEFAULT_CRAWL_REQUEST_TIMEOUT_MS,
+    DEFAULT_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST, DiscoveredForm, HtmlExtraction,
+    MAX_CRAWL_BODY_BYTES, MAX_CRAWL_DEPTH, MAX_CRAWL_HIDDEN_LINKS, MAX_CRAWL_PAGES,
+    MAX_CRAWL_REDIRECT_HOPS, MAX_CRAWL_REQUEST_TIMEOUT_MS, MAX_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST,
+    MIN_CRAWL_REQUEST_TIMEOUT_MS, MIN_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST, RobotsRules,
+    crawl_targets, extract_fragment_routes, extract_html_surface, extract_js_endpoints,
+    parse_robots_txt, parse_sitemap_xml,
+};
 pub use decoder::{
     DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding, JwtInspectionResult,
     inspect_jwt, run_decoder_pipeline,
