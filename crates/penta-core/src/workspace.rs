@@ -18,6 +18,9 @@ pub struct WorkspaceScopeConfig {
     pub deny: Vec<String>,
     #[serde(default)]
     pub allow_loopback_lab: bool,
+    /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock persisted in `penta.yaml`.
+    #[serde(default)]
+    pub passive_only_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,17 @@ pub fn init_workspace(
     name: &str,
     scope_hosts: &[String],
 ) -> io::Result<WorkspaceLayout> {
+    init_workspace_with_passive_lock(root, name, scope_hosts, false)
+}
+
+/// Initialize a portable Penta engagement workspace on disk with an explicit NIST SP 800-82
+/// `passive_only_lock` setting persisted into `penta.yaml`.
+pub fn init_workspace_with_passive_lock(
+    root: &Path,
+    name: &str,
+    scope_hosts: &[String],
+    passive_only_lock: bool,
+) -> io::Result<WorkspaceLayout> {
     let layout = WorkspaceLayout::from_root(root);
 
     fs::create_dir_all(&layout.blobs_dir)?;
@@ -83,6 +97,7 @@ pub fn init_workspace(
                 allow: scope_hosts.to_vec(),
                 deny: Vec::new(),
                 allow_loopback_lab,
+                passive_only_lock,
             },
             plugins: Vec::new(),
         };
@@ -211,6 +226,49 @@ mod tests {
         assert!(!disk.contains(&aws_key));
         assert!(disk.contains("Remediation (CWE-798)"));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifest_without_passive_only_lock_defaults_to_false()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy_yaml = r#"
+apiVersion: penta/v1
+name: legacy-ws
+mode: guided_learn
+scope:
+  allow:
+    - example.com
+  deny: []
+  allow_loopback_lab: false
+plugins: []
+"#;
+        let manifest: WorkspaceManifest = serde_yaml_ng::from_str(legacy_yaml)?;
+        assert!(!manifest.scope.passive_only_lock);
+        assert_eq!(manifest.scope.allow, vec!["example.com".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn init_workspace_with_passive_lock_persists_flag_in_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-passive-{nanos}"));
+        let layout = init_workspace_with_passive_lock(
+            &dir,
+            "ot-plant",
+            &["127.0.0.1:502".to_string()],
+            true,
+        )?;
+        let raw = fs::read_to_string(&layout.config_file)?;
+        assert!(raw.contains("passive_only_lock: true"));
+        let manifest = load_manifest(&layout)?;
+        assert!(manifest.scope.passive_only_lock);
+        assert!(manifest.scope.allow_loopback_lab);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

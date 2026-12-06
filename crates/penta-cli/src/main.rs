@@ -15,23 +15,25 @@ use penta_agent::{
 };
 use penta_core::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
-    FindingRetestInput, WorkspaceLayout, WorkspaceStore, enrich_findings_with_retests,
-    export_executive_report_html, export_finding_markdown_redacted, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
-    export_traffic_har_redacted, import_traffic_har, init_workspace, load_manifest,
-    redact_enriched_findings,
+    FindingRetestInput, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
+    enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_traffic_har, export_traffic_har_redacted, import_traffic_har, init_workspace,
+    load_manifest, redact_enriched_findings,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{JsonRpcRequest, PluginRegistry, handle_mcp_server_request};
 use penta_policy::ScopePolicy;
+use penta_protect::keychain::EncryptedFileKeySealer;
 use penta_protect::{
-    CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa, SecretScanner,
-    map_secret_blast_radius,
+    AccessBundle, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
+    ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
+    verify_audit_entries,
 };
 use penta_proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, start_proxy};
 use penta_workflow::{
     WorkflowRunContext, WorkflowSpec, analyze_cbom_path, builtin_workflows, find_builtin_workflow,
-    probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
+    load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
 };
 use serde_json::Value;
 
@@ -55,6 +57,9 @@ enum Commands {
         /// Allowed scope host(s) (repeatable; empty fails closed).
         #[arg(long = "scope")]
         scopes: Vec<String>,
+        /// Persist a hard NIST SP 800-82 passive-only safety lock in `penta.yaml`.
+        #[arg(long = "passive-only", default_value_t = false)]
+        passive_only: bool,
     },
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
@@ -271,6 +276,103 @@ enum ProtectCommands {
         #[arg(long, default_value_t = 24)]
         ttl_hours: u64,
     },
+    /// Manage AES-256-GCM encrypted workspace Vault secrets and verify hash-chained audit logs.
+    Vault {
+        /// Read the passphrase for `<workspace>/.penta-vault.key.enc` from this environment
+        /// variable (uses `EncryptedFileKeySealer` for headless/CI runs instead of OS Keychain).
+        #[arg(long = "keyfile-passphrase-env", global = true)]
+        keyfile_passphrase_env: Option<String>,
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultCommands {
+    /// Encrypt and store a secret in the workspace Vault (prefer --value-env; never echoes plaintext).
+    Put {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        /// Read secret plaintext from this environment variable (recommended for secret hygiene).
+        #[arg(long = "value-env")]
+        value_env: Option<String>,
+        /// Direct secret plaintext (prefer --value-env in shared shells).
+        #[arg(long)]
+        value: Option<String>,
+        /// Allowed destination host(s) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Allowed HTTP method(s) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-method")]
+        allow_methods: Vec<String>,
+        /// Allowed URL path prefix(es) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-path")]
+        allow_paths: Vec<String>,
+        /// Optional maximum injection count before automatic fail-closed lock.
+        #[arg(long = "max-uses")]
+        max_uses: Option<u64>,
+    },
+    /// Rotate an existing secret to a new version while preserving its AccessBundle.
+    Rotate {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        /// Read rotated secret plaintext from this environment variable (recommended).
+        #[arg(long = "value-env")]
+        value_env: Option<String>,
+        /// Direct rotated secret plaintext (prefer --value-env).
+        #[arg(long)]
+        value: Option<String>,
+    },
+    /// Roll back an existing secret to a previously stored version number.
+    Rollback {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        version: u32,
+    },
+    /// Immediately revoke an existing secret so future broker injections fail closed.
+    Revoke {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// List Vault secret metadata only (NEVER prints ciphertext or plaintext).
+    List {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: Option<String>,
+    },
+    /// Verify a BLAKE3 hash-chained protection audit log JSON array (exits non-zero on tamper).
+    AuditVerify {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -302,6 +404,9 @@ enum WorkflowCommands {
         /// Explicitly approved node IDs for ApprovalGate / intrusive steps (repeatable).
         #[arg(long = "approve")]
         approved_nodes: Vec<String>,
+        /// Resume a previously checkpointed workflow run ID from SQLite WAL.
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Bench,
@@ -410,6 +515,297 @@ fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>,
         map.insert(key.to_string(), value.trim().to_string());
     }
     Ok(map)
+}
+
+fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
+    ScopePolicy::new(
+        manifest.scope.allow.clone(),
+        manifest.scope.deny.clone(),
+        manifest.scope.allow_loopback_lab,
+    )
+    .with_passive_only_lock(manifest.scope.passive_only_lock)
+}
+
+fn canonical_vault_key(env: &str, folder: &str, name: &str) -> String {
+    let clean_env = env.trim().to_ascii_lowercase();
+    let clean_folder = folder.trim().trim_matches('/').to_ascii_lowercase();
+    let clean_name = name.trim().to_ascii_lowercase();
+    if clean_folder.is_empty() {
+        format!("{clean_env}/{clean_name}")
+    } else {
+        format!("{clean_env}/{clean_folder}/{clean_name}")
+    }
+}
+
+fn resolve_vault_workspace_id(layout: &WorkspaceLayout) -> String {
+    if let Ok(manifest) = load_manifest(layout)
+        && !manifest.name.trim().is_empty()
+    {
+        return manifest.name;
+    }
+    layout
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+fn open_workspace_vault(
+    layout: &WorkspaceLayout,
+    store: &WorkspaceStore,
+    keyfile_passphrase_env: Option<&str>,
+) -> Result<SecretVault, String> {
+    let workspace_id = resolve_vault_workspace_id(layout);
+    if let Some(env_var) = keyfile_passphrase_env {
+        let key_path = layout.root.join(".penta-vault.key.enc");
+        let sealer =
+            EncryptedFileKeySealer::from_env(&key_path, env_var).map_err(|e| e.to_string())?;
+        SecretVault::load_or_create_with_sealer(&workspace_id, &sealer, store)
+            .map_err(|e| e.to_string())
+    } else {
+        SecretVault::load_or_create_with_os_keychain(&workspace_id, store)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn resolve_cli_secret_value(
+    value_env: Option<&str>,
+    value: Option<String>,
+) -> Result<String, String> {
+    match (value_env, value) {
+        (Some(_), Some(_)) => Err("specify either --value-env or --value, not both".to_string()),
+        (Some(env_var), None) => {
+            let val = std::env::var(env_var).map_err(|_| {
+                format!("secret environment variable '{env_var}' is not set or not valid UTF-8")
+            })?;
+            if val.is_empty() {
+                return Err(format!("secret environment variable '{env_var}' is empty"));
+            }
+            Ok(val)
+        }
+        (None, Some(val)) => {
+            if val.is_empty() {
+                return Err("--value must not be empty".to_string());
+            }
+            Ok(val)
+        }
+        (None, None) => Err("either --value-env <ENV_VAR> or --value <VALUE> is required".into()),
+    }
+}
+
+fn masked_active_fingerprint(vault: &SecretVault, canonical_key: &str) -> String {
+    vault
+        .get_record(canonical_key)
+        .and_then(|rec| {
+            rec.versions
+                .iter()
+                .find(|v| v.version == rec.active_version)
+                .map(|v| {
+                    let prefix: String = v.fingerprint_blake3.chars().take(12).collect();
+                    format!("blake3:{prefix}...")
+                })
+        })
+        .unwrap_or_else(|| "blake3:unknown".to_string())
+}
+
+fn execute_vault_cmd(
+    keyfile_passphrase_env: Option<&str>,
+    action: VaultCommands,
+) -> Result<(), String> {
+    match action {
+        VaultCommands::Put {
+            workspace,
+            env,
+            folder,
+            name,
+            value_env,
+            value,
+            allow_hosts,
+            allow_methods,
+            allow_paths,
+            max_uses,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let plaintext = resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let mut bundle = AccessBundle::for_http(allow_hosts, allow_methods, allow_paths);
+            bundle.max_uses = max_uses;
+            let summary = vault
+                .put_secret(&env, &folder, &name, &plaintext, bundle)
+                .map_err(|e| e.to_string())?;
+            drop(plaintext);
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "put",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+                "allowed_hosts": summary.allowed_hosts,
+                "allowed_methods": summary.allowed_methods,
+                "max_uses": max_uses,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Rotate {
+            workspace,
+            env,
+            folder,
+            name,
+            value_env,
+            value,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let existing_bundle = vault
+                .get_record(&key)
+                .ok_or_else(|| format!("secret '{key}' not found in workspace vault"))?
+                .bundle
+                .clone();
+            let plaintext = resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let summary = vault
+                .put_secret(&env, &folder, &name, &plaintext, existing_bundle)
+                .map_err(|e| e.to_string())?;
+            drop(plaintext);
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "rotate",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Rollback {
+            workspace,
+            env,
+            folder,
+            name,
+            version,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let summary = vault
+                .rollback_secret(&key, version)
+                .map_err(|e| e.to_string())?;
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "rollback",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Revoke {
+            workspace,
+            env,
+            folder,
+            name,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let summary = vault.revoke_secret(&key).map_err(|e| e.to_string())?;
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "action": "revoke",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::List { workspace, env } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let items: Vec<Value> = vault
+                .list_metadata(env.as_deref())
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "key": m.canonical_key,
+                        "env": m.env,
+                        "folder": m.folder,
+                        "name": m.name,
+                        "active_version": m.active_version,
+                        "version_count": m.version_count,
+                        "revoked": m.revoked,
+                        "use_count": m.use_count,
+                        "allowed_hosts": m.allowed_hosts,
+                        "allowed_methods": m.allowed_methods,
+                        "allowed_mcp_tools": m.allowed_mcp_tools,
+                        "handle": format!("{{{{vault:{}}}}}", m.canonical_key),
+                    })
+                })
+                .collect();
+            let text = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::AuditVerify { workspace, file } => {
+            if !workspace.exists() {
+                return Err(format!(
+                    "workspace directory '{}' does not exist",
+                    workspace.display()
+                ));
+            }
+            let raw = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read audit log '{}': {e}", file.display()))?;
+            let entries: Vec<ProtectionAuditEntry> = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "invalid protection audit log JSON in '{}': {e}",
+                    file.display()
+                )
+            })?;
+            if verify_audit_entries(&entries) {
+                let out = serde_json::json!({
+                    "verified": true,
+                    "entry_count": entries.len(),
+                    "file": file.display().to_string(),
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+                Ok(())
+            } else {
+                Err(format!(
+                    "audit log integrity verification failed for '{}' ({} entries): tampering or hash chain break detected",
+                    file.display(),
+                    entries.len()
+                ))
+            }
+        }
+    }
 }
 
 fn now_epoch_ms() -> i64 {
@@ -522,17 +918,30 @@ async fn execute(cli: Cli) -> Result<(), String> {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Commands::Init { dir, scopes } => {
+        Commands::Init {
+            dir,
+            scopes,
+            passive_only,
+        } => {
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
-            let layout = init_workspace(&dir, name, &scopes).map_err(|e| e.to_string())?;
+            let layout = penta_core::workspace::init_workspace_with_passive_lock(
+                &dir,
+                name,
+                &scopes,
+                passive_only,
+            )
+            .map_err(|e| e.to_string())?;
             let _store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             println!("Initialized Penta workspace at {}", layout.root.display());
             println!("  config: {}", layout.config_file.display());
             println!("  db:     {}", layout.db_file.display());
             println!("  notes:  {}", layout.notes_file.display());
+            if passive_only {
+                println!("  safety: passive_only_lock=true (NIST SP 800-82)");
+            }
             Ok(())
         }
         Commands::Lab { action } => match action {
@@ -569,11 +978,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
+            let policy = scope_policy_from_manifest(&manifest);
             let running = start_proxy(
                 ProxyConfig {
                     listen_addr: listen,
@@ -734,11 +1139,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
+            let policy = scope_policy_from_manifest(&manifest);
             let mut hdr_map = BTreeMap::new();
             for h in headers {
                 if let Some((k, v)) = h.split_once(':') {
@@ -810,11 +1211,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = CredentialVault::generate_ephemeral();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
+            let policy = scope_policy_from_manifest(&manifest);
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
 
@@ -973,6 +1370,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 println!("{text}");
                 Ok(())
             }
+            ProtectCommands::Vault {
+                keyfile_passphrase_env,
+                action,
+            } => execute_vault_cmd(keyfile_passphrase_env.as_deref(), action),
         },
         Commands::Workflow { action } => match action {
             WorkflowCommands::List => {
@@ -1006,6 +1407,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 target,
                 repo,
                 approved_nodes,
+                resume,
             } => {
                 let spec = if let Some(builtin) = find_builtin_workflow(&workflow) {
                     builtin
@@ -1021,11 +1423,23 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let blobs = BlobStore::open(&layout.blobs_dir).ok();
                 let bus = EventBus::new();
                 let vault = CredentialVault::generate_ephemeral();
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
+                let prior_state = if let Some(ref run_id) = resume {
+                    let prior = load_workflow_checkpoint(&store, run_id)
+                        .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
+                        .ok_or_else(|| {
+                            format!("workflow run checkpoint '{run_id}' not found in workspace")
+                        })?;
+                    if prior.workflow_id != spec.id {
+                        return Err(format!(
+                            "workflow checkpoint '{run_id}' belongs to workflow '{}', not '{}'",
+                            prior.workflow_id, spec.id
+                        ));
+                    }
+                    Some(prior)
+                } else {
+                    None
+                };
                 let ctx = WorkflowRunContext {
                     target_url: target,
                     source_repo_dir: repo,
@@ -1044,13 +1458,14 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     &bus,
                     &vault,
                     None,
-                    None,
+                    prior_state,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
                 println!(
-                    "Workflow '{}' finished with status {:?} (routes={}, secrets={}, verified_findings={}, cleanup={})",
+                    "Workflow '{}' (run_id={}) finished with status {:?} (routes={}, secrets={}, verified_findings={}, cleanup={})",
                     state.workflow_id,
+                    state.run_id,
                     state.status,
                     state.discovered_routes,
                     state.secret_hits_count,
@@ -1090,11 +1505,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::open(&layout.blobs_dir).ok();
                 let bus = EventBus::new();
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -1117,11 +1528,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1183,7 +1590,11 @@ async fn run_assessment_cmd(
     let (base_url, policy, running_lab) = if lab_mode {
         let lab = start_practice_lab(0).await.map_err(|e| e.to_string())?;
         let url = lab.base_url();
-        let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
+        let passive_locked = load_manifest(&layout)
+            .map(|m| m.scope.passive_only_lock)
+            .unwrap_or(false);
+        let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true)
+            .with_passive_only_lock(passive_locked);
         vault
             .store_role_secret(
                 "alice",
@@ -1198,11 +1609,7 @@ async fn run_assessment_cmd(
             .ok_or_else(|| "either --target <url> or --lab must be specified".to_string())?
             .to_string();
         let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        let pol = ScopePolicy::new(
-            manifest.scope.allow,
-            manifest.scope.deny,
-            manifest.scope.allow_loopback_lab,
-        );
+        let pol = scope_policy_from_manifest(&manifest);
         (url, pol, None)
     };
 
