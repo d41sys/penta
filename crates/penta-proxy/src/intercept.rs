@@ -3,12 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use penta_core::{Actor, EventBus, EventKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
+
+pub const DEFAULT_MAX_PENDING_INTERCEPTS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +71,82 @@ const fn default_drop_status() -> u16 {
     499
 }
 
+#[derive(Debug, Clone, Default)]
+enum CompiledRegexFilter {
+    #[default]
+    Any,
+    Valid(Regex),
+    Invalid,
+}
+
+impl CompiledRegexFilter {
+    fn from_opt_lossy(pattern: Option<&str>) -> Self {
+        match pattern {
+            None | Some("") => Self::Any,
+            Some(raw) => match Regex::new(raw) {
+                Ok(re) => Self::Valid(re),
+                Err(_) => Self::Invalid,
+            },
+        }
+    }
+
+    fn from_opt_strict(pattern: Option<&str>) -> Result<Self, regex::Error> {
+        match pattern {
+            None | Some("") => Ok(Self::Any),
+            Some(raw) => Ok(Self::Valid(Regex::new(raw)?)),
+        }
+    }
+
+    fn matches(&self, input: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Valid(re) => re.is_match(input),
+            // Invalid filter regex must fail closed (never pause all traffic)
+            Self::Invalid => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompiledInterceptFilter {
+    host_regex: CompiledRegexFilter,
+    path_regex: CompiledRegexFilter,
+    method: Option<String>,
+    intercept_responses: bool,
+}
+
+impl CompiledInterceptFilter {
+    fn from_lossy(filter: &InterceptFilter) -> Self {
+        Self {
+            host_regex: CompiledRegexFilter::from_opt_lossy(filter.host_regex.as_deref()),
+            path_regex: CompiledRegexFilter::from_opt_lossy(filter.path_regex.as_deref()),
+            method: filter.method.clone(),
+            intercept_responses: filter.intercept_responses,
+        }
+    }
+
+    fn from_strict(filter: &InterceptFilter) -> Result<Self, regex::Error> {
+        Ok(Self {
+            host_regex: CompiledRegexFilter::from_opt_strict(filter.host_regex.as_deref())?,
+            path_regex: CompiledRegexFilter::from_opt_strict(filter.path_regex.as_deref())?,
+            method: filter.method.clone(),
+            intercept_responses: filter.intercept_responses,
+        })
+    }
+
+    fn matches(&self, phase: InterceptPhase, method: &str, host: &str, path: &str) -> bool {
+        if phase == InterceptPhase::Response && !self.intercept_responses {
+            return false;
+        }
+        if let Some(m) = &self.method
+            && !m.eq_ignore_ascii_case(method)
+        {
+            return false;
+        }
+        self.host_regex.matches(host) && self.path_regex.matches(path)
+    }
+}
+
 struct PendingEntry {
     snapshot: PendingIntercept,
     tx: oneshot::Sender<InterceptResolution>,
@@ -78,8 +157,10 @@ struct PendingEntry {
 pub struct InterceptController {
     enabled: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
-    filter: Arc<Mutex<InterceptFilter>>,
+    filter: Arc<Mutex<CompiledInterceptFilter>>,
     pending: Arc<Mutex<BTreeMap<u64, PendingEntry>>>,
+    max_pending: usize,
+    pause_timeout: Arc<Mutex<Option<Duration>>>,
     bus: EventBus,
 }
 
@@ -87,6 +168,7 @@ impl std::fmt::Debug for InterceptController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterceptController")
             .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .field("max_pending", &self.max_pending)
             .finish_non_exhaustive()
     }
 }
@@ -97,10 +179,31 @@ impl InterceptController {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
-            filter: Arc::new(Mutex::new(InterceptFilter::default())),
+            filter: Arc::new(Mutex::new(CompiledInterceptFilter::default())),
             pending: Arc::new(Mutex::new(BTreeMap::new())),
+            max_pending: DEFAULT_MAX_PENDING_INTERCEPTS,
+            pause_timeout: Arc::new(Mutex::new(None)),
             bus,
         }
+    }
+
+    #[must_use]
+    pub const fn with_max_pending(mut self, max_pending: usize) -> Self {
+        self.max_pending = max_pending;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pause_timeout(self, timeout: Option<Duration>) -> Self {
+        self.set_pause_timeout(timeout);
+        self
+    }
+
+    pub fn set_pause_timeout(&self, timeout: Option<Duration>) {
+        *self
+            .pause_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
     }
 
     #[must_use]
@@ -108,38 +211,51 @@ impl InterceptController {
         self.enabled.load(Ordering::SeqCst)
     }
 
-    /// Enable or disable interactive intercept. Disabling automatically forwards all paused items
-    /// so in-flight connections never deadlock.
+    /// Enable or disable interactive intercept. Disabling updates the flag and drains all paused
+    /// items atomically under the pending mutex so in-flight connections can never deadlock.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::SeqCst);
-        if !enabled {
-            let drained: Vec<(u64, PendingEntry)> = {
-                let mut map = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let keys: Vec<u64> = map.keys().copied().collect();
-                keys.into_iter()
-                    .filter_map(|k| map.remove(&k).map(|v| (k, v)))
-                    .collect()
-            };
-            for (id, entry) in drained {
-                let _ = entry.tx.send(InterceptResolution::Forward);
-                self.bus.publish_with_payload(
-                    Actor::System,
-                    EventKind::TrafficInterceptResolved,
-                    format!("Auto-forwarded intercept #{id} (intercept disabled)"),
-                    json!({ "intercept_id": id, "action": "forward" }),
-                );
+        let drained: Vec<(u64, PendingEntry)> = {
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.enabled.store(enabled, Ordering::SeqCst);
+            if enabled {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *map).into_iter().collect()
             }
+        };
+        for (id, entry) in drained {
+            let _ = entry.tx.send(InterceptResolution::Forward);
+            self.bus.publish_with_payload(
+                Actor::System,
+                EventKind::TrafficInterceptResolved,
+                format!("Auto-forwarded intercept #{id} (intercept disabled)"),
+                json!({ "intercept_id": id, "action": "forward" }),
+            );
         }
     }
 
+    /// Set the active intercept filter. Invalid regex patterns fail safely (never matching)
+    /// rather than pausing all traffic.
     pub fn set_filter(&self, filter: InterceptFilter) {
+        let compiled = CompiledInterceptFilter::from_lossy(&filter);
         *self
             .filter
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = filter;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
+    }
+
+    /// Validate and set the active intercept filter, returning an error if any regex is invalid
+    /// without altering the existing filter.
+    pub fn try_set_filter(&self, filter: InterceptFilter) -> Result<(), regex::Error> {
+        let compiled = CompiledInterceptFilter::from_strict(&filter)?;
+        *self
+            .filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
+        Ok(())
     }
 
     #[must_use]
@@ -193,29 +309,14 @@ impl InterceptController {
         if !self.is_enabled() {
             return InterceptResolution::Forward;
         }
-        let filter = self
-            .filter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if phase == InterceptPhase::Response && !filter.intercept_responses {
-            return InterceptResolution::Forward;
-        }
-        if let Some(m) = &filter.method
-            && !m.eq_ignore_ascii_case(method)
-        {
-            return InterceptResolution::Forward;
-        }
-        if let Some(re_str) = &filter.host_regex
-            && !re_str.is_empty()
-            && Regex::new(re_str).is_ok_and(|re| !re.is_match(host))
-        {
-            return InterceptResolution::Forward;
-        }
-        if let Some(re_str) = &filter.path_regex
-            && !re_str.is_empty()
-            && Regex::new(re_str).is_ok_and(|re| !re.is_match(path))
-        {
+        let matches = {
+            let filter = self
+                .filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            filter.matches(phase, method, host, path)
+        };
+        if !matches {
             return InterceptResolution::Forward;
         }
 
@@ -231,16 +332,35 @@ impl InterceptController {
             body_utf8: String::from_utf8_lossy(body).into_owned(),
         };
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                id,
-                PendingEntry {
-                    snapshot: snapshot.clone(),
-                    tx,
-                },
-            );
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Re-check enabled INSIDE the pending mutex to eliminate the set_enabled(false) race.
+            if !self.enabled.load(Ordering::SeqCst) {
+                return InterceptResolution::Forward;
+            }
+            if map.len() >= self.max_pending {
+                drop(map);
+                self.bus.publish_with_payload(
+                    Actor::System,
+                    EventKind::TrafficInterceptResolved,
+                    format!(
+                        "Auto-forwarded intercept #{id} (pending queue full: max {})",
+                        self.max_pending
+                    ),
+                    json!({
+                        "intercept_id": id,
+                        "action": "forward",
+                        "reason": "queue_full",
+                    }),
+                );
+                return InterceptResolution::Forward;
+            }
+            map.insert(id, PendingEntry { snapshot, tx });
+        }
+
         self.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficInterceptPaused,
@@ -254,6 +374,206 @@ impl InterceptController {
             }),
         );
 
-        rx.await.unwrap_or(InterceptResolution::Forward)
+        let pause_timeout = *self
+            .pause_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pause_timeout {
+            Some(dur) => match tokio::time::timeout(dur, rx).await {
+                Ok(res) => res.unwrap_or(InterceptResolution::Forward),
+                Err(_) => {
+                    let removed = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id)
+                        .is_some();
+                    if removed {
+                        self.bus.publish_with_payload(
+                            Actor::System,
+                            EventKind::TrafficInterceptResolved,
+                            format!("Auto-forwarded intercept #{id} (pause timeout elapsed)"),
+                            json!({
+                                "intercept_id": id,
+                                "action": "forward",
+                                "reason": "timeout",
+                            }),
+                        );
+                    }
+                    InterceptResolution::Forward
+                }
+            },
+            None => rx.await.unwrap_or(InterceptResolution::Forward),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_filter_regex_never_pauses_traffic_and_try_set_filter_rejects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctrl = InterceptController::new(EventBus::new());
+        ctrl.set_enabled(true);
+
+        // try_set_filter rejects invalid regexes
+        assert!(
+            ctrl.try_set_filter(InterceptFilter {
+                host_regex: Some("[unclosed".to_string()),
+                ..InterceptFilter::default()
+            })
+            .is_err()
+        );
+        assert!(
+            ctrl.try_set_filter(InterceptFilter {
+                path_regex: Some("(unclosed".to_string()),
+                ..InterceptFilter::default()
+            })
+            .is_err()
+        );
+
+        // Even via lossy set_filter, an invalid regex MUST NOT match/pause traffic
+        ctrl.set_filter(InterceptFilter {
+            host_regex: Some("[unclosed".to_string()),
+            ..InterceptFilter::default()
+        });
+        let res = tokio::time::timeout(
+            Duration::from_millis(100),
+            ctrl.maybe_pause(
+                InterceptPhase::Request,
+                "GET",
+                "example.com",
+                "/api",
+                None,
+                &BTreeMap::new(),
+                b"",
+            ),
+        )
+        .await?;
+        assert_eq!(res, InterceptResolution::Forward);
+
+        ctrl.set_filter(InterceptFilter {
+            path_regex: Some("(unclosed".to_string()),
+            ..InterceptFilter::default()
+        });
+        let res2 = tokio::time::timeout(
+            Duration::from_millis(100),
+            ctrl.maybe_pause(
+                InterceptPhase::Request,
+                "GET",
+                "example.com",
+                "/api",
+                None,
+                &BTreeMap::new(),
+                b"",
+            ),
+        )
+        .await?;
+        assert_eq!(res2, InterceptResolution::Forward);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enforces_max_pending_cap_and_optional_pause_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctrl = InterceptController::new(EventBus::new())
+            .with_max_pending(2)
+            .with_pause_timeout(Some(Duration::from_millis(120)));
+        ctrl.set_enabled(true);
+
+        let c1 = ctrl.clone();
+        let t1 = tokio::spawn(async move {
+            c1.maybe_pause(
+                InterceptPhase::Request,
+                "GET",
+                "lab.local",
+                "/1",
+                None,
+                &BTreeMap::new(),
+                b"",
+            )
+            .await
+        });
+        let c2 = ctrl.clone();
+        let t2 = tokio::spawn(async move {
+            c2.maybe_pause(
+                InterceptPhase::Request,
+                "GET",
+                "lab.local",
+                "/2",
+                None,
+                &BTreeMap::new(),
+                b"",
+            )
+            .await
+        });
+
+        // Wait until both are queued
+        loop {
+            if ctrl.list_pending().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 3rd request exceeds max_pending=2 -> auto-forwards immediately without blocking
+        let third = tokio::time::timeout(
+            Duration::from_millis(40),
+            ctrl.maybe_pause(
+                InterceptPhase::Request,
+                "GET",
+                "lab.local",
+                "/3",
+                None,
+                &BTreeMap::new(),
+                b"",
+            ),
+        )
+        .await?;
+        assert_eq!(third, InterceptResolution::Forward);
+        assert_eq!(ctrl.list_pending().len(), 2);
+
+        // Both paused requests auto-forward cleanly when pause_timeout elapses
+        assert_eq!(t1.await?, InterceptResolution::Forward);
+        assert_eq!(t2.await?, InterceptResolution::Forward);
+        assert!(ctrl.list_pending().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disable_vs_maybe_pause_race_never_deadlocks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ctrl = InterceptController::new(EventBus::new()).with_max_pending(256);
+
+        for _ in 0..40 {
+            ctrl.set_enabled(true);
+            let mut handles = Vec::new();
+            for i in 0..16 {
+                let c = ctrl.clone();
+                handles.push(tokio::spawn(async move {
+                    c.maybe_pause(
+                        InterceptPhase::Request,
+                        "GET",
+                        "race.local",
+                        &format!("/item/{i}"),
+                        None,
+                        &BTreeMap::new(),
+                        b"",
+                    )
+                    .await
+                }));
+            }
+            tokio::task::yield_now().await;
+            ctrl.set_enabled(false);
+
+            for h in handles {
+                let res = tokio::time::timeout(Duration::from_millis(250), h).await??;
+                assert_eq!(res, InterceptResolution::Forward);
+            }
+            assert!(ctrl.list_pending().is_empty());
+        }
+        Ok(())
     }
 }

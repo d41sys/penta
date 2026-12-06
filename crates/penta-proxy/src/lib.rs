@@ -56,12 +56,13 @@ pub use decoder::{
     inspect_jwt, run_decoder_pipeline,
 };
 pub use encoding::{
-    DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text, decode_http_body,
-    is_likely_binary,
+    DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
+    decode_chunked_body, decode_http_body, is_likely_binary,
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
-    InterceptController, InterceptFilter, InterceptPhase, InterceptResolution, PendingIntercept,
+    DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptFilter, InterceptPhase,
+    InterceptResolution, PendingIntercept,
 };
 pub use intruder::{
     IntruderConfig, IntruderMode, IntruderRow, IntruderRunResult, MAX_INTRUDER_REQUESTS,
@@ -71,8 +72,9 @@ pub use oast::{
     RunningOastCatcher, start_loopback_oast_catcher, start_loopback_oast_catcher_with_honeytokens,
 };
 pub use passive::{
+    PassiveScanContext, analyze_response, analyze_response_with_context,
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
-    scan_exchange_passively,
+    scan_and_persist_passive_alerts_with_context, scan_exchange_passively,
 };
 pub use race::{
     AppFlowJourney, AppFlowStep, MAX_RACE_CONCURRENCY, RaceAttemptOutcome, RaceBurstReport,
@@ -91,12 +93,19 @@ pub use session::{
     AuthMacroOutcome, build_cookie_header_for_url, execute_auth_macro, extract_macro_token,
     parse_set_cookie,
 };
-pub use socks5::{RunningSocks5Proxy, start_socks5_proxy};
+pub use socks5::{
+    DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
+    DEFAULT_SOCKS5_MAX_CONNECTIONS, RunningSocks5Proxy, Socks5Config, start_socks5_proxy,
+    start_socks5_proxy_with_config,
+};
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
     parse_yaml_template, sample_audit_template_yaml,
 };
-pub use websocket::{ParsedWsFrame, WsFrameDecoder, persist_ws_frame};
+pub use websocket::{
+    DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES, ParsedWsFrame, WsDecodeError,
+    WsFrameDecoder, persist_ws_frame,
+};
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -650,18 +659,29 @@ async fn forward_http_request(
         .map(|(_, v)| v.as_str());
     let req_text = encoding::decode_body_for_text(req_enc, &req_bytes_obj);
     let resp_text = encoding::decode_body_for_text(resp_enc, &resp_bytes_obj);
+    let req_origin = req_headers_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let passive_ctx = passive::PassiveScanContext {
+        status_code: Some(status_code),
+        request_origin: req_origin,
+        is_https: upstream_tls,
+        set_cookie_headers: &[],
+        timestamp_ms: ts_ms,
+    };
     if let Ok(traffic_id) = state
         .store
         .record_traffic_with_fts(&record, &req_text, &resp_text)
     {
-        let _ = passive::scan_and_persist_passive_alerts(
+        let _ = passive::scan_and_persist_passive_alerts_with_context(
             &state.store,
             traffic_id,
             &host_port,
             &path_and_query,
             &resp_headers_map,
             &resp_text,
-            ts_ms,
+            &passive_ctx,
         );
         let _ = passive::extract_and_persist_sse_events(
             &state.store,
@@ -687,7 +707,16 @@ async fn forward_http_request(
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
     for (name, value) in &resp_headers_map {
-        client_resp = client_resp.header(name.as_str(), value.as_str());
+        if name.eq_ignore_ascii_case("set-cookie") {
+            for cookie_line in value.split('\n') {
+                let trimmed = cookie_line.trim();
+                if !trimmed.is_empty() {
+                    client_resp = client_resp.header(name.as_str(), trimmed);
+                }
+            }
+        } else {
+            client_resp = client_resp.header(name.as_str(), value.as_str());
+        }
     }
     client_resp
         .body(Full::new(resp_bytes_obj))
@@ -861,16 +890,20 @@ where
                     if u_write.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
-                    for frame in dec.push_and_drain(&buf[..n]) {
-                        persist_ws_frame(
-                            &st_c2s.store,
-                            &st_c2s.blobs,
-                            &st_c2s.bus,
-                            traffic_id,
-                            "client_to_server",
-                            &frame,
-                            now_ms(),
-                        );
+                    if !dec.is_poisoned()
+                        && let Ok(frames) = dec.push_and_drain(&buf[..n])
+                    {
+                        for frame in frames {
+                            persist_ws_frame(
+                                &st_c2s.store,
+                                &st_c2s.blobs,
+                                &st_c2s.bus,
+                                traffic_id,
+                                "client_to_server",
+                                &frame,
+                                now_ms(),
+                            );
+                        }
                     }
                 }
             };
@@ -886,16 +919,20 @@ where
                     if c_write.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
-                    for frame in dec.push_and_drain(&buf[..n]) {
-                        persist_ws_frame(
-                            &st_s2c.store,
-                            &st_s2c.blobs,
-                            &st_s2c.bus,
-                            traffic_id,
-                            "server_to_client",
-                            &frame,
-                            now_ms(),
-                        );
+                    if !dec.is_poisoned()
+                        && let Ok(frames) = dec.push_and_drain(&buf[..n])
+                    {
+                        for frame in frames {
+                            persist_ws_frame(
+                                &st_s2c.store,
+                                &st_s2c.blobs,
+                                &st_s2c.bus,
+                                traffic_id,
+                                "server_to_client",
+                                &frame,
+                                now_ms(),
+                            );
+                        }
                     }
                 }
             };
@@ -1067,10 +1104,18 @@ fn maybe_store_blob(state: &ProxyState, data: &Bytes) -> Option<String> {
 }
 
 fn headers_to_map(headers: &hyper::HeaderMap) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in headers {
         if let Ok(val) = v.to_str() {
-            map.insert(k.as_str().to_string(), val.to_string());
+            let key = k.as_str().to_string();
+            if key.eq_ignore_ascii_case("set-cookie")
+                && let Some(existing) = map.get_mut(&key)
+            {
+                existing.push('\n');
+                existing.push_str(val);
+            } else {
+                map.insert(key, val.to_string());
+            }
         }
     }
     map
@@ -1376,7 +1421,8 @@ mod tests {
     }
 
     #[test]
-    fn ws_frame_decoder_unmasks_client_frames_and_reads_server_frames() {
+    fn ws_frame_decoder_unmasks_client_frames_and_reads_server_frames() -> Result<(), WsDecodeError>
+    {
         let mut dec = WsFrameDecoder::new();
         // Masked client text frame: FIN=1, opcode=1, MASK=1, len=5, mask=[1,2,3,4], payload="hello"
         let mask = [1_u8, 2, 3, 4];
@@ -1389,10 +1435,76 @@ mod tests {
         wire.extend_from_slice(&[0x81, 5]);
         wire.extend_from_slice(b"world");
 
-        let frames = dec.push_and_drain(&wire);
+        let frames = dec.push_and_drain(&wire)?;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].opcode_name(), "text");
         assert_eq!(frames[0].payload, b"hello");
         assert_eq!(frames[1].payload, b"world");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_multi_set_cookie_and_threads_passive_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = concat!(
+                    "HTTP/1.1 302 Found\r\n",
+                    "Location: https://external.example/landing\r\n",
+                    "Set-Cookie: first=1; HttpOnly; Secure; SameSite=Strict\r\n",
+                    "Set-Cookie: second=2; HttpOnly; SameSite=None\r\n",
+                    "Access-Control-Allow-Origin: https://evil.example\r\n",
+                    "Access-Control-Allow-Credentials: true\r\n",
+                    "Content-Length: 0\r\n",
+                    "\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("penta-passive-ctx-{}", now_ms()));
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+
+        let running = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 1024 * 1024,
+            },
+            policy,
+            store.clone(),
+            blobs,
+            bus,
+            "passive-ctx-test",
+        )
+        .await?;
+
+        let mut client = TcpStream::connect(running.addr).await?;
+        let raw_req = format!(
+            "GET http://{upstream_addr}/redirect HTTP/1.1\r\nHost: {upstream_addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(raw_req.as_bytes()).await?;
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await?;
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_text.contains("first=1"));
+        assert!(resp_text.contains("second=2"));
+
+        let alerts = store.list_passive_alerts(50)?;
+        let rule_ids: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
+        assert!(rule_ids.contains(&"PASSIVE-OPEN-REDIRECT"));
+        assert!(rule_ids.contains(&"PASSIVE-COOKIE-SAMESITE-NONE-INSECURE"));
+        assert!(rule_ids.contains(&"PASSIVE-CORS-REFLECTED-ORIGIN"));
+
+        running.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

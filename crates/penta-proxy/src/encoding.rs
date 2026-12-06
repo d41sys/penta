@@ -16,6 +16,8 @@ pub enum EncodingError {
     LimitExceeded { limit: usize },
     #[error("unsupported content-encoding '{0}'")]
     UnsupportedEncoding(String),
+    #[error("malformed chunked transfer body: {0}")]
+    MalformedChunked(String),
     #[error("decompression failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -59,6 +61,11 @@ pub fn decode_http_body(
         .unwrap_or_default();
 
     if encodings.is_empty() || raw.is_empty() {
+        if raw.len() > max_decoded_bytes {
+            return Err(EncodingError::LimitExceeded {
+                limit: max_decoded_bytes,
+            });
+        }
         return Ok(DecodedBody {
             encoding: "identity".to_string(),
             bytes: raw.to_vec(),
@@ -103,12 +110,125 @@ pub fn decode_http_body(
     })
 }
 
-/// Decode compressed text for FTS5 indexing / UI preview, returning empty string for binary payloads.
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body with strict hex-size validation,
+/// chunk-extension stripping, CRLF/LF delimiter support, and a hard `max_decoded_bytes` bound.
+pub fn decode_chunked_body(raw: &[u8], max_decoded_bytes: usize) -> Result<Vec<u8>, EncodingError> {
+    const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+
+    if raw.is_empty() {
+        return Err(EncodingError::MalformedChunked(
+            "empty chunked body".to_string(),
+        ));
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 0_usize;
+
+    loop {
+        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(EncodingError::MalformedChunked(
+                "unterminated chunk size line".to_string(),
+            ));
+        };
+        let line = strip_trailing_cr(&raw[pos..pos + rel_nl]);
+        if line.len() > MAX_CHUNK_LINE_BYTES {
+            return Err(EncodingError::MalformedChunked(
+                "chunk size line exceeded safety bound".to_string(),
+            ));
+        }
+        pos += rel_nl + 1;
+
+        let size_part = match line.iter().position(|&b| b == b';') {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        let size_str = std::str::from_utf8(size_part)
+            .map_err(|_| EncodingError::MalformedChunked("non-UTF-8 chunk size".to_string()))?
+            .trim_matches(|c: char| c == ' ' || c == '\t');
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EncodingError::MalformedChunked(format!(
+                "invalid hex chunk size '{size_str}'"
+            )));
+        }
+
+        let chunk_size = usize::from_str_radix(size_str, 16).map_err(|_| {
+            EncodingError::MalformedChunked(format!("overflowing chunk size '{size_str}'"))
+        })?;
+
+        if chunk_size == 0 {
+            loop {
+                let Some(trailer_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+                    return Err(EncodingError::MalformedChunked(
+                        "unterminated chunked trailer section".to_string(),
+                    ));
+                };
+                let trailer_line = strip_trailing_cr(&raw[pos..pos + trailer_nl]);
+                if trailer_line.len() > MAX_CHUNK_LINE_BYTES {
+                    return Err(EncodingError::MalformedChunked(
+                        "chunk trailer line exceeded safety bound".to_string(),
+                    ));
+                }
+                pos += trailer_nl + 1;
+                if trailer_line.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let Some(next_total) = out.len().checked_add(chunk_size) else {
+            return Err(EncodingError::LimitExceeded {
+                limit: max_decoded_bytes,
+            });
+        };
+        if next_total > max_decoded_bytes {
+            return Err(EncodingError::LimitExceeded {
+                limit: max_decoded_bytes,
+            });
+        }
+
+        let Some(data_end) = pos.checked_add(chunk_size) else {
+            return Err(EncodingError::MalformedChunked(
+                "chunk payload offset overflow".to_string(),
+            ));
+        };
+        if data_end > raw.len() {
+            return Err(EncodingError::MalformedChunked(
+                "truncated chunk payload".to_string(),
+            ));
+        }
+
+        out.extend_from_slice(&raw[pos..data_end]);
+        pos = data_end;
+
+        if raw[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if raw[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return Err(EncodingError::MalformedChunked(
+                "missing CRLF/LF chunk terminator".to_string(),
+            ));
+        }
+    }
+}
+
+fn strip_trailing_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Decode compressed text for FTS5 indexing / UI preview, returning empty string for binary
+/// payloads or payloads that exceed `DEFAULT_MAX_DECODED_BYTES`.
 #[must_use]
 pub fn decode_body_for_text(content_encoding: Option<&str>, raw: &[u8]) -> String {
     let bytes = match decode_http_body(content_encoding, raw, DEFAULT_MAX_DECODED_BYTES) {
         Ok(decoded) => decoded.bytes,
-        Err(_) => raw.to_vec(),
+        Err(EncodingError::LimitExceeded { .. }) => return String::new(),
+        Err(_) => {
+            if raw.len() > DEFAULT_MAX_DECODED_BYTES {
+                return String::new();
+            }
+            raw.to_vec()
+        }
     };
     if is_likely_binary(&bytes) {
         return String::new();
@@ -175,6 +295,144 @@ mod tests {
         assert!(matches!(
             decode_http_body(Some("gzip"), &bomb_bytes, 256),
             Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_max_decoded_bytes_on_identity_and_empty_encoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = vec![b'x'; 512];
+        assert!(matches!(
+            decode_http_body(None, &payload, 256),
+            Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        assert!(matches!(
+            decode_http_body(Some(""), &payload, 256),
+            Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        assert!(matches!(
+            decode_http_body(Some("identity"), &payload, 256),
+            Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        let ok = decode_http_body(Some("identity"), &payload, 512)?;
+        assert_eq!(ok.bytes.len(), 512);
+        assert!(!ok.was_compressed);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_body_for_text_returns_empty_on_decompression_bomb_and_oversized_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Gzip bomb exceeding DEFAULT_MAX_DECODED_BYTES (4 MiB) compresses to just a few KiB
+        let mut bomb = GzEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![b'A'; 64 * 1024];
+        for _ in 0..80 {
+            bomb.write_all(&chunk)?;
+        }
+        let bomb_bytes = bomb.finish()?;
+        assert!(bomb_bytes.len() < 64 * 1024);
+        assert!(decode_body_for_text(Some("gzip"), &bomb_bytes).is_empty());
+
+        // Oversized identity body must also return empty string
+        let oversized_raw = vec![b'B'; DEFAULT_MAX_DECODED_BYTES + 16];
+        assert!(decode_body_for_text(None, &oversized_raw).is_empty());
+        assert!(decode_body_for_text(Some("identity"), &oversized_raw).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_multi_layer_deflate_then_gzip_and_blocks_multi_layer_bomb()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(b"layered-secret-body")?;
+        let deflated = zl.finish()?;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&deflated)?;
+        let double_encoded = gz.finish()?;
+
+        let decoded = decode_http_body(
+            Some("deflate, gzip"),
+            &double_encoded,
+            DEFAULT_MAX_DECODED_BYTES,
+        )?;
+        assert!(decoded.was_compressed);
+        assert_eq!(decoded.encoding, "deflate, gzip");
+        assert_eq!(decoded.bytes, b"layered-secret-body");
+
+        // Multi-layer bomb rejected
+        let mut zl_bomb = ZlibEncoder::new(Vec::new(), Compression::best());
+        zl_bomb.write_all(&vec![b'Z'; 4096])?;
+        let deflated_bomb = zl_bomb.finish()?;
+        let mut gz_bomb = GzEncoder::new(Vec::new(), Compression::best());
+        gz_bomb.write_all(&deflated_bomb)?;
+        let double_bomb = gz_bomb.finish()?;
+        assert!(matches!(
+            decode_http_body(Some("deflate, gzip"), &double_bomb, 256),
+            Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_chunked_body_handles_extensions_delimiters_and_rejects_malformed_or_bombs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Standard CRLF + hex + chunk extensions + trailers
+        let wire = b"5;ext=1;foo=bar\r\nhello\r\n0A\r\n world!!!!\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let decoded = decode_chunked_body(wire, 1024)?;
+        assert_eq!(decoded, b"hello world!!!!");
+
+        // LF-only delimiters
+        let lf_wire = b"4\ntest\n3;ext\n123\n0\n\n";
+        assert_eq!(decode_chunked_body(lf_wire, 1024)?, b"test123");
+
+        // Malformed hex (plus sign, minus sign, non-hex, empty)
+        assert!(matches!(
+            decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"-5\r\nhello\r\n0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"zz\r\nhello\r\n0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"\r\n0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+
+        // Overflowing hex chunk size
+        assert!(matches!(
+            decode_chunked_body(b"ffffffffffffffffffffffff\r\nabc\r\n0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+
+        // Chunked bomb rejected before allocation/reading
+        assert!(matches!(
+            decode_chunked_body(b"1000\r\nabc", 256),
+            Err(EncodingError::LimitExceeded { limit: 256 })
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 8),
+            Err(EncodingError::LimitExceeded { limit: 8 })
+        ));
+
+        // Truncated payload / missing delimiter / unterminated trailer
+        assert!(matches!(
+            decode_chunked_body(b"5\r\nhel", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"5\r\nhelloX0\r\n\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
+        ));
+        assert!(matches!(
+            decode_chunked_body(b"0\r\n", 1024),
+            Err(EncodingError::MalformedChunked(_))
         ));
         Ok(())
     }

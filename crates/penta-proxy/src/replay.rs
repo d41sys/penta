@@ -223,10 +223,18 @@ pub async fn replay_request_with_vault(
     };
 
     let status_code = upstream_resp.status().as_u16();
-    let mut resp_headers = BTreeMap::new();
+    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in upstream_resp.headers() {
         if let Ok(val) = v.to_str() {
-            resp_headers.insert(k.as_str().to_string(), val.to_string());
+            let key = k.as_str().to_string();
+            if key.eq_ignore_ascii_case("set-cookie")
+                && let Some(existing) = resp_headers.get_mut(&key)
+            {
+                existing.push('\n');
+                existing.push_str(val);
+            } else {
+                resp_headers.insert(key, val.to_string());
+            }
         }
     }
     let mut resp_bytes = upstream_resp
@@ -289,14 +297,26 @@ pub async fn replay_request_with_vault(
         .record_traffic_with_fts(&record, &String::from_utf8_lossy(&req.body), &body_utf8)
         .map_err(|e| ReplayError::Store(e.to_string()))?;
 
-    let _ = crate::passive::scan_and_persist_passive_alerts(
+    let req_origin = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let passive_ctx = crate::passive::PassiveScanContext {
+        status_code: Some(status_code),
+        request_origin: req_origin,
+        is_https: scheme == "https",
+        set_cookie_headers: &[],
+        timestamp_ms: ts_ms,
+    };
+    let _ = crate::passive::scan_and_persist_passive_alerts_with_context(
         store,
         traffic_id,
         &host_port,
         &stored_path_and_query,
         &resp_headers,
         &body_utf8,
-        ts_ms,
+        &passive_ctx,
     );
     let _ = crate::passive::extract_and_persist_sse_events(
         store,
