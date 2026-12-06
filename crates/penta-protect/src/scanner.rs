@@ -767,6 +767,19 @@ impl SecretScanner {
                     }
                 }
             }
+            if let Some(re) = iban_regex() {
+                let ibans: Vec<String> = re
+                    .find_iter(&out)
+                    .filter(|m| iban_mod97_valid(m.as_str()))
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                for iban in ibans {
+                    if out.contains(&iban) {
+                        out = out.replace(&iban, "[REDACTED:PII-IBAN]");
+                        count += 1;
+                    }
+                }
+            }
         }
 
         (out, count)
@@ -916,5 +929,25 @@ mod tests {
         assert!(!redacted.contains(&visa_luhn));
         assert!(redacted.contains("[REDACTED:SEC-AWS-ACCESS-KEY]"));
         assert!(redacted.contains("[REDACTED:SEC-GITHUB-PAT]"));
+    }
+
+    #[test]
+    fn detects_and_redacts_valid_iban_while_ignoring_invalid_checksum() {
+        let scanner = SecretScanner::new();
+        let valid_iban = "DE89370400440532013000";
+        let invalid_iban = "DE00370400440532013000";
+        assert!(iban_mod97_valid(valid_iban));
+        assert!(!iban_mod97_valid(invalid_iban));
+
+        let text = format!("account={valid_iban} bogus={invalid_iban}");
+        let hits = scanner.scan_text(&text, ScanSurface::ReportExport, "report.md", None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].detector_id, "PII-IBAN");
+
+        let (redacted, count) = scanner.redact_text_for_export(&text);
+        assert_eq!(count, 1);
+        assert!(!redacted.contains(valid_iban));
+        assert!(redacted.contains("[REDACTED:PII-IBAN]"));
+        assert!(redacted.contains(invalid_iban));
     }
 }

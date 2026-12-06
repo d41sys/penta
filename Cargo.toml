@@ -36,7 +36,7 @@ cap-std = "3"
 rand = "0.9"
 hex = "0.4"
 sha2 = "0.10"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
 url = "2.5"
 hyper = { version = "1", features = ["full"] }

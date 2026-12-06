@@ -157,8 +157,11 @@ pub async fn replay_request_with_vault(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    if let PolicyDecision::Deny { reason } = policy.evaluate_host(&host_port, risk) {
-        return Err(ReplayError::PolicyDenied(reason));
+    match policy.evaluate_host(&host_port, risk) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(ReplayError::PolicyDenied(reason));
+        }
     }
 
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
@@ -234,22 +237,22 @@ pub async fn replay_request_with_vault(
         .to_bytes()
         .to_vec();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
+    // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before storage/return.
+    if let Some(ref inj) = injected
+        && !inj.injected_handles.is_empty()
+    {
+        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes);
+    }
     let resp_enc = resp_headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.as_str());
     let mut body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
-
-    // Zero-Leak boundary redaction: scrub echoed injected secrets from headers, UTF-8 body, and stored bytes
     if let Some(ref inj) = injected
         && !inj.injected_handles.is_empty()
     {
-        resp_headers = inj.redactor.redact_headers(&resp_headers);
-        let redacted_body = inj.redactor.redact_text(&body_utf8);
-        if redacted_body != body_utf8 {
-            body_utf8 = redacted_body;
-            resp_bytes = body_utf8.as_bytes().to_vec();
-        }
+        body_utf8 = inj.redactor.redact_text(&body_utf8);
     }
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite

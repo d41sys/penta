@@ -67,7 +67,9 @@ pub use intruder::{
     IntruderConfig, IntruderMode, IntruderRow, IntruderRunResult, MAX_INTRUDER_REQUESTS,
     builtin_intruder_presets, expand_intruder_requests, run_intruder_batch,
 };
-pub use oast::{RunningOastCatcher, start_loopback_oast_catcher};
+pub use oast::{
+    RunningOastCatcher, start_loopback_oast_catcher, start_loopback_oast_catcher_with_honeytokens,
+};
 pub use passive::{
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
     scan_exchange_passively,
@@ -305,8 +307,11 @@ async fn forward_http_request(
 
     let host_port = format!("{host}:{port}");
     let decision = check_proxy_target(&state.policy, &host_port, &method_str);
-    if let PolicyDecision::Deny { reason } = decision {
-        return denied_response(&reason);
+    match decision {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return denied_response(&reason);
+        }
     }
 
     let risk = match method_str.as_str() {
@@ -561,17 +566,7 @@ async fn forward_http_request(
     if let Some(ref inj) = vault_injected
         && !inj.injected_handles.is_empty()
     {
-        resp_headers_map = inj.redactor.redact_headers(&resp_headers_map);
-        let resp_enc = resp_headers_map
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, v)| v.as_str());
-        let decoded = encoding::decode_body_for_text(resp_enc, &resp_bytes);
-        let redacted = inj.redactor.redact_text(&decoded);
-        if redacted != decoded {
-            remove_header_ci(&mut resp_headers_map, "content-encoding");
-            resp_bytes = redacted.into_bytes();
-        }
+        redact_response_with_vault(&inj.redactor, &mut resp_headers_map, &mut resp_bytes);
     }
 
     // 3. Response-phase compiled rewrite rules
@@ -922,10 +917,11 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     let port = authority.port_u16().unwrap_or(443);
     let host_port = format!("{host}:{port}");
 
-    if let PolicyDecision::Deny { reason } =
-        state.policy.evaluate_host(&host_port, ActionRisk::Active)
-    {
-        return denied_response(&reason);
+    match state.policy.evaluate_host(&host_port, ActionRisk::Active) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return denied_response(&reason);
+        }
     }
 
     let server_cfg = match state.ca.server_config_for_host(&host) {
@@ -981,7 +977,34 @@ fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTr
     );
 }
 
-fn remove_header_ci(map: &mut BTreeMap<String, String>, key: &str) {
+pub(crate) fn redact_response_with_vault(
+    redactor: &penta_protect::ResponseRedactor,
+    resp_headers: &mut BTreeMap<String, String>,
+    resp_bytes: &mut Vec<u8>,
+) {
+    *resp_headers = redactor.redact_headers(resp_headers);
+    let resp_enc = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.clone());
+    let candidate = match encoding::decode_http_body(
+        resp_enc.as_deref(),
+        resp_bytes,
+        encoding::DEFAULT_MAX_DECODED_BYTES,
+    ) {
+        Ok(decoded) => decoded.bytes,
+        Err(_) => resp_bytes.clone(),
+    };
+    let (redacted_bytes, modified) = redactor.redact_bytes(&candidate);
+    if modified {
+        remove_header_ci(resp_headers, "content-encoding");
+        remove_header_ci(resp_headers, "content-length");
+        *resp_bytes = redacted_bytes;
+        resp_headers.insert("content-length".to_string(), resp_bytes.len().to_string());
+    }
+}
+
+pub(crate) fn remove_header_ci(map: &mut BTreeMap<String, String>, key: &str) {
     let victims: Vec<String> = map
         .keys()
         .filter(|k| k.eq_ignore_ascii_case(key))

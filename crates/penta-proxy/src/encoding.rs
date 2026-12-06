@@ -42,45 +42,63 @@ pub fn is_likely_binary(bytes: &[u8]) -> bool {
     non_text.saturating_mul(10) > sample_len
 }
 
-/// Decode an HTTP body according to `Content-Encoding`, enforcing a strict `max_decoded_bytes`
-/// cap to defeat zip/gzip/brotli bombs.
+/// Decode an HTTP body according to `Content-Encoding` (including comma-separated multi-layer
+/// encodings in reverse order), enforcing a strict `max_decoded_bytes` cap to defeat zip/gzip/brotli bombs.
 pub fn decode_http_body(
     content_encoding: Option<&str>,
     raw: &[u8],
     max_decoded_bytes: usize,
 ) -> Result<DecodedBody, EncodingError> {
-    let enc = content_encoding
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_ascii_lowercase())
+    let encodings: Vec<String> = content_encoding
+        .map(|s| {
+            s.split(',')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .filter(|part| !part.is_empty() && part != "identity")
+                .collect()
+        })
         .unwrap_or_default();
 
-    if enc.is_empty() || enc == "identity" || raw.is_empty() {
+    if encodings.is_empty() || raw.is_empty() {
         return Ok(DecodedBody {
-            encoding: if enc.is_empty() {
-                "identity".to_string()
-            } else {
-                enc
-            },
+            encoding: "identity".to_string(),
             bytes: raw.to_vec(),
             was_compressed: false,
         });
     }
+    if encodings.len() > 4 {
+        return Err(EncodingError::UnsupportedEncoding(
+            "excessive content-encoding chain".to_string(),
+        ));
+    }
 
-    let bytes = match enc.as_str() {
-        "gzip" | "x-gzip" => read_bounded(GzDecoder::new(raw), max_decoded_bytes)?,
-        "br" | "brotli" => read_bounded(BrotliDecoder::new(raw, 4096), max_decoded_bytes)?,
-        "deflate" => match read_bounded(ZlibDecoder::new(raw), max_decoded_bytes) {
-            Ok(out) => out,
-            Err(EncodingError::LimitExceeded { limit }) => {
-                return Err(EncodingError::LimitExceeded { limit });
+    let mut current = raw.to_vec();
+    for enc in encodings.iter().rev() {
+        current = match enc.as_str() {
+            "gzip" | "x-gzip" => {
+                read_bounded(GzDecoder::new(current.as_slice()), max_decoded_bytes)?
             }
-            Err(_) => read_bounded(DeflateDecoder::new(raw), max_decoded_bytes)?,
-        },
-        other => return Err(EncodingError::UnsupportedEncoding(other.to_string())),
-    };
+            "br" | "brotli" => read_bounded(
+                BrotliDecoder::new(current.as_slice(), 4096),
+                max_decoded_bytes,
+            )?,
+            "deflate" => {
+                match read_bounded(ZlibDecoder::new(current.as_slice()), max_decoded_bytes) {
+                    Ok(out) => out,
+                    Err(EncodingError::LimitExceeded { limit }) => {
+                        return Err(EncodingError::LimitExceeded { limit });
+                    }
+                    Err(_) => {
+                        read_bounded(DeflateDecoder::new(current.as_slice()), max_decoded_bytes)?
+                    }
+                }
+            }
+            other => return Err(EncodingError::UnsupportedEncoding(other.to_string())),
+        };
+    }
 
     Ok(DecodedBody {
-        encoding: enc,
-        bytes,
+        encoding: encodings.join(", "),
+        bytes: current,
         was_compressed: true,
     })
 }

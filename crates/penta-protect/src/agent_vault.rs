@@ -6,25 +6,31 @@
 //!    (`allowed_hosts`, `allowed_methods`, `allowed_path_prefixes`, `ttl`, `max_uses`).
 //! 2. Unseals authorized credentials into short-lived `Zeroizing<String>` buffers strictly
 //!    for the outbound request.
-//! 3. Produces a `ResponseRedactor` that scrubs raw, URL-encoded, and Base64-encoded echoes
-//!    of every injected secret from upstream responses before returning to the LLM or operator.
+//! 3. Produces a `ResponseRedactor` that scrubs raw, URL-encoded, double-URL-encoded,
+//!    Base64 (standard/no-pad/url-safe/URL-encoded), JSON-escaped, and hex-encoded echoes
+//!    of every injected secret from upstream response headers (names + values), text, and raw bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use penta_core::{Actor, EventBus, EventKind};
 use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::audit::{AuditDecision, ProtectionAuditLog, now_ms};
-use crate::vault::SecretVault;
+use crate::vault::{
+    AccessBundle, ProtectVaultError, SecretMetadataSummary, SecretVault, canonicalize_lookup_key,
+};
+
+const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
+const REDACTED_HEADER_NAME_MARKER: &str = "REDACTED_VAULT_SECRET";
 
 #[derive(Debug, Error)]
 pub enum AgentVaultError {
@@ -44,8 +50,10 @@ pub enum AgentVaultError {
 
 /// Outbound HTTP request after boundary credential injection.
 ///
-/// Custom `Debug` intentionally omits header values and body bytes so injected secrets
-/// cannot accidentally leak into logs or panic traces.
+/// Implements [`Zeroize`] and [`ZeroizeOnDrop`] so injected credentials in URLs, headers,
+/// and request bodies are wiped from memory as soon as the request is dropped.
+/// Custom `Debug` omits URL path/query/userinfo, header values, and body bytes so injected
+/// secrets cannot leak into logs or panic traces.
 pub struct InjectedHttpRequest {
     pub url: String,
     pub headers: BTreeMap<String, String>,
@@ -54,10 +62,35 @@ pub struct InjectedHttpRequest {
     pub redactor: ResponseRedactor,
 }
 
+impl Zeroize for InjectedHttpRequest {
+    fn zeroize(&mut self) {
+        self.url.zeroize();
+        while let Some((mut k, mut v)) = self.headers.pop_first() {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.body.zeroize();
+        for handle in &mut self.injected_handles {
+            handle.zeroize();
+        }
+        self.injected_handles.clear();
+        self.redactor.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for InjectedHttpRequest {}
+
+impl Drop for InjectedHttpRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl std::fmt::Debug for InjectedHttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_url = redact_url_for_debug(&self.url);
         f.debug_struct("InjectedHttpRequest")
-            .field("url", &self.url)
+            .field("url", &safe_url)
             .field("header_names", &self.headers.keys().collect::<Vec<_>>())
             .field("body_len", &self.body.len())
             .field("injected_handles", &self.injected_handles)
@@ -65,11 +98,35 @@ impl std::fmt::Debug for InjectedHttpRequest {
     }
 }
 
-/// Scrubs any echoed form (raw, URL-encoded, Base64) of injected credentials from responses.
+fn redact_url_for_debug(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return "[REDACTED_URL]".to_string();
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("[unknown]");
+    match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}/[REDACTED]"),
+        None => format!("{scheme}://{host}/[REDACTED]"),
+    }
+}
+
+/// Scrubs echoed forms (raw, URL/double-URL encoded, Base64 variants, JSON-escaped, hex)
+/// of injected credentials from response headers (names + values), UTF-8 text, and raw bytes.
 #[derive(Default)]
 pub struct ResponseRedactor {
     secrets: Vec<Zeroizing<String>>,
 }
+
+impl Zeroize for ResponseRedactor {
+    fn zeroize(&mut self) {
+        for secret in &mut self.secrets {
+            secret.zeroize();
+        }
+        self.secrets.clear();
+    }
+}
+
+impl ZeroizeOnDrop for ResponseRedactor {}
 
 impl std::fmt::Debug for ResponseRedactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,41 +137,248 @@ impl std::fmt::Debug for ResponseRedactor {
 }
 
 impl ResponseRedactor {
+    /// Construct a `ResponseRedactor` from explicit secrets (primarily for tests & custom boundaries).
+    #[must_use]
+    pub fn from_secrets(secrets: Vec<Zeroizing<String>>) -> Self {
+        Self { secrets }
+    }
+
+    /// Scrub every encoded echo of every tracked secret from `input`.
     #[must_use]
     pub fn redact_text(&self, input: &str) -> String {
         if self.secrets.is_empty() || input.is_empty() {
             return input.to_string();
         }
+        let variants = self.collect_variants();
         let mut out = input.to_string();
-        for secret in &self.secrets {
-            let raw = secret.as_str();
-            if raw.len() < 4 {
-                continue;
-            }
-            out = out.replace(raw, "[REDACTED_VAULT_SECRET]");
-            let url_enc = percent_encode_basic(raw);
-            if url_enc != raw {
-                out = out.replace(&url_enc, "[REDACTED_VAULT_SECRET]");
-            }
-            let b64_std = STANDARD.encode(raw.as_bytes());
-            if b64_std.len() >= 8 {
-                out = out.replace(&b64_std, "[REDACTED_VAULT_SECRET]");
-            }
-            let b64_url = URL_SAFE_NO_PAD.encode(raw.as_bytes());
-            if b64_url.len() >= 8 {
-                out = out.replace(&b64_url, "[REDACTED_VAULT_SECRET]");
+        for variant in &variants {
+            let needle = variant.as_str();
+            if out.contains(needle) {
+                out = out.replace(needle, REDACTED_MARKER);
             }
         }
         out
     }
 
+    /// Scrub both header NAMES (case-insensitively, preserving valid HTTP header token chars)
+    /// and header VALUES.
     #[must_use]
     pub fn redact_headers(&self, headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        if self.secrets.is_empty() || headers.is_empty() {
+            return headers.clone();
+        }
+        let variants = self.collect_variants();
         headers
             .iter()
-            .map(|(k, v)| (k.clone(), self.redact_text(v)))
+            .map(|(k, v)| {
+                let mut clean_name = k.clone();
+                for variant in &variants {
+                    clean_name = replace_ascii_case_insensitive(
+                        &clean_name,
+                        variant.as_str(),
+                        REDACTED_HEADER_NAME_MARKER,
+                    );
+                }
+                let mut clean_val = v.clone();
+                for variant in &variants {
+                    let needle = variant.as_str();
+                    if clean_val.contains(needle) {
+                        clean_val = clean_val.replace(needle, REDACTED_MARKER);
+                    }
+                }
+                (clean_name, clean_val)
+            })
             .collect()
     }
+
+    /// Scrub raw or encoded secret byte sequences directly inside arbitrary or binary-prefixed
+    /// byte payloads, returning `(redacted_bytes, was_modified)`.
+    #[must_use]
+    pub fn redact_bytes(&self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        if self.secrets.is_empty() || bytes.is_empty() {
+            return (bytes.to_vec(), false);
+        }
+        let variants = self.collect_variants();
+        let mut out = bytes.to_vec();
+        let mut modified = false;
+        let replacement = REDACTED_MARKER.as_bytes();
+        for variant in &variants {
+            let needle = variant.as_bytes();
+            if let Some(replaced) = replace_bytes_all(&out, needle, replacement) {
+                out = replaced;
+                modified = true;
+            }
+        }
+        (out, modified)
+    }
+
+    fn collect_variants(&self) -> Vec<Zeroizing<String>> {
+        let mut seen = BTreeSet::new();
+        let mut variants: Vec<Zeroizing<String>> = Vec::new();
+        for secret in &self.secrets {
+            let raw = secret.as_str();
+            if raw.len() < 4 {
+                continue;
+            }
+            for cand in build_secret_variants(raw) {
+                if cand.len() >= 4 && seen.insert(cand.as_str().to_string()) {
+                    variants.push(cand);
+                }
+            }
+        }
+        // Sort longest-first so padded Base64, double-URL-encoded, URL-encoded Base64,
+        // JSON-escaped, and hex forms are always scrubbed before shorter substrings.
+        variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        variants
+    }
+}
+
+fn build_secret_variants(raw: &str) -> Vec<Zeroizing<String>> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<Zeroizing<String>>, val: String| {
+        if !val.is_empty() {
+            out.push(Zeroizing::new(val));
+        }
+    };
+
+    push(&mut out, raw.to_string());
+
+    // Single and double URL percent-encoding (both uppercase and lowercase hex digits)
+    let url_upper = percent_encode(raw, true, false);
+    let url_lower = percent_encode(raw, false, false);
+    push(&mut out, percent_encode(&url_upper, true, false));
+    push(&mut out, percent_encode(&url_lower, false, false));
+    push(&mut out, url_upper);
+    push(&mut out, url_lower);
+
+    // Full-byte percent encoding (catches %53%45... encoding of alphanumeric secrets)
+    push(&mut out, percent_encode(raw, true, true));
+    push(&mut out, percent_encode(raw, false, true));
+
+    // Base64 variants (standard, paddingless standard, URL-safe, paddingless URL-safe)
+    // plus URL-encoded Base64 (both upper and lower hex escapes)
+    let b64_std = STANDARD.encode(raw.as_bytes());
+    let b64_std_no_pad = STANDARD_NO_PAD.encode(raw.as_bytes());
+    let b64_url = URL_SAFE.encode(raw.as_bytes());
+    let b64_url_no_pad = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+
+    if b64_std.len() >= 6 {
+        push(&mut out, percent_encode(&b64_std, true, false));
+        push(&mut out, percent_encode(&b64_std, false, false));
+        push(&mut out, b64_std);
+    }
+    if b64_std_no_pad.len() >= 6 {
+        push(&mut out, percent_encode(&b64_std_no_pad, true, false));
+        push(&mut out, percent_encode(&b64_std_no_pad, false, false));
+        push(&mut out, b64_std_no_pad);
+    }
+    if b64_url.len() >= 6 {
+        push(&mut out, percent_encode(&b64_url, true, false));
+        push(&mut out, percent_encode(&b64_url, false, false));
+        push(&mut out, b64_url);
+    }
+    if b64_url_no_pad.len() >= 6 {
+        push(&mut out, b64_url_no_pad);
+    }
+
+    // JSON-escaped variants (standard serde_json, forward-slash escaped \/, and Go HTML-safe \u0026/\u003c/\u003e)
+    if let Ok(quoted) = serde_json::to_string(raw) {
+        let escaped = quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&quoted)
+            .to_string();
+        let slash_escaped = escaped.replace('/', r"\/");
+        let html_escaped = escaped
+            .replace('&', r"\u0026")
+            .replace('<', r"\u003c")
+            .replace('>', r"\u003e");
+        push(&mut out, slash_escaped);
+        push(&mut out, html_escaped);
+        push(&mut out, escaped);
+    }
+
+    // Hex-encoded variants (lowercase and uppercase)
+    let hex_lower = hex::encode(raw.as_bytes());
+    let hex_upper = hex_lower.to_ascii_uppercase();
+    if hex_lower.len() >= 8 {
+        push(&mut out, hex_lower);
+        push(&mut out, hex_upper);
+    }
+
+    out
+}
+
+fn percent_encode(s: &str, uppercase: bool, encode_all_bytes: bool) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
+    for b in s.bytes() {
+        if !encode_all_bytes
+            && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            out.push(char::from(b));
+        } else if uppercase {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
+fn replace_bytes_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut cursor = 0;
+    while cursor + needle.len() <= haystack.len() {
+        if let Some(rel) = haystack[cursor..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        {
+            let match_start = cursor + rel;
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(haystack.len()));
+            buf.extend_from_slice(&haystack[cursor..match_start]);
+            buf.extend_from_slice(replacement);
+            cursor = match_start + needle.len();
+        } else {
+            break;
+        }
+    }
+    if let Some(mut buf) = out {
+        buf.extend_from_slice(&haystack[cursor..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    if n_bytes.is_empty() || n_bytes.len() > h_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < h_bytes.len() {
+        if i + n_bytes.len() <= h_bytes.len()
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + n_bytes.len())
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            out.push_str(replacement);
+            i += n_bytes.len();
+            changed = true;
+        } else if let Some(ch) = haystack[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if changed { out } else { haystack.to_string() }
 }
 
 /// Decision summary returned for MCP tool credential checks.
@@ -143,15 +407,23 @@ impl std::fmt::Debug for AgentVaultBroker {
 
 impl AgentVaultBroker {
     #[must_use]
-    pub fn new(vault: SecretVault) -> Self {
+    pub fn new(mut vault: SecretVault) -> Self {
+        let audit = ProtectionAuditLog::new();
+        vault.set_audit_log(Some(audit.clone()));
         Self {
             vault: Arc::new(Mutex::new(vault)),
-            audit: ProtectionAuditLog::new(),
+            audit,
         }
     }
 
     #[must_use]
     pub fn from_shared(vault: Arc<Mutex<SecretVault>>, audit: ProtectionAuditLog) -> Self {
+        {
+            let mut guard = vault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_audit_log(Some(audit.clone()));
+        }
         Self { vault, audit }
     }
 
@@ -163,6 +435,71 @@ impl AgentVaultBroker {
     #[must_use]
     pub fn vault_handle(&self) -> Arc<Mutex<SecretVault>> {
         Arc::clone(&self.vault)
+    }
+
+    /// Store or rotate a secret in the underlying vault while recording a chained audit entry.
+    pub fn put_secret(
+        &self,
+        actor: &str,
+        env: &str,
+        folder: &str,
+        name: &str,
+        plaintext: &str,
+        bundle: AccessBundle,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.put_secret_with_audit(
+            env,
+            folder,
+            name,
+            plaintext,
+            bundle,
+            Some((actor, &self.audit)),
+        )
+    }
+
+    /// Roll back a non-revoked secret to a prior version while recording a chained audit entry.
+    pub fn rollback_secret(
+        &self,
+        actor: &str,
+        canonical_key: &str,
+        target_version: u32,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rollback_secret_with_audit(actor, canonical_key, target_version, Some(&self.audit))
+    }
+
+    /// Revoke a secret while recording a chained audit entry.
+    pub fn revoke_secret(
+        &self,
+        actor: &str,
+        canonical_key: &str,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.revoke_secret_with_audit(actor, canonical_key, Some(&self.audit))
+    }
+
+    /// Update a secret's Access Bundle while recording a chained audit entry.
+    pub fn update_bundle(
+        &self,
+        actor: &str,
+        canonical_key: &str,
+        bundle: AccessBundle,
+    ) -> Result<SecretMetadataSummary, ProtectVaultError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.update_bundle_with_audit(actor, canonical_key, bundle, Some(&self.audit))
     }
 
     /// Inspect an outbound HTTP request for `{{vault:<key>}}` handles, enforce `ScopePolicy` +
@@ -211,16 +548,47 @@ impl AgentVaultBroker {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let host_port = format!("{host}:{port}");
         let path = parsed.path().to_string();
+        let raw_path = extract_raw_url_path(url_str);
 
         let risk = match method.to_ascii_uppercase().as_str() {
             "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
             _ => ActionRisk::Active,
         };
-        if let PolicyDecision::Deny { reason } = policy.evaluate_host(&host_port, risk) {
-            for h in &handles {
-                self.record_block(actor_label, h, &host_port, method, &path, &reason, bus);
+        match policy.evaluate_host(&host_port, risk) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } => {
+                for h in &handles {
+                    self.record_block(
+                        &AuditTarget {
+                            actor: actor_label,
+                            handle: h,
+                            target: &host_port,
+                            method,
+                            path: &path,
+                        },
+                        &reason,
+                        bus,
+                    );
+                }
+                return Err(AgentVaultError::ScopeDenied(reason));
             }
-            return Err(AgentVaultError::ScopeDenied(reason));
+            PolicyDecision::RequireApproval { reason } => {
+                let msg = format!("operator approval required before secret injection: {reason}");
+                for h in &handles {
+                    self.record_block(
+                        &AuditTarget {
+                            actor: actor_label,
+                            handle: h,
+                            target: &host_port,
+                            method,
+                            path: &path,
+                        },
+                        &msg,
+                        bus,
+                    );
+                }
+                return Err(AgentVaultError::ScopeDenied(msg));
+            }
         }
 
         let now = now_ms();
@@ -234,19 +602,53 @@ impl AgentVaultBroker {
             for handle in &handles {
                 let Some(rec) = guard.get_record(handle) else {
                     let msg = format!("secret '{handle}' not found");
-                    self.record_block(actor_label, handle, &host_port, method, &path, &msg, bus);
+                    self.record_block(
+                        &AuditTarget {
+                            actor: actor_label,
+                            handle,
+                            target: &host_port,
+                            method,
+                            path: &path,
+                        },
+                        &msg,
+                        bus,
+                    );
                     return Err(AgentVaultError::SecretNotFound(handle.clone()));
                 };
                 if rec.revoked {
                     let msg = "secret has been revoked".to_string();
-                    self.record_block(actor_label, handle, &host_port, method, &path, &msg, bus);
+                    self.record_block(
+                        &AuditTarget {
+                            actor: actor_label,
+                            handle,
+                            target: &host_port,
+                            method,
+                            path: &path,
+                        },
+                        &msg,
+                        bus,
+                    );
                     return Err(AgentVaultError::SecretRevoked(handle.clone()));
                 }
-                if let Err(reason) =
-                    rec.bundle
-                        .evaluate_http(&host_port, method, &path, now, rec.use_count)
+                if let Err(reason) = rec
+                    .bundle
+                    .evaluate_http(&host_port, method, raw_path, now, rec.use_count)
+                    .and_then(|()| {
+                        rec.bundle
+                            .evaluate_http(&host_port, method, &path, now, rec.use_count)
+                    })
                 {
-                    self.record_block(actor_label, handle, &host_port, method, &path, &reason, bus);
+                    self.record_block(
+                        &AuditTarget {
+                            actor: actor_label,
+                            handle,
+                            target: &host_port,
+                            method,
+                            path: &path,
+                        },
+                        &reason,
+                        bus,
+                    );
                     return Err(AgentVaultError::BindingDenied(handle.clone(), reason));
                 }
             }
@@ -257,32 +659,28 @@ impl AgentVaultBroker {
                     .unseal_active(handle)
                     .map_err(|_| AgentVaultError::VaultDecrypt(handle.clone()))?;
                 guard.increment_use_count(handle);
-                self.record_allow(actor_label, handle, &host_port, method, &path, bus);
+                self.record_allow(
+                    &AuditTarget {
+                        actor: actor_label,
+                        handle,
+                        target: &host_port,
+                        method,
+                        path: &path,
+                    },
+                    bus,
+                );
                 resolved.insert(handle.clone(), val);
             }
         }
 
-        let mut out_url = url_str.to_string();
-        let mut out_headers = headers.clone();
-        let mut out_body_str = body_utf8.map(ToString::to_string);
-
-        for (handle, secret_val) in &resolved {
-            let placeholder = format!("{{{{vault:{handle}}}}}");
-            out_url = out_url.replace(&placeholder, secret_val.as_str());
-            for val in out_headers.values_mut() {
-                if val.contains(&placeholder) {
-                    *val = val.replace(&placeholder, secret_val.as_str());
-                }
-            }
-            if let Some(ref mut b) = out_body_str
-                && b.contains(&placeholder)
-            {
-                *b = b.replace(&placeholder, secret_val.as_str());
-            }
+        // Single-pass case-insensitive handle substitution (matches {{vault:Prod/API/Key}} verbatim)
+        let out_url = replace_vault_handles(url_str, &resolved);
+        let mut out_headers = BTreeMap::new();
+        for (k, v) in headers {
+            out_headers.insert(k.clone(), replace_vault_handles(v, &resolved));
         }
-
-        let out_body = match out_body_str {
-            Some(s) => s.into_bytes(),
+        let out_body = match body_utf8 {
+            Some(txt) => replace_vault_handles(txt, &resolved).into_bytes(),
             None => body.to_vec(),
         };
 
@@ -308,113 +706,104 @@ impl AgentVaultBroker {
         tool_id: &str,
         bus: Option<&EventBus>,
     ) -> Result<Zeroizing<String>, AgentVaultError> {
+        let normalized = canonicalize_lookup_key(handle);
         let now = now_ms();
         let mut guard = self
             .vault
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(rec) = guard.get_record(handle) else {
-            self.record_block(
-                actor_label,
-                handle,
-                tool_id,
-                "MCP",
-                tool_id,
-                "secret not found",
-                bus,
-            );
-            return Err(AgentVaultError::SecretNotFound(handle.to_string()));
+        let target = AuditTarget {
+            actor: actor_label,
+            handle: &normalized,
+            target: tool_id,
+            method: "MCP",
+            path: tool_id,
+        };
+        let Some(rec) = guard.get_record(&normalized) else {
+            self.record_block(&target, "secret not found", bus);
+            return Err(AgentVaultError::SecretNotFound(normalized));
         };
         if rec.revoked {
-            self.record_block(
-                actor_label,
-                handle,
-                tool_id,
-                "MCP",
-                tool_id,
-                "secret revoked",
-                bus,
-            );
-            return Err(AgentVaultError::SecretRevoked(handle.to_string()));
+            self.record_block(&target, "secret revoked", bus);
+            return Err(AgentVaultError::SecretRevoked(normalized));
         }
         if let Err(reason) = rec.bundle.evaluate_mcp_tool(tool_id, now, rec.use_count) {
-            self.record_block(actor_label, handle, tool_id, "MCP", tool_id, &reason, bus);
-            return Err(AgentVaultError::BindingDenied(handle.to_string(), reason));
+            self.record_block(&target, &reason, bus);
+            return Err(AgentVaultError::BindingDenied(normalized, reason));
         }
         let val = guard
-            .unseal_active(handle)
-            .map_err(|_| AgentVaultError::VaultDecrypt(handle.to_string()))?;
-        guard.increment_use_count(handle);
-        self.record_allow(actor_label, handle, tool_id, "MCP", tool_id, bus);
+            .unseal_active(&normalized)
+            .map_err(|_| AgentVaultError::VaultDecrypt(normalized.clone()))?;
+        guard.increment_use_count(&normalized);
+        self.record_allow(&target, bus);
         Ok(val)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_block(
-        &self,
-        actor: &str,
-        handle: &str,
-        target: &str,
-        method: &str,
-        path: &str,
-        reason: &str,
-        bus: Option<&EventBus>,
-    ) {
+    fn record_block(&self, ctx: &AuditTarget<'_>, reason: &str, bus: Option<&EventBus>) {
         self.audit.record(
-            actor,
+            ctx.actor,
             "agent_vault_inject",
-            handle,
+            ctx.handle,
             AuditDecision::Blocked,
-            format!("{method} {target}{path} denied: {reason}"),
+            format!("{} {}{} denied: {reason}", ctx.method, ctx.target, ctx.path),
         );
         if let Some(bus) = bus {
             bus.publish_with_payload(
                 Actor::System,
                 EventKind::SecretBindingBlocked,
-                format!("Blocked vault handle '{handle}' for {method} {target}{path}: {reason}"),
+                format!(
+                    "Blocked vault handle '{}' for {} {}{}: {reason}",
+                    ctx.handle, ctx.method, ctx.target, ctx.path
+                ),
                 json!({
-                    "actor": actor,
-                    "handle": handle,
-                    "target": target,
-                    "method": method,
-                    "path": path,
+                    "actor": ctx.actor,
+                    "handle": ctx.handle,
+                    "target": ctx.target,
+                    "method": ctx.method,
+                    "path": ctx.path,
                     "reason": reason,
                 }),
             );
         }
     }
 
-    fn record_allow(
-        &self,
-        actor: &str,
-        handle: &str,
-        target: &str,
-        method: &str,
-        path: &str,
-        bus: Option<&EventBus>,
-    ) {
+    fn record_allow(&self, ctx: &AuditTarget<'_>, bus: Option<&EventBus>) {
         self.audit.record(
-            actor,
+            ctx.actor,
             "agent_vault_inject",
-            handle,
+            ctx.handle,
             AuditDecision::Allowed,
-            format!("{method} {target}{path} authorized at boundary"),
+            format!(
+                "{} {}{} authorized at boundary",
+                ctx.method, ctx.target, ctx.path
+            ),
         );
         if let Some(bus) = bus {
             bus.publish_with_payload(
                 Actor::System,
                 EventKind::SecretBindingAllowed,
-                format!("Injected vault handle '{handle}' at proxy boundary for {method} {target}"),
+                format!(
+                    "Injected vault handle '{}' at proxy boundary for {} {}",
+                    ctx.handle, ctx.method, ctx.target
+                ),
                 json!({
-                    "actor": actor,
-                    "handle": handle,
-                    "target": target,
-                    "method": method,
-                    "path": path,
+                    "actor": ctx.actor,
+                    "handle": ctx.handle,
+                    "target": ctx.target,
+                    "method": ctx.method,
+                    "path": ctx.path,
                 }),
             );
         }
     }
+}
+
+struct AuditTarget<'a> {
+    actor: &'a str,
+    handle: &'a str,
+    target: &'a str,
+    method: &'a str,
+    path: &'a str,
 }
 
 /// Extract all `{{vault:<key>}}` handles present in `text`.
@@ -425,31 +814,55 @@ pub fn extract_vault_handles(text: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn collect_handles(text: &str, out: &mut BTreeSet<String>) {
+fn handle_regex() -> Option<&'static Regex> {
     static HANDLE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = HANDLE_RE
+    HANDLE_RE
         .get_or_init(|| Regex::new(r"\{\{vault:([a-zA-Z0-9_./-]+)\}\}").ok())
         .as_ref()
-    else {
+}
+
+fn collect_handles(text: &str, out: &mut BTreeSet<String>) {
+    let Some(re) = handle_regex() else {
         return;
     };
     for cap in re.captures_iter(text) {
         if let Some(m) = cap.get(1) {
-            out.insert(m.as_str().to_ascii_lowercase());
+            out.insert(canonicalize_lookup_key(m.as_str()));
         }
     }
 }
 
-fn percent_encode_basic(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
+fn extract_raw_url_path(url_str: &str) -> &str {
+    let after_scheme = url_str.split_once("://").map_or(url_str, |(_, rest)| rest);
+    let path_and_more = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => "/",
+    };
+    path_and_more
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_more)
+}
+
+fn replace_vault_handles(input: &str, resolved: &BTreeMap<String, Zeroizing<String>>) -> String {
+    let Some(re) = handle_regex() else {
+        return input.to_string();
+    };
+    re.replace_all(input, |caps: &Captures<'_>| {
+        let Some(key_match) = caps.get(1) else {
+            return caps
+                .get(0)
+                .map_or_else(String::new, |m| m.as_str().to_string());
+        };
+        let normalized = canonicalize_lookup_key(key_match.as_str());
+        if let Some(secret_val) = resolved.get(&normalized) {
+            secret_val.as_str().to_string()
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            caps.get(0)
+                .map_or_else(String::new, |m| m.as_str().to_string())
         }
-    }
-    out
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -559,6 +972,123 @@ mod tests {
         assert!(redacted.contains("[REDACTED_VAULT_SECRET]"));
         assert!(redacted.contains("safe=ok"));
         assert!(broker.audit_log().verify_chain());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_case_handles_debug_url_redaction_and_all_encoded_echo_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let secret = "s/k+1=a&b\"c\\d";
+        let mut vault = SecretVault::generate_ephemeral();
+        let bundle = AccessBundle::for_http(
+            vec!["127.0.0.1:3000".to_string()],
+            vec!["POST".to_string()],
+            vec!["/api/data".to_string()],
+        );
+        vault.put_secret("Prod", "API", "Key", secret, bundle)?;
+        let broker = AgentVaultBroker::new(vault);
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Auth".to_string(), "{{vault:Prod/API/Key}}".to_string());
+        let injected = broker.inject_http_request(
+            "worker",
+            "POST",
+            "http://127.0.0.1:3000/api/data?token={{vault:PROD/api/KEY}}",
+            &hdrs,
+            b"body={{vault:Prod/Api/Key}}",
+            &policy,
+            None,
+        )?;
+
+        assert_eq!(
+            injected.url,
+            format!("http://127.0.0.1:3000/api/data?token={secret}")
+        );
+        assert_eq!(
+            injected.headers.get("X-Auth").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(injected.body, format!("body={secret}").into_bytes());
+
+        // Debug representation MUST redact URL path/query so secret never leaks in logs
+        let dbg = format!("{injected:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("http://127.0.0.1:3000/[REDACTED]"));
+
+        // Verify all encoded response variants are scrubbed
+        let url_up = percent_encode(secret, true, false);
+        let url_lo = percent_encode(secret, false, false);
+        let dbl_up = percent_encode(&url_up, true, false);
+        let dbl_lo = percent_encode(&url_lo, false, false);
+        let b64_std = STANDARD.encode(secret.as_bytes());
+        let b64_std_np = STANDARD_NO_PAD.encode(secret.as_bytes());
+        let b64_url = URL_SAFE.encode(secret.as_bytes());
+        let b64_url_np = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        let b64_url_enc = percent_encode(&b64_std, true, false);
+        let json_esc = serde_json::to_string(secret)?.trim_matches('"').to_string();
+        let hex_lo = hex::encode(secret.as_bytes());
+        let hex_up = hex_lo.to_ascii_uppercase();
+
+        let echo = format!(
+            "raw={secret} up={url_up} lo={url_lo} dbl_up={dbl_up} dbl_lo={dbl_lo} \
+             b64={b64_std} b64np={b64_std_np} b64u={b64_url} b64unp={b64_url_np} \
+             b64ue={b64_url_enc} json={json_esc} hex_lo={hex_lo} hex_up={hex_up}"
+        );
+        let redacted = injected.redactor.redact_text(&echo);
+        for variant in [
+            secret,
+            &url_up,
+            &url_lo,
+            &dbl_up,
+            &dbl_lo,
+            &b64_std,
+            &b64_std_np,
+            &b64_url,
+            &b64_url_np,
+            &b64_url_enc,
+            &json_esc,
+            &hex_lo,
+            &hex_up,
+        ] {
+            assert!(
+                !redacted.contains(variant),
+                "variant leaked after redact_text: {variant}"
+            );
+        }
+
+        // Header NAME scrubbing (including lowercase HTTP/1 header names)
+        let mut resp_hdrs = BTreeMap::new();
+        resp_hdrs.insert(format!("x-leak-{hex_lo}"), format!("val={secret}"));
+        let clean_hdrs = injected.redactor.redact_headers(&resp_hdrs);
+        for (k, v) in &clean_hdrs {
+            assert!(!k.contains(&hex_lo));
+            assert!(!v.contains(secret));
+        }
+
+        // Binary-prefixed byte scrubbing
+        let mut bin = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00".to_vec();
+        bin.extend_from_slice(secret.as_bytes());
+        bin.extend_from_slice(b"\x00tail");
+        let (clean_bin, modified) = injected.redactor.redact_bytes(&bin);
+        assert!(modified);
+        assert!(
+            !clean_bin
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes())
+        );
+        assert!(
+            clean_bin
+                .windows(REDACTED_MARKER.len())
+                .any(|w| w == REDACTED_MARKER.as_bytes())
+        );
+
+        // Zeroize clears all sensitive buffers in-place
+        let mut to_wipe = injected;
+        to_wipe.zeroize();
+        assert!(to_wipe.url.is_empty());
+        assert!(to_wipe.headers.is_empty());
+        assert!(to_wipe.body.is_empty());
         Ok(())
     }
 }
