@@ -17,6 +17,7 @@ pub mod notify;
 pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
+pub mod wasm_re;
 pub mod workspace;
 
 pub use apk_axml::{
@@ -103,6 +104,16 @@ pub use store::{
     RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
     StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
     TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+};
+pub use wasm_re::{
+    MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
+    MAX_WASM_EXTRACTED_STRINGS, MAX_WASM_IMPORTS, MAX_WASM_SECTIONS, WASM_HIGH_ENTROPY_THRESHOLD,
+    WASM_LARGE_TABLE_ELEMENTS, WASM_OVERSIZED_MEMORY_PAGES, WasmCredentialIndicator,
+    WasmCustomSection, WasmDataSegmentMode, WasmDataSegmentSummary, WasmExport, WasmExportKind,
+    WasmImport, WasmImportCategory, WasmImportKind, WasmLlmInjectionHit, WasmMemoryInfo,
+    WasmReError, WasmRiskCategory, WasmRiskFinding, WasmRiskSeverity, WasmSectionInfo,
+    WasmSecurityReport, WasmTableElemType, WasmTableInfo, analyze_wasm_binary,
+    classify_wasm_import, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32, read_uleb128_u64,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
