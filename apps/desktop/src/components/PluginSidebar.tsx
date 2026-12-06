@@ -13,6 +13,7 @@ import {
   AddIcon,
   CodeSquareIcon,
   MagnifierIcon,
+  PlayIcon,
   Radar2Icon,
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
@@ -21,16 +22,136 @@ import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
 
+type SidebarTab = "tools" | "mcp" | "custom";
+
 interface Props {
   plugins: PluginItem[];
   activeGuide: PluginItem | null;
   onSelectGuide: (plugin: PluginItem) => void;
   onRequestInstall: (plugin: PluginItem) => void;
   onPasteToTerminal: (cmd: string) => void;
+  initialTab?: SidebarTab;
 }
 
 type ToolFilter = "all" | "installed" | "tier1";
 type NoticeBanner = { tone: "info" | "danger"; text: string };
+
+export type JsonParamsValidationResult =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; error: string };
+
+export type OfflinePluginCandidate = Pick<
+  PluginItem,
+  "id" | "name" | "capabilities" | "summary"
+> & {
+  network?: string;
+  sandbox?: { network?: string };
+};
+
+export interface CustomToolExecutionResult {
+  kind?: string;
+  rendered_target?: string;
+  policy_decision?: string;
+  policy_reason?: string;
+  http_status?: number | null;
+  status_code?: number | null;
+  exit_code?: number | null;
+  stdout?: string;
+  stderr?: string;
+  body?: string;
+  duration_ms?: number | null;
+}
+
+const MAX_CUSTOM_TOOL_OUTPUT_CHARS = 4096;
+
+const OFFLINE_REVERSING_PLUGIN_IDS = new Set([
+  "kraftwerk",
+  "floss",
+  "capa",
+  "yara-x",
+  "yara",
+  "jadx",
+  "ghidra",
+  "radare2",
+  "rizin",
+  "binwalk",
+  "apktool",
+  "checksec",
+]);
+
+const OFFLINE_STATIC_CAPABILITIES = new Set([
+  "network:none",
+  "offline-static",
+  "binary-reversing",
+  "reverse-engineering",
+  "malware-triage",
+  "yara-scan",
+  "apk-decompile",
+  "decompile",
+  "elf-analysis",
+  "pe-analysis",
+]);
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strictly validate custom tool JSON parameters.
+ * Accepts empty input as `{}` or a valid JSON object; rejects arrays, primitives, and malformed JSON.
+ */
+export function validateJsonParamsInput(raw: string): JsonParamsValidationResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `Invalid JSON parameters: ${message}` };
+  }
+  if (!isPlainJsonObject(parsed)) {
+    return {
+      ok: false,
+      error: 'Parameters must be a JSON object (for example, {"id":"101"}).',
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
+/**
+ * Identify offline static / reversing plugins (`network: none` or known offline reversing tools
+ * such as `kraftwerk`, `floss`, `capa`, `yara-x`, and `jadx`).
+ */
+export function isOfflineStaticPlugin(plugin: OfflinePluginCandidate): boolean {
+  if (plugin.network?.trim().toLowerCase() === "none") {
+    return true;
+  }
+  if (plugin.sandbox?.network?.trim().toLowerCase() === "none") {
+    return true;
+  }
+  if (
+    OFFLINE_REVERSING_PLUGIN_IDS.has(plugin.id.trim().toLowerCase()) ||
+    OFFLINE_REVERSING_PLUGIN_IDS.has(plugin.name.trim().toLowerCase())
+  ) {
+    return true;
+  }
+  if (
+    plugin.capabilities.some((cap) => OFFLINE_STATIC_CAPABILITIES.has(cap.trim().toLowerCase()))
+  ) {
+    return true;
+  }
+  return /\bnetwork\s*:\s*none\b/i.test(plugin.summary);
+}
+
+function boundOutputText(text: string, maxChars = MAX_CUSTOM_TOOL_OUTPUT_CHARS): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, maxChars)}\n… (truncated ${text.length - maxChars} chars)`;
+}
 
 /**
  * Validate a remote MCP server endpoint URL.
@@ -67,14 +188,17 @@ export function PluginSidebar({
   onSelectGuide,
   onRequestInstall,
   onPasteToTerminal,
+  initialTab = "tools",
 }: Props) {
-  const [tab, setTab] = useState<"tools" | "mcp" | "custom">("tools");
+  const [tab, setTab] = useState<SidebarTab>(initialTab);
   const [customTools, setCustomTools] = useState<CustomToolItem[]>([]);
   const [ctName, setCtName] = useState("Check Invoice API");
   const [ctKind, setCtKind] = useState<"http" | "command">("http");
   const [ctTarget, setCtTarget] = useState("http://127.0.0.1:3000/api/invoices/{{id}}");
   const [ctParams, setCtParams] = useState('{"id":"101"}');
   const [ctDryRun, setCtDryRun] = useState<CustomToolDryRunItem | null>(null);
+  const [ctExecBusy, setCtExecBusy] = useState(false);
+  const [ctExecResult, setCtExecResult] = useState<CustomToolExecutionResult | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ToolFilter>("all");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -348,7 +472,7 @@ export function PluginSidebar({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "150px 110px 1fr auto auto",
+              gridTemplateColumns: "150px 110px 1fr auto auto auto",
               gap: "var(--space-xs)",
             }}
           >
@@ -379,8 +503,13 @@ export function PluginSidebar({
               type="button"
               className="wb-btn"
               onClick={async () => {
+                const validated = validateJsonParamsInput(ctParams);
+                if (!validated.ok) {
+                  setCustomNotice({ tone: "danger", text: validated.error });
+                  return;
+                }
                 try {
-                  const params = JSON.parse(ctParams || "{}") as Record<string, unknown>;
+                  const params = validated.value;
                   const res = await invokeNative<CustomToolDryRunItem>("dry_run_custom_tool_cmd", {
                     kind: ctKind,
                     template: { method: "GET", target: ctTarget, body: "" },
@@ -410,6 +539,59 @@ export function PluginSidebar({
               }}
             >
               Dry-Run
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={ctExecBusy}
+              aria-busy={ctExecBusy || undefined}
+              onClick={async () => {
+                const validated = validateJsonParamsInput(ctParams);
+                if (!validated.ok) {
+                  setCustomNotice({ tone: "danger", text: validated.error });
+                  return;
+                }
+                setCtExecBusy(true);
+                setCustomNotice(null);
+                try {
+                  const res = await invokeNative<CustomToolExecutionResult>(
+                    "execute_custom_tool_cmd",
+                    {
+                      kind: ctKind,
+                      template: { method: "GET", target: ctTarget, body: "" },
+                      params: validated.value,
+                    },
+                  );
+                  if (!mountedRef.current) {
+                    return;
+                  }
+                  setCtExecResult(
+                    res ?? {
+                      kind: ctKind,
+                      rendered_target: ctTarget,
+                      policy_decision: "allow",
+                      http_status: ctKind === "http" ? 200 : null,
+                      exit_code: ctKind === "command" ? 0 : null,
+                      stdout: `Preview mode: live execution runs inside Penta.app (${ctKind}: ${ctTarget}).`,
+                      stderr: "",
+                    },
+                  );
+                } catch (err) {
+                  if (mountedRef.current) {
+                    setCustomNotice({
+                      tone: "danger",
+                      text: `Execution error: ${String(err)}`,
+                    });
+                  }
+                } finally {
+                  if (mountedRef.current) {
+                    setCtExecBusy(false);
+                  }
+                }
+              }}
+            >
+              <PlayIcon size={12} aria-hidden="true" />
+              {ctExecBusy ? "Running..." : "Execute"}
             </button>
             <button
               type="button"
@@ -481,6 +663,111 @@ export function PluginSidebar({
               title={`Policy: ${ctDryRun.policy_decision.toUpperCase()} (${ctDryRun.rendered_target})`}
               description={ctDryRun.policy_reason}
             />
+          )}
+          {ctExecResult && (
+            <section
+              aria-label="Custom tool execution output"
+              className="pro-card"
+              style={{
+                padding: "var(--space-sm)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-xs)",
+              }}
+            >
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <div className="wb-toolbar-group" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: "var(--text-xs)" }}>Execution output</strong>
+                  {(ctExecResult.http_status ?? ctExecResult.status_code) != null && (
+                    <RuneBadge variant="info" mono>
+                      HTTP {ctExecResult.http_status ?? ctExecResult.status_code}
+                    </RuneBadge>
+                  )}
+                  {ctExecResult.exit_code != null && (
+                    <RuneBadge variant={ctExecResult.exit_code === 0 ? "ok" : "danger"} mono>
+                      exit {ctExecResult.exit_code}
+                    </RuneBadge>
+                  )}
+                  {ctExecResult.policy_decision && (
+                    <RuneBadge
+                      variant={ctExecResult.policy_decision === "allow" ? "ok" : "warn"}
+                      mono
+                    >
+                      {ctExecResult.policy_decision}
+                    </RuneBadge>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs wb-btn-ghost"
+                  onClick={() => setCtExecResult(null)}
+                >
+                  Clear
+                </button>
+              </div>
+              {ctExecResult.rendered_target && (
+                <div
+                  className="mono"
+                  style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                >
+                  {ctExecResult.rendered_target}
+                </div>
+              )}
+              {(ctExecResult.stdout || ctExecResult.body) && (
+                <div>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: "var(--text-2xs)",
+                      color: "var(--ink-muted)",
+                      marginBottom: 2,
+                    }}
+                  >
+                    stdout
+                  </div>
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-primary)",
+                      background: "var(--bg-surface)",
+                      padding: "var(--space-xs)",
+                      borderRadius: "var(--radius-sm)",
+                      overflowX: "auto",
+                      maxHeight: 220,
+                    }}
+                  >
+                    {boundOutputText(ctExecResult.stdout || ctExecResult.body || "")}
+                  </pre>
+                </div>
+              )}
+              {ctExecResult.stderr && (
+                <div>
+                  <div
+                    className="mono"
+                    style={{ fontSize: "var(--text-2xs)", color: "var(--danger)", marginBottom: 2 }}
+                  >
+                    stderr
+                  </div>
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      fontSize: "var(--text-xs)",
+                      color: "var(--danger)",
+                      background: "var(--bg-surface)",
+                      padding: "var(--space-xs)",
+                      borderRadius: "var(--radius-sm)",
+                      overflowX: "auto",
+                      maxHeight: 160,
+                    }}
+                  >
+                    {boundOutputText(ctExecResult.stderr)}
+                  </pre>
+                </div>
+              )}
+            </section>
           )}
           {customTools.length > 0 && (
             <table className="wb-table">
@@ -752,10 +1039,20 @@ export function PluginSidebar({
                       >
                         <td>
                           <div
-                            className="mono"
-                            style={{ fontWeight: 600, color: "var(--ink-bright)" }}
+                            className="wb-toolbar-group"
+                            style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}
                           >
-                            {p.id}
+                            <span
+                              className="mono"
+                              style={{ fontWeight: 600, color: "var(--ink-bright)" }}
+                            >
+                              {p.id}
+                            </span>
+                            {isOfflineStaticPlugin(p) && (
+                              <RuneBadge variant="info" mono>
+                                Offline Static
+                              </RuneBadge>
+                            )}
                           </div>
                           <div style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
                             {p.summary}
@@ -812,6 +1109,11 @@ export function PluginSidebar({
               <span>{selected ? `${selected.name} usage guide` : "Tool guide"}</span>
               {selected && (
                 <div className="wb-toolbar-group">
+                  {isOfflineStaticPlugin(selected) && (
+                    <RuneBadge variant="info" mono>
+                      Offline Static
+                    </RuneBadge>
+                  )}
                   <RuneBadge variant="subtle" mono>
                     Tier {selected.tier}
                   </RuneBadge>

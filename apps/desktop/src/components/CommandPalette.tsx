@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { useFlipIndicator } from "../lib/useFlipSlide";
-import { MagnifierIcon } from "./PentaIcons";
+import { InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
 import { RuneKeybind } from "./RunePrimitives";
 
 export interface PaletteAction {
@@ -21,10 +21,32 @@ export interface PaletteAction {
   run: () => void;
 }
 
+export interface SideQuestionShortcutResult {
+  isShortcut: boolean;
+  question: string;
+}
+
+/**
+ * Detect `/btw` or `/btw <question>` shortcuts typed directly in the Command Palette.
+ */
+export function parseSideQuestionShortcut(query: string): SideQuestionShortcutResult {
+  const trimmed = query.trim();
+  const match = /^\/btw(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!match) {
+    return { isShortcut: false, question: "" };
+  }
+  return {
+    isShortcut: true,
+    question: (match[1] ?? "").trim(),
+  };
+}
+
 interface Props {
   open: boolean;
   actions: PaletteAction[];
   onClose: () => void;
+  onOpenSideQuestion?: (initialQuestion?: string) => void;
+  initialQuery?: string;
 }
 
 function fuzzyScore(query: string, text: string): number {
@@ -85,10 +107,16 @@ function renderHighlighted(label: string, query: string): ReactNode {
   return out;
 }
 
-export function CommandPalette({ open, actions, onClose }: Props) {
+export function CommandPalette({
+  open,
+  actions,
+  onClose,
+  onOpenSideQuestion,
+  initialQuery = "",
+}: Props) {
   const baseId = useId();
   const listboxId = `${baseId}-listbox`;
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [cursor, setCursor] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -104,7 +132,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
       if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
         prevFocusRef.current = document.activeElement;
       }
-      setQuery("");
+      setQuery(initialQuery);
       setCursor(0);
       const rafId = requestAnimationFrame(() => inputRef.current?.focus());
       return () => cancelAnimationFrame(rafId);
@@ -116,7 +144,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
       target?.focus();
     }
     return undefined;
-  }, [open]);
+  }, [open, initialQuery]);
 
   useEffect(() => {
     if (!open) {
@@ -163,12 +191,56 @@ export function CommandPalette({ open, actions, onClose }: Props) {
     return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
   }, [open, onClose]);
 
+  const btwShortcut = useMemo(() => parseSideQuestionShortcut(query), [query]);
+
   const filtered = useMemo(() => {
     const q = query.trim();
-    if (!q) {
-      return actions;
+    const hasExistingBtw = actions.some((a) => a.id === "btw-side-question");
+    const btwBaseAction: PaletteAction = {
+      id: "btw-side-question",
+      label: "Ask Side-Question (/btw)",
+      group: "Side Question",
+      keywords: "/btw btw side question read-only ask drawer",
+      icon: <InfoCircleIcon size={14} aria-hidden="true" />,
+      shortcut: "/btw",
+      run: () => onOpenSideQuestion?.(),
+    };
+
+    if (btwShortcut.isShortcut) {
+      const shortcutActions: PaletteAction[] = [];
+      if (btwShortcut.question.length > 0) {
+        shortcutActions.push({
+          id: "btw-side-question-query",
+          label: `Ask /btw: ${btwShortcut.question}`,
+          group: "Side Question",
+          keywords: "/btw side question ask",
+          icon: <InfoCircleIcon size={14} aria-hidden="true" />,
+          shortcut: "↵",
+          run: () => onOpenSideQuestion?.(btwShortcut.question),
+        });
+      }
+      if (!hasExistingBtw) {
+        shortcutActions.push(btwBaseAction);
+      }
+      const otherMatches = actions
+        .map((a) => ({
+          action: a,
+          score: Math.max(
+            fuzzyScore(q, a.label),
+            fuzzyScore(q, `${a.group} ${a.label} ${a.keywords ?? ""}`) - 12,
+          ),
+        }))
+        .filter((entry) => entry.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((entry) => entry.action);
+      return [...shortcutActions, ...otherMatches];
     }
-    return actions
+
+    const pool = onOpenSideQuestion && !hasExistingBtw ? [...actions, btwBaseAction] : actions;
+    if (!q) {
+      return pool;
+    }
+    return pool
       .map((a) => ({
         action: a,
         score: Math.max(
@@ -179,7 +251,7 @@ export function CommandPalette({ open, actions, onClose }: Props) {
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
       .map((entry) => entry.action);
-  }, [actions, query]);
+  }, [actions, btwShortcut, onOpenSideQuestion, query]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, Array<{ action: PaletteAction; flatIndex: number }>>();
@@ -261,12 +333,18 @@ export function CommandPalette({ open, actions, onClose }: Props) {
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setCursor((c) => Math.max(0, c - 1));
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                setCursor(0);
+              } else if (e.key === "End") {
+                e.preventDefault();
+                setCursor(Math.max(0, filtered.length - 1));
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 execute(filtered[clampedCursor]);
               }
             }}
-            placeholder="Search views, splits, daemons, or actions…"
+            placeholder="Search views, splits, daemons, actions, or /btw…"
           />
           <span className="wb-palette-count" aria-live="polite">
             {filtered.length}
@@ -321,7 +399,14 @@ export function CommandPalette({ open, actions, onClose }: Props) {
                     <span className="wb-palette-item-main">
                       {action.icon && <span className="wb-palette-icon">{action.icon}</span>}
                       <span className="wb-palette-label">
-                        {renderHighlighted(action.label, query)}
+                        {renderHighlighted(
+                          action.label,
+                          action.id === "btw-side-question-query"
+                            ? btwShortcut.question
+                            : action.id === "btw-side-question" && btwShortcut.isShortcut
+                              ? "/btw"
+                              : query,
+                        )}
                       </span>
                     </span>
                     {action.shortcut && <RuneKeybind shortcut={action.shortcut} />}
