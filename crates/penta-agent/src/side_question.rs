@@ -10,6 +10,9 @@ use crate::autonomous::{AgentMessage, HttpLlmBackend, LlmBackend};
 use crate::knowledge::search_knowledge;
 use crate::llm::ModelProfile;
 
+/// Maximum total byte length of a nonce-framed `/btw` workspace snapshot.
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideQuestionResponse {
     pub answer: String,
@@ -17,6 +20,19 @@ pub struct SideQuestionResponse {
     pub findings_count: usize,
     pub traffic_count: usize,
     pub coverage_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_error: Option<String>,
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Build a bounded, nonce-framed read-only snapshot of the current workspace for `/btw` Q&A.
@@ -66,7 +82,16 @@ pub fn build_side_question_snapshot(
     }
 
     let nonce = generate_run_nonce();
-    let framed = frame_untrusted_output(&nonce, "workspace_snapshot", &raw);
+    let empty_frame = frame_untrusted_output(&nonce, "workspace_snapshot", "");
+    let suffix = "\n...[snapshot truncated to size limit]";
+    let max_raw_bytes = MAX_SNAPSHOT_BYTES.saturating_sub(empty_frame.len());
+    let bounded_raw = if raw.len() > max_raw_bytes {
+        let keep = max_raw_bytes.saturating_sub(suffix.len());
+        format!("{}{suffix}", truncate_utf8_bytes(&raw, keep))
+    } else {
+        raw
+    };
+    let framed = frame_untrusted_output(&nonce, "workspace_snapshot", &bounded_raw);
     (framed, findings.len(), traffic.len(), coverage.len())
 }
 
@@ -82,6 +107,8 @@ pub async fn answer_side_question(
     let (snapshot, findings_count, traffic_count, coverage_count) =
         build_side_question_snapshot(store, scope);
 
+    let mut llm_error: Option<String> = None;
+
     if let Some(model_profile) = profile {
         let backend = HttpLlmBackend::new(model_profile, api_key);
         let messages = vec![
@@ -92,16 +119,23 @@ pub async fn answer_side_question(
                 content: format!("{snapshot}\n\nOperator question: {question}"),
             },
         ];
-        if let Ok(turn) = backend.complete(&messages, &[]).await
-            && !turn.content.trim().is_empty()
-        {
-            return SideQuestionResponse {
-                answer: turn.content,
-                used_llm: true,
-                findings_count,
-                traffic_count,
-                coverage_count,
-            };
+        match backend.complete(&messages, &[]).await {
+            Ok(turn) if !turn.content.trim().is_empty() => {
+                return SideQuestionResponse {
+                    answer: turn.content,
+                    used_llm: true,
+                    findings_count,
+                    traffic_count,
+                    coverage_count,
+                    llm_error: None,
+                };
+            }
+            Ok(_) => {
+                llm_error = Some("LLM provider returned an empty response".to_string());
+            }
+            Err(err) => {
+                llm_error = Some(err.to_string().chars().take(240).collect());
+            }
         }
     }
 
@@ -115,6 +149,9 @@ pub async fn answer_side_question(
             scope.allow_hosts().join(", ")
         }
     );
+    if let Some(reason) = &llm_error {
+        answer.push_str(&format!("- **LLM Fallback Reason:** {reason}\n"));
+    }
     if !taxonomy_hits.is_empty() {
         answer.push_str("\n### Matching Reference Guidance\n");
         for hit in taxonomy_hits {
@@ -135,12 +172,17 @@ pub async fn answer_side_question(
         findings_count,
         traffic_count,
         coverage_count,
+        llm_error,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::LlmProviderKind;
+    use penta_core::FindingRecord;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn offline_side_question_reads_snapshot_without_mutating_state()
@@ -156,8 +198,75 @@ mod tests {
         )
         .await;
         assert!(!resp.used_llm);
+        assert!(resp.llm_error.is_none());
         assert!(resp.answer.contains("CWE-639"));
         assert_eq!(resp.findings_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_caps_total_size_on_utf8_boundary_while_preserving_framing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let giant_title = "🔒".repeat(1_500); // 6,000 bytes per finding
+        for i in 0..10 {
+            store.upsert_finding(&FindingRecord {
+                id: format!("F-{i}"),
+                title: giant_title.clone(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "summary".to_string(),
+                poc_script: None,
+                created_at_ms: i,
+            })?;
+        }
+        let scope = ScopePolicy::new(vec!["example.com".to_string()], vec![], false);
+        let (snapshot, findings_count, _, _) = build_side_question_snapshot(&store, &scope);
+        assert_eq!(findings_count, 10);
+        assert!(
+            snapshot.len() <= MAX_SNAPSHOT_BYTES,
+            "snapshot len {} exceeded MAX_SNAPSHOT_BYTES {}",
+            snapshot.len(),
+            MAX_SNAPSHOT_BYTES
+        );
+        assert!(snapshot.contains("[snapshot truncated to size limit]"));
+        assert!(snapshot.contains("</untrusted_data nonce="));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn side_question_surfaces_llm_failure_telemetry_on_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                    )
+                    .await;
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let scope = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let profile = ModelProfile {
+            id: "failing-llm".to_string(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: format!("http://{addr}/v1/chat/completions"),
+            model: "gpt-test".to_string(),
+        };
+
+        let resp = answer_side_question("What failed?", &store, &scope, Some(profile), None).await;
+        assert!(!resp.used_llm);
+        assert!(resp.llm_error.as_deref().is_some_and(|e| e.contains("503")));
+        assert!(resp.answer.contains("LLM Fallback Reason"));
         Ok(())
     }
 }

@@ -95,10 +95,12 @@ struct LabState {
 }
 
 /// Running loopback practice lab server handle.
+/// Automatically shuts down and aborts the background server task on `Drop`.
 #[derive(Debug)]
 pub struct RunningLab {
     pub addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningLab {
@@ -110,6 +112,20 @@ impl RunningLab {
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for RunningLab {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
     }
 }
@@ -149,7 +165,7 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
@@ -160,6 +176,7 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
     Ok(RunningLab {
         addr,
         shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
     })
 }
 
@@ -376,6 +393,31 @@ mod tests {
         assert!(r4.contains("<svg/onload=alert(1)>"));
 
         lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_running_lab_aborts_background_server_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+        let resp = raw_get(addr, "/", None).await?;
+        assert!(resp.contains("Penta Local Practice Lab"));
+
+        // Drop without calling .shutdown() -> Drop must abort the server and close the listener
+        drop(lab);
+        let mut closed = false;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if TcpStream::connect(addr).await.is_err() {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "practice lab listener should stop accepting connections after Drop"
+        );
         Ok(())
     }
 }

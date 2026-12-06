@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use penta_core::{Actor, EventBus, EventKind};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -16,8 +16,29 @@ pub enum PtyError {
     Open(String),
     #[error("failed to spawn shell: {0}")]
     Spawn(String),
+    #[error("invalid PTY dimensions: cols={cols}, rows={rows}")]
+    InvalidSize { cols: u16, rows: u16 },
+    #[error("unsafe command rejected for review paste: {0}")]
+    UnsafeCommand(String),
     #[error("PTY I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Validate a command before pasting into a live PTY for human review (never auto-executed).
+/// Strips trailing `\r`/`\n` and fails closed if any embedded newline, Unicode line separator,
+/// or control character (other than horizontal tab) remains.
+pub fn validate_command_for_review(command: &str) -> Result<&str, PtyError> {
+    let trimmed = command.trim_end_matches(['\r', '\n']);
+    if trimmed.chars().any(|c| {
+        matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+            || (c.is_control() && c != '\t')
+    }) {
+        return Err(PtyError::UnsafeCommand(
+            "embedded newline or control character forbidden in paste_command_for_review"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Configuration for spawning a workspace-scoped terminal session.
@@ -63,19 +84,42 @@ impl PtyConfig {
 }
 
 /// Live cross-OS PTY terminal handle connected to `EventBus`.
+/// Terminates the spawned child shell cleanly on `Drop` so closing a terminal never leaks orphans.
 pub struct PtySession {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    child_pid: Option<u32>,
     bus: EventBus,
 }
 
 impl std::fmt::Debug for PtySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtySession").finish_non_exhaustive()
+        f.debug_struct("PtySession")
+            .field("child_pid", &self.child_pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let mut guard = self
+            .killer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut killer) = guard.take() {
+            let _ = killer.kill();
+        }
     }
 }
 
 impl PtySession {
+    /// Return the OS process ID of the spawned shell child process, if available.
+    #[must_use]
+    pub const fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
     /// Spawn a real interactive shell inside `config.working_dir` and return the session + output stream.
     pub fn spawn(
         config: &PtyConfig,
@@ -84,8 +128,8 @@ impl PtySession {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: config.rows,
-                cols: config.cols,
+                rows: config.rows.max(1),
+                cols: config.cols.max(1),
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -102,6 +146,8 @@ impl PtySession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| PtyError::Spawn(e.to_string()))?;
+        let child_pid = child.process_id();
+        let killer = child.clone_killer();
         drop(pair.slave);
 
         let mut reader = pair
@@ -147,6 +193,8 @@ impl PtySession {
             Self {
                 master: Arc::new(Mutex::new(pair.master)),
                 writer: Arc::new(Mutex::new(writer)),
+                killer: Mutex::new(Some(killer)),
+                child_pid,
                 bus,
             },
             rx,
@@ -166,20 +214,24 @@ impl PtySession {
 
     /// Paste a Mentor Lens suggested command into the terminal **without** pressing Enter,
     /// so beginners can inspect every flag and execute it manually.
+    /// Rejects any embedded newline (`\r`/`\n`) or control character to prevent auto-execution.
     pub fn paste_command_for_review(&self, command: &str) -> Result<(), PtyError> {
-        let trimmed = command.trim_end_matches(['\r', '\n']);
-        self.write_input(trimmed.as_bytes())?;
+        let safe_cmd = validate_command_for_review(command)?;
+        self.write_input(safe_cmd.as_bytes())?;
         self.bus.publish_with_payload(
             Actor::Agent,
             EventKind::MentorExplanationReady,
-            format!("Pasted command for review: {trimmed}"),
-            json!({ "command": trimmed, "auto_executed": false }),
+            format!("Pasted command for review: {safe_cmd}"),
+            json!({ "command": safe_cmd, "auto_executed": false }),
         );
         Ok(())
     }
 
-    /// Resize the PTY grid when the user drags a split pane.
+    /// Resize the PTY grid when the user drags a split pane. Rejects zero-width or zero-height sizes.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
+        if cols == 0 || rows == 0 {
+            return Err(PtyError::InvalidSize { cols, rows });
+        }
         let master = self
             .master
             .lock()
@@ -314,6 +366,87 @@ mod tests {
             plain.contains("PENTA_PTY_OK"),
             "expected PENTA_PTY_OK in PTY output, got raw={captured:?} plain={plain:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn validate_command_for_review_rejects_embedded_newlines_and_control_chars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(validate_command_for_review("echo hello")?, "echo hello");
+        assert_eq!(
+            validate_command_for_review("curl -i http://127.0.0.1:3000\r\n")?,
+            "curl -i http://127.0.0.1:3000"
+        );
+        assert!(matches!(
+            validate_command_for_review("echo ok\nrm -rf /"),
+            Err(PtyError::UnsafeCommand(_))
+        ));
+        assert!(matches!(
+            validate_command_for_review("echo ok\rwhoami"),
+            Err(PtyError::UnsafeCommand(_))
+        ));
+        assert!(matches!(
+            validate_command_for_review("echo ok\x1b[31m"),
+            Err(PtyError::UnsafeCommand(_))
+        ));
+        assert!(matches!(
+            validate_command_for_review("echo ok\u{2028}id"),
+            Err(PtyError::UnsafeCommand(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pty_paste_blocks_injection_resize_rejects_zero_and_drop_kills_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bus = EventBus::new();
+        let mut events = bus.subscribe();
+        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        let (session, mut rx) = PtySession::spawn(&cfg, bus)?;
+
+        // Reject zero dimensions cleanly
+        assert!(matches!(
+            session.resize(0, 0),
+            Err(PtyError::InvalidSize { cols: 0, rows: 0 })
+        ));
+        assert!(matches!(
+            session.resize(80, 0),
+            Err(PtyError::InvalidSize { cols: 80, rows: 0 })
+        ));
+        assert!(matches!(
+            session.resize(0, 24),
+            Err(PtyError::InvalidSize { cols: 0, rows: 24 })
+        ));
+        session.resize(100, 30)?;
+
+        // Embedded newline paste must fail closed before writing to PTY
+        assert!(matches!(
+            session.paste_command_for_review("echo INJECTED_RUN\nwhoami"),
+            Err(PtyError::UnsafeCommand(_))
+        ));
+
+        // Dropping session without calling exit must kill the child shell cleanly
+        drop(session);
+
+        // Drain rx until closed (EOF from killed child) within bounded timeout
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "PTY output stream should close after Drop");
+
+        // Confirm TerminalCommandFinished event is published
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(ev) = events.recv().await {
+                if ev.kind == EventKind::TerminalCommandFinished {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(finished, "expected TerminalCommandFinished event on Drop");
         Ok(())
     }
 }
