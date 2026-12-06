@@ -1,0 +1,79 @@
+apiVersion: penta/v1
+id: capa
+name: capa
+version: 9.1.0
+summary: Mandiant Capa capability detector mapping PE, ELF, and .NET binaries to MITRE ATT&CK and MBC behaviors.
+suite: dfir-purple
+license: Apache-2.0
+
+capabilities:
+  - capability-detect
+  - attack-mapping
+  - dfir-triage
+
+suggest_when:
+  tech:
+    - pe
+    - elf
+    - dotnet
+  asset_types:
+    - binary_artifact
+    - detection_rule
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: capa
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-macos.zip
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000010"
+      linux-amd64:
+        url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-linux.zip
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000011"
+
+actions:
+  - name: detect_capabilities
+    description: Identify binary capabilities and map them to MITRE ATT&CK and MBC in JSON format.
+    risk: passive
+    args_template:
+      - "-j"
+      - "{{artifact_path}}"
+    params:
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: attack_capabilities
+
+  - name: detect_capabilities_with_rules
+    description: Analyze a binary using a pinned offline capa-rules directory in JSON format.
+    risk: passive
+    args_template:
+      - "-j"
+      - "-r"
+      - "{{rules_dir}}"
+      - "{{artifact_path}}"
+    params:
+      rules_dir:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: attack_capabilities
+
+guide: GUIDE.md

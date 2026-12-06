@@ -338,10 +338,10 @@ guide: GUIDE.md
 }
 
 #[test]
-fn all_eleven_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::error::Error>>
+fn all_fourteen_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::error::Error>>
 {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
-    let mut loaded = 0usize;
+    let mut loaded_ids = std::collections::BTreeSet::new();
     for entry in fs::read_dir(&examples_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -352,9 +352,19 @@ fn all_eleven_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn 
                 "plugin '{}' GUIDE.md must not be empty",
                 manifest.id
             );
-            loaded += 1;
+            loaded_ids.insert(manifest.id);
         }
     }
-    assert_eq!(loaded, 11, "expected all 11 shipped plugins to validate");
+    assert_eq!(
+        loaded_ids.len(),
+        14,
+        "expected all 14 shipped plugins to validate"
+    );
+    for required in ["kraftwerk", "floss", "capa"] {
+        assert!(
+            loaded_ids.contains(required),
+            "expected shipped plugin '{required}' to load and validate"
+        );
+    }
     Ok(())
 }

@@ -223,6 +223,45 @@
       "suggest_tech": ["elf", "pe", "firmware"],
       "manifest_path": "examples/plugins/yara-x/plugin.yaml",
       "ephemeral_supported": true
+    },
+    {
+      "id": "kraftwerk",
+      "name": "kraftwerk",
+      "version": "0.1.0",
+      "summary": "Offline MLIR-based binary, DEX, JS, and Wasm lifter and deobfuscator for static reverse engineering.",
+      "suite": "client-binary",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["binary-lift", "deobfuscate", "static-binary-re"],
+      "suggest_tech": ["elf", "pe", "macho", "dex", "wasm"],
+      "manifest_path": "examples/plugins/kraftwerk/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "floss",
+      "name": "floss",
+      "version": "3.1.1",
+      "summary": "Mandiant FLARE Obfuscated String Solver for extracting static, stack, tight, and decoded strings offline.",
+      "suite": "dfir-purple",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["string-deobfuscate", "dfir-triage", "malware-strings"],
+      "suggest_tech": ["pe", "elf", "shellcode", "dotnet"],
+      "manifest_path": "examples/plugins/floss/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "capa",
+      "name": "capa",
+      "version": "9.1.0",
+      "summary": "Mandiant Capa capability detector mapping PE, ELF, and .NET binaries to MITRE ATT&CK and MBC behaviors.",
+      "suite": "dfir-purple",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["capability-detect", "attack-mapping", "dfir-triage"],
+      "suggest_tech": ["pe", "elf", "dotnet"],
+      "manifest_path": "examples/plugins/capa/plugin.yaml",
+      "ephemeral_supported": true
     }
   ]
 }
