@@ -25,7 +25,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 thiserror = "2"
 tracing = "0.1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 blake3 = "1.8"
 petgraph = "0.8"
 hickory-resolver = "0.25"
