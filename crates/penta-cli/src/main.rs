@@ -7,20 +7,22 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
-    ReplayLlmBackend, run_autonomous_loop, run_two_phase_assessment,
+    ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
+    run_two_phase_assessment,
 };
 use penta_core::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
     FindingRetestInput, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
     enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, import_traffic_har, init_workspace,
-    load_manifest, redact_enriched_findings,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
+    init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request};
@@ -44,6 +46,7 @@ const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WORKFLOW_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_HAR_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_INGEST_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -197,6 +200,28 @@ enum Commands {
     Suite {
         #[command(subcommand)]
         action: SuiteCommands,
+    },
+    /// Manage workspace storage hygiene: purge captured traffic and garbage-collect unreferenced blobs.
+    Storage {
+        #[command(subcommand)]
+        action: StorageCommands,
+    },
+    /// Export, verify, and restore portable BLAKE3-verified `.tar.gz` workspace archives.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveCommands,
+    },
+    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`) into the workspace ledger.
+    Ingest {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, value_enum)]
+        format: IngestFormat,
+        #[arg(long)]
+        input: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Print CLI version.
     Version,
@@ -456,6 +481,83 @@ enum SuiteCommands {
         #[arg(long, default_value = "registry/registry.json")]
         registry: PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum StorageCommands {
+    /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire workspace.
+    Purge {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Purge only traffic matching this exact host (mutually exclusive with --all).
+        #[arg(long)]
+        host: Option<String>,
+        /// Purge all captured traffic records in the workspace (mutually exclusive with --host).
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compact SQLite storage (FTS5 optimize + VACUUM) and garbage-collect unreferenced BLAKE3 blobs.
+    Gc {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchiveCommands {
+    /// Export a workspace into a BLAKE3-verified `.tar.gz` archive (0o600 on Unix, refuses symlink targets).
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify a `.tar.gz` workspace archive's manifest, paths, and BLAKE3 checksums without leaving unpacked files on disk.
+    Verify {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Restore a verified `.tar.gz` workspace archive into a destination directory (refuses symlink destinations).
+    Restore {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        dest: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum IngestFormat {
+    Nmap,
+    Nuclei,
+    Httpx,
+    Ffuf,
+}
+
+impl From<IngestFormat> for ScanFormat {
+    fn from(value: IngestFormat) -> Self {
+        match value {
+            IngestFormat::Nmap => Self::NmapXml,
+            IngestFormat::Nuclei => Self::NucleiJsonl,
+            IngestFormat::Httpx => Self::HttpxJson,
+            IngestFormat::Ffuf => Self::FfufJson,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1019,6 +1121,395 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct EphemeralTempDir {
+    path: PathBuf,
+}
+
+impl EphemeralTempDir {
+    fn create(prefix: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("penta-{prefix}-{pid}-{nanos}-{seq}"));
+            match create_private_dir_exclusive(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create ephemeral verification directory '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique ephemeral verification directory".to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn ensure_not_symlink_output_path(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write archive to symlink output path '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to write archive to directory output path '{}'",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to inspect archive output path '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn ensure_not_symlink_restore_dest(dest: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to restore archive into symlink destination '{}'",
+                    dest.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "refusing to restore archive into non-directory path '{}'",
+                    dest.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect restore destination '{}': {err}",
+            dest.display()
+        )),
+    }
+}
+
+fn ensure_archive_file_readable(archive: &Path) -> Result<(), String> {
+    let meta = fs::metadata(archive)
+        .map_err(|e| format!("failed to inspect archive '{}': {e}", archive.display()))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "refusing to read directory '{}' as an archive",
+            archive.display()
+        ));
+    }
+    Ok(())
+}
+
+fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
+    match action {
+        StorageCommands::Purge {
+            workspace,
+            host,
+            all,
+            json: as_json,
+        } => {
+            let scope = match (host.as_deref(), all) {
+                (Some(_), true) => {
+                    return Err("specify either --host <HOST> or --all, not both".to_string());
+                }
+                (None, false) => {
+                    return Err("either --host <HOST> or --all is required".to_string());
+                }
+                (Some(raw_host), false) => {
+                    let trimmed = raw_host.trim();
+                    if trimmed.is_empty() {
+                        return Err("--host must not be empty".to_string());
+                    }
+                    Some(trimmed.to_string())
+                }
+                (None, true) => None,
+            };
+
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let (deleted_traffic, scope_label) = match scope {
+                Some(target_host) => {
+                    let deleted = store
+                        .purge_traffic_by_host(&target_host)
+                        .map_err(|e| e.to_string())?;
+                    (deleted, format!("host:{target_host}"))
+                }
+                None => {
+                    let deleted = store.purge_all_traffic().map_err(|e| e.to_string())?;
+                    (deleted, "all".to_string())
+                }
+            };
+
+            if as_json {
+                let out = serde_json::json!({
+                    "deleted_traffic": deleted_traffic,
+                    "scope": scope_label,
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Purged {deleted_traffic} traffic record(s) (scope={scope_label}) from {}",
+                    layout.root.display()
+                );
+            }
+            Ok(())
+        }
+        StorageCommands::Gc {
+            workspace,
+            json: as_json,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let referenced = store.referenced_blob_hashes().map_err(|e| e.to_string())?;
+            let blob_gc = blobs
+                .gc_unreferenced(&referenced)
+                .map_err(|e| e.to_string())?;
+            let db_bytes_before = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
+            store.compact_storage().map_err(|e| e.to_string())?;
+            let db_bytes_after = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
+            let db_bytes_reclaimed = db_bytes_before.saturating_sub(db_bytes_after);
+
+            if as_json {
+                let out = serde_json::json!({
+                    "blobs_removed": blob_gc.files_removed,
+                    "blob_bytes_freed": blob_gc.bytes_freed,
+                    "blobs_retained": blob_gc.files_retained,
+                    "blob_bytes_retained": blob_gc.bytes_retained,
+                    "referenced_blob_count": referenced.len(),
+                    "db_compacted": true,
+                    "db_bytes_before": db_bytes_before,
+                    "db_bytes_after": db_bytes_after,
+                    "db_bytes_reclaimed": db_bytes_reclaimed,
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Storage GC complete for {}: removed {} unreferenced blob(s) ({} bytes freed, {} retained); compacted SQLite DB ({} -> {} bytes, {} bytes reclaimed)",
+                    layout.root.display(),
+                    blob_gc.files_removed,
+                    blob_gc.bytes_freed,
+                    blob_gc.files_retained,
+                    db_bytes_before,
+                    db_bytes_after,
+                    db_bytes_reclaimed
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
+    match action {
+        ArchiveCommands::Export {
+            workspace,
+            out,
+            json: as_json,
+        } => {
+            if !workspace.is_dir() {
+                return Err(format!(
+                    "workspace directory '{}' does not exist or is not a directory",
+                    workspace.display()
+                ));
+            }
+            let existed_before = ensure_not_symlink_output_path(&out)?;
+            let export_target = match out.parent() {
+                Some(parent) if parent.as_os_str().is_empty() => Path::new(".").join(&out),
+                _ => out.clone(),
+            };
+            if let Some(parent) = export_target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create parent directory for archive '{}': {e}",
+                        out.display()
+                    )
+                })?;
+            }
+            write_private_no_symlink(&export_target, &[])?;
+
+            let summary = match export_workspace_archive(&workspace, &export_target, now_epoch_ms())
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if !existed_before {
+                        let _ = fs::remove_file(&export_target);
+                    }
+                    return Err(err.to_string());
+                }
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&export_target, fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        format!(
+                            "failed to set 0o600 permissions on archive '{}': {e}",
+                            out.display()
+                        )
+                    },
+                )?;
+            }
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "exported": true,
+                    "archive_path": out.display().to_string(),
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Exported workspace archive to {} ({} file(s), {} bytes, blake3:{})",
+                    out.display(),
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+        ArchiveCommands::Verify {
+            archive,
+            json: as_json,
+        } => {
+            ensure_archive_file_readable(&archive)?;
+            let ephemeral = EphemeralTempDir::create("archive-verify")?;
+            let summary =
+                restore_workspace_archive(&archive, ephemeral.path()).map_err(|e| e.to_string())?;
+            drop(ephemeral);
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "verified": true,
+                    "archive_path": summary.archive_path,
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Archive OK: {} ({} file(s), {} bytes, blake3:{})",
+                    summary.archive_path,
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+        ArchiveCommands::Restore {
+            archive,
+            dest,
+            json: as_json,
+        } => {
+            ensure_archive_file_readable(&archive)?;
+            ensure_not_symlink_restore_dest(&dest)?;
+            let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "restored": true,
+                    "archive_path": summary.archive_path,
+                    "dest": dest.display().to_string(),
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Restored archive {} to {} ({} file(s), {} bytes, blake3:{})",
+                    summary.archive_path,
+                    dest.display(),
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn execute_ingest_cmd(
+    workspace: &Path,
+    format: IngestFormat,
+    input: &Path,
+    as_json: bool,
+) -> Result<(), String> {
+    let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let report = ingest_scan_output(format.into(), &raw, &store)?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "Ingested {} scan from {}: {} asset(s), {} finding(s) ({} deduplicated), {} coverage entry(ies)",
+            report.format,
+            input.display(),
+            report.assets_added,
+            report.findings_added,
+            report.findings_deduplicated,
+            report.coverage_added
+        );
+    }
+    Ok(())
 }
 
 fn render_workspace_export(
@@ -1769,6 +2260,14 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Storage { action } => execute_storage_cmd(action),
+        Commands::Archive { action } => execute_archive_cmd(action),
+        Commands::Ingest {
+            workspace,
+            format,
+            input,
+            json: as_json,
+        } => execute_ingest_cmd(&workspace, format, &input, as_json),
     }
 }
 
