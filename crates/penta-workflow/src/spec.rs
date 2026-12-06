@@ -1,6 +1,6 @@
 //! Declarative `workflow.yaml` (`apiVersion: penta/workflow/v1`) schema and `petgraph` DAG validator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use penta_policy::ActionRisk;
 use petgraph::algo::{is_cyclic_directed, toposort};
@@ -247,6 +247,35 @@ impl WorkflowSpec {
             .filter_map(|idx| graph.node_weight(idx).cloned())
             .collect())
     }
+
+    /// Return all transitive downstream node IDs reachable from `node_id` (excluding `node_id`).
+    #[must_use]
+    pub fn downstream_dependents(&self, node_id: &str) -> BTreeSet<String> {
+        let adj: BTreeMap<&str, &[String]> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.next.as_slice()))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(children) = adj.get(node_id) {
+            for child in *children {
+                if child != node_id && visited.insert(child.clone()) {
+                    queue.push_back(child.as_str());
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(children) = adj.get(curr) {
+                for child in *children {
+                    if child != node_id && visited.insert(child.clone()) {
+                        queue.push_back(child.as_str());
+                    }
+                }
+            }
+        }
+        visited
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +322,67 @@ nodes:
             WorkflowSpec::from_yaml(cyclic_yaml),
             Err(WorkflowSpecError::CycleDetected)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_self_loop_and_orders_diamond_dag_with_downstream_dependents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let self_loop_yaml = r#"
+apiVersion: penta/workflow/v1
+id: self-loop
+name: Self Loop
+suite: app-web
+mode: deterministic
+nodes:
+  - id: a
+    kind: policy_lock
+    next: [a]
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_yaml(self_loop_yaml),
+            Err(WorkflowSpecError::CycleDetected)
+        ));
+
+        let diamond_yaml = r#"
+apiVersion: penta/workflow/v1
+id: diamond-dag
+name: Diamond DAG
+suite: app-web
+mode: hybrid
+nodes:
+  - id: root
+    kind: policy_lock
+    next: [left, right]
+  - id: left
+    kind: white_box_correlate
+    next: [join]
+  - id: right
+    kind: protect_scan
+    next: [join]
+  - id: join
+    kind: export_report
+"#;
+        let spec = WorkflowSpec::from_yaml(diamond_yaml)?;
+        let order = spec.validate()?;
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[0], "root");
+        assert_eq!(order[3], "join");
+        let pos = |id: &str| order.iter().position(|x| x == id);
+        assert!(pos("root") < pos("left"));
+        assert!(pos("root") < pos("right"));
+        assert!(pos("left") < pos("join"));
+        assert!(pos("right") < pos("join"));
+
+        assert_eq!(
+            spec.downstream_dependents("root"),
+            BTreeSet::from(["join".to_string(), "left".to_string(), "right".to_string()])
+        );
+        assert_eq!(
+            spec.downstream_dependents("left"),
+            BTreeSet::from(["join".to_string()])
+        );
+        assert!(spec.downstream_dependents("join").is_empty());
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use brush_parser::ast::{
 };
 use brush_parser::{Parser, ParserOptions};
 
-use crate::scope::{ActionRisk, PolicyDecision};
+use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
 const DENIED_BINARIES: &[&str] = &[
     "mkfs",
@@ -38,6 +38,14 @@ const INTRUSIVE_BINARIES: &[&str] = &[
     "wfuzz",
     "nmap",
     "masscan",
+    "gobuster",
+    "dirsearch",
+    "feroxbuster",
+    "wpscan",
+    "crackmapexec",
+    "netexec",
+    "hping3",
+    "zmap",
 ];
 
 const SENSITIVE_PATHS: &[&str] = &[
@@ -60,6 +68,25 @@ pub struct ExtractedCommand {
 /// Evaluate a shell command string uniformly using `brush-parser` AST traversal.
 #[must_use]
 pub fn evaluate_shell_command(command_line: &str) -> PolicyDecision {
+    evaluate_shell_command_inner(command_line, false)
+}
+
+/// Evaluate a shell command string against `ScopePolicy` (fail-closed under `passive_only_lock`).
+///
+/// When `policy.passive_only_lock()` is enabled:
+/// - All active/intrusive offensive tools (`sqlmap`, `nmap`, `ffuf`, `nuclei`, `hydra`, `nikto`,
+///   `masscan`, `gobuster`, `dirsearch`, `wfuzz`, `feroxbuster`, etc.) return `PolicyDecision::Deny`.
+/// - Mutating HTTP shell flags (`curl -X POST/PUT/PATCH/DELETE`, `curl -d`/`--data*`/`-F`/`-T`,
+///   `wget --post-data`/`--post-file`/`--method=POST`, etc.) return `PolicyDecision::Deny`.
+#[must_use]
+pub fn evaluate_shell_command_with_policy(
+    command_line: &str,
+    policy: &ScopePolicy,
+) -> PolicyDecision {
+    evaluate_shell_command_inner(command_line, policy.passive_only_lock())
+}
+
+fn evaluate_shell_command_inner(command_line: &str, passive_only_lock: bool) -> PolicyDecision {
     if command_line.trim().is_empty() {
         return PolicyDecision::Deny {
             reason: "empty shell command rejected".to_string(),
@@ -111,8 +138,23 @@ pub fn evaluate_shell_command(command_line: &str) -> PolicyDecision {
         }
 
         if INTRUSIVE_BINARIES.contains(&base.as_str()) {
+            if passive_only_lock {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "passive_only_lock is active (NIST SP 800-82 safety lock): active/intrusive tool '{base}' denied"
+                    ),
+                };
+            }
             highest_risk = ActionRisk::Intrusive;
             approval_reasons.push(format!("active/intrusive offensive tool '{base}'"));
+        }
+
+        if passive_only_lock && let Some(reason) = detect_mutating_http_cli(&base, &cmd.args) {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "passive_only_lock is active (NIST SP 800-82 safety lock): {reason}"
+                ),
+            };
         }
     }
 
@@ -123,6 +165,167 @@ pub fn evaluate_shell_command(command_line: &str) -> PolicyDecision {
     } else {
         PolicyDecision::Allow
     }
+}
+
+fn detect_mutating_http_cli(base: &str, args: &[String]) -> Option<String> {
+    match base {
+        "curl" => detect_mutating_curl(args),
+        "wget" => detect_mutating_wget(args),
+        "http" | "https" | "xh" => detect_mutating_httpie(args),
+        _ => None,
+    }
+}
+
+fn detect_mutating_curl(args: &[String]) -> Option<String> {
+    const LONG_DATA_FLAGS: &[&str] = &[
+        "--data",
+        "--data-ascii",
+        "--data-binary",
+        "--data-raw",
+        "--data-urlencode",
+        "--json",
+        "--form",
+        "--form-string",
+        "--upload-file",
+    ];
+    // Short curl flags that consume the remainder of the current token (or next arg) as a value.
+    const VALUE_TAKING_SHORT_FLAGS: &[char] = &[
+        'H', 'o', 'u', 'A', 'e', 'b', 'c', 'w', 'm', 'x', 'r', 'D', 'K', 'E', 'U', 'z', 'Y', 'y',
+        't', 'Q', 'C',
+    ];
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(method) = arg.strip_prefix("--request=") {
+            if ActionRisk::from_http_method(method) != ActionRisk::Passive {
+                return Some(format!("mutating curl HTTP method '{method}' denied"));
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--request" {
+            let method = args.get(i + 1).map_or("", String::as_str);
+            if method.is_empty() || ActionRisk::from_http_method(method) != ActionRisk::Passive {
+                return Some(format!(
+                    "mutating curl `--request {}` denied",
+                    if method.is_empty() {
+                        "<missing>"
+                    } else {
+                        method
+                    }
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        for flag in LONG_DATA_FLAGS {
+            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+                return Some(format!("mutating curl flag '{flag}' denied"));
+            }
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let short = &arg[1..];
+            for (byte_idx, ch) in short.char_indices() {
+                match ch {
+                    'd' | 'F' | 'T' => {
+                        return Some(format!("mutating curl flag '-{ch}' denied"));
+                    }
+                    'X' => {
+                        let inline = &short[byte_idx + ch.len_utf8()..];
+                        let (method, consumed_next) = if !inline.is_empty() {
+                            (inline, false)
+                        } else {
+                            (args.get(i + 1).map_or("", String::as_str), true)
+                        };
+                        if method.is_empty()
+                            || ActionRisk::from_http_method(method) != ActionRisk::Passive
+                        {
+                            return Some(format!(
+                                "mutating curl `-X {}` denied",
+                                if method.is_empty() {
+                                    "<missing>"
+                                } else {
+                                    method
+                                }
+                            ));
+                        }
+                        if consumed_next {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    other if VALUE_TAKING_SHORT_FLAGS.contains(&other) => {
+                        // Remaining characters in this token (or next arg) belong to this option's value.
+                        let inline = &short[byte_idx + ch.len_utf8()..];
+                        if inline.is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn detect_mutating_wget(args: &[String]) -> Option<String> {
+    const MUTATING_WGET_FLAGS: &[&str] =
+        &["--post-data", "--post-file", "--body-data", "--body-file"];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        for flag in MUTATING_WGET_FLAGS {
+            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+                return Some(format!("mutating wget flag '{flag}' denied"));
+            }
+        }
+        if let Some(method) = arg.strip_prefix("--method=") {
+            if ActionRisk::from_http_method(method) != ActionRisk::Passive {
+                return Some(format!("mutating wget HTTP method '{method}' denied"));
+            }
+        } else if arg == "--method" {
+            let method = args.get(i + 1).map_or("", String::as_str);
+            if method.is_empty() || ActionRisk::from_http_method(method) != ActionRisk::Passive {
+                return Some(format!(
+                    "mutating wget `--method {}` denied",
+                    if method.is_empty() {
+                        "<missing>"
+                    } else {
+                        method
+                    }
+                ));
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn detect_mutating_httpie(args: &[String]) -> Option<String> {
+    for arg in args {
+        if arg.starts_with('-') {
+            continue;
+        }
+        let upper = arg.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE" | "CONNECT" | "TRACE"
+        ) {
+            return Some(format!("mutating HTTPie method '{upper}' denied"));
+        }
+    }
+    None
 }
 
 /// Parse a Bash command string into all leaf `ExtractedCommand`s, unwrapping wrappers & de-obfuscating quotes/backslashes.

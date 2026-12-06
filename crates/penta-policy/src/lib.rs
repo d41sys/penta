@@ -31,7 +31,10 @@ pub use sandbox::{
     render_macos_seatbelt_profile, run_sandboxed_command,
 };
 pub use scope::{ActionRisk, PolicyDecision, ScopePolicy};
-pub use shell_ast::{ExtractedCommand, evaluate_shell_command, parse_shell_commands};
+pub use shell_ast::{
+    ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
+    parse_shell_commands,
+};
 pub use signing::{SignatureError, SigningKeyPair, verify_ed25519_hex};
 
 #[cfg(test)]
@@ -325,5 +328,175 @@ mod tests {
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].throttle_events, 1);
         assert!(stats[0].backoff_active);
+    }
+
+    #[test]
+    fn action_risk_from_http_method_classifies_case_insensitively() {
+        for passive in ["GET", "get", "Head", "OPTIONS", " options "] {
+            assert_eq!(ActionRisk::from_http_method(passive), ActionRisk::Passive);
+        }
+        for active in [
+            "POST", "post", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE", "PROPFIND", "CUSTOM", "",
+        ] {
+            assert_eq!(ActionRisk::from_http_method(active), ActionRisk::Active);
+        }
+    }
+
+    #[test]
+    fn passive_only_lock_enforces_http_methods_risk_tiers_and_host_scope() {
+        let locked = ScopePolicy::new(
+            vec!["*.ot.local".to_string()],
+            vec!["plc-safety.ot.local".to_string()],
+            false,
+        )
+        .with_passive_only_lock(true);
+
+        // Passive reads on scoped hosts allowed; mutating methods denied
+        assert_eq!(
+            locked.evaluate_http_method("hmi.ot.local", "GET"),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            locked.evaluate_http_method("hmi.ot.local", "head"),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            locked.evaluate_http_method("hmi.ot.local", "OPTIONS"),
+            PolicyDecision::Allow
+        );
+        for method in [
+            "POST", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE", "MKCOL",
+        ] {
+            assert!(
+                matches!(
+                    locked.evaluate_http_method("hmi.ot.local", method),
+                    PolicyDecision::Deny { .. }
+                ),
+                "expected Deny for {method} under passive_only_lock"
+            );
+        }
+
+        // Unscoped and explicitly denied hosts fail closed even for GET / Passive
+        assert!(matches!(
+            locked.evaluate_http_method("outside.example.com", "GET"),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            locked.evaluate_http_method("plc-safety.ot.local", "GET"),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Risk-only check denies Active and Intrusive (never RequireApproval) under passive_only_lock
+        assert_eq!(
+            locked.evaluate_action_risk(ActionRisk::Passive, "read_only"),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            locked.evaluate_action_risk(ActionRisk::Active, "fuzz"),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            locked.evaluate_action_risk(ActionRisk::Intrusive, "exploit"),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Unlocked policy permits Active and requires approval for Intrusive
+        let unlocked = ScopePolicy::new(vec!["*.ot.local".to_string()], vec![], false);
+        assert_eq!(
+            unlocked.evaluate_http_method("hmi.ot.local", "POST"),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            unlocked.evaluate_action_risk(ActionRisk::Intrusive, "exploit"),
+            PolicyDecision::RequireApproval { .. }
+        ));
+    }
+
+    #[test]
+    fn shell_ast_with_policy_denies_active_tools_and_mutating_http_flags_under_passive_lock() {
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let unlocked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+
+        let offensive_cmds = [
+            "sqlmap -u http://127.0.0.1/item?id=1",
+            "nmap -sV 127.0.0.1",
+            "ffuf -u http://127.0.0.1/FUZZ -w list.txt",
+            "nuclei -u http://127.0.0.1",
+            "hydra -l admin -P pass.txt 127.0.0.1 ssh",
+            "nikto -h http://127.0.0.1",
+            "masscan 127.0.0.1 -p80",
+            "gobuster dir -u http://127.0.0.1 -w list.txt",
+            "dirsearch -u http://127.0.0.1",
+            "wfuzz -u http://127.0.0.1/FUZZ",
+            "feroxbuster -u http://127.0.0.1",
+            "echo http://127.0.0.1 | xargs sqlmap -u http://127.0.0.1",
+            r#"env bash -c "nmap -sS 127.0.0.1""#,
+        ];
+        for cmd in offensive_cmds {
+            assert!(
+                matches!(
+                    evaluate_shell_command_with_policy(cmd, &locked),
+                    PolicyDecision::Deny { .. }
+                ),
+                "expected Deny under passive_only_lock for `{cmd}`"
+            );
+            assert!(
+                matches!(
+                    evaluate_shell_command_with_policy(cmd, &unlocked),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "expected RequireApproval when unlocked for `{cmd}`"
+            );
+        }
+
+        let mutating_http_cmds = [
+            "curl -X POST http://127.0.0.1/api/reset",
+            "curl -XPUT http://127.0.0.1/api/item/1",
+            "curl -sX PATCH http://127.0.0.1/api/item/1",
+            "curl --request DELETE http://127.0.0.1/api/item/1",
+            "curl --request=POST http://127.0.0.1/api/item",
+            "curl -d 'a=1' http://127.0.0.1/api/item",
+            "curl --data 'a=1' http://127.0.0.1/api/item",
+            "curl --data-raw '{\"a\":1}' http://127.0.0.1/api/item",
+            "curl --data-binary @payload.bin http://127.0.0.1/api/item",
+            "curl -F 'file=@test.txt' http://127.0.0.1/upload",
+            "curl --form 'k=v' http://127.0.0.1/upload",
+            "curl -T payload.bin http://127.0.0.1/upload",
+            "curl --upload-file payload.bin http://127.0.0.1/upload",
+            "wget --post-data='a=1' http://127.0.0.1/api",
+            "wget --post-file=payload.txt http://127.0.0.1/api",
+            "wget --method=POST http://127.0.0.1/api",
+            "wget --method DELETE http://127.0.0.1/api",
+        ];
+        for cmd in mutating_http_cmds {
+            assert!(
+                matches!(
+                    evaluate_shell_command_with_policy(cmd, &locked),
+                    PolicyDecision::Deny { .. }
+                ),
+                "expected Deny under passive_only_lock for `{cmd}`"
+            );
+            assert_eq!(
+                evaluate_shell_command_with_policy(cmd, &unlocked),
+                PolicyDecision::Allow,
+                "expected Allow when unlocked for `{cmd}`"
+            );
+        }
+
+        // Passive reads remain allowed under passive_only_lock (including -o/tmp/data.txt value)
+        for passive_cmd in [
+            "curl -sI http://127.0.0.1:3000",
+            "curl -X GET http://127.0.0.1:3000/health",
+            "curl --request=HEAD http://127.0.0.1:3000/health",
+            "curl -sL -o/tmp/data.txt -HAccept:text/plain http://127.0.0.1:3000",
+            "wget --method=GET http://127.0.0.1:3000/health",
+        ] {
+            assert_eq!(
+                evaluate_shell_command_with_policy(passive_cmd, &locked),
+                PolicyDecision::Allow,
+                "expected Allow under passive_only_lock for `{passive_cmd}`"
+            );
+        }
     }
 }

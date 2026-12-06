@@ -6,12 +6,25 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Risk tier declared on every tool action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionRisk {
     Passive,
     Active,
     Intrusive,
+}
+
+impl ActionRisk {
+    /// Classify an HTTP method into its default `ActionRisk` tier.
+    /// Read-only methods (`GET`, `HEAD`, `OPTIONS`) are `Passive`; all mutating or
+    /// unknown methods fail closed to `Active`.
+    #[must_use]
+    pub fn from_http_method(method: &str) -> Self {
+        match method.trim().to_ascii_uppercase().as_str() {
+            "GET" | "HEAD" | "OPTIONS" => Self::Passive,
+            _ => Self::Active,
+        }
+    }
 }
 
 /// Decision returned by the Policy Gate.
@@ -81,6 +94,37 @@ impl ScopePolicy {
         &self.deny_hosts
     }
 
+    /// Evaluate an action's risk tier against policy (enforcing `passive_only_lock` fail-closed
+    /// even when no target host is attached to the action).
+    #[must_use]
+    pub fn evaluate_action_risk(&self, risk: ActionRisk, subject: &str) -> PolicyDecision {
+        let label = subject.trim();
+        let display = if label.is_empty() { "action" } else { label };
+        if self.passive_only_lock && risk != ActionRisk::Passive {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "passive_only_lock is active (NIST SP 800-82 safety lock): {risk:?} action against '{display}' denied"
+                ),
+            };
+        }
+        match risk {
+            ActionRisk::Passive | ActionRisk::Active => PolicyDecision::Allow,
+            ActionRisk::Intrusive => PolicyDecision::RequireApproval {
+                reason: format!(
+                    "intrusive action against '{display}' requires explicit operator approval"
+                ),
+            },
+        }
+    }
+
+    /// Evaluate an HTTP request targeting `host` using `method` (fail-closed for mutating or
+    /// unknown methods under `passive_only_lock`).
+    #[must_use]
+    pub fn evaluate_http_method(&self, host: &str, method: &str) -> PolicyDecision {
+        let risk = ActionRisk::from_http_method(method);
+        self.evaluate_host(host, risk)
+    }
+
     /// Evaluate whether an action targeting `host` at `risk` is permitted.
     /// Empty allowlist fails closed.
     #[must_use]
@@ -110,21 +154,7 @@ impl ScopePolicy {
                 reason: format!("target '{normalized}' is outside workspace scope"),
             };
         }
-        if self.passive_only_lock && !matches!(risk, ActionRisk::Passive) {
-            return PolicyDecision::Deny {
-                reason: format!(
-                    "passive_only_lock is active (NIST SP 800-82 safety lock): {risk:?} action against '{normalized}' denied"
-                ),
-            };
-        }
-        match risk {
-            ActionRisk::Passive | ActionRisk::Active => PolicyDecision::Allow,
-            ActionRisk::Intrusive => PolicyDecision::RequireApproval {
-                reason: format!(
-                    "intrusive action against '{normalized}' requires explicit operator approval"
-                ),
-            },
-        }
+        self.evaluate_action_risk(risk, &normalized)
     }
 
     /// Evaluate a full URL (scheme + host + optional port) against scope policy.

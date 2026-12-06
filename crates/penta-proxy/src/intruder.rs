@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use penta_core::{BlobStore, EventBus, WorkspaceStore};
-use penta_policy::{EgressPacer, ScopePolicy};
+use penta_policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -229,7 +229,53 @@ pub async fn run_intruder_batch(
     let mut baseline_status: Option<u16> = None;
     let mut baseline_bytes: usize = 0;
 
+    // Parameterized batch fuzzing/enumeration is always at least Active (even for GET),
+    // so fail closed up front when passive_only_lock is enabled.
+    match policy.evaluate_action_risk(ActionRisk::Active, "intruder_batch") {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            for (idx, (payloads, url, _)) in items.into_iter().enumerate() {
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads,
+                    url,
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason.clone()),
+                });
+            }
+            return IntruderRunResult {
+                total_sent: 0,
+                baseline_status: None,
+                baseline_bytes: 0,
+                rows,
+            };
+        }
+    }
+
+    let mut total_sent = 0usize;
+
     for (idx, (payloads, url, body)) in items.into_iter().enumerate() {
+        match policy.evaluate_url(&url, ActionRisk::Active) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads,
+                    url,
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason),
+                });
+                continue;
+            }
+        }
         let host = Url::parse(&url)
             .ok()
             .and_then(|u| u.host_str().map(ToString::to_string))
@@ -237,6 +283,7 @@ pub async fn run_intruder_batch(
         if !host.is_empty() {
             pacer.acquire(&host).await;
         }
+        total_sent += 1;
         let req = ReplayRequest {
             method: cfg.method.clone(),
             url: url.clone(),
@@ -285,7 +332,7 @@ pub async fn run_intruder_batch(
     }
 
     IntruderRunResult {
-        total_sent: rows.len(),
+        total_sent,
         baseline_status,
         baseline_bytes,
         rows,
@@ -327,5 +374,51 @@ mod tests {
         assert_eq!(p_rows.len(), 2);
         assert_eq!(p_rows[1].1, "http://127.0.0.1:3000/api/orders");
         assert_eq!(p_rows[1].2, "{\"id\":2}");
+    }
+
+    #[tokio::test]
+    async fn intruder_batch_get_fuzzing_is_denied_up_front_under_passive_only_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let cfg = IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/api/item/§1§"),
+            headers: BTreeMap::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![(1..=10).map(|n| n.to_string()).collect()],
+            max_requests: 10,
+        };
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let pacer = EgressPacer::from_profile(penta_policy::NoiseProfile::Balanced);
+        let store = WorkspaceStore::open_in_memory()?;
+
+        let res = run_intruder_batch(&cfg, &locked, &pacer, &store, None, None).await;
+        server.abort();
+
+        assert_eq!(res.total_sent, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(res.rows.len(), 10);
+        assert!(res.rows.iter().all(|r| {
+            r.status_code.is_none()
+                && r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("passive_only_lock"))
+        }));
+        Ok(())
     }
 }

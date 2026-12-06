@@ -1,7 +1,7 @@
 //! Agent Client Protocol (ACP) client allowing operators to run existing Claude Code,
 //! Codex, or GitHub Copilot sessions inside Penta under `penta-policy` and redacted logs.
 
-use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command};
+use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -71,20 +71,20 @@ pub fn evaluate_acp_permission(
     risk: ActionRisk,
 ) -> PolicyDecision {
     if let Some(cmd) = command {
-        let shell_decision = evaluate_shell_command(cmd);
+        let shell_decision = evaluate_shell_command_with_policy(cmd, policy);
         if !matches!(shell_decision, PolicyDecision::Allow) {
             return shell_decision;
         }
     }
+    let subject = command.or(target_url).unwrap_or("acp_tool_call");
+    let risk_decision = policy.evaluate_action_risk(risk, subject);
+    if matches!(risk_decision, PolicyDecision::Deny { .. }) {
+        return risk_decision;
+    }
     if let Some(url) = target_url {
         return policy.evaluate_url(url, risk);
     }
-    match risk {
-        ActionRisk::Intrusive => PolicyDecision::RequireApproval {
-            reason: "ACP requested an intrusive tool call".to_string(),
-        },
-        ActionRisk::Passive | ActionRisk::Active => PolicyDecision::Allow,
-    }
+    risk_decision
 }
 
 const REDACTED_KEYS: &[&str] = &[
@@ -228,5 +228,57 @@ impl AcpSession {
     pub async fn terminate(&mut self) -> Result<(), std::io::Error> {
         let _ = self.child.kill().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_permission_gate_enforces_passive_only_lock_even_without_target_url() {
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+
+        // Active & Intrusive without target_url are DENIED under passive_only_lock
+        assert!(matches!(
+            evaluate_acp_permission(&locked, Some("echo probe"), None, ActionRisk::Active),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_acp_permission(&locked, None, None, ActionRisk::Intrusive),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Offensive tool and mutating curl command are DENIED (not RequireApproval) under passive_only_lock
+        assert!(matches!(
+            evaluate_acp_permission(
+                &locked,
+                Some("sqlmap -u http://127.0.0.1/api?id=1"),
+                None,
+                ActionRisk::Passive
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_acp_permission(
+                &locked,
+                Some("curl -X POST http://127.0.0.1/api"),
+                None,
+                ActionRisk::Passive
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Passive command without mutating flags remains allowed
+        assert_eq!(
+            evaluate_acp_permission(
+                &locked,
+                Some("curl -sI http://127.0.0.1"),
+                Some("http://127.0.0.1/health"),
+                ActionRisk::Passive
+            ),
+            PolicyDecision::Allow
+        );
     }
 }

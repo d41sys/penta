@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command};
+use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -109,13 +109,18 @@ pub fn render_and_gate_action_args(
         .find(|a| a.name == action_name)
         .ok_or_else(|| RunnerError::Invalid(format!("unknown action '{action_name}'")))?;
 
-    if (manifest.risk == ActionRisk::Intrusive || action.risk == ActionRisk::Intrusive) && !approved
-    {
-        return Err(RunnerError::ApprovalRequired(format!(
-            "{}::{} is intrusive",
-            manifest.id, action.name
-        )));
+    let subject = format!("{}::{}", manifest.id, action.name);
+    for risk in [manifest.risk, action.risk] {
+        match policy.evaluate_action_risk(risk, &subject) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::RequireApproval { .. } if approved => {}
+            PolicyDecision::RequireApproval { reason } => {
+                return Err(RunnerError::ApprovalRequired(reason));
+            }
+            PolicyDecision::Deny { reason } => return Err(RunnerError::PolicyDenied(reason)),
+        }
     }
+    let effective_risk = manifest.risk.max(action.risk);
 
     for (name, spec) in &action.params {
         let val = params.get(name);
@@ -126,9 +131,9 @@ pub fn render_and_gate_action_args(
             && let Some(target) = val
         {
             let decision = if target.contains("://") {
-                policy.evaluate_url(target, action.risk)
+                policy.evaluate_url(target, effective_risk)
             } else {
-                policy.evaluate_host(target, action.risk)
+                policy.evaluate_host(target, effective_risk)
             };
             match decision {
                 PolicyDecision::Allow => {}
@@ -150,9 +155,11 @@ pub fn render_and_gate_action_args(
         rendered.push(arg);
     }
 
-    // Also run Shell AST safety check on the constructed invocation to prevent injection.
+    // Also run Shell AST safety check on the constructed invocation to prevent injection
+    // and enforce passive_only_lock against active/mutating commands.
     let probe_cmd = format!("{} {}", manifest.id, rendered.join(" "));
-    if let PolicyDecision::Deny { reason } = evaluate_shell_command(&probe_cmd) {
+    if let PolicyDecision::Deny { reason } = evaluate_shell_command_with_policy(&probe_cmd, policy)
+    {
         return Err(RunnerError::PolicyDenied(reason));
     }
 
@@ -243,4 +250,88 @@ fn extract_html_title(html: &str) -> Option<String> {
     let start = lower.find("<title>")?;
     let end = lower[start + 7..].find("</title>")?;
     Some(html[start + 7..start + 7 + end].trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest(
+        manifest_risk: &str,
+        action_risk: &str,
+        scope_checked: bool,
+    ) -> Result<PluginManifest, serde_yaml_ng::Error> {
+        let yaml = format!(
+            r#"
+apiVersion: penta/v1
+id: sample-tool
+name: Sample Tool
+version: 1.0.0
+summary: Unit test manifest
+license: Apache-2.0
+risk: {manifest_risk}
+runtime:
+  tier: 1
+  binary:
+    entrypoint: sample-tool
+actions:
+  - name: run
+    description: Run tool
+    risk: {action_risk}
+    args_template: ["{{{{arg}}}}"]
+    params:
+      arg:
+        type: string
+        required: true
+        scope_checked: {scope_checked}
+guide: GUIDE.md
+"#
+        );
+        serde_yaml_ng::from_str(&yaml)
+    }
+
+    #[test]
+    fn passive_only_lock_denies_active_and_intrusive_plugins_even_without_scope_checked_params()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let mut params = BTreeMap::new();
+        params.insert("arg".to_string(), "http://127.0.0.1".to_string());
+
+        // Active manifest + passive action (no scope_checked param) -> PolicyDenied
+        let active_manifest = sample_manifest("active", "passive", false)?;
+        assert!(matches!(
+            render_and_gate_action_args(&active_manifest, "run", &params, &locked, true),
+            Err(RunnerError::PolicyDenied(_))
+        ));
+
+        // Passive manifest + active action (no scope_checked param) -> PolicyDenied
+        let active_action = sample_manifest("passive", "active", false)?;
+        assert!(matches!(
+            render_and_gate_action_args(&active_action, "run", &params, &locked, true),
+            Err(RunnerError::PolicyDenied(_))
+        ));
+
+        // Intrusive action -> PolicyDenied even when operator sets approved=true
+        let intrusive_action = sample_manifest("intrusive", "intrusive", true)?;
+        assert!(matches!(
+            render_and_gate_action_args(&intrusive_action, "run", &params, &locked, true),
+            Err(RunnerError::PolicyDenied(_))
+        ));
+
+        // Passive manifest + passive action remains allowed under passive_only_lock
+        let passive = sample_manifest("passive", "passive", true)?;
+        assert!(render_and_gate_action_args(&passive, "run", &params, &locked, false).is_ok());
+
+        // Passive manifest smuggling curl -X POST inside args is caught by shell AST under lock
+        let mut post_params = BTreeMap::new();
+        post_params.insert("arg".to_string(), "-X POST http://127.0.0.1".to_string());
+        let mut curl_manifest = sample_manifest("passive", "passive", false)?;
+        curl_manifest.id = "curl".to_string();
+        assert!(matches!(
+            render_and_gate_action_args(&curl_manifest, "run", &post_params, &locked, false),
+            Err(RunnerError::PolicyDenied(_))
+        ));
+        Ok(())
+    }
 }

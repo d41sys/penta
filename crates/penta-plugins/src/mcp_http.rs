@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use penta_policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -70,6 +70,8 @@ pub struct RemoteMcpCallResult {
 
 async fn build_pinned_client(
     cfg: &RemoteMcpServerConfig,
+    policy: Option<&ScopePolicy>,
+    risk: ActionRisk,
 ) -> Result<(reqwest::Client, Url), McpHttpError> {
     let parsed =
         Url::parse(cfg.endpoint_url.trim()).map_err(|e| McpHttpError::InvalidUrl(e.to_string()))?;
@@ -87,11 +89,14 @@ async fn build_pinned_client(
         None => host.to_string(),
     };
 
-    let policy = ScopePolicy::new(vec![scope_entry], vec![], cfg.allow_local);
+    let deny_hosts = policy.map_or_else(Vec::new, |p| p.deny_hosts().to_vec());
+    let passive_locked = policy.is_some_and(ScopePolicy::passive_only_lock);
+    let pin_policy = ScopePolicy::new(vec![scope_entry], deny_hosts, cfg.allow_local)
+        .with_passive_only_lock(passive_locked);
     let resolver =
         PinnedResolver::from_system().map_err(|e| McpHttpError::BlockedByPolicy(e.to_string()))?;
     let pinned = resolver
-        .resolve_and_pin(&policy, host, port, ActionRisk::Passive)
+        .resolve_and_pin(&pin_policy, host, port, risk)
         .await
         .map_err(|e| McpHttpError::BlockedByPolicy(e.to_string()))?;
 
@@ -205,7 +210,28 @@ async fn try_initialize_session(
 pub async fn probe_remote_mcp_tools(
     cfg: &RemoteMcpServerConfig,
 ) -> Result<RemoteMcpProbeResult, McpHttpError> {
-    let (client, parsed) = build_pinned_client(cfg).await?;
+    probe_remote_mcp_tools_inner(cfg, None).await
+}
+
+/// Probe a remote MCP server (read-only/passive discovery) under an active workspace `ScopePolicy`.
+pub async fn probe_remote_mcp_tools_with_policy(
+    cfg: &RemoteMcpServerConfig,
+    policy: &ScopePolicy,
+) -> Result<RemoteMcpProbeResult, McpHttpError> {
+    match policy.evaluate_action_risk(ActionRisk::Passive, &format!("mcp_http:probe:{}", cfg.id)) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => {
+            return Err(McpHttpError::BlockedByPolicy(reason));
+        }
+    }
+    probe_remote_mcp_tools_inner(cfg, Some(policy)).await
+}
+
+async fn probe_remote_mcp_tools_inner(
+    cfg: &RemoteMcpServerConfig,
+    policy: Option<&ScopePolicy>,
+) -> Result<RemoteMcpProbeResult, McpHttpError> {
+    let (client, parsed) = build_pinned_client(cfg, policy, ActionRisk::Passive).await?;
     let session_id = try_initialize_session(&client, &parsed, cfg).await;
 
     let body = json!({
@@ -244,7 +270,35 @@ pub async fn call_remote_mcp_tool(
     tool_name: &str,
     arguments: &Value,
 ) -> Result<RemoteMcpCallResult, McpHttpError> {
-    let (client, parsed) = build_pinned_client(cfg).await?;
+    call_remote_mcp_tool_inner(cfg, None, tool_name, ActionRisk::Active, arguments).await
+}
+
+/// Execute a remote MCP tool (`tools/call`) gated by `ScopePolicy::evaluate_action_risk`
+/// (fail-closed under `passive_only_lock` for `Active` and `Intrusive` tool calls).
+pub async fn call_remote_mcp_tool_with_policy(
+    cfg: &RemoteMcpServerConfig,
+    policy: &ScopePolicy,
+    tool_name: &str,
+    risk: ActionRisk,
+    arguments: &Value,
+) -> Result<RemoteMcpCallResult, McpHttpError> {
+    match policy.evaluate_action_risk(risk, tool_name) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => {
+            return Err(McpHttpError::BlockedByPolicy(reason));
+        }
+    }
+    call_remote_mcp_tool_inner(cfg, Some(policy), tool_name, risk, arguments).await
+}
+
+async fn call_remote_mcp_tool_inner(
+    cfg: &RemoteMcpServerConfig,
+    policy: Option<&ScopePolicy>,
+    tool_name: &str,
+    risk: ActionRisk,
+    arguments: &Value,
+) -> Result<RemoteMcpCallResult, McpHttpError> {
+    let (client, parsed) = build_pinned_client(cfg, policy, risk).await?;
     let session_id = try_initialize_session(&client, &parsed, cfg).await;
 
     let body = json!({
@@ -345,6 +399,83 @@ mod tests {
             called.result["content"][0]["text"],
             "CVE-2025-0001 verified"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn passive_only_lock_blocks_active_remote_mcp_calls_but_allows_passive_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"initialize\"") {
+                        "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"capabilities\":{}}}"
+                    } else if req.contains("\"tools/call\"") {
+                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}"
+                    } else {
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"lookup_cve\",\"description\":\"Passive lookup\"}]}}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = RemoteMcpServerConfig {
+            id: "ot-intel".to_string(),
+            name: "OT Passive Intel".to_string(),
+            endpoint_url: format!("http://{addr}/mcp"),
+            auth_header: None,
+            allow_local: true,
+            enabled: true,
+        };
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+
+        // Active & Intrusive remote MCP tool calls are fail-closed blocked before hitting network
+        assert!(matches!(
+            call_remote_mcp_tool_with_policy(
+                &cfg,
+                &locked,
+                "active_scanner",
+                ActionRisk::Active,
+                &json!({})
+            )
+            .await,
+            Err(McpHttpError::BlockedByPolicy(_))
+        ));
+        assert!(matches!(
+            call_remote_mcp_tool_with_policy(
+                &cfg,
+                &locked,
+                "exploit_runner",
+                ActionRisk::Intrusive,
+                &json!({})
+            )
+            .await,
+            Err(McpHttpError::BlockedByPolicy(_))
+        ));
+
+        // Passive discovery and passive lookup remain permitted
+        let probed = probe_remote_mcp_tools_with_policy(&cfg, &locked).await?;
+        assert_eq!(probed.tools.len(), 1);
+        let called = call_remote_mcp_tool_with_policy(
+            &cfg,
+            &locked,
+            "lookup_cve",
+            ActionRisk::Passive,
+            &json!({"id": "CVE-2025-0001"}),
+        )
+        .await?;
+        assert_eq!(called.result["ok"], json!(true));
         Ok(())
     }
 }

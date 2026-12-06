@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AutonomousConfig, CredentialVault, LlmBackend, list_playbook_skills,
@@ -31,7 +31,7 @@ use thiserror::Error;
 
 use crate::diff::{ReconDeltaReport, ReconSnapshot, compute_recon_delta};
 use crate::distiller::{DEFAULT_MAX_EXCERPT_CHARS, distill_tool_output};
-use crate::spec::{WorkflowNodeKind, WorkflowSpec, WorkflowSpecError};
+use crate::spec::{WorkflowMode, WorkflowNodeKind, WorkflowSpec, WorkflowSpecError};
 
 #[derive(Debug, Error)]
 pub enum WorkflowEngineError {
@@ -39,6 +39,13 @@ pub enum WorkflowEngineError {
     Spec(#[from] WorkflowSpecError),
     #[error("storage error: {0}")]
     Store(String),
+    #[error(
+        "checkpoint workflow_id mismatch: checkpoint belongs to '{checkpoint_workflow_id}', expected '{spec_workflow_id}'"
+    )]
+    WorkflowIdMismatch {
+        checkpoint_workflow_id: String,
+        spec_workflow_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +109,140 @@ pub struct WorkflowRunContext {
     pub approved_nodes: BTreeSet<String>,
 }
 
+/// Typed cleanup callback invoked by the engine's mandatory `cleanup_hook` on every
+/// terminal exit, early store error, or future cancellation/drop.
+#[derive(Clone)]
+pub struct WorkflowCleanupHook {
+    callback: Arc<dyn Fn(&WorkflowRunState) + Send + Sync>,
+}
+
+impl std::fmt::Debug for WorkflowCleanupHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowCleanupHook")
+            .field("callback", &"<fn(&WorkflowRunState)>")
+            .finish()
+    }
+}
+
+impl WorkflowCleanupHook {
+    #[must_use]
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(&WorkflowRunState) + Send + Sync + 'static,
+    {
+        Self {
+            callback: Arc::new(callback),
+        }
+    }
+
+    pub fn invoke(&self, state: &WorkflowRunState) {
+        (self.callback)(state);
+    }
+}
+
+/// Bundled runtime dependencies for executing a workflow DAG with optional LLM backend,
+/// Zero-Leak Vault Broker, plugin registry, and mandatory cleanup rollback callback.
+pub struct WorkflowRuntime<'a> {
+    pub policy: &'a ScopePolicy,
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    pub bus: &'a EventBus,
+    pub vault: &'a CredentialVault,
+    pub llm_backend: Option<&'a dyn LlmBackend>,
+    pub vault_broker: Option<&'a AgentVaultBroker>,
+    pub registry: Option<&'a PluginRegistry>,
+    pub cleanup_hook: Option<WorkflowCleanupHook>,
+}
+
+impl std::fmt::Debug for WorkflowRuntime<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowRuntime")
+            .field("policy", &self.policy)
+            .field("has_blobs", &self.blobs.is_some())
+            .field("has_llm_backend", &self.llm_backend.is_some())
+            .field("has_vault_broker", &self.vault_broker.is_some())
+            .field("has_registry", &self.registry.is_some())
+            .field("cleanup_hook", &self.cleanup_hook)
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII rollback guard ensuring `cleanup_hook` executes on normal completion, node failure,
+/// policy denial, timeout, early `?` store error, AND future cancellation/drop.
+struct CleanupGuard<'a> {
+    spec_id: &'a str,
+    cleanup_hook_name: &'a str,
+    bus: &'a EventBus,
+    hook: Option<&'a WorkflowCleanupHook>,
+    state: WorkflowRunState,
+    armed: bool,
+}
+
+impl<'a> CleanupGuard<'a> {
+    fn new(
+        spec_id: &'a str,
+        cleanup_hook_name: &'a str,
+        bus: &'a EventBus,
+        hook: Option<&'a WorkflowCleanupHook>,
+        state: WorkflowRunState,
+    ) -> Self {
+        Self {
+            spec_id,
+            cleanup_hook_name,
+            bus,
+            hook,
+            state,
+            armed: true,
+        }
+    }
+
+    fn run_cleanup(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.state.cleanup_executed = true;
+        if let Some(hook) = self.hook {
+            hook.invoke(&self.state);
+        }
+        self.bus.publish_with_payload(
+            Actor::System,
+            EventKind::WorkflowCleanupFinished,
+            format!(
+                "Executed cleanup hook '{}' for workflow '{}' (status={:?})",
+                self.cleanup_hook_name, self.spec_id, self.state.status
+            ),
+            json!({
+                "run_id": self.state.run_id,
+                "cleanup_hook": self.cleanup_hook_name,
+                "status": self.state.status,
+            }),
+        );
+    }
+
+    fn disarm_for_pause(&mut self) {
+        self.armed = false;
+    }
+
+    fn finish(mut self) -> WorkflowRunState {
+        if self.armed {
+            self.run_cleanup();
+        }
+        self.state.clone()
+    }
+}
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if self.state.status == WorkflowRunStatus::Running {
+                self.state.status = WorkflowRunStatus::Failed;
+            }
+            self.run_cleanup();
+        }
+    }
+}
+
 /// Execute (or resume from `prior_state`) a validated `WorkflowSpec` DAG against a scoped workspace.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_workflow(
@@ -115,20 +256,18 @@ pub async fn run_workflow(
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
-    run_workflow_with_runtime(
-        spec,
-        ctx,
+    let runtime = WorkflowRuntime {
         policy,
         store,
         blobs,
         bus,
         vault,
-        None,
-        None,
+        llm_backend: None,
+        vault_broker: None,
         registry,
-        prior_state,
-    )
-    .await
+        cleanup_hook: None,
+    };
+    run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
 }
 
 /// Execute a validated `WorkflowSpec` DAG with optional live LLM backend (for `AgentIntent`
@@ -147,14 +286,49 @@ pub async fn run_workflow_with_runtime(
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
-    let order = spec.validate()?;
-    let effective_policy = if spec.safety.passive_only_lock {
-        policy.clone().with_passive_only_lock(true)
-    } else {
-        policy.clone()
+    let runtime = WorkflowRuntime {
+        policy,
+        store,
+        blobs,
+        bus,
+        vault,
+        llm_backend,
+        vault_broker,
+        registry,
+        cleanup_hook: None,
     };
+    run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
+}
 
-    let mut state = prior_state.unwrap_or_else(|| WorkflowRunState {
+/// Execute or resume a validated `WorkflowSpec` DAG using `WorkflowRuntime` (including optional
+/// `WorkflowCleanupHook` rollback callback, per-node SQLite checkpointing, safety enforcement,
+/// and RAII Drop-guarded cleanup).
+pub async fn run_workflow_with_hooks(
+    spec: &WorkflowSpec,
+    ctx: &WorkflowRunContext,
+    runtime: &WorkflowRuntime<'_>,
+    prior_state: Option<WorkflowRunState>,
+) -> Result<WorkflowRunState, WorkflowEngineError> {
+    let order = spec.validate()?;
+
+    if let Some(ref prior) = prior_state
+        && prior.workflow_id != spec.id
+    {
+        return Err(WorkflowEngineError::WorkflowIdMismatch {
+            checkpoint_workflow_id: prior.workflow_id.clone(),
+            spec_workflow_id: spec.id.clone(),
+        });
+    }
+
+    let passive_locked = runtime.policy.passive_only_lock()
+        || spec.safety.passive_only_lock
+        || spec.mode == WorkflowMode::PassiveOnly;
+    let effective_policy = runtime
+        .policy
+        .clone()
+        .with_passive_only_lock(passive_locked);
+
+    let mut initial_state = prior_state.unwrap_or_else(|| WorkflowRunState {
         run_id: format!("wf-{}-{}", spec.id, now_ms()),
         workflow_id: spec.id.clone(),
         status: WorkflowRunStatus::Running,
@@ -168,29 +342,41 @@ pub async fn run_workflow_with_runtime(
         delta_report: None,
         node_records: BTreeMap::new(),
     });
-    state.status = WorkflowRunStatus::Running;
-    state.pending_approval_node = None;
-    state.passive_only_enforced = effective_policy.passive_only_lock();
+    initial_state.status = WorkflowRunStatus::Running;
+    initial_state.pending_approval_node = None;
+    initial_state.passive_only_enforced = effective_policy.passive_only_lock();
 
-    bus.publish_with_payload(
+    let mut guard = CleanupGuard::new(
+        &spec.id,
+        &spec.cleanup_hook,
+        runtime.bus,
+        runtime.cleanup_hook.as_ref(),
+        initial_state,
+    );
+
+    runtime.bus.publish_with_payload(
         Actor::System,
         EventKind::WorkflowStarted,
         format!("Started workflow '{}' ({})", spec.id, spec.name),
         json!({
-            "run_id": state.run_id,
+            "run_id": guard.state.run_id,
             "workflow_id": spec.id,
             "suite": spec.suite.as_str(),
-            "passive_only_lock": state.passive_only_enforced,
+            "passive_only_lock": guard.state.passive_only_enforced,
         }),
     );
 
+    persist_checkpoint(runtime.store, &guard.state)?;
+
+    let run_started = Instant::now();
+    let wall_timeout = Duration::from_secs(spec.safety.wall_clock_timeout_sec);
     let run_nonce = generate_run_nonce();
     let node_map: BTreeMap<&str, &crate::spec::WorkflowNodeSpec> =
         spec.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
     for node_id in order {
-        // Resume support: skip nodes already completed in a prior checkpoint
-        if let Some(prev) = state.node_records.get(&node_id)
+        // Resume support: skip nodes already completed in a prior checkpoint without modifying them
+        if let Some(prev) = guard.state.node_records.get(&node_id)
             && prev.status == NodeExecutionStatus::Completed
         {
             continue;
@@ -199,23 +385,87 @@ pub async fn run_workflow_with_runtime(
             continue;
         };
 
+        // Enforce wall-clock timeout before starting each node
+        if spec.safety.wall_clock_timeout_sec == 0 || run_started.elapsed() >= wall_timeout {
+            let reason = format!(
+                "workflow wall-clock timeout ({}s) exceeded before node '{}'",
+                spec.safety.wall_clock_timeout_sec, node.id
+            );
+            guard.state.node_records.insert(
+                node.id.clone(),
+                NodeExecutionRecord {
+                    node_id: node.id.clone(),
+                    kind: node.kind,
+                    status: NodeExecutionStatus::Failed,
+                    summary: reason,
+                    finished_at_ms: now_ms(),
+                },
+            );
+            mark_downstream_skipped(
+                spec,
+                &node_map,
+                &mut guard.state,
+                &node.id,
+                NodeExecutionStatus::Failed,
+            );
+            guard.state.status = WorkflowRunStatus::Failed;
+            persist_checkpoint(runtime.store, &guard.state)?;
+            break;
+        }
+
         // Hard NIST SP 800-82 passive_only_lock enforcement BEFORE executing any node
-        if state.passive_only_enforced && !matches!(node.risk, ActionRisk::Passive) {
+        if guard.state.passive_only_enforced && !matches!(node.risk, ActionRisk::Passive) {
             let reason = format!(
                 "passive_only_lock active: blocked {:?} node '{}'",
                 node.risk, node.id
             );
-            state.node_records.insert(
+            guard.state.node_records.insert(
                 node.id.clone(),
                 NodeExecutionRecord {
                     node_id: node.id.clone(),
                     kind: node.kind,
                     status: NodeExecutionStatus::Blocked,
-                    summary: reason.clone(),
+                    summary: reason,
                     finished_at_ms: now_ms(),
                 },
             );
-            state.status = WorkflowRunStatus::Blocked;
+            mark_downstream_skipped(
+                spec,
+                &node_map,
+                &mut guard.state,
+                &node.id,
+                NodeExecutionStatus::Blocked,
+            );
+            guard.state.status = WorkflowRunStatus::Blocked;
+            persist_checkpoint(runtime.store, &guard.state)?;
+            break;
+        }
+
+        // Enforce workflow safety max_risk ceiling
+        if node.risk > spec.safety.max_risk {
+            let reason = format!(
+                "workflow safety max_risk ({:?}) exceeded by {:?} node '{}'",
+                spec.safety.max_risk, node.risk, node.id
+            );
+            guard.state.node_records.insert(
+                node.id.clone(),
+                NodeExecutionRecord {
+                    node_id: node.id.clone(),
+                    kind: node.kind,
+                    status: NodeExecutionStatus::Blocked,
+                    summary: reason,
+                    finished_at_ms: now_ms(),
+                },
+            );
+            mark_downstream_skipped(
+                spec,
+                &node_map,
+                &mut guard.state,
+                &node.id,
+                NodeExecutionStatus::Blocked,
+            );
+            guard.state.status = WorkflowRunStatus::Blocked;
+            persist_checkpoint(runtime.store, &guard.state)?;
             break;
         }
 
@@ -225,7 +475,7 @@ pub async fn run_workflow_with_runtime(
                 "Intrusive workflow node '{}' requires explicit operator approval",
                 node.id
             );
-            state.node_records.insert(
+            guard.state.node_records.insert(
                 node.id.clone(),
                 NodeExecutionRecord {
                     node_id: node.id.clone(),
@@ -235,16 +485,19 @@ pub async fn run_workflow_with_runtime(
                     finished_at_ms: now_ms(),
                 },
             );
-            state.status = WorkflowRunStatus::WaitingApproval;
-            state.pending_approval_node = Some(node.id.clone());
-            bus.publish_with_payload(
+            guard.state.status = WorkflowRunStatus::WaitingApproval;
+            guard.state.pending_approval_node = Some(node.id.clone());
+            runtime.bus.publish_with_payload(
                 Actor::System,
                 EventKind::WorkflowPausedForApproval,
                 msg,
-                json!({ "run_id": state.run_id, "node_id": node.id }),
+                json!({ "run_id": guard.state.run_id, "node_id": node.id }),
             );
+            persist_checkpoint(runtime.store, &guard.state)?;
             break;
         }
+
+        let remaining = wall_timeout.saturating_sub(run_started.elapsed());
 
         let outcome = match node.kind {
             WorkflowNodeKind::PolicyLock => {
@@ -254,25 +507,23 @@ pub async fn run_workflow_with_runtime(
                         "fail-closed: empty ScopePolicy allowlist and no local repo target"
                             .to_string(),
                     ))
+                } else if let Some(ref target) = ctx.target_url
+                    && let PolicyDecision::Deny { reason } =
+                        effective_policy.evaluate_url(target, ActionRisk::Passive)
+                {
+                    Err((NodeExecutionStatus::Blocked, reason))
                 } else {
-                    if let Some(ref target) = ctx.target_url
-                        && let PolicyDecision::Deny { reason } =
-                            effective_policy.evaluate_url(target, ActionRisk::Passive)
-                    {
-                        Err((NodeExecutionStatus::Blocked, reason))
-                    } else {
-                        Ok(format!(
-                            "Policy locked (hosts={}, passive_only={})",
-                            effective_policy.allow_hosts().len(),
-                            effective_policy.passive_only_lock()
-                        ))
-                    }
+                    Ok(format!(
+                        "Policy locked (hosts={}, passive_only={})",
+                        effective_policy.allow_hosts().len(),
+                        effective_policy.passive_only_lock()
+                    ))
                 }
             }
             WorkflowNodeKind::WhiteBoxCorrelate => {
                 if let Some(ref repo_dir) = ctx.source_repo_dir {
-                    let count = correlate_whitebox_repo(repo_dir, store);
-                    state.discovered_routes += count;
+                    let count = correlate_whitebox_repo(repo_dir, runtime.store);
+                    guard.state.discovered_routes += count;
                     Ok(format!(
                         "Correlated {count} white-box route/endpoint node(s) from {}",
                         repo_dir.display()
@@ -286,9 +537,9 @@ pub async fn run_workflow_with_runtime(
             }
             WorkflowNodeKind::BaselineDiff => {
                 if let (Some(base), Some(cur)) = (&ctx.baseline_snapshot, &ctx.current_snapshot) {
-                    let delta = compute_recon_delta(base, cur, Some(bus));
+                    let delta = compute_recon_delta(base, cur, Some(runtime.bus));
                     let signals = delta.total_signals();
-                    state.delta_report = Some(delta);
+                    guard.state.delta_report = Some(delta);
                     Ok(format!(
                         "Computed recon delta: {signals} high-signal change(s)"
                     ))
@@ -303,7 +554,7 @@ pub async fn run_workflow_with_runtime(
                 let scanner = SecretScanner::new();
                 let mut total_hits = 0usize;
                 if let Some(ref repo_dir) = ctx.source_repo_dir
-                    && let Ok(hits) = scanner.scan_path(repo_dir, Some(bus), None)
+                    && let Ok(hits) = scanner.scan_path(repo_dir, Some(runtime.bus), None)
                 {
                     for h in &hits {
                         let asset_id = format!(
@@ -311,7 +562,7 @@ pub async fn run_workflow_with_runtime(
                             h.detector_id,
                             &h.fingerprint_blake3[..12.min(h.fingerprint_blake3.len())]
                         );
-                        let _ = store.upsert_asset(
+                        let _ = runtime.store.upsert_asset(
                             &AssetNode {
                                 id: asset_id,
                                 kind: AssetKind::ExposedSecret,
@@ -329,10 +580,10 @@ pub async fn run_workflow_with_runtime(
                     }
                     total_hits += hits.len();
                 }
-                if let Ok(traffic) = store.list_traffic(200) {
+                if let Ok(traffic) = runtime.store.list_traffic(200) {
                     for t in traffic {
                         if let Some(hash) = t.response_blob_hash.as_deref()
-                            && let Some(b) = blobs
+                            && let Some(b) = runtime.blobs
                             && let Ok(bytes) = b.get(hash)
                             && let Ok(txt) = std::str::from_utf8(&bytes)
                         {
@@ -340,26 +591,29 @@ pub async fn run_workflow_with_runtime(
                                 txt,
                                 ScanSurface::HttpProxyTraffic,
                                 &format!("{}{}", t.host, t.path),
-                                Some(bus),
+                                Some(runtime.bus),
                                 None,
                             );
                             total_hits += hits.len();
                         }
                     }
                 }
-                state.secret_hits_count += total_hits;
+                guard.state.secret_hits_count += total_hits;
                 Ok(format!(
                     "3-stage secret/PII scan complete ({total_hits} hit(s), zero raw secrets stored)"
                 ))
             }
             WorkflowNodeKind::Tier0Probe => {
                 if let Some(ref target) = ctx.target_url {
-                    match run_tier0_http_probe(&effective_policy, target, ctx.proxy_url.as_deref())
-                        .await
+                    match tokio::time::timeout(
+                        remaining,
+                        run_tier0_http_probe(&effective_policy, target, ctx.proxy_url.as_deref()),
+                    )
+                    .await
                     {
-                        Ok(probe) => {
+                        Ok(Ok(probe)) => {
                             let origin_id = format!("origin:{}", target.trim_end_matches('/'));
-                            let _ = store.upsert_asset(
+                            let _ = runtime.store.upsert_asset(
                                 &AssetNode {
                                     id: origin_id,
                                     kind: AssetKind::Origin,
@@ -382,7 +636,7 @@ pub async fn run_workflow_with_runtime(
                                 "tier0-probe",
                                 &raw_summary,
                                 &run_nonce,
-                                blobs,
+                                runtime.blobs,
                                 DEFAULT_MAX_EXCERPT_CHARS,
                             );
                             Ok(format!(
@@ -390,7 +644,14 @@ pub async fn run_workflow_with_runtime(
                                 probe.status_code, distilled.raw_bytes
                             ))
                         }
-                        Err(e) => Err((NodeExecutionStatus::Failed, e.to_string())),
+                        Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e.to_string())),
+                        Err(_) => Err((
+                            NodeExecutionStatus::Failed,
+                            format!(
+                                "workflow wall-clock timeout ({}s) exceeded during node '{}'",
+                                spec.safety.wall_clock_timeout_sec, node.id
+                            ),
+                        )),
                     }
                 } else {
                     Ok("No live target_url supplied; Tier-0 HTTP probe skipped".to_string())
@@ -402,8 +663,8 @@ pub async fn run_workflow_with_runtime(
                     .iter()
                     .filter(|s| node.skills.is_empty() || node.skills.contains(&s.id))
                     .count();
-                let exp_id = format!("intent:{}:{}", state.run_id, node.id);
-                let _ = store.upsert_exploration_node(
+                let exp_id = format!("intent:{}:{}", guard.state.run_id, node.id);
+                let _ = runtime.store.upsert_exploration_node(
                     &ExplorationNode {
                         id: exp_id,
                         kind: ExplorationKind::Intent,
@@ -413,29 +674,34 @@ pub async fn run_workflow_with_runtime(
                     },
                     i64::try_from(now_ms()).unwrap_or(0),
                 );
-                if let Some(backend) = llm_backend {
-                    let mut cfg = AutonomousConfig::new(format!("{}-{}", state.run_id, node.id));
+                if let Some(backend) = runtime.llm_backend {
+                    let mut cfg =
+                        AutonomousConfig::new(format!("{}-{}", guard.state.run_id, node.id));
                     cfg.max_total_tokens = spec.safety.token_budget;
                     let objective = format!(
                         "Workflow '{}' ({}): execute {} against target {:?}",
                         spec.id, spec.name, node.title, ctx.target_url
                     );
-                    match run_autonomous_loop_with_vault(
-                        backend,
-                        &cfg,
-                        &objective,
-                        &effective_policy,
-                        store,
-                        blobs,
-                        bus,
-                        vault,
-                        vault_broker,
-                        ctx.proxy_url.as_deref(),
+                    match tokio::time::timeout(
+                        remaining,
+                        run_autonomous_loop_with_vault(
+                            backend,
+                            &cfg,
+                            &objective,
+                            &effective_policy,
+                            runtime.store,
+                            runtime.blobs,
+                            runtime.bus,
+                            runtime.vault,
+                            runtime.vault_broker,
+                            ctx.proxy_url.as_deref(),
+                        ),
                     )
                     .await
                     {
-                        Ok(summary) => {
-                            state.verified_findings_count = state
+                        Ok(Ok(summary)) => {
+                            guard.state.verified_findings_count = guard
+                                .state
                                 .verified_findings_count
                                 .max(summary.verified_findings.len());
                             Ok(format!(
@@ -445,7 +711,14 @@ pub async fn run_workflow_with_runtime(
                                 summary.verified_findings.len()
                             ))
                         }
-                        Err(e) => Err((NodeExecutionStatus::Failed, e.to_string())),
+                        Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e.to_string())),
+                        Err(_) => Err((
+                            NodeExecutionStatus::Failed,
+                            format!(
+                                "workflow wall-clock timeout ({}s) exceeded during node '{}'",
+                                spec.safety.wall_clock_timeout_sec, node.id
+                            ),
+                        )),
                     }
                 } else {
                     Ok(format!(
@@ -457,7 +730,7 @@ pub async fn run_workflow_with_runtime(
                 if ctx.approved_nodes.contains(&node.id) {
                     Ok(format!("Operator approved gate '{}'", node.id))
                 } else {
-                    state.node_records.insert(
+                    guard.state.node_records.insert(
                         node.id.clone(),
                         NodeExecutionRecord {
                             node_id: node.id.clone(),
@@ -467,59 +740,72 @@ pub async fn run_workflow_with_runtime(
                             finished_at_ms: now_ms(),
                         },
                     );
-                    state.status = WorkflowRunStatus::WaitingApproval;
-                    state.pending_approval_node = Some(node.id.clone());
-                    bus.publish_with_payload(
+                    guard.state.status = WorkflowRunStatus::WaitingApproval;
+                    guard.state.pending_approval_node = Some(node.id.clone());
+                    runtime.bus.publish_with_payload(
                         Actor::System,
                         EventKind::WorkflowPausedForApproval,
                         format!(
                             "Workflow '{}' paused at approval gate '{}'",
                             spec.id, node.id
                         ),
-                        json!({ "run_id": state.run_id, "node_id": node.id }),
+                        json!({ "run_id": guard.state.run_id, "node_id": node.id }),
                     );
+                    persist_checkpoint(runtime.store, &guard.state)?;
                     break;
                 }
             }
             WorkflowNodeKind::VerifyPoc => {
                 if let Some(ref target) = ctx.target_url
-                    && !state.passive_only_enforced
+                    && !guard.state.passive_only_enforced
                 {
-                    match run_two_phase_assessment(
-                        target,
-                        &effective_policy,
-                        store,
-                        bus,
-                        vault,
-                        registry,
-                        ctx.proxy_url.as_deref(),
+                    match tokio::time::timeout(
+                        remaining,
+                        run_two_phase_assessment(
+                            target,
+                            &effective_policy,
+                            runtime.store,
+                            runtime.bus,
+                            runtime.vault,
+                            runtime.registry,
+                            ctx.proxy_url.as_deref(),
+                        ),
                     )
                     .await
                     {
-                        Ok(report) => {
-                            state.verified_findings_count = report.verified_findings.len();
+                        Ok(Ok(report)) => {
+                            guard.state.verified_findings_count = report.verified_findings.len();
                             Ok(format!(
                                 "PoC oracle verified {} finding(s) on {target}",
                                 report.verified_findings.len()
                             ))
                         }
-                        Err(e) => Err((NodeExecutionStatus::Failed, e)),
+                        Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e)),
+                        Err(_) => Err((
+                            NodeExecutionStatus::Failed,
+                            format!(
+                                "workflow wall-clock timeout ({}s) exceeded during node '{}'",
+                                spec.safety.wall_clock_timeout_sec, node.id
+                            ),
+                        )),
                     }
                 } else {
-                    let verified = store
+                    let verified = runtime
+                        .store
                         .list_findings()
                         .map_err(|e| WorkflowEngineError::Store(e.to_string()))?
                         .into_iter()
                         .filter(|f| f.status.eq_ignore_ascii_case("verified"))
                         .count();
-                    state.verified_findings_count = verified;
+                    guard.state.verified_findings_count = verified;
                     Ok(format!(
                         "PoC oracle confirmed {verified} verified finding(s) in ledger (passive/offline mode)"
                     ))
                 }
             }
             WorkflowNodeKind::ExportReport => {
-                let findings = store
+                let findings = runtime
+                    .store
                     .list_findings()
                     .map_err(|e| WorkflowEngineError::Store(e.to_string()))?;
                 let mut md = format!(
@@ -529,7 +815,7 @@ pub async fn run_workflow_with_runtime(
                     spec.suite.as_str(),
                     spec.standards.join(", "),
                     findings.len(),
-                    state.secret_hits_count
+                    guard.state.secret_hits_count
                 );
                 for f in &findings {
                     md.push_str(&format!(
@@ -542,7 +828,7 @@ pub async fn run_workflow_with_runtime(
                     ));
                 }
                 let (redacted_md, scrubbed) = SecretScanner::new().redact_text_for_export(&md);
-                state.redacted_report_markdown = Some(redacted_md);
+                guard.state.redacted_report_markdown = Some(redacted_md);
                 Ok(format!(
                     "Generated redacted Markdown report ({scrubbed} secret/PII item(s) scrubbed)"
                 ))
@@ -551,7 +837,7 @@ pub async fn run_workflow_with_runtime(
 
         match outcome {
             Ok(summary) => {
-                state.node_records.insert(
+                guard.state.node_records.insert(
                     node.id.clone(),
                     NodeExecutionRecord {
                         node_id: node.id.clone(),
@@ -561,15 +847,20 @@ pub async fn run_workflow_with_runtime(
                         finished_at_ms: now_ms(),
                     },
                 );
-                bus.publish_with_payload(
+                persist_checkpoint(runtime.store, &guard.state)?;
+                runtime.bus.publish_with_payload(
                     Actor::System,
                     EventKind::WorkflowNodeCompleted,
                     format!("[{}] {} -> {}", spec.id, node.id, summary),
-                    json!({ "run_id": state.run_id, "node_id": node.id, "summary": summary }),
+                    json!({
+                        "run_id": guard.state.run_id,
+                        "node_id": node.id,
+                        "summary": summary
+                    }),
                 );
             }
             Err((err_status, reason)) => {
-                state.node_records.insert(
+                guard.state.node_records.insert(
                     node.id.clone(),
                     NodeExecutionRecord {
                         node_id: node.id.clone(),
@@ -579,65 +870,99 @@ pub async fn run_workflow_with_runtime(
                         finished_at_ms: now_ms(),
                     },
                 );
-                state.status = match err_status {
+                mark_downstream_skipped(spec, &node_map, &mut guard.state, &node.id, err_status);
+                guard.state.status = match err_status {
                     NodeExecutionStatus::Blocked => WorkflowRunStatus::Blocked,
                     _ => WorkflowRunStatus::Failed,
                 };
+                persist_checkpoint(runtime.store, &guard.state)?;
                 break;
             }
         }
     }
 
-    if state.status == WorkflowRunStatus::Running {
-        state.status = WorkflowRunStatus::Completed;
+    if guard.state.status == WorkflowRunStatus::Running {
+        guard.state.status = WorkflowRunStatus::Completed;
     }
 
-    // Mandatory cleanup_hook runs on EVERY terminal exit (Completed, Blocked, Failed)
+    // Mandatory cleanup_hook runs on EVERY terminal exit (Completed, Blocked, Failed).
+    // Paused (WaitingApproval) runs disarm the guard after persisting their resumable checkpoint.
     if matches!(
-        state.status,
+        guard.state.status,
         WorkflowRunStatus::Completed | WorkflowRunStatus::Blocked | WorkflowRunStatus::Failed
     ) {
-        state.cleanup_executed = true;
-        bus.publish_with_payload(
-            Actor::System,
-            EventKind::WorkflowCleanupFinished,
-            format!(
-                "Executed cleanup hook '{}' for workflow '{}' (status={:?})",
-                spec.cleanup_hook, spec.id, state.status
-            ),
-            json!({
-                "run_id": state.run_id,
-                "cleanup_hook": spec.cleanup_hook,
-                "status": state.status,
-            }),
-        );
+        guard.run_cleanup();
+    } else if guard.state.status == WorkflowRunStatus::WaitingApproval {
+        persist_checkpoint(runtime.store, &guard.state)?;
+        guard.disarm_for_pause();
+        return Ok(guard.finish());
     }
 
-    if state.status == WorkflowRunStatus::Completed {
-        bus.publish_with_payload(
+    if guard.state.status == WorkflowRunStatus::Completed {
+        runtime.bus.publish_with_payload(
             Actor::System,
             EventKind::WorkflowCompleted,
             format!("Workflow '{}' completed cleanly", spec.id),
             json!({
-                "run_id": state.run_id,
-                "verified_findings": state.verified_findings_count,
-                "secret_hits": state.secret_hits_count,
+                "run_id": guard.state.run_id,
+                "verified_findings": guard.state.verified_findings_count,
+                "secret_hits": guard.state.secret_hits_count,
             }),
         );
     }
 
-    // Persist resumable checkpoint to SQLite WAL (`workflow_runs`)
-    if let Ok(state_json) = serde_json::to_string(&state) {
-        let _ = store.upsert_workflow_run_row(&WorkflowRunRow {
+    persist_checkpoint(runtime.store, &guard.state)?;
+    Ok(guard.finish())
+}
+
+fn persist_checkpoint(
+    store: &WorkspaceStore,
+    state: &WorkflowRunState,
+) -> Result<(), WorkflowEngineError> {
+    let state_json = serde_json::to_string(state)
+        .map_err(|e| WorkflowEngineError::Store(format!("serialize workflow checkpoint: {e}")))?;
+    store
+        .upsert_workflow_run_row(&WorkflowRunRow {
             run_id: state.run_id.clone(),
             workflow_id: state.workflow_id.clone(),
             status: format!("{:?}", state.status).to_ascii_lowercase(),
             state_json,
             updated_at_ms: i64::try_from(now_ms()).unwrap_or(0),
-        });
-    }
+        })
+        .map_err(|e| WorkflowEngineError::Store(e.to_string()))
+}
 
-    Ok(state)
+fn mark_downstream_skipped(
+    spec: &WorkflowSpec,
+    node_map: &BTreeMap<&str, &crate::spec::WorkflowNodeSpec>,
+    state: &mut WorkflowRunState,
+    failed_node_id: &str,
+    failed_status: NodeExecutionStatus,
+) {
+    let ts = now_ms();
+    for dep_id in spec.downstream_dependents(failed_node_id) {
+        if state
+            .node_records
+            .get(&dep_id)
+            .is_some_and(|r| r.status == NodeExecutionStatus::Completed)
+        {
+            continue;
+        }
+        if let Some(dep_node) = node_map.get(dep_id.as_str()) {
+            state.node_records.insert(
+                dep_id.clone(),
+                NodeExecutionRecord {
+                    node_id: dep_id,
+                    kind: dep_node.kind,
+                    status: NodeExecutionStatus::Skipped,
+                    summary: format!(
+                        "Skipped because upstream node '{failed_node_id}' ended with {failed_status:?}"
+                    ),
+                    finished_at_ms: ts,
+                },
+            );
+        }
+    }
 }
 
 /// Load a previously persisted resumable `WorkflowRunState` checkpoint from SQLite WAL.
@@ -879,6 +1204,350 @@ mod tests {
         assert_eq!(state.status, WorkflowRunStatus::Blocked);
         assert!(state.passive_only_enforced);
         assert!(state.cleanup_executed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_resume_skips_completed_nodes_and_rejects_mismatched_workflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = WorkflowSpec {
+            api_version: "penta/workflow/v1".to_string(),
+            id: "resume-check".to_string(),
+            name: "Resume Check".to_string(),
+            suite: SuiteId::AppWeb,
+            mode: WorkflowMode::Hybrid,
+            standards: Vec::new(),
+            summary: String::new(),
+            safety: WorkflowSafety::default(),
+            cleanup_hook: "cleanup_resume".to_string(),
+            nodes: vec![
+                WorkflowNodeSpec {
+                    id: "lock".to_string(),
+                    kind: WorkflowNodeKind::PolicyLock,
+                    title: "Lock".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: vec!["gate".to_string()],
+                    params: BTreeMap::new(),
+                },
+                WorkflowNodeSpec {
+                    id: "gate".to_string(),
+                    kind: WorkflowNodeKind::ApprovalGate,
+                    title: "Gate".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: vec!["export".to_string()],
+                    params: BTreeMap::new(),
+                },
+                WorkflowNodeSpec {
+                    id: "export".to_string(),
+                    kind: WorkflowNodeKind::ExportReport,
+                    title: "Export".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: Vec::new(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        };
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let vault = CredentialVault::generate_ephemeral();
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+
+        let paused = run_workflow(
+            &spec,
+            &WorkflowRunContext::default(),
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+            None,
+        )
+        .await?;
+        let loaded =
+            load_workflow_checkpoint(&store, &paused.run_id)?.ok_or("missing SQLite checkpoint")?;
+        assert_eq!(loaded.status, WorkflowRunStatus::WaitingApproval);
+        let lock_ts = loaded
+            .node_records
+            .get("lock")
+            .ok_or("missing lock record")?
+            .finished_at_ms;
+
+        // Mismatched workflow spec must be rejected cleanly with WorkflowIdMismatch
+        let mut wrong_spec = spec.clone();
+        wrong_spec.id = "different-workflow".to_string();
+        assert!(matches!(
+            run_workflow(
+                &wrong_spec,
+                &WorkflowRunContext::default(),
+                &policy,
+                &store,
+                None,
+                &bus,
+                &vault,
+                None,
+                Some(loaded.clone()),
+            )
+            .await,
+            Err(WorkflowEngineError::WorkflowIdMismatch { .. })
+        ));
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut ctx2 = WorkflowRunContext::default();
+        ctx2.approved_nodes.insert("gate".to_string());
+        let resumed = run_workflow(
+            &spec,
+            &ctx2,
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+            Some(loaded),
+        )
+        .await?;
+        assert_eq!(resumed.status, WorkflowRunStatus::Completed);
+        assert!(resumed.cleanup_executed);
+        // Proof that `lock` was truly skipped on resume (finished_at_ms untouched)
+        let resumed_lock_ts = resumed
+            .node_records
+            .get("lock")
+            .ok_or("missing resumed lock record")?
+            .finished_at_ms;
+        assert_eq!(resumed_lock_ts, lock_ts);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enforces_mode_passive_only_max_risk_timeout_and_marks_downstream_skipped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let vault = CredentialVault::generate_ephemeral();
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+
+        // 1. WorkflowMode::PassiveOnly auto-enforces passive_only_lock even if safety.passive_only_lock == false
+        let passive_mode_spec = WorkflowSpec {
+            api_version: "penta/workflow/v1".to_string(),
+            id: "passive-mode-auto".to_string(),
+            name: "Passive Mode Auto".to_string(),
+            suite: SuiteId::DfirPurple,
+            mode: WorkflowMode::PassiveOnly,
+            standards: Vec::new(),
+            summary: String::new(),
+            safety: WorkflowSafety {
+                passive_only_lock: false,
+                max_risk: ActionRisk::Active,
+                ..WorkflowSafety::default()
+            },
+            cleanup_hook: "auto_lock_cleanup".to_string(),
+            nodes: vec![
+                WorkflowNodeSpec {
+                    id: "lock".to_string(),
+                    kind: WorkflowNodeKind::PolicyLock,
+                    title: "Lock".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: vec!["active_step".to_string()],
+                    params: BTreeMap::new(),
+                },
+                WorkflowNodeSpec {
+                    id: "active_step".to_string(),
+                    kind: WorkflowNodeKind::VerifyPoc,
+                    title: "Active".to_string(),
+                    risk: ActionRisk::Active,
+                    skills: Vec::new(),
+                    next: vec!["export".to_string()],
+                    params: BTreeMap::new(),
+                },
+                WorkflowNodeSpec {
+                    id: "export".to_string(),
+                    kind: WorkflowNodeKind::ExportReport,
+                    title: "Export".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: Vec::new(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        };
+        let s1 = run_workflow(
+            &passive_mode_spec,
+            &WorkflowRunContext::default(),
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(s1.status, WorkflowRunStatus::Blocked);
+        assert!(s1.passive_only_enforced);
+        assert!(s1.cleanup_executed);
+        assert_eq!(
+            s1.node_records.get("export").map(|r| r.status),
+            Some(NodeExecutionStatus::Skipped)
+        );
+
+        // 2. max_risk blocks Intrusive node when max_risk == Active and marks downstream Skipped
+        let mut max_risk_spec = passive_mode_spec.clone();
+        max_risk_spec.id = "max-risk-test".to_string();
+        max_risk_spec.mode = WorkflowMode::Hybrid;
+        max_risk_spec.safety.max_risk = ActionRisk::Active;
+        max_risk_spec.nodes[1].risk = ActionRisk::Intrusive;
+        let s2 = run_workflow(
+            &max_risk_spec,
+            &WorkflowRunContext::default(),
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(s2.status, WorkflowRunStatus::Blocked);
+        assert!(s2.cleanup_executed);
+        assert_eq!(
+            s2.node_records.get("active_step").map(|r| r.status),
+            Some(NodeExecutionStatus::Blocked)
+        );
+        assert_eq!(
+            s2.node_records.get("export").map(|r| r.status),
+            Some(NodeExecutionStatus::Skipped)
+        );
+
+        // 3. wall_clock_timeout_sec == 0 triggers clean timeout with downstream Skipped and cleanup executed
+        let mut timeout_spec = passive_mode_spec;
+        timeout_spec.id = "timeout-test".to_string();
+        timeout_spec.mode = WorkflowMode::Hybrid;
+        timeout_spec.safety.wall_clock_timeout_sec = 0;
+        timeout_spec.nodes[1].risk = ActionRisk::Passive;
+        let s3 = run_workflow(
+            &timeout_spec,
+            &WorkflowRunContext::default(),
+            &policy,
+            &store,
+            None,
+            &bus,
+            &vault,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(s3.status, WorkflowRunStatus::Failed);
+        assert!(s3.cleanup_executed);
+        assert_eq!(
+            s3.node_records.get("lock").map(|r| r.status),
+            Some(NodeExecutionStatus::Failed)
+        );
+        assert_eq!(
+            s3.node_records.get("active_step").map(|r| r.status),
+            Some(NodeExecutionStatus::Skipped)
+        );
+        assert_eq!(
+            s3.node_records.get("export").map(|r| r.status),
+            Some(NodeExecutionStatus::Skipped)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_hook_executes_on_future_cancellation_via_drop_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let stall_server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let spec = WorkflowSpec {
+            api_version: "penta/workflow/v1".to_string(),
+            id: "cancel-cleanup-test".to_string(),
+            name: "Cancel Cleanup Test".to_string(),
+            suite: SuiteId::AppWeb,
+            mode: WorkflowMode::Deterministic,
+            standards: Vec::new(),
+            summary: String::new(),
+            safety: WorkflowSafety::default(),
+            cleanup_hook: "revoke_on_cancel".to_string(),
+            nodes: vec![
+                WorkflowNodeSpec {
+                    id: "lock".to_string(),
+                    kind: WorkflowNodeKind::PolicyLock,
+                    title: "Lock".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: vec!["probe".to_string()],
+                    params: BTreeMap::new(),
+                },
+                WorkflowNodeSpec {
+                    id: "probe".to_string(),
+                    kind: WorkflowNodeKind::Tier0Probe,
+                    title: "Slow Probe".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: Vec::new(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        };
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let vault = CredentialVault::generate_ephemeral();
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&cleanup_calls);
+        let runtime = WorkflowRuntime {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            bus: &bus,
+            vault: &vault,
+            llm_backend: None,
+            vault_broker: None,
+            registry: None,
+            cleanup_hook: Some(WorkflowCleanupHook::new(move |st| {
+                assert!(st.cleanup_executed);
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+        let ctx = WorkflowRunContext {
+            target_url: Some(format!("http://{addr}/slow")),
+            ..WorkflowRunContext::default()
+        };
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(80),
+            run_workflow_with_hooks(&spec, &ctx, &runtime, None),
+        )
+        .await;
+        stall_server.abort();
+
+        assert!(
+            cancelled.is_err(),
+            "expected workflow future to be cancelled"
+        );
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            bus.snapshot()
+                .iter()
+                .any(|e| e.kind == EventKind::WorkflowCleanupFinished)
+        );
         Ok(())
     }
 }

@@ -60,6 +60,31 @@ impl std::fmt::Debug for McpStdioClient {
     }
 }
 
+/// Enforce `ScopePolicy` (including `passive_only_lock` even when `target_host` is `None`)
+/// before invoking an MCP tool.
+pub fn evaluate_mcp_tool_policy(
+    policy: &ScopePolicy,
+    tool_name: &str,
+    target_host: Option<&str>,
+    risk: ActionRisk,
+) -> Result<(), McpError> {
+    match policy.evaluate_action_risk(risk, tool_name) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => {
+            return Err(McpError::PolicyDenied(reason));
+        }
+    }
+    if let Some(host) = target_host {
+        match policy.evaluate_host(host, risk) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => {
+                return Err(McpError::PolicyDenied(reason));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl McpStdioClient {
     /// Spawn a local MCP server over `stdio` with clean environment and optional proxy injection.
     pub fn spawn(
@@ -96,14 +121,7 @@ impl McpStdioClient {
         risk: ActionRisk,
         arguments: Value,
     ) -> Result<String, McpError> {
-        if let Some(host) = target_host {
-            match policy.evaluate_host(host, risk) {
-                PolicyDecision::Allow => {}
-                PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => {
-                    return Err(McpError::PolicyDenied(reason));
-                }
-            }
-        }
+        evaluate_mcp_tool_policy(policy, tool_name, target_host, risk)?;
 
         let id = self.next_id;
         self.next_id += 1;
@@ -214,5 +232,49 @@ pub fn handle_mcp_server_request(req: &JsonRpcRequest, store: &WorkspaceStore) -
             result: None,
             error: Some(json!({ "code": -32601, "message": msg })),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_policy_gate_enforces_passive_only_lock_even_without_target_host() {
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+
+        // Passive tool without target host is allowed
+        assert!(evaluate_mcp_tool_policy(&locked, "lookup_cve", None, ActionRisk::Passive).is_ok());
+
+        // Active & Intrusive tools without target_host MUST still fail closed under passive_only_lock
+        assert!(matches!(
+            evaluate_mcp_tool_policy(&locked, "run_port_scan", None, ActionRisk::Active),
+            Err(McpError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            evaluate_mcp_tool_policy(&locked, "run_exploit", None, ActionRisk::Intrusive),
+            Err(McpError::PolicyDenied(_))
+        ));
+
+        // Scoped passive host allowed, out-of-scope passive host denied
+        assert!(
+            evaluate_mcp_tool_policy(
+                &locked,
+                "fetch_headers",
+                Some("127.0.0.1"),
+                ActionRisk::Passive
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            evaluate_mcp_tool_policy(
+                &locked,
+                "fetch_headers",
+                Some("evil.example.com"),
+                ActionRisk::Passive
+            ),
+            Err(McpError::PolicyDenied(_))
+        ));
     }
 }
