@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
   CommandAuditItem,
@@ -9,7 +9,7 @@ import type {
 } from "../lib/types";
 import { AddIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
-import { RuneBadge } from "./RunePrimitives";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
 
 interface EventItem {
@@ -45,9 +45,13 @@ export function DashboardPane() {
   const [lessonTitle, setLessonTitle] = useState("");
   const [lessonBody, setLessonBody] = useState("");
   const [lessonMode, setLessonMode] = useState<"off" | "shadow" | "inject">("inject");
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const nextIdSeqRef = useRef(1);
+
+  const nextLocalId = (prefix: string) => `${prefix}-${Date.now()}-${nextIdSeqRef.current++}`;
 
   const refresh = useCallback(async () => {
-    const [an, tel, aud, evs, gls, lsns] = await Promise.all([
+    const [anRes, telRes, audRes, evsRes, glsRes, lsnsRes] = await Promise.allSettled([
       invokeNative<WorkspaceAnalyticsItem>("get_workspace_analytics_cmd"),
       invokeNative<LlmTelemetryItem[]>("list_llm_telemetry_cmd", { limit: 50 }),
       invokeNative<CommandAuditItem[]>("list_command_audits_cmd", { limit: 80 }),
@@ -55,24 +59,50 @@ export function DashboardPane() {
       invokeNative<TaskGoalItem[]>("list_task_goals_cmd"),
       invokeNative<RsiLessonItem[]>("list_rsi_lessons_cmd"),
     ]);
-    if (an) {
-      setAnalytics(an);
+    const failures: string[] = [];
+    if (anRes.status === "fulfilled") {
+      if (anRes.value) {
+        setAnalytics(anRes.value);
+      }
+    } else {
+      failures.push(`analytics (${String(anRes.reason)})`);
     }
-    if (tel) {
-      setTelemetry(tel);
+    if (telRes.status === "fulfilled") {
+      if (telRes.value) {
+        setTelemetry(telRes.value);
+      }
+    } else {
+      failures.push(`telemetry (${String(telRes.reason)})`);
     }
-    if (aud) {
-      setAudits(aud);
+    if (audRes.status === "fulfilled") {
+      if (audRes.value) {
+        setAudits(audRes.value);
+      }
+    } else {
+      failures.push(`command audits (${String(audRes.reason)})`);
     }
-    if (evs) {
-      setEvents(evs.slice().reverse());
+    if (evsRes.status === "fulfilled") {
+      if (evsRes.value) {
+        setEvents(evsRes.value.slice().reverse());
+      }
+    } else {
+      failures.push(`events (${String(evsRes.reason)})`);
     }
-    if (gls) {
-      setGoals(gls);
+    if (glsRes.status === "fulfilled") {
+      if (glsRes.value) {
+        setGoals(glsRes.value);
+      }
+    } else {
+      failures.push(`goals (${String(glsRes.reason)})`);
     }
-    if (lsns) {
-      setLessons(lsns);
+    if (lsnsRes.status === "fulfilled") {
+      if (lsnsRes.value) {
+        setLessons(lsnsRes.value);
+      }
+    } else {
+      failures.push(`lessons (${String(lsnsRes.reason)})`);
     }
+    setErrorNotice(failures.length > 0 ? `Partial refresh failure: ${failures.join("; ")}` : null);
   }, []);
 
   useEffect(() => {
@@ -84,7 +114,8 @@ export function DashboardPane() {
     if (!title) {
       return;
     }
-    const id = `goal-${Date.now()}`;
+    setErrorNotice(null);
+    const id = nextLocalId("goal");
     const draft: TaskGoalItem = {
       id,
       title,
@@ -94,35 +125,44 @@ export function DashboardPane() {
       proof_note: "",
       updated_at_ms: Date.now(),
     };
-    const saved = await invokeNative<TaskGoalItem>("upsert_task_goal_cmd", {
-      id: draft.id,
-      title: draft.title,
-      constraintRule: draft.constraint_rule,
-      status: draft.status,
-      proofTrafficId: null,
-      proofNote: "",
-    });
-    setGoals((prev) => [saved ?? draft, ...prev]);
-    setGoalTitle("");
-    setGoalConstraint("");
+    try {
+      const saved = await invokeNative<TaskGoalItem>("upsert_task_goal_cmd", {
+        id: draft.id,
+        title: draft.title,
+        constraintRule: draft.constraint_rule,
+        status: draft.status,
+        proofTrafficId: null,
+        proofNote: "",
+      });
+      setGoals((prev) => [saved ?? draft, ...prev]);
+      setGoalTitle("");
+      setGoalConstraint("");
+    } catch (err) {
+      setErrorNotice(`Failed to save task goal: ${String(err)}`);
+    }
   };
 
   const handleProveGoal = async (g: TaskGoalItem) => {
+    setErrorNotice(null);
     const next: TaskGoalItem = {
       ...g,
       status: g.status === "proven" ? "open" : "proven",
       proof_note: g.status === "proven" ? "" : "Verified against captured workspace traffic",
       updated_at_ms: Date.now(),
     };
-    const saved = await invokeNative<TaskGoalItem>("upsert_task_goal_cmd", {
-      id: next.id,
-      title: next.title,
-      constraintRule: next.constraint_rule,
-      status: next.status,
-      proofTrafficId: next.proof_traffic_id ?? null,
-      proofNote: next.proof_note,
-    });
-    setGoals((prev) => prev.map((x) => (x.id === g.id ? (saved ?? next) : x)));
+    try {
+      const saved = await invokeNative<TaskGoalItem>("upsert_task_goal_cmd", {
+        id: next.id,
+        title: next.title,
+        constraintRule: next.constraint_rule,
+        status: next.status,
+        proofTrafficId: next.proof_traffic_id ?? null,
+        proofNote: next.proof_note,
+      });
+      setGoals((prev) => prev.map((x) => (x.id === g.id ? (saved ?? next) : x)));
+    } catch (err) {
+      setErrorNotice(`Failed to update goal status: ${String(err)}`);
+    }
   };
 
   const handleAddLesson = async () => {
@@ -131,8 +171,9 @@ export function DashboardPane() {
     if (!title || !lesson) {
       return;
     }
+    setErrorNotice(null);
     const draft: RsiLessonItem = {
-      id: `rsi-${Date.now()}`,
+      id: nextLocalId("rsi"),
       title,
       lesson,
       category: "engagement",
@@ -141,17 +182,21 @@ export function DashboardPane() {
       withdrawn: false,
       updated_at_ms: Date.now(),
     };
-    const saved = await invokeNative<RsiLessonItem>("upsert_rsi_lesson_cmd", {
-      id: draft.id,
-      title: draft.title,
-      lesson: draft.lesson,
-      category: draft.category,
-      mode: draft.mode,
-      withdrawn: false,
-    });
-    setLessons((prev) => [saved ?? draft, ...prev]);
-    setLessonTitle("");
-    setLessonBody("");
+    try {
+      const saved = await invokeNative<RsiLessonItem>("upsert_rsi_lesson_cmd", {
+        id: draft.id,
+        title: draft.title,
+        lesson: draft.lesson,
+        category: draft.category,
+        mode: draft.mode,
+        withdrawn: false,
+      });
+      setLessons((prev) => [saved ?? draft, ...prev]);
+      setLessonTitle("");
+      setLessonBody("");
+    } catch (err) {
+      setErrorNotice(`Failed to save RSI lesson: ${String(err)}`);
+    }
   };
 
   return (
@@ -186,6 +231,16 @@ export function DashboardPane() {
         </button>
       </div>
 
+      {errorNotice && (
+        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+          <RuneCallout
+            tone="warn"
+            description={errorNotice}
+            onDismiss={() => setErrorNotice(null)}
+          />
+        </div>
+      )}
+
       {tab === "overview" && (
         <div
           className="wb-scroll"
@@ -214,7 +269,7 @@ export function DashboardPane() {
               { label: "Open Hypotheses", value: analytics.hypotheses_open },
               {
                 label: "LLM Tokens",
-                value: analytics.llm_prompt_tokens + analytics.llm_completion_tokens,
+                value: (analytics.llm_prompt_tokens ?? 0) + (analytics.llm_completion_tokens ?? 0),
               },
             ].map((kpi) => (
               <div key={kpi.label} className="pro-card" style={{ padding: "var(--space-sm)" }}>
@@ -260,8 +315,8 @@ export function DashboardPane() {
                       <td className="mono">#{t.turn_index + 1}</td>
                       <td>{t.provider}</td>
                       <td className="mono">{t.model}</td>
-                      <td className="mono">{t.prompt_tokens}</td>
-                      <td className="mono">{t.completion_tokens}</td>
+                      <td className="mono">{t.prompt_tokens ?? 0}</td>
+                      <td className="mono">{t.completion_tokens ?? 0}</td>
                     </tr>
                   ))}
                 </tbody>

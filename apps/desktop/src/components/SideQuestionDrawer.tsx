@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { LoaderStyle } from "../lib/appearance";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
@@ -36,6 +36,21 @@ export function SideQuestionDrawer({
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [items, setItems] = useState<SideExchange[]>([]);
+  const nextIdRef = useRef(1);
+
+  useEffect(() => {
+    if (!open || typeof window === "undefined") {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
 
   if (!open) {
     return null;
@@ -56,16 +71,17 @@ export function SideQuestionDrawer({
         model: llmConfig.model,
         apiKey: llmConfig.apiKey || null,
       });
+      const id = nextIdRef.current++;
       if (res) {
         setItems((prev) => [
           ...prev,
-          { id: Date.now(), question: q, answer: res.answer, usedLlm: res.used_llm },
+          { id, question: q, answer: res.answer, usedLlm: res.used_llm },
         ]);
       } else {
         setItems((prev) => [
           ...prev,
           {
-            id: Date.now(),
+            id,
             question: q,
             answer:
               "### Read-only `/btw` preview\n\nInside **Penta.app**, `/btw` inspects a nonce-framed snapshot of your findings, recent HTTP traffic, and Coverage Ledger with zero tool execution.",
@@ -74,10 +90,11 @@ export function SideQuestionDrawer({
         ]);
       }
     } catch (err) {
+      const id = nextIdRef.current++;
       setItems((prev) => [
         ...prev,
         {
-          id: Date.now(),
+          id,
           question: q,
           answer: `Side-question error: ${String(err)}`,
           usedLlm: false,

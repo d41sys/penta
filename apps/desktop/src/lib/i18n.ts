@@ -40,5 +40,12 @@ const DICT: Record<UiLocale, Record<string, string>> = {
 };
 
 export function tr(locale: UiLocale, key: string, fallback?: string): string {
-  return DICT[locale]?.[key] ?? DICT.en[key] ?? fallback ?? key;
+  const localeDict = Object.hasOwn(DICT, locale) ? DICT[locale] : undefined;
+  if (localeDict && Object.hasOwn(localeDict, key)) {
+    return localeDict[key] ?? fallback ?? key;
+  }
+  if (Object.hasOwn(DICT.en, key)) {
+    return DICT.en[key] ?? fallback ?? key;
+  }
+  return fallback ?? key;
 }

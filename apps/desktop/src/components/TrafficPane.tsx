@@ -123,19 +123,58 @@ function statusClass(code: number): string {
   return "";
 }
 
-function buildCurlCommand(item: TrafficExchangeItem): string {
+const HTTP_METHOD_RE = /^[A-Z][A-Z0-9-]{0,15}$/;
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function buildExchangeUrl(
+  item: TrafficExchangeItem,
+  headers?: readonly [string, string][],
+  startLine?: string,
+): string {
+  const cleanHost = item.host.replace(/[\r\n]+/g, "").trim();
+  const cleanPath = item.path.replace(/[\r\n]+/g, "");
+  if (/^https?:\/\//i.test(cleanPath)) {
+    return cleanPath;
+  }
+  const normalizedPath =
+    cleanPath === "" || cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
+  if (/^https?:\/\//i.test(cleanHost)) {
+    return `${cleanHost.replace(/\/+$/, "")}${normalizedPath}`;
+  }
+  const hasHttpsHeader =
+    headers?.some(
+      ([k, v]) =>
+        (k.toLowerCase() === "x-forwarded-proto" || k.toLowerCase() === ":scheme") &&
+        v.trim().toLowerCase() === "https",
+    ) ?? false;
+  const hasHttpsStartLine = startLine ? /\bhttps:\/\//i.test(startLine) : false;
+  const isHttps = cleanHost.endsWith(":443") || hasHttpsHeader || hasHttpsStartLine;
+  return `${isHttps ? "https" : "http"}://${cleanHost}${normalizedPath}`;
+}
+
+export function buildCurlCommand(item: TrafficExchangeItem): string {
   const parsed = parseRawHttp(item.requestRaw);
-  const parts = [`curl -i -X ${item.method} 'http://${item.host}${item.path}'`];
+  const rawMethod = item.method.trim().toUpperCase();
+  const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
+  const url = buildExchangeUrl(item, parsed.headers, parsed.startLine);
+  const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(url)}`];
   for (const [k, v] of parsed.headers) {
-    if (k.toLowerCase() === "host" || k.toLowerCase() === "content-length") {
+    const lower = k.toLowerCase();
+    if (lower === "host" || lower === "content-length" || lower.startsWith(":")) {
       continue;
     }
-    const safeVal = v.replace(/'/g, "'\\''");
-    parts.push(`  -H '${k}: ${safeVal}'`);
+    const cleanKey = k.replace(/[\r\n]+/g, "").trim();
+    if (!cleanKey) {
+      continue;
+    }
+    const cleanVal = v.replace(/[\r\n]+/g, " ");
+    parts.push(`  -H ${shellSingleQuote(`${cleanKey}: ${cleanVal}`)}`);
   }
   if (parsed.body.trim()) {
-    const safeBody = parsed.body.replace(/'/g, "'\\''");
-    parts.push(`  --data '${safeBody}'`);
+    parts.push(`  --data ${shellSingleQuote(parsed.body)}`);
   }
   return parts.join(" \\\n");
 }
@@ -266,7 +305,23 @@ export function TrafficPane({
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
   const [copiedCurl, setCopiedCurl] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; tone: "info" | "warn" | "danger" } | null>(
+    null,
+  );
+  const copyCurlTimerRef = useRef<number | null>(null);
+  const searchSeqRef = useRef(0);
+
+  const showNotice = (text: string, tone: "info" | "warn" | "danger" = "info") => {
+    setNotice({ text, tone });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyCurlTimerRef.current !== null) {
+        window.clearTimeout(copyCurlTimerRef.current);
+      }
+    };
+  }, []);
 
   const [editBodies, setEditBodies] = useState<Record<number, string>>({});
   const [editPaths, setEditPaths] = useState<Record<number, string>>({});
@@ -325,16 +380,14 @@ export function TrafficPane({
   };
 
   const handleCloseRepTab = (tabId: string) => {
-    setRepTabs((prev) => {
-      if (prev.length <= 1) {
-        return prev;
-      }
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeRepTabId === tabId && next[0]) {
-        setActiveRepTabId(next[0].id);
-      }
-      return next;
-    });
+    if (repTabs.length <= 1) {
+      return;
+    }
+    const next = repTabs.filter((t) => t.id !== tabId);
+    setRepTabs(next);
+    if (activeRepTabId === tabId && next[0]) {
+      setActiveRepTabId(next[0].id);
+    }
   };
 
   const [ruleName, setRuleName] = useState("Add audit header");
@@ -425,6 +478,18 @@ export function TrafficPane({
   });
 
   const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
+  const selectedExchangeId = selected?.id ?? null;
+
+  useEffect(() => {
+    if (selectedExchangeId === null) {
+      setAnnTagsText("");
+      setAnnNoteText("");
+      return;
+    }
+    const existing = annotations[selectedExchangeId];
+    setAnnTagsText(existing ? existing.tags.join(", ") : "");
+    setAnnNoteText(existing?.note ?? "");
+  }, [selectedExchangeId, annotations]);
 
   useFlipIndicator(historyInnerRef, historyRowSliderRef, {
     activeKey:
@@ -461,58 +526,97 @@ export function TrafficPane({
   );
 
   useEffect(() => {
-    if (section === "history") {
-      void invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd").then((rows) => {
-        if (rows) {
-          const map: Record<number, TrafficAnnotationItem> = {};
-          for (const r of rows) {
-            map[r.traffic_id] = r;
+    let active = true;
+    void (async () => {
+      try {
+        if (section === "history") {
+          const rows = await invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd");
+          if (active && rows) {
+            const map: Record<number, TrafficAnnotationItem> = {};
+            for (const r of rows) {
+              map[r.traffic_id] = r;
+            }
+            setAnnotations(map);
           }
-          setAnnotations(map);
+          return;
         }
-      });
-    }
-    if (section === "repeater" && repEditTab === "session") {
-      void invokeNative<SessionCookieItem[]>("list_session_cookies_cmd").then((c) => {
-        if (c) {
-          setSessionCookies(c);
-        }
-      });
-      void invokeNative<AuthMacroItem[]>("list_auth_macros_cmd").then((m) => {
-        if (m) {
-          setAuthMacros(m);
-        }
-      });
-    }
-    if (section !== "intercept") {
-      return;
-    }
-    if (interceptTab === "luau") {
-      void invokeNative<LuauHookItem[]>("list_luau_hooks_cmd").then((res) => {
-        if (res) {
-          setSavedLuauHooks(res);
-        }
-      });
-    } else if (interceptTab === "ws") {
-      void invokeNative<SseEventItem[]>("list_sse_events_cmd", { limit: 80 }).then((res) => {
-        if (res) {
-          setSseEvents(res);
-        }
-      });
-    } else if (interceptTab === "oast") {
-      void invokeNative<OastStatusItem>("get_oast_status_cmd").then((st) => {
-        if (st) {
-          setOastStatus(st);
-        }
-      });
-      void invokeNative<OastCallbackItem[]>("list_oast_callbacks_cmd", { limit: 60 }).then(
-        (rows) => {
-          if (rows) {
-            setOastHits(rows);
+        if (section === "repeater" && repEditTab === "session") {
+          const [cookiesRes, macrosRes] = await Promise.allSettled([
+            invokeNative<SessionCookieItem[]>("list_session_cookies_cmd"),
+            invokeNative<AuthMacroItem[]>("list_auth_macros_cmd"),
+          ]);
+          if (!active) {
+            return;
           }
-        },
-      );
-    }
+          const errs: string[] = [];
+          if (cookiesRes.status === "fulfilled") {
+            if (cookiesRes.value) {
+              setSessionCookies(cookiesRes.value);
+            }
+          } else {
+            errs.push(`cookies (${String(cookiesRes.reason)})`);
+          }
+          if (macrosRes.status === "fulfilled") {
+            if (macrosRes.value) {
+              setAuthMacros(macrosRes.value);
+            }
+          } else {
+            errs.push(`macros (${String(macrosRes.reason)})`);
+          }
+          if (errs.length > 0) {
+            setNotice({ text: `Failed to load session data: ${errs.join("; ")}`, tone: "warn" });
+          }
+          return;
+        }
+        if (section !== "intercept") {
+          return;
+        }
+        if (interceptTab === "luau") {
+          const res = await invokeNative<LuauHookItem[]>("list_luau_hooks_cmd");
+          if (active && res) {
+            setSavedLuauHooks(res);
+          }
+        } else if (interceptTab === "ws") {
+          const res = await invokeNative<SseEventItem[]>("list_sse_events_cmd", { limit: 80 });
+          if (active && res) {
+            setSseEvents(res);
+          }
+        } else if (interceptTab === "oast") {
+          const [statusRes, hitsRes] = await Promise.allSettled([
+            invokeNative<OastStatusItem>("get_oast_status_cmd"),
+            invokeNative<OastCallbackItem[]>("list_oast_callbacks_cmd", { limit: 60 }),
+          ]);
+          if (!active) {
+            return;
+          }
+          const errs: string[] = [];
+          if (statusRes.status === "fulfilled") {
+            if (statusRes.value) {
+              setOastStatus(statusRes.value);
+            }
+          } else {
+            errs.push(`OAST status (${String(statusRes.reason)})`);
+          }
+          if (hitsRes.status === "fulfilled") {
+            if (hitsRes.value) {
+              setOastHits(hitsRes.value);
+            }
+          } else {
+            errs.push(`OAST callbacks (${String(hitsRes.reason)})`);
+          }
+          if (errs.length > 0) {
+            setNotice({ text: `Failed to load OAST state: ${errs.join("; ")}`, tone: "warn" });
+          }
+        }
+      } catch (err) {
+        if (active) {
+          setNotice({ text: `Traffic panel load error: ${String(err)}`, tone: "danger" });
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [section, interceptTab, repEditTab]);
   useDirectionalSlide(
     repBodyRef,
@@ -553,7 +657,11 @@ export function TrafficPane({
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r" && selected) {
         e.preventDefault();
-        onOpenInRepeater(selected.method, `http://${selected.host}${selected.path}`);
+        const parsed = parseRawHttp(selected.requestRaw);
+        onOpenInRepeater(
+          selected.method,
+          buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+        );
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -562,18 +670,29 @@ export function TrafficPane({
 
   const handleFtsSearch = async (query: string) => {
     setSearchQuery(query);
+    const seq = ++searchSeqRef.current;
     if (!query.trim()) {
       setFtsIds(null);
       return;
     }
-    const hits = await invokeNative<Array<{ record: { id: number } }>>("search_traffic_fts", {
-      query,
-      limit: 250,
-    });
-    if (hits) {
-      setFtsIds(new Set(hits.map((h) => h.record.id)));
-    } else {
-      setFtsIds(null);
+    try {
+      const hits = await invokeNative<Array<{ record: { id: number } }>>("search_traffic_fts", {
+        query,
+        limit: 250,
+      });
+      if (seq !== searchSeqRef.current) {
+        return;
+      }
+      if (hits) {
+        setFtsIds(new Set(hits.map((h) => h.record.id)));
+      } else {
+        setFtsIds(null);
+      }
+    } catch (err) {
+      if (seq === searchSeqRef.current) {
+        setFtsIds(null);
+        showNotice(`FTS traffic search failed: ${String(err)}`, "warn");
+      }
     }
   };
 
@@ -581,9 +700,21 @@ export function TrafficPane({
     if (!selected || typeof navigator === "undefined" || !navigator.clipboard) {
       return;
     }
-    void navigator.clipboard.writeText(buildCurlCommand(selected));
-    setCopiedCurl(true);
-    window.setTimeout(() => setCopiedCurl(false), 1500);
+    void navigator.clipboard
+      .writeText(buildCurlCommand(selected))
+      .then(() => {
+        setCopiedCurl(true);
+        if (copyCurlTimerRef.current !== null) {
+          window.clearTimeout(copyCurlTimerRef.current);
+        }
+        copyCurlTimerRef.current = window.setTimeout(() => {
+          setCopiedCurl(false);
+          copyCurlTimerRef.current = null;
+        }, 1500);
+      })
+      .catch((err) => {
+        showNotice(`Clipboard copy failed: ${String(err)}`, "warn");
+      });
   };
 
   const handleSendRepeater = async () => {
@@ -664,17 +795,18 @@ export function TrafficPane({
         detected_tech: string[];
       }>("run_tier0_probe", { url: repUrl });
       if (res) {
-        setNotice(
+        showNotice(
           `Probe ${res.url}: HTTP ${res.status_code}${res.title ? ` (${res.title})` : ""}${
             res.detected_tech.length > 0 ? `, tech: ${res.detected_tech.join(", ")}` : ""
           }`,
+          "info",
         );
         onRefreshTraffic();
       } else {
-        setNotice("Tier-0 HTTP probe runs inside Penta.app.");
+        showNotice("Tier-0 HTTP probe runs inside Penta.app.", "info");
       }
     } catch (err) {
-      setNotice(`Probe blocked: ${String(err)}`);
+      showNotice(`Probe blocked: ${String(err)}`, "danger");
     } finally {
       setRepAction(null);
     }
@@ -700,24 +832,36 @@ export function TrafficPane({
         setRepResMode("diff");
         onRefreshTraffic();
       } else {
-        setNotice("Role Diff requires sealed Vault credentials inside Penta.app.");
+        showNotice("Role Diff requires sealed Vault credentials inside Penta.app.", "info");
       }
     } catch (err) {
-      setNotice(`Role Diff failed: ${String(err)}`);
+      showNotice(`Role Diff failed: ${String(err)}`, "danger");
     } finally {
       setRepAction(null);
     }
   };
 
   const handleExportHar = async () => {
-    const har = await invokeNative<string>("export_traffic_har_json", { limit: 500 });
-    if (har) {
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        void navigator.clipboard.writeText(har);
+    try {
+      const har = await invokeNative<string>("export_traffic_har_json", { limit: 500 });
+      if (har) {
+        if (typeof navigator !== "undefined" && navigator.clipboard) {
+          try {
+            await navigator.clipboard.writeText(har);
+          } catch (clipErr) {
+            showNotice(`HAR generated, but clipboard write failed: ${String(clipErr)}`, "warn");
+            return;
+          }
+        }
+        showNotice(
+          `Copied HAR 1.2 (${new TextEncoder().encode(har).byteLength} bytes) to clipboard.`,
+          "info",
+        );
+      } else {
+        showNotice("HAR 1.2 export runs inside Penta.app.", "info");
       }
-      setNotice(`Copied HAR 1.2 (${har.length} bytes) to clipboard.`);
-    } else {
-      setNotice("HAR 1.2 export runs inside Penta.app.");
+    } catch (err) {
+      showNotice(`HAR export failed: ${String(err)}`, "danger");
     }
   };
 
@@ -743,7 +887,7 @@ export function TrafficPane({
       matcher: { path_regex: rulePathRegex.trim() || undefined },
       actions: [action],
     });
-    setNotice(`Saved rewrite rule "${ruleName.trim()}".`);
+    showNotice(`Saved rewrite rule "${ruleName.trim()}".`, "info");
   };
 
   if (section === "history") {
@@ -796,6 +940,7 @@ export function TrafficPane({
                   const q = e.target.value;
                   if (searchMode === "httpql") {
                     setSearchQuery(q);
+                    const seq = ++searchSeqRef.current;
                     if (!q.trim()) {
                       setFtsIds(null);
                     } else {
@@ -804,7 +949,7 @@ export function TrafficPane({
                         limit: 500,
                       })
                         .then((ids) => {
-                          if (ids) {
+                          if (seq === searchSeqRef.current && ids) {
                             setFtsIds(new Set(ids));
                           }
                         })
@@ -873,22 +1018,28 @@ export function TrafficPane({
                   handleCopyCurl();
                   return;
                 }
-                const parsed = parseRawHttp(selected.requestRaw);
-                const hdrs: Record<string, string> = {};
-                for (const [k, v] of parsed.headers) {
-                  hdrs[k] = v;
+                try {
+                  const parsed = parseRawHttp(selected.requestRaw);
+                  const hdrs: Record<string, string> = {};
+                  for (const [k, v] of parsed.headers) {
+                    hdrs[k] = v;
+                  }
+                  const code = await invokeNative<string>("generate_request_snippet_cmd", {
+                    method: selected.method,
+                    url: buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                    headers: hdrs,
+                    bodyUtf8: parsed.body,
+                    lang: snippetLang,
+                    redactAuth: true,
+                  });
+                  const text = code ?? buildCurlCommand(selected);
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    await navigator.clipboard.writeText(text);
+                  }
+                  showNotice(`Copied ${snippetLang} snippet (auth headers redacted).`, "info");
+                } catch (err) {
+                  showNotice(`Failed to copy ${snippetLang} snippet: ${String(err)}`, "danger");
                 }
-                const code = await invokeNative<string>("generate_request_snippet_cmd", {
-                  method: selected.method,
-                  url: `http://${selected.host}${selected.path}`,
-                  headers: hdrs,
-                  bodyUtf8: parsed.body,
-                  lang: snippetLang,
-                  redactAuth: true,
-                });
-                const text = code ?? buildCurlCommand(selected);
-                void navigator.clipboard?.writeText(text);
-                setNotice(`Copied ${snippetLang} snippet (auth headers redacted).`);
               }}
             >
               {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
@@ -911,25 +1062,30 @@ export function TrafficPane({
                     .split(",")
                     .map((s) => s.trim())
                     .filter(Boolean),
-                  note: annNoteText.trim() || cur?.note || "",
+                  note: annNoteText.trim(),
                   updated_at_ms: Date.now(),
                 };
-                const saved = await invokeNative<TrafficAnnotationItem>(
-                  "upsert_traffic_annotation_cmd",
-                  {
-                    trafficId: next.traffic_id,
-                    color: next.color,
-                    bookmarked: next.bookmarked,
-                    tags: next.tags,
-                    note: next.note,
-                  },
-                );
-                setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
-                setNotice(
-                  next.bookmarked
-                    ? `Bookmarked exchange #${selected.id}.`
-                    : `Removed bookmark on #${selected.id}.`,
-                );
+                try {
+                  const saved = await invokeNative<TrafficAnnotationItem>(
+                    "upsert_traffic_annotation_cmd",
+                    {
+                      trafficId: next.traffic_id,
+                      color: next.color,
+                      bookmarked: next.bookmarked,
+                      tags: next.tags,
+                      note: next.note,
+                    },
+                  );
+                  setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
+                  showNotice(
+                    next.bookmarked
+                      ? `Bookmarked exchange #${selected.id}.`
+                      : `Removed bookmark on #${selected.id}.`,
+                    "info",
+                  );
+                } catch (err) {
+                  showNotice(`Failed to save bookmark: ${String(err)}`, "danger");
+                }
               }}
             >
               {selected && annotations[selected.id]?.bookmarked ? "★ Saved" : "☆ Bookmark"}
@@ -940,7 +1096,11 @@ export function TrafficPane({
               disabled={!selected}
               onClick={() => {
                 if (selected) {
-                  onOpenInRepeater(selected.method, `http://${selected.host}${selected.path}`);
+                  const parsed = parseRawHttp(selected.requestRaw);
+                  onOpenInRepeater(
+                    selected.method,
+                    buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                  );
                 }
               }}
             >
@@ -954,7 +1114,11 @@ export function TrafficPane({
                 disabled={!selected}
                 onClick={() => {
                   if (selected) {
-                    onSendToIntruder(selected.method, `http://${selected.host}${selected.path}`);
+                    const parsed = parseRawHttp(selected.requestRaw);
+                    onSendToIntruder(
+                      selected.method,
+                      buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                    );
                   }
                 }}
               >
@@ -1003,9 +1167,13 @@ export function TrafficPane({
               className="wb-btn"
               disabled={exchanges.length === 0}
               onClick={async () => {
-                const deleted = await invokeNative<number>("purge_traffic_cmd", { host: null });
-                setNotice(`Purged ${deleted ?? exchanges.length} traffic exchange(s).`);
-                onRefreshTraffic();
+                try {
+                  const deleted = await invokeNative<number>("purge_traffic_cmd", { host: null });
+                  showNotice(`Purged ${deleted ?? exchanges.length} traffic exchange(s).`, "info");
+                  onRefreshTraffic();
+                } catch (err) {
+                  showNotice(`Failed to purge traffic: ${String(err)}`, "danger");
+                }
               }}
             >
               <TrashBinMinimalisticIcon size={13} />
@@ -1016,7 +1184,11 @@ export function TrafficPane({
 
         {notice && (
           <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+            <RuneCallout
+              tone={notice.tone}
+              description={notice.text}
+              onDismiss={() => setNotice(null)}
+            />
           </div>
         )}
 
@@ -1264,7 +1436,11 @@ export function TrafficPane({
 
         {notice && (
           <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+            <RuneCallout
+              tone={notice.tone}
+              description={notice.text}
+              onDismiss={() => setNotice(null)}
+            />
           </div>
         )}
 
@@ -1574,15 +1750,19 @@ export function TrafficPane({
                         script: luauScript,
                         updated_at_ms: Date.now(),
                       };
-                      const saved = await invokeNative<LuauHookItem>("upsert_luau_hook_cmd", {
-                        id: draft.id,
-                        name: draft.name,
-                        phase: draft.phase,
-                        enabled: draft.enabled,
-                        script: draft.script,
-                      });
-                      setSavedLuauHooks((prev) => [saved ?? draft, ...prev]);
-                      setNotice(`Saved live Luau hook "${draft.name}".`);
+                      try {
+                        const saved = await invokeNative<LuauHookItem>("upsert_luau_hook_cmd", {
+                          id: draft.id,
+                          name: draft.name,
+                          phase: draft.phase,
+                          enabled: draft.enabled,
+                          script: draft.script,
+                        });
+                        setSavedLuauHooks((prev) => [saved ?? draft, ...prev]);
+                        showNotice(`Saved live Luau hook "${draft.name}".`, "info");
+                      } catch (err) {
+                        showNotice(`Failed to save Luau hook: ${String(err)}`, "danger");
+                      }
                     }}
                   >
                     <AddIcon size={13} />
@@ -1658,8 +1838,12 @@ export function TrafficPane({
                         className="wb-btn wb-btn-xs wb-btn-ghost"
                         aria-label={`Delete Luau hook ${hk.name}`}
                         onClick={async () => {
-                          await invokeNative("delete_luau_hook_cmd", { id: hk.id });
-                          setSavedLuauHooks((prev) => prev.filter((x) => x.id !== hk.id));
+                          try {
+                            await invokeNative("delete_luau_hook_cmd", { id: hk.id });
+                            setSavedLuauHooks((prev) => prev.filter((x) => x.id !== hk.id));
+                          } catch (err) {
+                            showNotice(`Failed to delete Luau hook: ${String(err)}`, "danger");
+                          }
                         }}
                       >
                         <TrashBinMinimalisticIcon size={12} />
@@ -1740,8 +1924,15 @@ export function TrafficPane({
                       type="button"
                       className="wb-btn"
                       onClick={() => {
-                        void navigator.clipboard?.writeText(oastStatus.sample_url ?? "");
-                        setNotice(`Copied callback URL ${oastStatus.sample_url}`);
+                        const url = oastStatus.sample_url ?? "";
+                        if (typeof navigator !== "undefined" && navigator.clipboard) {
+                          void navigator.clipboard
+                            .writeText(url)
+                            .then(() => showNotice(`Copied callback URL ${url}`, "info"))
+                            .catch((err) =>
+                              showNotice(`Clipboard copy failed: ${String(err)}`, "warn"),
+                            );
+                        }
                       }}
                     >
                       <CopyIcon size={13} />
@@ -1752,26 +1943,30 @@ export function TrafficPane({
                     type="button"
                     className={`wb-btn ${oastStatus.running ? "wb-btn-danger" : "wb-btn-primary"}`}
                     onClick={async () => {
-                      if (oastStatus.running) {
-                        await invokeNative("stop_oast_catcher_cmd");
-                        setOastStatus({
-                          running: false,
-                          listen_addr: null,
-                          sample_url: null,
-                          hits_total: 0,
-                        });
-                      } else {
-                        const res = await invokeNative<OastStatusItem>("start_oast_catcher_cmd", {
-                          bindAddr: "127.0.0.1:8799",
-                        });
-                        setOastStatus(
-                          res ?? {
-                            running: true,
-                            listen_addr: "127.0.0.1:8799",
-                            sample_url: "http://127.0.0.1:8799/cb/probe-1001",
+                      try {
+                        if (oastStatus.running) {
+                          await invokeNative("stop_oast_catcher_cmd");
+                          setOastStatus({
+                            running: false,
+                            listen_addr: null,
+                            sample_url: null,
                             hits_total: 0,
-                          },
-                        );
+                          });
+                        } else {
+                          const res = await invokeNative<OastStatusItem>("start_oast_catcher_cmd", {
+                            bindAddr: "127.0.0.1:8799",
+                          });
+                          setOastStatus(
+                            res ?? {
+                              running: true,
+                              listen_addr: "127.0.0.1:8799",
+                              sample_url: "http://127.0.0.1:8799/cb/probe-1001",
+                              hits_total: 0,
+                            },
+                          );
+                        }
+                      } catch (err) {
+                        showNotice(`OAST operation failed: ${String(err)}`, "danger");
                       }
                     }}
                   >
@@ -1959,7 +2154,11 @@ export function TrafficPane({
 
       {notice && (
         <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+          <RuneCallout
+            tone={notice.tone}
+            description={notice.text}
+            onDismiss={() => setNotice(null)}
+          />
         </div>
       )}
 
@@ -2054,29 +2253,33 @@ export function TrafficPane({
                       if (!cookieName.trim()) {
                         return;
                       }
-                      const saved = await invokeNative<SessionCookieItem>(
-                        "upsert_session_cookie_cmd",
-                        {
+                      try {
+                        const saved = await invokeNative<SessionCookieItem>(
+                          "upsert_session_cookie_cmd",
+                          {
+                            domain: cookieDomain,
+                            path: "/",
+                            name: cookieName,
+                            value: cookieVal,
+                            secure: false,
+                            httpOnly: true,
+                          },
+                        );
+                        const rec: SessionCookieItem = saved ?? {
+                          id: `${cookieDomain}:/:${cookieName}`,
                           domain: cookieDomain,
                           path: "/",
                           name: cookieName,
                           value: cookieVal,
                           secure: false,
-                          httpOnly: true,
-                        },
-                      );
-                      const rec: SessionCookieItem = saved ?? {
-                        id: `${cookieDomain}:/:${cookieName}`,
-                        domain: cookieDomain,
-                        path: "/",
-                        name: cookieName,
-                        value: cookieVal,
-                        secure: false,
-                        http_only: true,
-                        updated_at_ms: Date.now(),
-                      };
-                      setSessionCookies((prev) => [rec, ...prev.filter((c) => c.id !== rec.id)]);
-                      setCookieVal("");
+                          http_only: true,
+                          updated_at_ms: Date.now(),
+                        };
+                        setSessionCookies((prev) => [rec, ...prev.filter((c) => c.id !== rec.id)]);
+                        setCookieVal("");
+                      } catch (err) {
+                        showNotice(`Failed to save session cookie: ${String(err)}`, "danger");
+                      }
                     }}
                   >
                     <AddIcon size={12} />
@@ -2125,32 +2328,36 @@ export function TrafficPane({
                     className="wb-btn wb-btn-xs wb-btn-primary"
                     onClick={async () => {
                       const id = `macro-${Date.now()}`;
-                      const saved = await invokeNative<AuthMacroItem>("upsert_auth_macro_cmd", {
-                        id,
-                        name: macroName,
-                        loginMethod: "POST",
-                        loginUrl: macroUrl,
-                        loginBody: "{}",
-                        extractKind: "json_key",
-                        extractPattern: macroExtract,
-                        injectHeader: "Authorization",
-                        injectPrefix: "Bearer ",
-                        enabled: true,
-                      });
-                      const rec: AuthMacroItem = saved ?? {
-                        id,
-                        name: macroName,
-                        login_method: "POST",
-                        login_url: macroUrl,
-                        login_body: "{}",
-                        extract_kind: "json_key",
-                        extract_pattern: macroExtract,
-                        inject_header: "Authorization",
-                        inject_prefix: "Bearer ",
-                        enabled: true,
-                        updated_at_ms: Date.now(),
-                      };
-                      setAuthMacros((prev) => [rec, ...prev]);
+                      try {
+                        const saved = await invokeNative<AuthMacroItem>("upsert_auth_macro_cmd", {
+                          id,
+                          name: macroName,
+                          loginMethod: "POST",
+                          loginUrl: macroUrl,
+                          loginBody: "{}",
+                          extractKind: "json_key",
+                          extractPattern: macroExtract,
+                          injectHeader: "Authorization",
+                          injectPrefix: "Bearer ",
+                          enabled: true,
+                        });
+                        const rec: AuthMacroItem = saved ?? {
+                          id,
+                          name: macroName,
+                          login_method: "POST",
+                          login_url: macroUrl,
+                          login_body: "{}",
+                          extract_kind: "json_key",
+                          extract_pattern: macroExtract,
+                          inject_header: "Authorization",
+                          inject_prefix: "Bearer ",
+                          enabled: true,
+                          updated_at_ms: Date.now(),
+                        };
+                        setAuthMacros((prev) => [rec, ...prev]);
+                      } catch (err) {
+                        showNotice(`Failed to save auth macro: ${String(err)}`, "danger");
+                      }
                     }}
                   >
                     Save
@@ -2176,13 +2383,16 @@ export function TrafficPane({
                           );
                           if (out) {
                             updateActiveRep({ authHeader: out.inject_value });
-                            setNotice(`Macro refreshed Authorization header.`);
+                            showNotice("Macro refreshed Authorization header.", "info");
                           } else {
                             updateActiveRep({ authHeader: "Bearer preview-refreshed-token" });
-                            setNotice("Preview mode: macro populated Authorization header.");
+                            showNotice(
+                              "Preview mode: macro populated Authorization header.",
+                              "info",
+                            );
                           }
                         } catch (err) {
-                          setNotice(`Auth macro failed: ${String(err)}`);
+                          showNotice(`Auth macro failed: ${String(err)}`, "danger");
                         }
                       }}
                     >

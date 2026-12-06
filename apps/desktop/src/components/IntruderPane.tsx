@@ -12,6 +12,32 @@ interface Props {
   onRefreshTraffic?: () => void;
 }
 
+const DEFAULT_MAX_REQUESTS = 25;
+const MIN_MAX_REQUESTS = 1;
+const MAX_MAX_REQUESTS = 200;
+
+export function clampMaxRequests(raw: number | string): number {
+  if (typeof raw === "string" && raw.trim() === "") {
+    return DEFAULT_MAX_REQUESTS;
+  }
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_MAX_REQUESTS;
+  }
+  const intVal = Math.trunc(num);
+  if (intVal < MIN_MAX_REQUESTS) {
+    return MIN_MAX_REQUESTS;
+  }
+  if (intVal > MAX_MAX_REQUESTS) {
+    return MAX_MAX_REQUESTS;
+  }
+  return intVal;
+}
+
+export function applyIntruderPayload(template: string, payload: string): string {
+  return template.replace(/§[^§]*§/, () => payload);
+}
+
 const DEFAULT_PRESETS: Record<string, string[]> = {
   numeric_1_20: Array.from({ length: 20 }, (_, i) => String(i + 1)),
   http_methods: ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"],
@@ -43,12 +69,22 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
     void (async () => {
-      const loaded = await invokeNative<Record<string, string[]>>("list_intruder_presets_cmd");
-      if (loaded) {
-        setPresets(loaded);
+      try {
+        const loaded = await invokeNative<Record<string, string[]>>("list_intruder_presets_cmd");
+        if (active && loaded) {
+          setPresets(loaded);
+        }
+      } catch (err) {
+        if (active) {
+          setNotice(`Failed to load Intruder presets: ${String(err)}`);
+        }
       }
     })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -77,6 +113,8 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
       setNotice("Enter at least one payload line.");
       return;
     }
+    const safeMaxRequests = clampMaxRequests(maxRequests);
+    setMaxRequests(safeMaxRequests);
     setRunning(true);
     setNotice(null);
     try {
@@ -88,7 +126,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
           body_template: bodyTemplate,
           mode,
           payload_lists: [payloads],
-          max_requests: maxRequests,
+          max_requests: safeMaxRequests,
         },
       });
       if (res) {
@@ -96,10 +134,10 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
         onRefreshTraffic?.();
       } else {
         // Preview mode simulation for browser QA
-        const rows = payloads.slice(0, maxRequests).map((p, idx) => ({
+        const rows = payloads.slice(0, safeMaxRequests).map((p, idx) => ({
           index: idx + 1,
           payloads: [p],
-          url: urlTemplate.replace(/§[^§]*§/, p),
+          url: applyIntruderPayload(urlTemplate, p),
           status_code: idx === 1 ? 403 : 200,
           response_bytes: idx === 1 ? 64 : 248,
           duration_ms: 14 + idx * 3,
@@ -211,7 +249,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
               min={1}
               max={200}
               value={maxRequests}
-              onChange={(e) => setMaxRequests(Number(e.target.value) || 25)}
+              onChange={(e) => setMaxRequests(clampMaxRequests(e.target.value))}
             />
           </div>
           <textarea

@@ -3,7 +3,7 @@ import { invokeNative } from "../lib/ipc";
 import type { DiffResultItem, TrafficExchangeItem } from "../lib/types";
 import { PlayIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
-import { RuneBadge, RuneSwitch } from "./RunePrimitives";
+import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 
 interface Props {
   exchanges: TrafficExchangeItem[];
@@ -11,7 +11,7 @@ interface Props {
   onConsumeSeed?: () => void;
 }
 
-function previewDiff(left: string, right: string, ignoreWs: boolean): DiffResultItem {
+export function previewDiff(left: string, right: string, ignoreWs: boolean): DiffResultItem {
   const norm = (s: string) => (ignoreWs ? s.trim().replace(/\s+/g, " ") : s);
   const a = left.split(/\r?\n/);
   const b = right.split(/\r?\n/);
@@ -37,12 +37,13 @@ function previewDiff(left: string, right: string, ignoreWs: boolean): DiffResult
       }
     }
   }
+  const encoder = new TextEncoder();
   return {
     added_lines: added,
     removed_lines: removed,
     equal_lines: equal,
-    left_bytes: left.length,
-    right_bytes: right.length,
+    left_bytes: encoder.encode(left).byteLength,
+    right_bytes: encoder.encode(right).byteLength,
     lines,
   };
 }
@@ -56,6 +57,7 @@ export function ComparerPane({ exchanges, seed, onConsumeSeed }: Props) {
   );
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [diff, setDiff] = useState<DiffResultItem | null>(null);
+  const [compareError, setCompareError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!seed) {
@@ -71,12 +73,17 @@ export function ComparerPane({ exchanges, seed, onConsumeSeed }: Props) {
   }, [seed, onConsumeSeed]);
 
   const handleCompare = async () => {
-    const res = await invokeNative<DiffResultItem>("compute_text_diff_cmd", {
-      left: leftText,
-      right: rightText,
-      ignoreWhitespace: ignoreWs,
-    });
-    setDiff(res ?? previewDiff(leftText, rightText, ignoreWs));
+    setCompareError(null);
+    try {
+      const res = await invokeNative<DiffResultItem>("compute_text_diff_cmd", {
+        left: leftText,
+        right: rightText,
+        ignoreWhitespace: ignoreWs,
+      });
+      setDiff(res ?? previewDiff(leftText, rightText, ignoreWs));
+    } catch (err) {
+      setCompareError(`Diff computation failed: ${String(err)}`);
+    }
   };
 
   const trafficOptions = [
@@ -136,6 +143,16 @@ export function ComparerPane({ exchanges, seed, onConsumeSeed }: Props) {
           </button>
         </div>
       </div>
+
+      {compareError && (
+        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+          <RuneCallout
+            tone="danger"
+            description={compareError}
+            onDismiss={() => setCompareError(null)}
+          />
+        </div>
+      )}
 
       <div
         style={{
@@ -206,10 +223,9 @@ export function ComparerPane({ exchanges, seed, onConsumeSeed }: Props) {
                 </tr>
               </thead>
               <tbody>
-                {diff.lines.map((ln, idx) => (
+                {diff.lines.map((ln) => (
                   <tr
-                    // biome-ignore lint/suspicious/noArrayIndexKey: ordered diff lines
-                    key={idx}
+                    key={`${ln.op}-${ln.left_line ?? "n"}-${ln.right_line ?? "n"}`}
                     style={{
                       background:
                         ln.op === "added"

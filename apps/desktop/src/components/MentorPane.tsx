@@ -141,6 +141,21 @@ export function MentorPane({
   const subBodyRef = useRef<HTMLDivElement | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const toolTracesRef = useRef<AgentToolTrace[]>(toolTraces);
+  const copyTimerRef = useRef<number | null>(null);
+  const nextLogIdRef = useRef(1);
+
+  useEffect(() => {
+    toolTracesRef.current = toolTraces;
+  }, [toolTraces]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeTab: AgentSubTab =
     subTab === "approvals"
@@ -208,9 +223,10 @@ export function MentorPane({
       return;
     }
     const startTs = Date.now();
+    const userMsgId = nextLogIdRef.current++;
     setBusy(true);
     setObjective("");
-    setLogs((prev) => [...prev, { id: startTs, role: "user", text: prompt, timestamp: startTs }]);
+    setLogs((prev) => [...prev, { id: userMsgId, role: "user", text: prompt, timestamp: startTs }]);
     try {
       const res = await invokeNative<{
         turns_executed: number;
@@ -224,13 +240,14 @@ export function MentorPane({
         model: llmConfig.model,
         apiKey: llmConfig.apiKey || null,
       });
-      const relatedTools = toolTraces.filter((t) => t.timestamp >= startTs);
-      const doneTs = Date.now() + 1;
+      const relatedTools = toolTracesRef.current.filter((t) => t.timestamp >= startTs);
+      const doneTs = Date.now();
+      const replyId = nextLogIdRef.current++;
       if (res) {
         setLogs((prev) => [
           ...prev,
           {
-            id: doneTs,
+            id: replyId,
             role: "agent",
             timestamp: doneTs,
             text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
@@ -242,7 +259,7 @@ export function MentorPane({
         setLogs((prev) => [
           ...prev,
           {
-            id: doneTs,
+            id: replyId,
             role: "system",
             timestamp: doneTs,
             text: `Autonomous tool loop runs inside Penta.app (${llmConfig.provider} / ${llmConfig.model}).`,
@@ -250,11 +267,12 @@ export function MentorPane({
         ]);
       }
     } catch (err) {
-      const errTs = Date.now() + 1;
+      const errTs = Date.now();
+      const errId = nextLogIdRef.current++;
       setLogs((prev) => [
         ...prev,
         {
-          id: errTs,
+          id: errId,
           role: "system",
           timestamp: errTs,
           text: `Agent error: ${String(err)}`,
@@ -266,11 +284,24 @@ export function MentorPane({
   };
 
   const handleCopyMessage = (entry: AgentLogEntry) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(entry.text);
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
     }
-    setCopiedId(entry.id);
-    window.setTimeout(() => setCopiedId((prev) => (prev === entry.id ? null : prev)), 1500);
+    void navigator.clipboard
+      .writeText(entry.text)
+      .then(() => {
+        setCopiedId(entry.id);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedId((prev) => (prev === entry.id ? null : prev));
+          copyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {
+        setCopiedId((prev) => (prev === entry.id ? null : prev));
+      });
   };
 
   const filteredApprovals = approvalRecords.filter((rec) =>
@@ -333,7 +364,7 @@ export function MentorPane({
             title="Send (Enter)"
             className={`codex-send-btn ${busy ? "busy" : ""}`}
             aria-busy={busy}
-            disabled={!busy && !objective.trim()}
+            disabled={busy || !objective.trim()}
             onClick={() => void handleRunAgent()}
           >
             {busy ? (

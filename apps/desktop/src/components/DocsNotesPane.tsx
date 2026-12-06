@@ -4,7 +4,7 @@ import { MarkdownView } from "../lib/markdown";
 import type { KnowledgeEntryItem, PlaybookSkillItem, WorkspaceFileItem } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { AddIcon, DisketteIcon, MagnifierIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
-import { RuneBadge } from "./RunePrimitives";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
 
@@ -106,10 +106,16 @@ export function DocsNotesPane({
   const [selectedFile, setSelectedFile] = useState<string>("");
   const [fileContent, setFileContent] = useState<string>("");
   const [newFileName, setNewFileName] = useState<string>("");
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const skillsWrapRef = useRef<HTMLDivElement | null>(null);
   const skillSliderRef = useRef<HTMLSpanElement | null>(null);
+  const notesRef = useRef<string>(notes);
+  const knowledgeSeqRef = useRef(0);
+  const fileReadSeqRef = useRef(0);
+
+  notesRef.current = notes;
 
   useDirectionalSlide(
     notesBodyRef,
@@ -120,60 +126,112 @@ export function DocsNotesPane({
   );
 
   useEffect(() => {
-    if (viewMode === "files") {
-      void invokeNative<WorkspaceFileItem[]>("list_workspace_files_cmd").then((res) => {
+    if (viewMode !== "files") {
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const res = await invokeNative<WorkspaceFileItem[]>("list_workspace_files_cmd");
+        if (!active) {
+          return;
+        }
         if (res) {
           setWsFiles(res);
-        } else if (wsFiles.length === 0) {
-          setWsFiles([{ path: "notes.md", is_dir: false, bytes: notes.length }]);
+        } else {
+          setWsFiles((prev) =>
+            prev.length > 0
+              ? prev
+              : [
+                  {
+                    path: "notes.md",
+                    is_dir: false,
+                    bytes: new TextEncoder().encode(notesRef.current).byteLength,
+                  },
+                ],
+          );
         }
-      });
-    }
-  }, [viewMode, notes.length, wsFiles.length]);
+      } catch (err) {
+        if (active) {
+          setErrorNotice(`Failed to list workspace files: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [viewMode]);
 
   useEffect(() => {
-    if (viewMode === "skills") {
-      void invokeNative<PlaybookSkillItem[]>("list_playbook_skills_cmd").then((res) => {
-        if (res && res.length > 0) {
-          setSkills(res);
-          if (!res.some((s) => s.id === selectedSkillId)) {
-            setSelectedSkillId(res[0]?.id ?? "");
-          }
-        }
-      });
+    if (viewMode !== "skills") {
+      return;
     }
-  }, [viewMode, selectedSkillId]);
+    let active = true;
+    void (async () => {
+      try {
+        const res = await invokeNative<PlaybookSkillItem[]>("list_playbook_skills_cmd");
+        if (active && res && res.length > 0) {
+          setSkills(res);
+          setSelectedSkillId((prev) =>
+            res.some((s) => s.id === prev) ? prev : (res[0]?.id ?? ""),
+          );
+        }
+      } catch (err) {
+        if (active) {
+          setErrorNotice(`Failed to load playbooks: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [viewMode]);
 
   useEffect(() => {
     if (viewMode !== "knowledge") {
       return;
     }
-    void invokeNative<KnowledgeEntryItem[]>("search_knowledge_base", {
-      query: knowledgeQuery,
-      framework: knowledgeFw === "all" ? null : knowledgeFw,
-      limit: 30,
-    }).then((res) => {
-      if (res) {
-        setKnowledgeEntries(res);
-      } else {
-        const q = knowledgeQuery.trim().toLowerCase();
-        setKnowledgeEntries(
-          FALLBACK_KNOWLEDGE.filter((e) => {
-            if (knowledgeFw !== "all" && e.framework !== knowledgeFw) {
-              return false;
-            }
-            if (!q) {
-              return true;
-            }
-            return (
-              e.id.toLowerCase().includes(q) ||
-              e.title.toLowerCase().includes(q) ||
-              e.summary.toLowerCase().includes(q)
-            );
-          }),
-        );
+    let active = true;
+    const seq = ++knowledgeSeqRef.current;
+    void (async () => {
+      try {
+        const res = await invokeNative<KnowledgeEntryItem[]>("search_knowledge_base", {
+          query: knowledgeQuery,
+          framework: knowledgeFw === "all" ? null : knowledgeFw,
+          limit: 30,
+        });
+        if (!active || seq !== knowledgeSeqRef.current) {
+          return;
+        }
+        if (res) {
+          setKnowledgeEntries(res);
+        } else {
+          const q = knowledgeQuery.trim().toLowerCase();
+          setKnowledgeEntries(
+            FALLBACK_KNOWLEDGE.filter((e) => {
+              if (knowledgeFw !== "all" && e.framework !== knowledgeFw) {
+                return false;
+              }
+              if (!q) {
+                return true;
+              }
+              return (
+                e.id.toLowerCase().includes(q) ||
+                e.title.toLowerCase().includes(q) ||
+                e.summary.toLowerCase().includes(q)
+              );
+            }),
+          );
+        }
+      } catch (err) {
+        if (active && seq === knowledgeSeqRef.current) {
+          setErrorNotice(`Knowledge search failed: ${String(err)}`);
+        }
       }
-    });
+    })();
+    return () => {
+      active = false;
+    };
   }, [viewMode, knowledgeQuery, knowledgeFw]);
 
   const activeSkill = skills.find((s) => s.id === selectedSkillId) ?? skills[0] ?? null;
@@ -258,15 +316,20 @@ export function DocsNotesPane({
                 if (!name) {
                   return;
                 }
-                await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
-                setWsFiles((prev) =>
-                  prev.some((f) => f.path === name)
-                    ? prev
-                    : [...prev, { path: name, is_dir: false, bytes: 0 }],
-                );
-                setSelectedFile(name);
-                setFileContent("");
-                setNewFileName("");
+                setErrorNotice(null);
+                try {
+                  await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
+                  setWsFiles((prev) =>
+                    prev.some((f) => f.path === name)
+                      ? prev
+                      : [...prev, { path: name, is_dir: false, bytes: 0 }],
+                  );
+                  setSelectedFile(name);
+                  setFileContent("");
+                  setNewFileName("");
+                } catch (err) {
+                  setErrorNotice(`Failed to create file "${name}": ${String(err)}`);
+                }
               }}
             >
               <AddIcon size={13} />
@@ -289,6 +352,16 @@ export function DocsNotesPane({
           </div>
         )}
       </div>
+
+      {errorNotice && (
+        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+          <RuneCallout
+            tone="danger"
+            description={errorNotice}
+            onDismiss={() => setErrorNotice(null)}
+          />
+        </div>
+      )}
 
       <div ref={notesBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {viewMode === "split" ? (
@@ -340,11 +413,22 @@ export function DocsNotesPane({
                           if (f.is_dir) {
                             return;
                           }
+                          setErrorNotice(null);
                           setSelectedFile(f.path);
-                          const txt = await invokeNative<string>("read_workspace_file_cmd", {
-                            relPath: f.path,
-                          });
-                          setFileContent(txt ?? (f.path === "notes.md" ? notes : ""));
+                          const seq = ++fileReadSeqRef.current;
+                          try {
+                            const txt = await invokeNative<string>("read_workspace_file_cmd", {
+                              relPath: f.path,
+                            });
+                            if (seq !== fileReadSeqRef.current) {
+                              return;
+                            }
+                            setFileContent(txt ?? (f.path === "notes.md" ? notesRef.current : ""));
+                          } catch (err) {
+                            if (seq === fileReadSeqRef.current) {
+                              setErrorNotice(`Failed to read "${f.path}": ${String(err)}`);
+                            }
+                          }
                         }}
                       >
                         <td className="mono">{f.path}</td>
@@ -356,13 +440,18 @@ export function DocsNotesPane({
                               aria-label={`Delete ${f.path}`}
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                await invokeNative("delete_workspace_file_cmd", {
-                                  relPath: f.path,
-                                });
-                                setWsFiles((prev) => prev.filter((x) => x.path !== f.path));
-                                if (selectedFile === f.path) {
-                                  setSelectedFile("");
-                                  setFileContent("");
+                                setErrorNotice(null);
+                                try {
+                                  await invokeNative("delete_workspace_file_cmd", {
+                                    relPath: f.path,
+                                  });
+                                  setWsFiles((prev) => prev.filter((x) => x.path !== f.path));
+                                  if (selectedFile === f.path) {
+                                    setSelectedFile("");
+                                    setFileContent("");
+                                  }
+                                } catch (err) {
+                                  setErrorNotice(`Failed to delete "${f.path}": ${String(err)}`);
                                 }
                               }}
                             >
@@ -394,15 +483,21 @@ export function DocsNotesPane({
                       type="button"
                       className="wb-btn wb-btn-primary wb-btn-xs"
                       onClick={async () => {
-                        await invokeNative("write_workspace_file_cmd", {
-                          relPath: selectedFile,
-                          content: fileContent,
-                        });
-                        setWsFiles((prev) =>
-                          prev.map((x) =>
-                            x.path === selectedFile ? { ...x, bytes: fileContent.length } : x,
-                          ),
-                        );
+                        setErrorNotice(null);
+                        try {
+                          await invokeNative("write_workspace_file_cmd", {
+                            relPath: selectedFile,
+                            content: fileContent,
+                          });
+                          const byteLen = new TextEncoder().encode(fileContent).byteLength;
+                          setWsFiles((prev) =>
+                            prev.map((x) =>
+                              x.path === selectedFile ? { ...x, bytes: byteLen } : x,
+                            ),
+                          );
+                        } catch (err) {
+                          setErrorNotice(`Failed to save "${selectedFile}": ${String(err)}`);
+                        }
                       }}
                     >
                       <DisketteIcon size={12} />

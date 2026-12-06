@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
   DecoderPipelineItem,
@@ -39,37 +39,129 @@ const STEP_OPTIONS: Array<{ value: DecoderStepSpec["op"]; label: string }> = [
 const SAMPLE_JWT =
   "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhdWRpdG9yIn0.";
 
-function runBrowserPreviewStep(input: string, step: DecoderStepSpec): string {
+export function utf8ToBase64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+export function base64ToUtf8(input: string): string {
+  const binary = atob(input.trim());
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+export function base64UrlDecode(input: string): string {
+  const base = input.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const rem = base.length % 4;
+  if (rem === 1) {
+    throw new Error("Invalid Base64URL input length");
+  }
+  const padded = rem === 0 ? base : `${base}${"=".repeat(4 - rem)}`;
+  return base64ToUtf8(padded);
+}
+
+export function hexDecode(input: string): string {
+  const clean = input.replace(/\s+/g, "");
+  if (clean.length % 2 !== 0) {
+    throw new Error("Invalid hex input: odd number of hexadecimal characters");
+  }
+  if (clean.length > 0 && !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error("Invalid hex input: contains non-hexadecimal characters");
+  }
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+export function isInsecureJwtAlgorithm(alg: string): boolean {
+  const lower = alg.trim().toLowerCase();
+  return lower === "none" || lower === "missing" || lower === "";
+}
+
+export function computeMonobitOnesRatio(samples: readonly string[]): number {
+  const encoder = new TextEncoder();
+  let ones = 0;
+  let totalBits = 0;
+  for (const sample of samples) {
+    const bytes = encoder.encode(sample);
+    for (const byte of bytes) {
+      let b = byte;
+      for (let bit = 0; bit < 8; bit++) {
+        ones += b & 1;
+        b >>= 1;
+      }
+      totalBits += 8;
+    }
+  }
+  if (totalBits === 0) {
+    return 0;
+  }
+  return Math.round((ones / totalBits) * 10000) / 10000;
+}
+
+export function analyzePreviewEntropy(samples: readonly string[]): EntropyReportItem {
+  const freq = new Map<string, number>();
+  let total = 0;
+  for (const s of samples) {
+    for (const ch of s) {
+      freq.set(ch, (freq.get(ch) ?? 0) + 1);
+      total++;
+    }
+  }
+  let shannon = 0;
+  for (const c of freq.values()) {
+    const p = c / Math.max(total, 1);
+    shannon -= p * Math.log2(p);
+  }
+  const avgLen = samples.length > 0 ? total / samples.length : 0;
+  const effBits = Math.round(shannon * avgLen * 10) / 10;
+  return {
+    sample_count: samples.length,
+    unique_count: new Set(samples).size,
+    min_length: samples.reduce((m, s) => Math.min(m, s.length), samples[0]?.length ?? 0),
+    max_length: samples.reduce((m, s) => Math.max(m, s.length), 0),
+    avg_length: avgLen,
+    charset_size: freq.size,
+    shannon_bits_per_char: Math.round(shannon * 100) / 100,
+    effective_bits: effBits,
+    monobit_ones_ratio: computeMonobitOnesRatio(samples),
+    grade: effBits < 64 ? "Weak" : effBits < 112 ? "Moderate" : "Strong",
+    findings:
+      effBits < 64
+        ? [`Low estimated effective entropy (${effBits} bits; recommend >= 128 bits).`]
+        : ["Token samples exhibit high Shannon entropy."],
+  };
+}
+
+export function runBrowserPreviewStep(input: string, step: DecoderStepSpec): string {
   switch (step.op) {
     case "url_encode":
       return encodeURIComponent(input);
     case "url_decode":
       return decodeURIComponent(input.replace(/\+/g, " "));
     case "base64_encode":
-      return btoa(unescape(encodeURIComponent(input)));
+      return utf8ToBase64(input);
     case "base64_decode":
-      return decodeURIComponent(escape(atob(input.trim())));
+      return base64ToUtf8(input);
     case "base64_url_encode":
-      return btoa(unescape(encodeURIComponent(input)))
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=+$/, "");
-    case "base64_url_decode": {
-      const padded = input.trim().replace(/-/g, "+").replace(/_/g, "/");
-      return decodeURIComponent(escape(atob(padded)));
-    }
+      return utf8ToBase64(input).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    case "base64_url_decode":
+      return base64UrlDecode(input);
     case "hex_encode":
       return Array.from(new TextEncoder().encode(input))
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
-    case "hex_decode": {
-      const clean = input.replace(/\s+/g, "");
-      const bytes = new Uint8Array(clean.length / 2);
-      for (let i = 0; i < bytes.length; i++) {
-        bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-      }
-      return new TextDecoder().decode(bytes);
-    }
+    case "hex_decode":
+      return hexDecode(input);
     case "html_encode":
       return input
         .replace(/&/g, "&amp;")
@@ -87,22 +179,19 @@ function runBrowserPreviewStep(input: string, step: DecoderStepSpec): string {
   }
 }
 
-function previewInspectJwt(raw: string): JwtInspectionItem {
+export function previewInspectJwt(raw: string): JwtInspectionItem {
   const cleaned = raw.trim().replace(/^Bearer\s+/i, "");
   const parts = cleaned.split(".");
   if (parts.length !== 3) {
     throw new Error("JWT must have 3 dot-separated segments (header.payload.signature)");
   }
-  const decodePart = (seg: string) => {
-    const b64 = seg.replace(/-/g, "+").replace(/_/g, "/");
-    return JSON.parse(decodeURIComponent(escape(atob(b64)))) as Record<string, unknown>;
-  };
+  const decodePart = (seg: string) => JSON.parse(base64UrlDecode(seg)) as Record<string, unknown>;
   const [p0 = "", p1 = "", p2 = ""] = parts;
   const header = decodePart(p0);
   const payload = decodePart(p1);
   const alg = String(header.alg ?? "missing");
   const findings: JwtInspectionItem["findings"] = [];
-  if (alg.toLowerCase() === "none" || alg === "missing") {
+  if (isInsecureJwtAlgorithm(alg)) {
     findings.push({
       severity: "high",
       code: "JWT-ALG-NONE",
@@ -141,7 +230,9 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   const [nextOp, setNextOp] = useState<DecoderStepSpec["op"]>("url_encode");
   const [hmacSecret, setHmacSecret] = useState("lab-secret");
   const [result, setResult] = useState<DecoderPipelineItem | null>(null);
+  const [pipelineError, setPipelineError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const [jwtInput, setJwtInput] = useState(SAMPLE_JWT);
   const [jwtResult, setJwtResult] = useState<JwtInspectionItem | null>(null);
@@ -149,6 +240,15 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
 
   const [seqSamples, setSeqSamples] = useState("1001\n1002\n1003\n1004\n1005");
   const [seqReport, setSeqReport] = useState<EntropyReportItem | null>(null);
+  const [seqError, setSeqError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!seedText) {
@@ -166,12 +266,18 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   }, [seedText, onConsumeSeed]);
 
   const handleRunPipeline = async () => {
-    const res = await invokeNative<DecoderPipelineItem>("run_decoder_pipeline_cmd", {
-      input,
-      steps,
-    });
-    if (res) {
-      setResult(res);
+    setPipelineError(null);
+    try {
+      const res = await invokeNative<DecoderPipelineItem>("run_decoder_pipeline_cmd", {
+        input,
+        steps,
+      });
+      if (res) {
+        setResult(res);
+        return;
+      }
+    } catch (err) {
+      setPipelineError(`Decoder pipeline failed: ${String(err)}`);
       return;
     }
     let cur = input;
@@ -204,46 +310,21 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   };
 
   const handleAnalyzeEntropy = async () => {
+    setSeqError(null);
     const samples = seqSamples
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const res = await invokeNative<EntropyReportItem>("analyze_token_entropy_cmd", { samples });
-    if (res) {
-      setSeqReport(res);
-      return;
-    }
-    const freq = new Map<string, number>();
-    let total = 0;
-    for (const s of samples) {
-      for (const ch of s) {
-        freq.set(ch, (freq.get(ch) ?? 0) + 1);
-        total++;
+    try {
+      const res = await invokeNative<EntropyReportItem>("analyze_token_entropy_cmd", { samples });
+      if (res) {
+        setSeqReport(res);
+        return;
       }
+      setSeqReport(analyzePreviewEntropy(samples));
+    } catch (err) {
+      setSeqError(`Entropy analysis failed: ${String(err)}`);
     }
-    let shannon = 0;
-    for (const c of freq.values()) {
-      const p = c / Math.max(total, 1);
-      shannon -= p * Math.log2(p);
-    }
-    const avgLen = samples.length > 0 ? total / samples.length : 0;
-    const effBits = Math.round(shannon * avgLen * 10) / 10;
-    setSeqReport({
-      sample_count: samples.length,
-      unique_count: new Set(samples).size,
-      min_length: samples.reduce((m, s) => Math.min(m, s.length), samples[0]?.length ?? 0),
-      max_length: samples.reduce((m, s) => Math.max(m, s.length), 0),
-      avg_length: avgLen,
-      charset_size: freq.size,
-      shannon_bits_per_char: Math.round(shannon * 100) / 100,
-      effective_bits: effBits,
-      monobit_ones_ratio: 0.49,
-      grade: effBits < 64 ? "Weak" : effBits < 112 ? "Moderate" : "Strong",
-      findings:
-        effBits < 64
-          ? [`Low estimated effective entropy (${effBits} bits; recommend >= 128 bits).`]
-          : ["Token samples exhibit high Shannon entropy."],
-    });
   };
 
   return (
@@ -361,6 +442,13 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             gap: "var(--space-sm)",
           }}
         >
+          {pipelineError && (
+            <RuneCallout
+              tone="danger"
+              description={pipelineError}
+              onDismiss={() => setPipelineError(null)}
+            />
+          )}
           <div
             style={{
               display: "grid",
@@ -393,9 +481,24 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                     type="button"
                     className="wb-btn wb-btn-xs"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(result.final_output);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1200);
+                      if (typeof navigator === "undefined" || !navigator.clipboard) {
+                        return;
+                      }
+                      void navigator.clipboard
+                        .writeText(result.final_output)
+                        .then(() => {
+                          setCopied(true);
+                          if (copyTimerRef.current !== null) {
+                            window.clearTimeout(copyTimerRef.current);
+                          }
+                          copyTimerRef.current = window.setTimeout(() => {
+                            setCopied(false);
+                            copyTimerRef.current = null;
+                          }, 1200);
+                        })
+                        .catch(() => {
+                          setCopied(false);
+                        });
                     }}
                   >
                     <CopyIcon size={12} />
@@ -508,7 +611,10 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
           {jwtResult && (
             <>
               <div className="wb-toolbar-group">
-                <RuneBadge variant={jwtResult.algorithm === "none" ? "danger" : "accent"} mono>
+                <RuneBadge
+                  variant={isInsecureJwtAlgorithm(jwtResult.algorithm) ? "danger" : "accent"}
+                  mono
+                >
                   alg: {jwtResult.algorithm}
                 </RuneBadge>
                 <RuneBadge variant={jwtResult.expired ? "warn" : "neutral"} mono>
@@ -589,6 +695,9 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
               onChange={(e) => setSeqSamples(e.target.value)}
             />
           </label>
+          {seqError && (
+            <RuneCallout tone="danger" description={seqError} onDismiss={() => setSeqError(null)} />
+          )}
           {seqReport && (
             <>
               <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
