@@ -441,7 +441,7 @@ impl TerminalStreamSanitizer {
             if next_len > MAX_ESCAPE_SEQ_BYTES {
                 stats.aborted_overlong_escapes = stats.aborted_overlong_escapes.saturating_add(1);
                 stats.stripped_escapes = stats.stripped_escapes.saturating_add(1);
-                self.state = ParserState::Ground;
+                self.state = ParserState::Escape;
             } else if allow_bel {
                 self.state = ParserState::Osc {
                     len: next_len,
@@ -1166,6 +1166,22 @@ fn truncate_utf8_to_max_bytes(s: &mut String, max_bytes: usize) -> bool {
     true
 }
 
+/// Strip any trailing incomplete safe SGR prefix (e.g. `\x1b`, `\x1b[`, `\x1b[32`)
+/// left behind when UTF-8 truncation cuts inside a preserved `ESC [ <digits/;> m` sequence.
+///
+/// Prevents truncated entries in [`SanitizeMode::PreserveSafeSgr`] from smuggling a
+/// non-SGR escape sequence when concatenated with a subsequent entry's printable text.
+fn strip_trailing_incomplete_sgr(s: &mut String) {
+    let bytes = s.as_bytes();
+    let window_start = bytes.len().saturating_sub(2 + MAX_SAFE_SGR_PARAM_BYTES);
+    if let Some(rel_esc) = bytes[window_start..].iter().rposition(|&b| b == 0x1B) {
+        let esc_pos = window_start + rel_esc;
+        if !bytes[esc_pos + 1..].contains(&b'm') {
+            s.truncate(esc_pos);
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct TranscriptExport<'a> {
     stats: TranscriptLogStats,
@@ -1254,6 +1270,9 @@ impl BoundedTranscriptLog {
 
         let entry_cap = MAX_SINGLE_ENTRY_BYTES.min(self.max_total_bytes);
         let truncated = truncate_utf8_to_max_bytes(&mut redacted, entry_cap);
+        if truncated && self.output_sanitizer.mode() == SanitizeMode::PreserveSafeSgr {
+            strip_trailing_incomplete_sgr(&mut redacted);
+        }
         let entry_bytes = redacted.len();
 
         while self.entries.len() >= self.max_entries

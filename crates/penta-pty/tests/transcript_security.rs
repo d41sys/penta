@@ -542,3 +542,93 @@ fn adversarial_obfuscated_secrets_escaped_quotes_url_query_and_finish_streams() 
     assert_eq!(out_fin.stripped_escapes, 1);
     assert_eq!(log.stats().total_stripped_escapes, before + 2);
 }
+
+#[test]
+fn preserve_safe_sgr_truncation_never_leaves_dangling_escape_prefix() {
+    // Case 1: Truncation right after ESC (255 'A's + "\x1b[32mhi" capped at 256 bytes).
+    let mut log1 = BoundedTranscriptLog::new(16, 256, SanitizeMode::PreserveSafeSgr);
+    let payload1 = format!("{}\x1b[32mhi", "A".repeat(255));
+    let entry1 = log1
+        .record_chunk(TranscriptDirection::Output, 1, &payload1)
+        .clone();
+    assert!(entry1.truncated);
+    assert_eq!(entry1.text, "A".repeat(255));
+    assert!(!entry1.text.contains('\x1b'));
+
+    let entry2 = log1
+        .record_chunk(TranscriptDirection::Output, 2, "[6n")
+        .clone();
+    let replayed = format!("{}{}", entry1.text, entry2.text);
+    assert!(!replayed.contains("\x1b[6n"));
+    assert!(!replayed.contains('\x1b'));
+
+    // Case 2: Truncation mid-CSI (253 'A's + "\x1b[32mhi" -> cut after "\x1b[3").
+    let mut log2 = BoundedTranscriptLog::new(16, 256, SanitizeMode::PreserveSafeSgr);
+    let payload2 = format!("{}\x1b[32mhi", "A".repeat(253));
+    let e2_1 = log2
+        .record_chunk(TranscriptDirection::Output, 1, &payload2)
+        .clone();
+    assert!(e2_1.truncated);
+    assert_eq!(e2_1.text, "A".repeat(253));
+    assert!(!e2_1.text.contains('\x1b'));
+
+    let e2_2 = log2
+        .record_chunk(TranscriptDirection::Output, 2, "n")
+        .clone();
+    let replayed2 = format!("{}{}", e2_1.text, e2_2.text);
+    assert!(!replayed2.contains("\x1b[3n"));
+    assert!(!replayed2.contains('\x1b'));
+
+    // Case 3: Max-length 32-byte safe SGR params cut right before final 'm' (222 + 34 = 256 bytes).
+    let mut log3 = BoundedTranscriptLog::new(16, 256, SanitizeMode::PreserveSafeSgr);
+    let payload3 = format!("{}\x1b[{}mhi", "A".repeat(222), "1;".repeat(16));
+    let e3 = log3
+        .record_chunk(TranscriptDirection::Output, 1, &payload3)
+        .clone();
+    assert!(e3.truncated);
+    assert_eq!(e3.text, "A".repeat(222));
+    assert!(!e3.text.contains('\x1b'));
+
+    // Case 4: Earlier complete safe SGR is preserved while only the trailing incomplete ESC is stripped.
+    let mut log4 = BoundedTranscriptLog::new(16, 256, SanitizeMode::PreserveSafeSgr);
+    let payload4 = format!("\x1b[32m{}\x1b[31mhi", "A".repeat(250));
+    let e4 = log4
+        .record_chunk(TranscriptDirection::Output, 1, &payload4)
+        .clone();
+    assert!(e4.truncated);
+    assert_eq!(e4.text, format!("\x1b[32m{}", "A".repeat(250)));
+    assert_eq!(e4.text.matches('\x1b').count(), 1);
+}
+
+#[test]
+fn exact_4096_byte_osc_and_dcs_followed_by_escape_sequence_are_both_stripped() {
+    // Exact 4096-byte OSC (`\x1b]0;` is 4 bytes + 4092 'A's = 4096 bytes) followed immediately by CSI 6n.
+    let osc_then_csi = format!("\x1b]0;{}\x1b[6nSAFE", "A".repeat(MAX_ESCAPE_SEQ_BYTES - 4));
+    let (clean_csi, stats_csi) = sanitize_terminal_text(&osc_then_csi, SanitizeMode::PlainText);
+    assert_eq!(clean_csi, "SAFE");
+    assert_eq!(stats_csi.aborted_overlong_escapes, 1);
+    assert_eq!(stats_csi.stripped_escapes, 2);
+    assert!(!clean_csi.contains('\x1b'));
+    assert!(!clean_csi.contains("[6n"));
+
+    // Exact 4096-byte OSC followed immediately by OSC 52 clipboard hijack.
+    let osc_then_osc52 = format!(
+        "\x1b]0;{}\x1b]52;c;EVIL\x07SAFE",
+        "A".repeat(MAX_ESCAPE_SEQ_BYTES - 4)
+    );
+    let (clean_osc, stats_osc) =
+        sanitize_terminal_text(&osc_then_osc52, SanitizeMode::PreserveSafeSgr);
+    assert_eq!(clean_osc, "SAFE");
+    assert_eq!(stats_osc.aborted_overlong_escapes, 1);
+    assert_eq!(stats_osc.stripped_escapes, 2);
+    assert!(!clean_osc.contains("EVIL"));
+    assert!(!clean_osc.contains('\x1b'));
+
+    // Exact 4096-byte DCS (`\x1bP` is 2 bytes + 4094 'B's = 4096 bytes) followed immediately by CSI 6n.
+    let dcs_then_csi = format!("\x1bP{}\x1b[6nSAFE", "B".repeat(MAX_ESCAPE_SEQ_BYTES - 2));
+    let (clean_dcs, stats_dcs) = sanitize_terminal_text(&dcs_then_csi, SanitizeMode::PlainText);
+    assert_eq!(clean_dcs, "SAFE");
+    assert_eq!(stats_dcs.aborted_overlong_escapes, 1);
+    assert_eq!(stats_dcs.stripped_escapes, 2);
+    assert!(!clean_dcs.contains('\x1b'));
+}
