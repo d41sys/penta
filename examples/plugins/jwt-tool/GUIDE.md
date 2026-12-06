@@ -1,16 +1,25 @@
 # Plugin Guide: `jwt-tool`
 
-**Tier:** 1 (Lightweight CLI · No Docker needed)  
-**Risk:** Passive (decode) / Active (tamper replay)
+**Tier:** 1 (Lightweight CLI · No Docker needed · App & Web Suite)  
+**Risk:** Active (token decoding is passive; replay and tamper checks are active)
 
-## What is it?
-`jwt-tool` decodes JWT headers and claims and tests common token validation flaws such as `alg: "none"`, key confusion (`RS256` → `HS256`), and missing signature checks.
+## What It Does
+`jwt-tool` decodes JSON Web Token headers and claims and tests common token validation flaws such as `alg: "none"`, algorithm confusion (`RS256` to `HS256`), weak HMAC secrets, and missing expiration or audience checks.
 
-## When should you use it?
-- Whenever you spot an `Authorization: Bearer eyJ...` header in Penta's Traffic Inspector.
+## When to Use
+- Whenever you spot an `Authorization: Bearer eyJ...` header or JWT session cookie in Penta's Traffic Inspector.
+- During authentication and authorization reviews (OWASP ASVS V3 / API2) to verify strict server-side signature validation.
 
-## Try It Yourself (Safe Local Lab — Lab 3)
+## Common Flags
+| Flag | Meaning |
+|---|---|
+| `<token>` | Inspect and pretty-print JWT header, payload, and signature metadata |
+| `-X a` | Test `alg: none` signature bypass against a scoped target |
+| `-C -d <wordlist>` | Test weak HMAC signing secrets offline against a captured token |
+| `-I -pc <claim> -pv <val>` | Tamper a specific payload claim for authorized role-escalation checks |
+
+## Scoped Example
 ```bash
-curl -s http://127.0.0.1:3000/api/auth/token
+TOKEN=$(curl -s http://127.0.0.1:3000/api/auth/token | jq -r '.token')
+jwt_tool "$TOKEN"
 ```
-Copy the returned `eyJ...` token and inspect its header and payload claims before testing whether the server enforces the signature algorithm.

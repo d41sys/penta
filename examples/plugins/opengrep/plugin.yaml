@@ -3,6 +3,7 @@ id: opengrep
 name: opengrep
 version: 1.0.0
 summary: Fast open-source static analysis (SAST) for optional grey-box code auditing.
+suite: appsec-supply-chain
 license: LGPL-2.1
 
 capabilities:

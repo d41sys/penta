@@ -113,7 +113,13 @@ mod tests {
     {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let examples_dir = repo_root.join("examples/plugins");
-        let mut count = 0;
+        let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
+        assert_eq!(reg.plugins.len(), 11);
+        assert_eq!(reg.suites.len(), 6);
+        let valid_suites: std::collections::BTreeSet<&str> =
+            reg.suites.iter().map(|s| s.id.as_str()).collect();
+
+        let mut loaded_manifests: BTreeMap<String, (PluginManifest, String)> = BTreeMap::new();
         for entry in std::fs::read_dir(&examples_dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
@@ -129,15 +135,69 @@ mod tests {
                     assert!(argv.contains(&"--cap-drop=ALL".to_string()));
                     assert!(argv.contains(&"--read-only".to_string()));
                 }
-                count += 1;
+                loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
             }
         }
-        assert_eq!(count, 11);
+        assert_eq!(loaded_manifests.len(), 11);
 
-        let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 11);
+        // Cross-validate every registry entry against its example manifest and GUIDE.md
+        for reg_entry in &reg.plugins {
+            let (manifest, guide) = loaded_manifests
+                .get(&reg_entry.id)
+                .ok_or_else(|| format!("missing example manifest for '{}'", reg_entry.id))?;
+            assert_eq!(manifest.id, reg_entry.id);
+            assert_eq!(manifest.name, reg_entry.name);
+            assert_eq!(manifest.version, reg_entry.version);
+            assert_eq!(manifest.summary, reg_entry.summary);
+            assert_eq!(manifest.runtime.tier, reg_entry.tier);
+            assert_eq!(manifest.risk, reg_entry.risk);
+            assert_eq!(manifest.capabilities, reg_entry.capabilities);
+            assert_eq!(manifest.suggest_when.tech, reg_entry.suggest_tech);
+            assert_eq!(
+                manifest.runtime.ephemeral_supported,
+                reg_entry.ephemeral_supported
+            );
+            assert_eq!(
+                manifest.suite.as_deref(),
+                Some(reg_entry.suite.as_str()),
+                "manifest '{}' suite must match registry suite '{}'",
+                manifest.id,
+                reg_entry.suite
+            );
+            assert!(
+                valid_suites.contains(reg_entry.suite.as_str()),
+                "plugin '{}' references unknown suite '{}'",
+                reg_entry.id,
+                reg_entry.suite
+            );
+            let expected_manifest_path = format!("examples/plugins/{}/plugin.yaml", reg_entry.id);
+            assert_eq!(reg_entry.manifest_path, expected_manifest_path);
+
+            // Verify GUIDE.md adheres to docs/PLUGIN-SPEC.md beginner sections
+            for required in [
+                "**Tier:**",
+                "**Risk:**",
+                "## What It Does",
+                "## When to Use",
+                "## Common Flags",
+                "## Scoped Example",
+                "```",
+            ] {
+                assert!(
+                    guide.contains(required),
+                    "plugin '{}' GUIDE.md is missing required section/marker '{}'",
+                    manifest.id,
+                    required
+                );
+            }
+        }
+
         assert_eq!(reg.suggest_by_capability("sqli-test").len(), 1);
         assert_eq!(reg.suggest_by_tech("jwt").len(), 1);
+        assert_eq!(reg.suggest_by_tech("android").len(), 1);
+        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 1);
+        assert_eq!(reg.suggest_by_tech("mcp").len(), 1);
+        assert_eq!(reg.suggest_by_tech("firmware").len(), 1);
 
         let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
         let (sqlmap, _) = PluginManifest::load_from_dir(examples_dir.join("sqlmap"))?;
@@ -156,6 +216,118 @@ mod tests {
             render_and_gate_action_args(&sqlmap, "detect_sqli", &params, &policy, true).is_ok()
         );
         assert_eq!(sqlmap.risk, ActionRisk::Intrusive);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_validation_rejects_placeholder_digests_undeclared_params_and_long_summaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_yaml = r#"
+apiVersion: penta/v1
+id: sample
+name: Sample Tool
+version: 1.0.0
+summary: Short summary
+suite: app-web
+license: MIT
+risk: passive
+runtime:
+  tier: 1
+  binary:
+    entrypoint: sample
+    artifacts:
+      linux-amd64:
+        url: https://example.com/sample.tar.gz
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+actions:
+  - name: run
+    description: Run tool
+    risk: passive
+    args_template: ["-u", "{{target_url}}"]
+    params:
+      target_url:
+        type: string
+        required: true
+guide: GUIDE.md
+"#;
+        let valid: PluginManifest = serde_yaml_ng::from_str(base_yaml)?;
+        assert!(valid.validate().is_ok());
+
+        // Reject REPLACE_WITH_VERIFIED_SHA256 placeholder
+        let mut bad_digest = valid.clone();
+        if let Some(bin) = bad_digest.runtime.binary.as_mut()
+            && let Some(art) = bin.artifacts.get_mut("linux-amd64")
+        {
+            art.sha256 = "REPLACE_WITH_VERIFIED_SHA256".to_string();
+        }
+        assert!(matches!(
+            bad_digest.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
+
+        // Reject uppercase hex in SHA-256
+        let mut upper_digest = valid.clone();
+        if let Some(bin) = upper_digest.runtime.binary.as_mut()
+            && let Some(art) = bin.artifacts.get_mut("linux-amd64")
+        {
+            art.sha256 = "A".repeat(64);
+        }
+        assert!(matches!(
+            upper_digest.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
+
+        // Reject unsupported archive format (.dmg)
+        let mut bad_archive = valid.clone();
+        if let Some(bin) = bad_archive.runtime.binary.as_mut()
+            && let Some(art) = bin.artifacts.get_mut("linux-amd64")
+        {
+            art.url = "https://example.com/sample.dmg".to_string();
+        }
+        assert!(matches!(
+            bad_archive.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
+
+        // Reject undeclared {{param}} in args_template
+        let mut bad_param = valid.clone();
+        bad_param.actions[0]
+            .args_template
+            .push("{{undeclared_flag}}".to_string());
+        assert!(matches!(
+            bad_param.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
+
+        // Reject summary > 120 chars
+        let mut long_summary = valid.clone();
+        long_summary.summary = "x".repeat(121);
+        assert!(matches!(
+            long_summary.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
+
+        // Reject unpinned or malformed Tier 2 image digest
+        let bad_tier2_yaml = r#"
+apiVersion: penta/v1
+id: t2
+name: Tier Two
+version: 1.0.0
+summary: Short summary
+license: MIT
+risk: active
+runtime:
+  tier: 2
+  container:
+    image: ghcr.io/penta-plugins/t2@sha256:not-a-valid-hex-digest
+    entrypoint: ["t2"]
+guide: GUIDE.md
+"#;
+        let bad_tier2: PluginManifest = serde_yaml_ng::from_str(bad_tier2_yaml)?;
+        assert!(matches!(
+            bad_tier2.validate(),
+            Err(ManifestError::Invalid { .. })
+        ));
         Ok(())
     }
 

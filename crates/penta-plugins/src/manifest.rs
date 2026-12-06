@@ -122,6 +122,8 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String,
     pub summary: String,
+    #[serde(default)]
+    pub suite: Option<String>,
     pub license: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -134,6 +136,44 @@ pub struct PluginManifest {
     #[serde(default)]
     pub actions: Vec<PluginAction>,
     pub guide: String,
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn extract_template_placeholders(arg: &str) -> Result<Vec<&str>, String> {
+    let mut placeholders = Vec::new();
+    let mut rest = arg;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return Err(format!("unclosed template placeholder in '{arg}'"));
+        };
+        let name = after_open[..end].trim();
+        if name.is_empty() {
+            return Err(format!("empty template placeholder in '{arg}'"));
+        }
+        placeholders.push(name);
+        rest = &after_open[end + 2..];
+    }
+    Ok(placeholders)
+}
+
+fn has_unsupported_archive_ext(url: &str) -> bool {
+    let lower = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    [
+        ".dmg", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".pkg", ".msi", ".deb", ".rpm",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 impl PluginManifest {
@@ -159,10 +199,10 @@ impl PluginManifest {
                 reason: "id and name are required".to_string(),
             });
         }
-        if self.summary.len() > 140 {
+        if self.summary.chars().count() > 120 {
             return Err(ManifestError::Invalid {
                 id: self.id.clone(),
-                reason: "summary must be concise (<= 140 chars)".to_string(),
+                reason: "summary must be concise (<= 120 chars)".to_string(),
             });
         }
         match self.runtime.tier {
@@ -176,10 +216,21 @@ impl PluginManifest {
                 }
                 if let Some(bin) = &self.runtime.binary {
                     for (plat, art) in &bin.artifacts {
-                        if art.sha256.trim().is_empty() {
+                        if !is_valid_sha256_hex(&art.sha256) {
                             return Err(ManifestError::Invalid {
                                 id: self.id.clone(),
-                                reason: format!("missing sha256 digest for platform '{plat}'"),
+                                reason: format!(
+                                    "platform '{plat}' sha256 must be a 64-character lowercase hex digest"
+                                ),
+                            });
+                        }
+                        if has_unsupported_archive_ext(&art.url) {
+                            return Err(ManifestError::Invalid {
+                                id: self.id.clone(),
+                                reason: format!(
+                                    "platform '{plat}' archive URL '{}' uses an unsupported installer format (use .tar.gz, .tgz, .zip, raw binary, or Tier 2 container)",
+                                    art.url
+                                ),
                             });
                         }
                     }
@@ -192,11 +243,19 @@ impl PluginManifest {
                         reason: "tier 2 plugin must declare runtime.container".to_string(),
                     });
                 };
-                if !container.image.contains("@sha256:") {
+                let valid_pin =
+                    container
+                        .image
+                        .split_once("@sha256:")
+                        .is_some_and(|(img, digest)| {
+                            !img.trim().is_empty() && is_valid_sha256_hex(digest)
+                        });
+                if !valid_pin {
                     return Err(ManifestError::Invalid {
                         id: self.id.clone(),
-                        reason: "tier 2 container image must be pinned with @sha256: digest"
-                            .to_string(),
+                        reason:
+                            "tier 2 container image must be pinned with @sha256:<64-lowercase-hex>"
+                                .to_string(),
                     });
                 }
             }
@@ -205,6 +264,27 @@ impl PluginManifest {
                     id: self.id.clone(),
                     reason: format!("unsupported runtime.tier {other} (expected 1 or 2)"),
                 });
+            }
+        }
+        for action in &self.actions {
+            for arg in &action.args_template {
+                let placeholders = extract_template_placeholders(arg).map_err(|reason| {
+                    ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: format!("action '{}': {reason}", action.name),
+                    }
+                })?;
+                for param in placeholders {
+                    if !action.params.contains_key(param) {
+                        return Err(ManifestError::Invalid {
+                            id: self.id.clone(),
+                            reason: format!(
+                                "action '{}' references undeclared parameter '{{{{{param}}}}}'",
+                                action.name
+                            ),
+                        });
+                    }
+                }
             }
         }
         if self.guide.trim().is_empty() {

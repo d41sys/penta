@@ -165,7 +165,7 @@
       "version": "7.95.0",
       "summary": "Scoped network host discovery and TCP service/version fingerprinting for Infra & AD audits.",
       "suite": "infra-ad-cloud",
-      "tier": 1,
+      "tier": 2,
       "risk": "active",
       "capabilities": ["port-scan", "service-fingerprint"],
       "suggest_tech": ["ssh", "smb", "ldap", "postgres"],

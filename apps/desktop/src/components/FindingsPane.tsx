@@ -243,6 +243,7 @@ export function FindingsPane({
       if (rec) {
         setRetests((prev) => [rec, ...prev]);
         setExportNotice(`Retest verdict: ${rec.verdict.toUpperCase()} — ${rec.summary}`);
+        onRefreshFindings?.();
       } else {
         setExportNotice("Live HTTP finding retests execute inside Penta.app.");
       }
@@ -915,8 +916,18 @@ export function FindingsPane({
                               </span>
                             </td>
                             <td style={{ fontWeight: 500 }}>{f.title}</td>
-                            <td style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                              {f.status}
+                            <td style={{ whiteSpace: "nowrap" }}>
+                              <RuneBadge
+                                variant={
+                                  f.status === "fixed"
+                                    ? "ok"
+                                    : f.status === "verified"
+                                      ? "info"
+                                      : "neutral"
+                                }
+                              >
+                                {f.status}
+                              </RuneBadge>
                             </td>
                           </tr>
                         ))}
@@ -953,7 +964,15 @@ export function FindingsPane({
                           <RuneBadge variant="subtle" mono>
                             {selected.vulnClass}
                           </RuneBadge>
-                          <RuneBadge variant={selected.status === "verified" ? "ok" : "neutral"}>
+                          <RuneBadge
+                            variant={
+                              selected.status === "fixed"
+                                ? "ok"
+                                : selected.status === "verified"
+                                  ? "info"
+                                  : "neutral"
+                            }
+                          >
                             {selected.status}
                           </RuneBadge>
                         </div>

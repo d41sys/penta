@@ -1,0 +1,144 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { FindingsPane } from "./components/FindingsPane";
+import { ProtectionPane } from "./components/ProtectionPane";
+import { buildWorkflowCliCommand, WorkflowPane } from "./components/WorkflowPane";
+import type { FindingItem } from "./lib/types";
+
+const FORBIDDEN_TAILWIND_OR_BROKEN_VARS = [
+  "bg-[var(",
+  "text-[var(",
+  "border-[var(",
+  "space-y-",
+  "grid-cols-",
+  "text-[11px]",
+  "px-3 py-2",
+  "--bg-canvas",
+  "--text-primary",
+  "--text-secondary",
+  "--text-muted",
+];
+
+function assertNoTailwindOrBrokenTokens(html: string, componentName: string) {
+  for (const token of FORBIDDEN_TAILWIND_OR_BROKEN_VARS) {
+    expect(html, `${componentName} must not emit '${token}'`).not.toContain(token);
+  }
+}
+
+function assertCspSafeMarkup(html: string, componentName: string) {
+  expect(html, `${componentName} must not embed <script>`).not.toMatch(/<script/i);
+  expect(html, `${componentName} must not embed javascript: URIs`).not.toMatch(/javascript:/i);
+  expect(html, `${componentName} must not embed inline DOM event handlers`).not.toMatch(
+    /\son(?:click|error|load|mouseover)=/i,
+  );
+  expect(html, `${componentName} must not reference external assets`).not.toMatch(
+    /(?:src|href)=["']https?:\/\//i,
+  );
+}
+
+describe("Desktop component rendering, native styling & CSP hygiene", () => {
+  it("renders all ProtectionPane tabs with Penta native classes, empty states, preview warning, and CSP safety", () => {
+    const scannerHtml = renderToStaticMarkup(<ProtectionPane initialTab="scanner" />);
+    assertNoTailwindOrBrokenTokens(scannerHtml, "ProtectionPane (scanner)");
+    assertCspSafeMarkup(scannerHtml, "ProtectionPane (scanner)");
+
+    expect(scannerHtml).toContain("wb-pane");
+    expect(scannerHtml).toContain("wb-toolbar");
+    expect(scannerHtml).toContain("wb-btn");
+    expect(scannerHtml).toContain("wb-scroll");
+    expect(scannerHtml).toContain("Secret &amp; PII Gate");
+    expect(scannerHtml).toContain("Honeytokens (0)");
+    expect(scannerHtml).toContain("Living Remediation");
+    expect(scannerHtml).toContain("Scan Secrets &amp; PII");
+    expect(scannerHtml).toContain("Scrub Export");
+    expect(scannerHtml).toContain("Browser preview mode");
+
+    const htHtml = renderToStaticMarkup(<ProtectionPane initialTab="honeytokens" />);
+    assertNoTailwindOrBrokenTokens(htHtml, "ProtectionPane (honeytokens)");
+    assertCspSafeMarkup(htHtml, "ProtectionPane (honeytokens)");
+    expect(htHtml).toContain("No honeytokens persisted yet");
+    expect(htHtml).toContain("Mint Canary");
+
+    const remHtml = renderToStaticMarkup(<ProtectionPane initialTab="remediation" />);
+    assertNoTailwindOrBrokenTokens(remHtml, "ProtectionPane (remediation)");
+    assertCspSafeMarkup(remHtml, "ProtectionPane (remediation)");
+    expect(remHtml).toContain("No remediation loaded yet");
+    expect(remHtml).toContain("Lookup Remediation");
+  });
+
+  it("renders all WorkflowPane tabs with native classes, empty states, and uses active workspaceDir", () => {
+    const wfHtml = renderToStaticMarkup(
+      <WorkflowPane
+        workspaceDir="/tmp/custom-engagement-ws"
+        initialTab="workflows"
+        onSendToTerminal={() => {}}
+      />,
+    );
+    assertNoTailwindOrBrokenTokens(wfHtml, "WorkflowPane (workflows)");
+    assertCspSafeMarkup(wfHtml, "WorkflowPane (workflows)");
+
+    expect(wfHtml).toContain("wb-pane");
+    expect(wfHtml).toContain("wb-toolbar");
+    expect(wfHtml).toContain("wb-scroll");
+    expect(wfHtml).toContain("DAG Workflows");
+    expect(wfHtml).toContain("penta-bench");
+    expect(wfHtml).toContain("PQC CBOM");
+    expect(wfHtml).toContain("All 6 Suites");
+    expect(wfHtml).toContain("No workflows available in this view");
+    expect(wfHtml).not.toContain("./demo-ws");
+
+    const benchHtml = renderToStaticMarkup(<WorkflowPane initialTab="bench" />);
+    assertNoTailwindOrBrokenTokens(benchHtml, "WorkflowPane (bench)");
+    assertCspSafeMarkup(benchHtml, "WorkflowPane (bench)");
+    expect(benchHtml).toContain("No benchmark run recorded yet");
+    expect(benchHtml).toContain("Run penta-bench");
+
+    const cbomHtml = renderToStaticMarkup(<WorkflowPane initialTab="cbom" />);
+    assertNoTailwindOrBrokenTokens(cbomHtml, "WorkflowPane (cbom)");
+    assertCspSafeMarkup(cbomHtml, "WorkflowPane (cbom)");
+    expect(cbomHtml).toContain("No CBOM report generated yet");
+    expect(cbomHtml).toContain("Analyze PQC CBOM");
+
+    const cmd = buildWorkflowCliCommand("/tmp/client's ws", "web-full-audit");
+    expect(cmd).toBe(
+      "penta workflow run --workspace '/tmp/client'\\''s ws' --workflow web-full-audit",
+    );
+    expect(cmd).not.toContain("./demo-ws");
+  });
+
+  it("renders FindingsPane cleanly for empty state and for fixed findings", () => {
+    const emptyHtml = renderToStaticMarkup(
+      <FindingsPane
+        findings={[]}
+        onSendToTerminal={() => {}}
+        onOpenInRepeater={() => {}}
+        onStartLab={() => {}}
+      />,
+    );
+    assertCspSafeMarkup(emptyHtml, "FindingsPane (empty)");
+    expect(emptyHtml).toContain("No verified findings in this workspace");
+
+    const fixedFinding: FindingItem = {
+      id: "F-009",
+      title: "IDOR on /api/invoices/{id}",
+      severity: "high",
+      vulnClass: "CWE-639",
+      status: "fixed",
+      assetId: "endpoint:/api/invoices/102",
+      summary: "Fixed by enforcing tenant ownership on `invoice_id`.",
+      pocCurl: "curl -sS -i 'http://127.0.0.1:3000/api/invoices/102'",
+    };
+    const filledHtml = renderToStaticMarkup(
+      <FindingsPane
+        findings={[fixedFinding]}
+        onSendToTerminal={() => {}}
+        onOpenInRepeater={() => {}}
+        onStartLab={() => {}}
+      />,
+    );
+    assertCspSafeMarkup(filledHtml, "FindingsPane (fixed)");
+    expect(filledHtml).toContain("F-009");
+    expect(filledHtml).toContain("fixed");
+    expect(filledHtml).toContain("Retest");
+  });
+});

@@ -23,17 +23,18 @@ use penta_core::{
     AuthMacroRecord, BlobGcReport, BlobStore, CommandAuditRecord, CoverageEntryRecord,
     CustomToolRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
-    HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord, OastCallbackRecord,
-    PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord, SearchableAsset,
-    SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent, WorkspaceStore,
-    build_site_map, enrich_findings, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
-    export_workspace_archive, filter_assets_dsl, filter_traffic_httpql, render_alert_payload,
+    HoneytokenRow, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
+    OastCallbackRecord, PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord,
+    SearchableAsset, SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord,
+    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent,
+    WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
+    render_alert_payload,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
-    CustomToolDryRunResult, CustomToolTemplate, PluginManifest, PluginRegistry,
+    CustomToolDryRunResult, CustomToolTemplate, DomainSuiteMeta, PluginManifest, PluginRegistry,
     RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig, Tier0ProbeResult,
     call_remote_mcp_tool, dry_run_custom_tool, probe_remote_mcp_tools, run_luau_http_hook,
     run_tier0_http_probe,
@@ -275,45 +276,207 @@ async fn store_vault_role_secret(
     Ok(roles.clone())
 }
 
-#[tauri::command]
-fn list_registry_plugins() -> Result<Vec<RegistryPluginPayload>, String> {
-    let candidates = [
+fn resolve_registry_path() -> Option<PathBuf> {
+    let mut candidates = vec![
         PathBuf::from("registry/registry.json"),
         PathBuf::from("../../registry/registry.json"),
         PathBuf::from("../../../registry/registry.json"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../registry/registry.json"),
     ];
-    for reg_path in candidates {
-        if let Ok(reg) = PluginRegistry::load(&reg_path) {
-            let root = reg_path
-                .parent()
-                .and_then(|p| p.parent())
-                .map_or_else(|| PathBuf::from("."), PathBuf::from);
-            let mut out = Vec::with_capacity(reg.plugins.len());
-            for entry in reg.plugins {
-                let manifest_dir = root.join(&entry.manifest_path);
-                let guide_markdown = manifest_dir
-                    .parent()
-                    .and_then(|d| PluginManifest::load_from_dir(d).ok())
-                    .map(|(_, g)| g)
-                    .unwrap_or_else(|| format!("# {}\n\n{}", entry.name, entry.summary));
-                let installed_on_path = is_binary_on_path(&entry.id);
-                out.push(RegistryPluginPayload {
-                    id: entry.id,
-                    name: entry.name,
-                    version: entry.version,
-                    summary: entry.summary,
-                    tier: entry.tier,
-                    risk: format!("{:?}", entry.risk).to_ascii_lowercase(),
-                    capabilities: entry.capabilities,
-                    ephemeral_supported: entry.ephemeral_supported,
-                    installed_on_path,
-                    guide_markdown,
-                });
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("registry/registry.json"));
+        candidates.push(dir.join("resources/registry/registry.json"));
+        candidates.push(dir.join("../Resources/registry/registry.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn build_fallback_registry() -> PluginRegistry {
+    let mut by_suite: BTreeMap<String, DomainSuiteMeta> = BTreeMap::new();
+    for wf in penta_workflow::builtin_workflows() {
+        let suite_id = wf.suite.as_str().to_string();
+        let entry = by_suite
+            .entry(suite_id.clone())
+            .or_insert_with(|| DomainSuiteMeta {
+                id: suite_id.clone(),
+                name: match suite_id.as_str() {
+                    "app-web" => "App & Web Suite".to_string(),
+                    "appsec-supply-chain" => "AppSec & Supply Chain Suite".to_string(),
+                    "infra-ad-cloud" => "Infra, AD & Cloud Suite".to_string(),
+                    "client-binary" => "Client & Binary Suite".to_string(),
+                    "frontier-specialists" => "Frontier Specialist Suite".to_string(),
+                    "dfir-purple" => "DFIR & Purple Team Suite".to_string(),
+                    other => other.to_string(),
+                },
+                summary: wf.summary.clone(),
+                standards: Vec::new(),
+                workflow_ids: Vec::new(),
+                default_passive_only: wf.safety.passive_only_lock,
+            });
+        if !entry.workflow_ids.contains(&wf.id) {
+            entry.workflow_ids.push(wf.id);
+        }
+        for std_ref in wf.standards {
+            if !entry.standards.contains(&std_ref) {
+                entry.standards.push(std_ref);
             }
-            return Ok(out);
         }
     }
-    Ok(Vec::new())
+    PluginRegistry {
+        registry_version: "2.0.0".to_string(),
+        suites: by_suite.into_values().collect(),
+        data_packs: Vec::new(),
+        plugins: Vec::new(),
+    }
+}
+
+fn redact_export_payload(raw: &str) -> String {
+    penta_protect::SecretScanner::new()
+        .redact_text_for_export(raw)
+        .0
+}
+
+fn classify_retest_status(
+    status_code: u16,
+    body_len: usize,
+    duration_ms: u64,
+) -> (&'static str, String) {
+    if status_code == 429 || status_code >= 500 {
+        (
+            "inconclusive",
+            format!(
+                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — transient or server error, verdict inconclusive."
+            ),
+        )
+    } else if status_code >= 400 {
+        (
+            "fixed",
+            format!(
+                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — vulnerability no longer reproduces."
+            ),
+        )
+    } else {
+        (
+            "reproduced",
+            format!(
+                "Retest still succeeded with HTTP {status_code} ({body_len} bytes in {duration_ms} ms)."
+            ),
+        )
+    }
+}
+
+fn load_finding_original_request(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    finding_id: &str,
+) -> (BTreeMap<String, String>, Vec<u8>) {
+    let Ok(findings) = store.list_findings() else {
+        return (BTreeMap::new(), Vec::new());
+    };
+    let Some(traffic_id) = findings
+        .into_iter()
+        .find(|f| f.id == finding_id)
+        .and_then(|f| f.traffic_id)
+    else {
+        return (BTreeMap::new(), Vec::new());
+    };
+    let Ok(Some(traffic)) = store.get_traffic_by_id(traffic_id) else {
+        return (BTreeMap::new(), Vec::new());
+    };
+    let headers = serde_json::from_str::<BTreeMap<String, String>>(&traffic.request_headers_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length")
+        })
+        .collect();
+    let body = traffic
+        .request_blob_hash
+        .as_deref()
+        .and_then(|h| blobs.get(h).ok())
+        .unwrap_or_default();
+    (headers, body)
+}
+
+const fn honeytoken_kind_to_str(kind: penta_protect::HoneytokenKind) -> &'static str {
+    match kind {
+        penta_protect::HoneytokenKind::GenericCanary => "generic_canary",
+        penta_protect::HoneytokenKind::BearerToken => "bearer_token",
+        penta_protect::HoneytokenKind::AwsStyleKey => "aws_style_key",
+        penta_protect::HoneytokenKind::OastCallbackUrl => "oast_callback_url",
+    }
+}
+
+fn parse_honeytoken_kind(raw: &str) -> penta_protect::HoneytokenKind {
+    match raw.to_ascii_lowercase().as_str() {
+        "bearer" | "bearer_token" => penta_protect::HoneytokenKind::BearerToken,
+        "aws" | "aws_style_key" => penta_protect::HoneytokenKind::AwsStyleKey,
+        "oast" | "oast_callback_url" => penta_protect::HoneytokenKind::OastCallbackUrl,
+        _ => penta_protect::HoneytokenKind::GenericCanary,
+    }
+}
+
+fn honeytoken_record_to_row(rec: &penta_protect::HoneytokenRecord) -> HoneytokenRow {
+    HoneytokenRow {
+        id: rec.id.clone(),
+        label: rec.label.clone(),
+        kind: honeytoken_kind_to_str(rec.kind).to_string(),
+        decoy_value: rec.decoy_value.clone(),
+        placement: rec.placement.clone(),
+        created_at_ms: i64::try_from(rec.created_at_ms).unwrap_or(i64::MAX),
+        trigger_count: i64::try_from(rec.trigger_count).unwrap_or(i64::MAX),
+    }
+}
+
+fn honeytoken_row_to_record(row: HoneytokenRow) -> penta_protect::HoneytokenRecord {
+    penta_protect::HoneytokenRecord {
+        id: row.id,
+        label: row.label,
+        kind: parse_honeytoken_kind(&row.kind),
+        decoy_value: row.decoy_value,
+        placement: row.placement,
+        created_at_ms: u64::try_from(row.created_at_ms).unwrap_or(0),
+        trigger_count: u64::try_from(row.trigger_count).unwrap_or(0),
+    }
+}
+
+#[tauri::command]
+fn list_registry_plugins() -> Result<Vec<RegistryPluginPayload>, String> {
+    let Some(reg_path) = resolve_registry_path() else {
+        return Ok(Vec::new());
+    };
+    let Ok(reg) = PluginRegistry::load(&reg_path) else {
+        return Ok(Vec::new());
+    };
+    let root = reg_path
+        .parent()
+        .and_then(|p| p.parent())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut out = Vec::with_capacity(reg.plugins.len());
+    for entry in reg.plugins {
+        let manifest_dir = root.join(&entry.manifest_path);
+        let guide_markdown = manifest_dir
+            .parent()
+            .and_then(|d| PluginManifest::load_from_dir(d).ok())
+            .map(|(_, g)| g)
+            .unwrap_or_else(|| format!("# {}\n\n{}", entry.name, entry.summary));
+        let installed_on_path = is_binary_on_path(&entry.id);
+        out.push(RegistryPluginPayload {
+            id: entry.id,
+            name: entry.name,
+            version: entry.version,
+            summary: entry.summary,
+            tier: entry.tier,
+            risk: format!("{:?}", entry.risk).to_ascii_lowercase(),
+            capabilities: entry.capabilities,
+            ephemeral_supported: entry.ephemeral_supported,
+            installed_on_path,
+            guide_markdown,
+        });
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -1144,7 +1307,8 @@ fn export_traffic_har_json(
 ) -> Result<String, String> {
     let records = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
     let har = export_traffic_har(&records, Some(&state.blobs));
-    serde_json::to_string_pretty(&har).map_err(|e| e.to_string())
+    let raw = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
+    Ok(redact_export_payload(&raw))
 }
 
 #[tauri::command]
@@ -1178,7 +1342,8 @@ fn export_findings_report(
                 "results": results
             }]
         });
-        return serde_json::to_string_pretty(&sarif).map_err(|e| e.to_string());
+        let raw = serde_json::to_string_pretty(&sarif).map_err(|e| e.to_string())?;
+        return Ok(redact_export_payload(&raw));
     }
 
     let mut md = String::from("# Penta Verified Findings Report\n\n");
@@ -1197,7 +1362,7 @@ fn export_findings_report(
             md.push_str(&format!("\n```bash\n{poc}\n```\n\n"));
         }
     }
-    Ok(md)
+    Ok(redact_export_payload(&md))
 }
 
 #[tauri::command]
@@ -1395,14 +1560,15 @@ async fn retest_finding(
     url: String,
 ) -> Result<FindingRetestRecord, String> {
     let scope = state.scope.lock().await.clone();
+    let (headers, body) = load_finding_original_request(&state.store, &state.blobs, &finding_id);
     let req = ReplayRequest {
         method,
         url,
-        headers: BTreeMap::new(),
-        body: Vec::new(),
+        headers,
+        body,
     };
     let ts = now_ms();
-    let (verdict, status_code, summary) = match replay_request(
+    let (verdict, status_code, summary, evidence_blob_hash) = match replay_request(
         &req,
         &scope,
         &state.store,
@@ -1412,39 +1578,33 @@ async fn retest_finding(
     .await
     {
         Ok(resp) => {
-            if resp.status_code >= 400 {
-                (
-                    "fixed".to_string(),
-                    Some(resp.status_code),
-                    format!(
-                        "Retest returned HTTP {} ({} bytes in {} ms) — vulnerability no longer reproduces.",
-                        resp.status_code,
-                        resp.body_utf8.len(),
-                        resp.duration_ms
-                    ),
-                )
-            } else {
-                (
-                    "reproduced".to_string(),
-                    Some(resp.status_code),
-                    format!(
-                        "Retest still succeeded with HTTP {} ({} bytes in {} ms).",
-                        resp.status_code,
-                        resp.body_utf8.len(),
-                        resp.duration_ms
-                    ),
-                )
-            }
+            let (verdict_str, summary_str) =
+                classify_retest_status(resp.status_code, resp.body_utf8.len(), resp.duration_ms);
+            let blob_hash = state.blobs.put(resp.body_utf8.as_bytes()).ok();
+            (
+                verdict_str.to_string(),
+                Some(resp.status_code),
+                summary_str,
+                blob_hash,
+            )
         }
         Err(err) => (
             "inconclusive".to_string(),
             None,
             format!("Retest inconclusive: {err}"),
+            None,
         ),
     };
     let row_id = state
         .store
-        .record_finding_retest(&finding_id, ts, &verdict, status_code, &summary, None)
+        .record_finding_retest(
+            &finding_id,
+            ts,
+            &verdict,
+            status_code,
+            &summary,
+            evidence_blob_hash.as_deref(),
+        )
         .map_err(|e| e.to_string())?;
     Ok(FindingRetestRecord {
         id: row_id,
@@ -1453,7 +1613,7 @@ async fn retest_finding(
         verdict,
         status_code,
         summary,
-        evidence_blob_hash: None,
+        evidence_blob_hash,
     })
 }
 
@@ -1999,7 +2159,7 @@ fn export_findings_multi_cmd(
         .list_finding_evidence(None)
         .map_err(|e| e.to_string())?;
     let enriched = enrich_findings(&findings, &triages, &evidence);
-    Ok(match format.to_ascii_lowercase().as_str() {
+    let rendered = match format.to_ascii_lowercase().as_str() {
         "csv" => export_findings_csv(&enriched),
         "json" => export_findings_json(&enriched),
         "sarif" => export_findings_sarif(&enriched),
@@ -2014,7 +2174,8 @@ fn export_findings_multi_cmd(
             export_executive_report_html(&ws_name, &enriched, &coverage, &passive)
         }
         _ => export_findings_markdown(&enriched),
-    })
+    };
+    Ok(redact_export_payload(&rendered))
 }
 
 #[tauri::command]
@@ -2940,17 +3101,10 @@ fn list_canonical_workflows_cmd() -> Vec<penta_workflow::WorkflowSpec> {
 
 #[tauri::command]
 fn list_domain_suites_cmd() -> Result<serde_json::Value, String> {
-    let reg_path = PathBuf::from("registry/registry.json");
-    if let Ok(reg) = penta_plugins::PluginRegistry::load(&reg_path) {
-        serde_json::to_value(reg).map_err(|e| e.to_string())
-    } else {
-        Ok(serde_json::json!({
-            "suites": penta_workflow::builtin_workflows()
-                .into_iter()
-                .map(|w| w.suite.as_str().to_string())
-                .collect::<Vec<_>>()
-        }))
-    }
+    let reg = resolve_registry_path()
+        .and_then(|p| PluginRegistry::load(&p).ok())
+        .unwrap_or_else(build_fallback_registry);
+    serde_json::to_value(reg).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2972,19 +3126,32 @@ fn redact_text_export_cmd(text: String) -> serde_json::Value {
 
 #[tauri::command]
 fn mint_honeytoken_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
     label: String,
     kind: String,
     placement: String,
     oast_url: Option<String>,
-) -> penta_protect::HoneytokenRecord {
+) -> Result<penta_protect::HoneytokenRecord, String> {
     let mut reg = penta_protect::HoneytokenRegistry::new();
-    let ht_kind = match kind.to_ascii_lowercase().as_str() {
-        "bearer" => penta_protect::HoneytokenKind::BearerToken,
-        "aws" => penta_protect::HoneytokenKind::AwsStyleKey,
-        "oast" => penta_protect::HoneytokenKind::OastCallbackUrl,
-        _ => penta_protect::HoneytokenKind::GenericCanary,
-    };
-    reg.mint(label, ht_kind, placement, oast_url.as_deref())
+    let ht_kind = parse_honeytoken_kind(&kind);
+    let rec = reg.mint(label, ht_kind, placement, oast_url.as_deref());
+    let row = honeytoken_record_to_row(&rec);
+    state
+        .store
+        .upsert_honeytoken_row(&row)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_honeytokens_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<Vec<penta_protect::HoneytokenRecord>, String> {
+    let rows = state
+        .store
+        .list_honeytoken_rows()
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(honeytoken_row_to_record).collect())
 }
 
 #[tauri::command]
@@ -3214,6 +3381,7 @@ pub fn run() {
             scan_text_secrets_cmd,
             redact_text_export_cmd,
             mint_honeytoken_cmd,
+            list_honeytokens_cmd,
             lookup_living_remediation_cmd,
             analyze_cbom_text_cmd,
             run_regression_benchmark_cmd,
@@ -3223,7 +3391,12 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpsertCustomToolInput, UpsertHypothesisInput};
+    use super::{
+        BlobStore, FindingRecord, PluginRegistry, TrafficRecord, UpsertCustomToolInput,
+        UpsertHypothesisInput, WorkspaceStore, build_fallback_registry, classify_retest_status,
+        honeytoken_record_to_row, honeytoken_row_to_record, list_domain_suites_cmd,
+        load_finding_original_request, redact_export_payload, resolve_registry_path,
+    };
 
     #[test]
     fn upsert_hypothesis_input_deserializes_camel_case_and_enforces_close_reason() {
@@ -3274,5 +3447,145 @@ mod tests {
         assert_eq!(rec.template_json, "{\"method\":\"GET\"}");
         assert!(rec.enabled);
         assert_eq!(rec.updated_at_ms, 3000);
+    }
+
+    #[test]
+    fn classify_retest_status_distinguishes_inconclusive_fixed_and_reproduced() {
+        assert_eq!(classify_retest_status(429, 128, 15).0, "inconclusive");
+        assert_eq!(classify_retest_status(500, 64, 20).0, "inconclusive");
+        assert_eq!(classify_retest_status(502, 0, 12).0, "inconclusive");
+        assert_eq!(classify_retest_status(503, 42, 30).0, "inconclusive");
+
+        assert_eq!(classify_retest_status(401, 32, 10).0, "fixed");
+        assert_eq!(classify_retest_status(403, 32, 10).0, "fixed");
+        assert_eq!(classify_retest_status(404, 32, 10).0, "fixed");
+
+        assert_eq!(classify_retest_status(200, 512, 8).0, "reproduced");
+        assert_eq!(classify_retest_status(204, 0, 5).0, "reproduced");
+        assert_eq!(classify_retest_status(302, 0, 6).0, "reproduced");
+    }
+
+    #[test]
+    fn redact_export_payload_scrubs_leaked_secrets() {
+        let leaked = "DATABASE_URL=\"postgres://admin:Sup3rS3cretP@ss99@db.internal:5432/prod\"\n\
+                      GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234";
+        let scrubbed = redact_export_payload(leaked);
+        assert!(!scrubbed.contains("Sup3rS3cretP@ss99"));
+        assert!(!scrubbed.contains("ghp_1234567890abcdef1234567890abcdef1234"));
+        assert!(scrubbed.contains("[REDACTED"));
+    }
+
+    #[test]
+    fn honeytoken_sqlite_persistence_roundtrips_all_kinds() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let mut reg = penta_protect::HoneytokenRegistry::new();
+        let oast = reg.mint(
+            "rag-canary",
+            penta_protect::HoneytokenKind::OastCallbackUrl,
+            "staging/.env",
+            Some("http://127.0.0.1:49999"),
+        );
+        let bearer = reg.mint(
+            "api-canary",
+            penta_protect::HoneytokenKind::BearerToken,
+            "headers.json",
+            None,
+        );
+        store
+            .upsert_honeytoken_row(&honeytoken_record_to_row(&oast))
+            .expect("persist oast");
+        store
+            .upsert_honeytoken_row(&honeytoken_record_to_row(&bearer))
+            .expect("persist bearer");
+
+        let loaded: Vec<_> = store
+            .list_honeytoken_rows()
+            .expect("list rows")
+            .into_iter()
+            .map(honeytoken_row_to_record)
+            .collect();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().any(|r| {
+            r.id == oast.id
+                && r.kind == penta_protect::HoneytokenKind::OastCallbackUrl
+                && r.decoy_value == oast.decoy_value
+                && r.created_at_ms == oast.created_at_ms
+        }));
+        assert!(loaded.iter().any(|r| {
+            r.id == bearer.id && r.kind == penta_protect::HoneytokenKind::BearerToken
+        }));
+    }
+
+    #[test]
+    fn domain_suites_registry_resolves_and_matches_plugin_registry_schema() {
+        assert!(resolve_registry_path().is_some());
+        let value = list_domain_suites_cmd().expect("load domain suites");
+        let parsed: PluginRegistry =
+            serde_json::from_value(value).expect("valid PluginRegistry JSON shape");
+        assert_eq!(parsed.suites.len(), 6);
+        assert_eq!(parsed.plugins.len(), 11);
+
+        let fallback = build_fallback_registry();
+        assert_eq!(fallback.suites.len(), 6);
+        assert!(fallback.suites.iter().all(|s| !s.workflow_ids.is_empty()));
+    }
+
+    #[test]
+    fn retest_loader_hydrates_original_headers_and_body_from_traffic_id() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("penta-retest-loader-{}", std::process::id()));
+        let blobs = BlobStore::open(&tmp_dir).expect("open blob store");
+        let req_body = b"{\"invoice_id\":102}";
+        let req_hash = blobs.put(req_body).expect("put request body");
+        let traffic_id = store
+            .record_traffic(&TrafficRecord {
+                id: 0,
+                timestamp_ms: 1000,
+                method: "POST".to_string(),
+                host: "127.0.0.1:3000".to_string(),
+                path: "/api/invoices/102".to_string(),
+                status_code: 200,
+                request_blob_hash: Some(req_hash),
+                response_blob_hash: None,
+                request_headers_json: serde_json::json!({
+                    "Authorization": "Bearer demo-token-alice",
+                    "Content-Type": "application/json",
+                    "Host": "127.0.0.1:3000",
+                    "Content-Length": "18"
+                })
+                .to_string(),
+                response_headers_json: "{}".to_string(),
+            })
+            .expect("insert traffic");
+        store
+            .upsert_finding(&FindingRecord {
+                id: "F-RETEST-1".to_string(),
+                title: "IDOR".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-639".to_string(),
+                status: "verified".to_string(),
+                asset_id: Some("endpoint:/api/invoices/102".to_string()),
+                traffic_id: Some(traffic_id),
+                summary: "IDOR proof".to_string(),
+                poc_script: None,
+                created_at_ms: 1000,
+            })
+            .expect("insert finding");
+
+        let (headers, body) = load_finding_original_request(&store, &blobs, "F-RETEST-1");
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer demo-token-alice")
+        );
+        assert_eq!(
+            headers.get("Content-Type").map(String::as_str),
+            Some("application/json")
+        );
+        assert!(!headers.contains_key("Host"));
+        assert!(!headers.contains_key("Content-Length"));
+        assert_eq!(body, req_body);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
