@@ -10,6 +10,7 @@ pub mod graph;
 pub mod har;
 pub mod httpql;
 pub mod notify;
+pub mod static_re;
 pub mod store;
 pub mod workspace;
 
@@ -42,6 +43,16 @@ pub use httpql::{HttpqlError, filter_traffic_httpql};
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
+};
+pub use static_re::{
+    BinaryFormat, BinaryMitigations, ChaffCorpus, DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary,
+    Endianness, EvidenceKind, ExtractedString, FatArchSummary, HIGH_ENTROPY_THRESHOLD,
+    MAX_FAT_ARCHS, MAX_FILE_BYTES, MAX_IMPORTS, MAX_LOAD_COMMANDS, MAX_PROGRAM_HEADERS,
+    MAX_SECTIONS, MAX_STRING_LEN, MAX_STRINGS, MAX_ULEB_BYTES, MAX_XOR_HITS, MAX_XOR_SCAN_BYTES,
+    MIN_STRING_LEN, Prevalence, SectionSummary, StaticReError, StaticTriageReport, StringEncoding,
+    TriageAnomaly, TriageEvidence, WasmSummary, XorStringHit, YaraCartItem, detect_format,
+    detect_llm_injection_strings, extract_strings, generate_yara_x_rule, scan_single_byte_xor,
+    sha256_hex, shannon_entropy, triage_binary, triage_binary_with_corpus,
 };
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
