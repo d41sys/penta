@@ -1,4 +1,4 @@
-//! Declarative `plugin.yaml` schema, validation, and `GUIDE.md` loader (`docs/PLUGIN-SPEC.md`).
+//! Declarative `plugin.yaml` schema, validation, and `GUIDE.md` loader.
 
 use std::collections::BTreeMap;
 use std::fs;
