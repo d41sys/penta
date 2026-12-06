@@ -1,5 +1,7 @@
 //! Native cross-OS `penta` CLI entry point.
 
+pub mod doctor;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -11,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use doctor::{
+    DoctorOptions, SeverityThreshold, evaluate_severity_gate, load_findings_for_gate,
+    run_doctor_diagnostics,
+};
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
     ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
@@ -115,6 +121,9 @@ enum Commands {
         /// Disable automatic secret & PII redaction gate (redacted by default).
         #[arg(long, default_value_t = false)]
         no_redact: bool,
+        /// Optional CI severity gate: exit with code 2 when any open finding meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: Option<SeverityThreshold>,
     },
     /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
     Retest {
@@ -219,6 +228,32 @@ enum Commands {
         format: IngestFormat,
         #[arg(long)]
         input: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run offline, read-only workspace and toolchain diagnostics (zero subprocesses).
+    Doctor {
+        /// Target workspace directory path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Optional plugin bundles directory to inspect (defaults to `<workspace>/plugins`).
+        #[arg(long = "plugins-dir")]
+        plugins_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Evaluate workspace findings against a CI severity threshold (exit 0=pass, 2=breached, 1=error).
+    Gate {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Fail with exit code 2 when any evaluated finding meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: SeverityThreshold,
+        /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
+        #[arg(long, default_value_t = false)]
+        include_resolved: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1609,8 +1644,8 @@ pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) 
     out
 }
 
-async fn execute(cli: Cli) -> Result<(), String> {
-    match cli.command {
+async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
+    let result: Result<(), String> = match cli.command {
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -1735,6 +1770,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             format,
             out,
             no_redact,
+            fail_on,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -1759,6 +1795,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 }
             } else {
                 println!("{rendered}");
+            }
+            if let Some(threshold) = fail_on {
+                let findings = store.list_findings().map_err(|e| e.to_string())?;
+                let gate = evaluate_severity_gate(&findings, threshold, false);
+                if gate.breached {
+                    return Ok(ExitCode::from(2));
+                }
             }
             Ok(())
         }
@@ -2268,6 +2311,55 @@ async fn execute(cli: Cli) -> Result<(), String> {
             input,
             json: as_json,
         } => execute_ingest_cmd(&workspace, format, &input, as_json),
+        Commands::Doctor {
+            workspace,
+            plugins_dir,
+            json: as_json,
+        } => {
+            let report = run_doctor_diagnostics(&DoctorOptions {
+                workspace_dir: workspace,
+                plugins_dir,
+                path_env: std::env::var_os("PATH"),
+            });
+            if as_json {
+                let text =
+                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                print!("{}", report.render_table());
+            }
+            let code = u8::try_from(report.exit_code()).unwrap_or(1);
+            return Ok(ExitCode::from(code));
+        }
+        Commands::Gate {
+            workspace,
+            fail_on,
+            include_resolved,
+            json: as_json,
+        } => {
+            let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
+            let report = evaluate_severity_gate(&findings, fail_on, include_resolved);
+            if as_json {
+                let text =
+                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!("{}", report.render_summary());
+            }
+            let code = u8::try_from(report.exit_code).unwrap_or(2);
+            return Ok(ExitCode::from(code));
+        }
+    };
+    result.map(|()| ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+async fn execute(cli: Cli) -> Result<(), String> {
+    let code = execute_with_exit(cli).await?;
+    if code == ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("command exited with non-zero status ({code:?})"))
     }
 }
 
@@ -2471,8 +2563,8 @@ fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match execute(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+    match execute_with_exit(cli).await {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
