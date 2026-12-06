@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import type { UiLocale } from "../lib/appearance";
+import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
 import type { KnowledgeEntryItem, PlaybookSkillItem, WorkspaceFileItem } from "../lib/types";
@@ -8,16 +10,20 @@ import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
 
+export type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
+
 interface Props {
   notes: string;
   onChangeNotes: (next: string) => void;
   onSaveNotes: () => void;
   notesSavedLabel: string;
   onPasteToTerminal: (cmd: string) => void;
+  locale?: UiLocale;
+  initialTab?: NotesTab;
 }
 
-type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
 type KnowledgeFramework = "all" | "CWE" | "WSTG" | "ATT&CK";
+type PlaybookEditorView = "edit" | "split" | "preview";
 
 const FALLBACK_SKILLS: PlaybookSkillItem[] = [
   {
@@ -94,10 +100,19 @@ export function DocsNotesPane({
   onSaveNotes,
   notesSavedLabel,
   onPasteToTerminal,
+  locale = "en",
+  initialTab = "split",
 }: Props) {
-  const [viewMode, setViewMode] = useState<NotesTab>("split");
+  const [viewMode, setViewMode] = useState<NotesTab>(initialTab);
   const [skills, setSkills] = useState<PlaybookSkillItem[]>(FALLBACK_SKILLS);
   const [selectedSkillId, setSelectedSkillId] = useState<string>(FALLBACK_SKILLS[0]?.id ?? "");
+  const [skillDraft, setSkillDraft] = useState<string>(FALLBACK_SKILLS[0]?.markdown ?? "");
+  const [skillEditorView, setSkillEditorView] = useState<PlaybookEditorView>("split");
+  const [skillSaving, setSkillSaving] = useState(false);
+  const [skillNotice, setSkillNotice] = useState<{
+    tone: "ok" | "info" | "danger";
+    text: string;
+  } | null>(null);
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
   const [knowledgeFw, setKnowledgeFw] = useState<KnowledgeFramework>("all");
   const [knowledgeEntries, setKnowledgeEntries] =
@@ -235,6 +250,11 @@ export function DocsNotesPane({
   }, [viewMode, knowledgeQuery, knowledgeFw]);
 
   const activeSkill = skills.find((s) => s.id === selectedSkillId) ?? skills[0] ?? null;
+  const activeSkillMarkdown = activeSkill?.markdown ?? "";
+
+  useEffect(() => {
+    setSkillDraft(activeSkillMarkdown);
+  }, [activeSkillMarkdown]);
 
   useFlipIndicator(skillsWrapRef, skillSliderRef, {
     activeKey: viewMode === "skills" && activeSkill ? activeSkill.id : null,
@@ -249,18 +269,54 @@ export function DocsNotesPane({
     }
   };
 
+  const handleSavePlaybook = async () => {
+    if (!activeSkill || skillSaving) {
+      return;
+    }
+    setSkillSaving(true);
+    setSkillNotice(null);
+    try {
+      const saved = await invokeNative<PlaybookSkillItem>("save_playbook_skill_cmd", {
+        id: activeSkill.id,
+        markdown: skillDraft,
+      });
+      if (saved) {
+        setSkills((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
+        setSkillNotice({
+          tone: "ok",
+          text: `Saved playbook "${saved.name}" to workspace SKILL.md.`,
+        });
+      } else {
+        setSkills((prev) =>
+          prev.map((s) => (s.id === activeSkill.id ? { ...s, markdown: skillDraft } : s)),
+        );
+        setSkillNotice({
+          tone: "info",
+          text: `Updated "${activeSkill.name}" locally (desktop runtime persists SKILL.md to workspace).`,
+        });
+      }
+    } catch (err) {
+      setSkillNotice({
+        tone: "danger",
+        text: `Failed to save playbook "${activeSkill.name}": ${String(err)}`,
+      });
+    } finally {
+      setSkillSaving(false);
+    }
+  };
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={viewMode}>
           {(
             [
-              { id: "edit", label: "Edit" },
-              { id: "split", label: "Split" },
-              { id: "preview", label: "Preview" },
-              { id: "files", label: "Files" },
-              { id: "skills", label: "Playbooks" },
-              { id: "knowledge", label: "Knowledge" },
+              { id: "edit", label: tr(locale, "docs.edit") },
+              { id: "split", label: tr(locale, "docs.split") },
+              { id: "preview", label: tr(locale, "docs.preview") },
+              { id: "files", label: tr(locale, "docs.files") },
+              { id: "skills", label: tr(locale, "docs.playbooks") },
+              { id: "knowledge", label: tr(locale, "docs.knowledge") },
             ] as const
           ).map((m) => (
             <button
@@ -338,7 +394,7 @@ export function DocsNotesPane({
           </div>
         ) : viewMode === "skills" ? (
           <RuneBadge variant="subtle" mono>
-            {skills.length} playbooks
+            {skills.length} {tr(locale, "docs.playbookCount")}
           </RuneBadge>
         ) : (
           <div className="wb-toolbar-group">
@@ -347,7 +403,7 @@ export function DocsNotesPane({
             </span>
             <button type="button" className="wb-btn wb-btn-primary" onClick={onSaveNotes}>
               <DisketteIcon size={14} />
-              Save
+              {tr(locale, "action.save")}
             </button>
           </div>
         )}
@@ -537,7 +593,11 @@ export function DocsNotesPane({
                       <tr
                         key={skill.id}
                         className={activeSkill?.id === skill.id ? "selected" : ""}
-                        onClick={() => setSelectedSkillId(skill.id)}
+                        onClick={() => {
+                          setSelectedSkillId(skill.id);
+                          setSkillDraft(skill.markdown);
+                          setSkillNotice(null);
+                        }}
                       >
                         <td>
                           <div style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
@@ -558,15 +618,108 @@ export function DocsNotesPane({
                 </table>
               </div>
             </div>
-            <div className="wb-pane">
-              <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
-                <MarkdownView
-                  markdown={
-                    activeSkill?.markdown ?? "# Playbooks\n\nSelect a methodology playbook."
-                  }
-                  onPasteCode={onPasteToTerminal}
-                />
+            <div className="wb-pane" style={{ flex: 1 }}>
+              <div className="wb-pane-header">
+                <div className="wb-toolbar-group">
+                  <span style={{ fontWeight: 600 }}>
+                    {activeSkill?.name ?? tr(locale, "docs.playbooks")}
+                  </span>
+                  <RuneBadge variant="subtle" mono>
+                    SKILL.md
+                  </RuneBadge>
+                </div>
+                <div className="wb-toolbar-group">
+                  <SlidingSeg activeKey={skillEditorView}>
+                    {(
+                      [
+                        { id: "edit", label: tr(locale, "docs.edit") },
+                        { id: "split", label: tr(locale, "docs.split") },
+                        { id: "preview", label: tr(locale, "docs.preview") },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`wb-seg-btn ${skillEditorView === m.id ? "active" : ""}`}
+                        onClick={() => setSkillEditorView(m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </SlidingSeg>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary wb-btn-xs"
+                    disabled={!activeSkill || skillSaving}
+                    onClick={() => void handleSavePlaybook()}
+                  >
+                    <DisketteIcon size={12} />
+                    {skillSaving
+                      ? tr(locale, "docs.savingPlaybook")
+                      : tr(locale, "docs.savePlaybook")}
+                  </button>
+                </div>
               </div>
+
+              {skillNotice && (
+                <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+                  <RuneCallout
+                    tone={skillNotice.tone}
+                    description={skillNotice.text}
+                    onDismiss={() => setSkillNotice(null)}
+                  />
+                </div>
+              )}
+
+              {skillEditorView === "split" ? (
+                <div className="wb-split-h" style={{ flex: 1 }}>
+                  <div className="wb-pane wb-pane-right-border">
+                    <textarea
+                      aria-label={tr(locale, "docs.playbookEditorLabel")}
+                      className="wb-textarea mono pro-editor-flush"
+                      value={skillDraft}
+                      onChange={(e) => setSkillDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                          e.preventDefault();
+                          void handleSavePlaybook();
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="wb-pane">
+                    <div
+                      className="wb-scroll"
+                      style={{ padding: "var(--space-md) var(--space-lg)" }}
+                    >
+                      <MarkdownView
+                        markdown={skillDraft || "# Playbooks\n\nSelect a methodology playbook."}
+                        onPasteCode={onPasteToTerminal}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : skillEditorView === "edit" ? (
+                <textarea
+                  aria-label={tr(locale, "docs.playbookEditorLabel")}
+                  className="wb-textarea mono pro-editor-flush"
+                  value={skillDraft}
+                  onChange={(e) => setSkillDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                      e.preventDefault();
+                      void handleSavePlaybook();
+                    }
+                  }}
+                />
+              ) : (
+                <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
+                  <MarkdownView
+                    markdown={skillDraft || "# Playbooks\n\nSelect a methodology playbook."}
+                    onPasteCode={onPasteToTerminal}
+                  />
+                </div>
+              )}
             </div>
           </div>
         ) : (

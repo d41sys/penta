@@ -49,6 +49,10 @@ const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
   { value: "underline", label: "Underline" },
 ];
 
+export function isFailedAlertDelivery(delivery: Pick<AlertDeliveryItem, "status">): boolean {
+  return delivery.status.trim().toLowerCase() !== "sent";
+}
+
 interface Props {
   appearance: AppearanceConfig;
   onChangeAppearance: (next: AppearanceConfig) => void;
@@ -61,6 +65,9 @@ interface Props {
   onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => void;
   onStoreVaultRole: (role: string, headerName: string, secretValue: string) => void;
   onChangeLlmConfig: (cfg: LlmConfig) => void;
+  locale?: UiLocale;
+  initialAlertDeliveries?: AlertDeliveryItem[];
+  initialPaceStats?: HostPaceStatsItem[];
 }
 
 export function SettingsPane({
@@ -75,7 +82,11 @@ export function SettingsPane({
   onSaveScope,
   onStoreVaultRole,
   onChangeLlmConfig,
+  locale: localeProp,
+  initialAlertDeliveries = [],
+  initialPaceStats = [],
 }: Props) {
+  const locale = localeProp ?? appearance.locale;
   const [allowText, setAllowText] = useState(scopeHosts.join(", "));
   const [denyText, setDenyText] = useState(denyHosts.join(", "));
   const [loopback, setLoopback] = useState(allowLoopbackLab);
@@ -124,13 +135,18 @@ export function SettingsPane({
   const [alertKind, setAlertKind] = useState<AlertChannelItem["kind"]>("slack");
   const [alertUrl, setAlertUrl] = useState("");
   const [alertSev, setAlertSev] = useState<AlertChannelItem["min_severity"]>("high");
-  const [alertDeliveries, setAlertDeliveries] = useState<AlertDeliveryItem[]>([]);
+  const [alertDeliveries, setAlertDeliveries] =
+    useState<AlertDeliveryItem[]>(initialAlertDeliveries);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<number | null>(null);
   const [assetRules, setAssetRules] = useState<AssetInterceptRuleItem[]>([]);
   const [assetRuleKind, setAssetRuleKind] =
     useState<AssetInterceptRuleItem["match_kind"]>("domain_suffix");
   const [assetRuleAction, setAssetRuleAction] = useState<AssetInterceptRuleItem["action"]>("ask");
   const [assetRulePattern, setAssetRulePattern] = useState("");
-  const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>([]);
+  const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>(initialPaceStats);
+  const [refreshingPaceStats, setRefreshingPaceStats] = useState(false);
+  const [restoreArchivePath, setRestoreArchivePath] = useState("");
+  const [restoringArchive, setRestoringArchive] = useState(false);
   const [proxyPool, setProxyPool] = useState<ProxyPoolItem[]>([]);
   const [proxyLabel, setProxyLabel] = useState("");
   const [proxyAddr, setProxyAddr] = useState("socks5://127.0.0.1:9050");
@@ -429,6 +445,93 @@ export function SettingsPane({
     }
   };
 
+  const handleRetryAlertDelivery = async (delivery: AlertDeliveryItem) => {
+    if (retryingDeliveryId !== null) {
+      return;
+    }
+    setRetryingDeliveryId(delivery.id);
+    try {
+      const retried = await invokeNative<AlertDeliveryItem>("retry_alert_delivery_cmd", {
+        deliveryId: delivery.id,
+      });
+      if (retried) {
+        setAlertDeliveries((prev) => [
+          retried,
+          ...prev.filter((item) => item.id !== retried.id).slice(0, 19),
+        ]);
+        if (!isFailedAlertDelivery(retried)) {
+          showStatus(
+            `Retried alert delivery #${delivery.id} to "${retried.channel_name}" (HTTP ${retried.http_status ?? 200}).`,
+            "ok",
+          );
+        } else {
+          showStatus(
+            `Retry for alert delivery #${delivery.id} failed: ${retried.error_text || retried.status}`,
+            "danger",
+          );
+        }
+      } else {
+        showStatus(
+          `Preview mode: queued retry for alert delivery #${delivery.id} (${delivery.channel_name}).`,
+          "info",
+        );
+      }
+    } catch (err) {
+      showStatus(`Failed to retry alert delivery #${delivery.id}: ${String(err)}`, "danger");
+    } finally {
+      setRetryingDeliveryId(null);
+    }
+  };
+
+  const handleRefreshPaceStats = async () => {
+    if (refreshingPaceStats) {
+      return;
+    }
+    setRefreshingPaceStats(true);
+    try {
+      const stats = await invokeNative<HostPaceStatsItem[]>("get_noise_host_stats");
+      if (stats) {
+        setPaceStats(stats);
+        showStatus(`Refreshed Noise Governor pacing stats (${stats.length} host(s)).`, "ok");
+      } else {
+        showStatus("Host pacing stats refresh runs inside Penta.app.", "info");
+      }
+    } catch (err) {
+      showStatus(`Failed to refresh host pacing stats: ${String(err)}`, "danger");
+    } finally {
+      setRefreshingPaceStats(false);
+    }
+  };
+
+  const handleRestoreArchive = async () => {
+    const archivePath = restoreArchivePath.trim();
+    if (!archivePath || restoringArchive) {
+      return;
+    }
+    setRestoringArchive(true);
+    try {
+      const res = await invokeNative<ArchiveSummaryItem>("restore_workspace_archive_cmd", {
+        archivePath,
+      });
+      if (res) {
+        setRestoreArchivePath("");
+        showStatus(
+          `Restored workspace archive (${res.file_count} files, ${res.total_bytes} bytes) from ${res.archive_path}.`,
+          "ok",
+        );
+      } else {
+        showStatus(
+          `Preview mode: archive restore for "${archivePath}" runs inside Penta.app.`,
+          "info",
+        );
+      }
+    } catch (err) {
+      showStatus(`Archive restore failed: ${String(err)}`, "danger");
+    } finally {
+      setRestoringArchive(false);
+    }
+  };
+
   const handleAddAssetRule = async () => {
     const pat = assetRulePattern.trim();
     if (!pat) {
@@ -639,7 +742,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Appearance</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
             <p className="pro-section-desc">
               Customize window chrome, accent, spacing density, and live terminal rendering. Changes
               apply immediately and persist across restarts.
@@ -718,10 +821,8 @@ export function SettingsPane({
 
             <div className="pro-row">
               <div className="pro-row-meta">
-                <span className="pro-row-label">{tr(appearance.locale, "settings.language")}</span>
-                <span className="pro-row-hint">
-                  {tr(appearance.locale, "settings.language.desc")}
-                </span>
+                <span className="pro-row-label">{tr(locale, "settings.language")}</span>
+                <span className="pro-row-hint">{tr(locale, "settings.language.desc")}</span>
               </div>
               <SlidingSeg activeKey={appearance.locale}>
                 {(
@@ -928,7 +1029,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Target Scope</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
             <p className="pro-section-desc">
               Empty allowlists fail closed. Private RFC-1918 and cloud metadata ranges stay blocked
               at DNS resolution time.
@@ -998,7 +1099,7 @@ export function SettingsPane({
                 className="wb-btn wb-btn-primary"
                 onClick={handleSaveScopeClick}
               >
-                Save scope
+                {tr(locale, "settings.saveScope")}
               </button>
             </div>
           </div>
@@ -1006,7 +1107,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Credential Vault</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.credentialVault")}</h2>
             <p className="pro-section-desc">
               Sealed in Rust with AES-256-GCM per-row AAD and injected at dial time for Role Diff.
             </p>
@@ -1178,7 +1279,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Noise Governor &amp; Approval Rules</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.noiseGovernor")}</h2>
             <p className="pro-section-desc">
               Pace outbound scan traffic per host with automatic 429/503 backoff and configure
               persisted command approval rules protected by the code-owned Always-Allow Denylist.
@@ -1206,6 +1307,50 @@ export function SettingsPane({
                   </button>
                 ))}
               </SlidingSeg>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <div className="pro-row-meta">
+                  <span className="pro-row-label">{tr(locale, "settings.hostPaceStats")}</span>
+                  <span className="pro-row-hint">
+                    {paceStats.length === 0
+                      ? tr(locale, "settings.hostStatsEmpty")
+                      : `${paceStats.length} active host(s) tracked by the Noise Governor.`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  disabled={refreshingPaceStats}
+                  aria-label={tr(locale, "settings.refreshStats")}
+                  onClick={() => void handleRefreshPaceStats()}
+                >
+                  <RefreshIcon size={12} />
+                  {tr(locale, "settings.refreshStats")}
+                </button>
+              </div>
+              {paceStats.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                  {paceStats.map((stat) => (
+                    <RuneBadge
+                      key={stat.host}
+                      variant={
+                        stat.backoff_active
+                          ? "danger"
+                          : stat.throttle_events > 0
+                            ? "warn"
+                            : "subtle"
+                      }
+                      mono
+                    >
+                      {stat.host}: {stat.requests_total} req
+                      {stat.throttle_events > 0 ? ` · ${stat.throttle_events} throttled` : ""}
+                      {stat.backoff_active ? " · backoff" : ""}
+                    </RuneBadge>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="pro-row pro-row-stack">
@@ -1615,22 +1760,43 @@ export function SettingsPane({
                   }}
                 >
                   <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
-                    Recent alert deliveries ({alertDeliveries.length})
+                    {tr(locale, "settings.alertDeliveries")} ({alertDeliveries.length})
                   </span>
-                  {alertDeliveries.slice(0, 5).map((d) => (
-                    <div key={d.id} className="wb-toolbar-group">
-                      <RuneBadge variant={d.status === "sent" ? "ok" : "danger"} mono>
-                        {d.status} {d.http_status ?? ""}
-                      </RuneBadge>
-                      <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
-                      <span
-                        className="mono"
-                        style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                  {alertDeliveries.slice(0, 5).map((d) => {
+                    const failed = isFailedAlertDelivery(d);
+                    return (
+                      <div
+                        key={d.id}
+                        className="wb-toolbar-group"
+                        style={{ justifyContent: "space-between" }}
                       >
-                        {d.latency_ms}ms {d.error_text}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="wb-toolbar-group">
+                          <RuneBadge variant={failed ? "danger" : "ok"} mono>
+                            {d.status} {d.http_status ?? ""}
+                          </RuneBadge>
+                          <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
+                          <span
+                            className="mono"
+                            style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                          >
+                            {d.latency_ms}ms {d.error_text}
+                          </span>
+                        </div>
+                        {failed && (
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-xs"
+                            disabled={retryingDeliveryId === d.id}
+                            aria-label={`Retry alert delivery ${d.id} for ${d.channel_name}`}
+                            onClick={() => void handleRetryAlertDelivery(d)}
+                          >
+                            <RefreshIcon size={12} />
+                            {tr(locale, "settings.retryDelivery")}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1639,7 +1805,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Workspace Storage</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.workspaceStorage")}</h2>
             <p className="pro-section-desc">
               SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed capture
               blobs stored on disk.
@@ -1674,7 +1840,7 @@ export function SettingsPane({
                   onClick={() => void handleIntegrityCheck()}
                 >
                   <VerifiedCheckIcon size={14} />
-                  Verify integrity
+                  {tr(locale, "settings.verifyIntegrity")}
                 </button>
                 <button
                   type="button"
@@ -1695,7 +1861,7 @@ export function SettingsPane({
                     }
                   }}
                 >
-                  Export Archive
+                  {tr(locale, "settings.exportArchive")}
                 </button>
                 <button
                   type="button"
@@ -1716,7 +1882,38 @@ export function SettingsPane({
                     }
                   }}
                 >
-                  Compact &amp; GC
+                  {tr(locale, "settings.compactGc")}
+                </button>
+              </div>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <label htmlFor="penta-restore-archive-path" className="pro-row-label">
+                  {tr(locale, "settings.restoreArchiveLabel")}
+                </label>
+                <span className="pro-row-hint">{tr(locale, "settings.restoreArchiveDesc")}</span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <input
+                  id="penta-restore-archive-path"
+                  aria-label={tr(locale, "settings.restoreArchiveLabel")}
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 220 }}
+                  value={restoreArchivePath}
+                  onChange={(e) => setRestoreArchivePath(e.target.value)}
+                  placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="wb-btn"
+                  disabled={!restoreArchivePath.trim() || restoringArchive}
+                  onClick={() => void handleRestoreArchive()}
+                >
+                  {tr(locale, "settings.restoreArchive")}
                 </button>
               </div>
             </div>

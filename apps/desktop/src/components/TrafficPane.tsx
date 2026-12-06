@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LoaderStyle } from "../lib/appearance";
+import type { LoaderStyle, UiLocale } from "../lib/appearance";
+import { type I18nKey, tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import type {
   AuthMacroItem,
@@ -66,6 +67,138 @@ interface Props {
   onUpsertRewriteRule: (rule: RewriteRuleItem) => void;
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
+  locale?: UiLocale;
+}
+
+export type AnnotationColor = "accent" | "danger" | "warn" | "ok" | "info";
+
+export const ANNOTATION_COLORS: ReadonlyArray<{ value: AnnotationColor; labelKey: I18nKey }> = [
+  { value: "accent", labelKey: "traffic.color.accent" },
+  { value: "danger", labelKey: "traffic.color.danger" },
+  { value: "warn", labelKey: "traffic.color.warn" },
+  { value: "ok", labelKey: "traffic.color.ok" },
+  { value: "info", labelKey: "traffic.color.info" },
+];
+
+export const CODE_SNIPPET_OPTIONS: ReadonlyArray<{
+  value: SnippetLang;
+  label: string;
+  alias: "curl" | "python" | "javascript" | "go" | "httpie";
+}> = [
+  { value: "curl", label: "cURL", alias: "curl" },
+  { value: "python_requests", label: "Python", alias: "python" },
+  { value: "js_fetch", label: "JavaScript", alias: "javascript" },
+  { value: "go_net_http", label: "Go", alias: "go" },
+  { value: "httpie", label: "HTTPie", alias: "httpie" },
+];
+
+export function normalizeAnnotationColor(raw: string | undefined): AnnotationColor {
+  switch (raw) {
+    case "danger":
+    case "warn":
+    case "ok":
+    case "info":
+    case "accent":
+      return raw;
+    default:
+      return "accent";
+  }
+}
+
+export function buildRepeaterRawRequest(
+  method: string,
+  url: string,
+  authHeader: string,
+  body: string,
+): string {
+  const safeMethod = method.trim().toUpperCase() || "GET";
+  const lines = [`${safeMethod} ${url} HTTP/1.1`];
+  if (authHeader.trim()) {
+    lines.push(`Authorization: ${authHeader.trim()}`);
+  }
+  lines.push("");
+  if (body) {
+    lines.push(body);
+  }
+  return lines.join("\n");
+}
+
+export function buildRepeaterSnippetFallback(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  lang: SnippetLang,
+): string {
+  const rawMethod = method.trim().toUpperCase();
+  const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
+  const cleanUrl = url.replace(/[\r\n]+/g, "").trim();
+  const safeHeaders = Object.entries(headers)
+    .filter(([k]) => {
+      const lower = k.toLowerCase();
+      return lower !== "host" && lower !== "content-length" && !lower.startsWith(":");
+    })
+    .map(([k, v]) => {
+      const lower = k.toLowerCase();
+      const redacted =
+        lower === "authorization" || lower === "cookie" || lower === "x-api-key"
+          ? "<REDACTED>"
+          : v.replace(/[\r\n]+/g, " ");
+      return [k.replace(/[\r\n]+/g, "").trim(), redacted] as const;
+    })
+    .filter(([k]) => k.length > 0);
+
+  switch (lang) {
+    case "curl": {
+      const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(cleanUrl)}`];
+      for (const [k, v] of safeHeaders) {
+        parts.push(`  -H ${shellSingleQuote(`${k}: ${v}`)}`);
+      }
+      if (body.trim()) {
+        parts.push(`  --data ${shellSingleQuote(body)}`);
+      }
+      return parts.join(" \\\n");
+    }
+    case "python_requests": {
+      const hdrObj = Object.fromEntries(safeHeaders);
+      const lines = [
+        "import requests",
+        `resp = requests.request(${JSON.stringify(safeMethod)}, ${JSON.stringify(cleanUrl)},`,
+        `    headers=${JSON.stringify(hdrObj)},`,
+      ];
+      if (body.trim()) {
+        lines.push(`    data=${JSON.stringify(body)},`);
+      }
+      lines.push(")", "print(resp.status_code, resp.text)");
+      return lines.join("\n");
+    }
+    case "js_fetch": {
+      const hdrObj = Object.fromEntries(safeHeaders);
+      const opts: Record<string, unknown> = { method: safeMethod, headers: hdrObj };
+      if (body.trim()) {
+        opts.body = body;
+      }
+      return `const resp = await fetch(${JSON.stringify(cleanUrl)}, ${JSON.stringify(opts, null, 2)});\nconsole.log(resp.status, await resp.text());`;
+    }
+    case "go_net_http": {
+      const bodyExpr = body.trim() ? `strings.NewReader(${JSON.stringify(body)})` : "nil";
+      const headerLines = safeHeaders
+        .map(([k, v]) => `req.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
+        .join("\n");
+      return [
+        `req, _ := http.NewRequest(${JSON.stringify(safeMethod)}, ${JSON.stringify(cleanUrl)}, ${bodyExpr})`,
+        ...(headerLines ? [headerLines] : []),
+        "resp, err := http.DefaultClient.Do(req)",
+      ].join("\n");
+    }
+    case "httpie": {
+      const parts = [`http ${shellSingleQuote(safeMethod)} ${shellSingleQuote(cleanUrl)}`];
+      for (const [k, v] of safeHeaders) {
+        parts.push(`  ${shellSingleQuote(`${k}:${v}`)}`);
+      }
+      return parts.join(" \\\n");
+    }
+  }
 }
 
 type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
@@ -197,6 +330,12 @@ function HttpMessageView({
   }
   if (mode === "headers") {
     const parsed = parseRawHttp(raw);
+    const seenHeaderCounts = new Map<string, number>();
+    const keyedHeaders = parsed.headers.map(([k, v]) => {
+      const count = (seenHeaderCounts.get(k) ?? 0) + 1;
+      seenHeaderCounts.set(k, count);
+      return { key: `${k}#${count}`, name: k, value: v };
+    });
     return (
       <div className="wb-scroll">
         <table className="wb-table">
@@ -213,12 +352,11 @@ function HttpMessageView({
                 <td className="mono">{parsed.startLine}</td>
               </tr>
             )}
-            {parsed.headers.map(([k, v], i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: HTTP headers may repeat the same key
-              <tr key={`${k}-${i}`}>
-                <td className="mono syn-key">{k}</td>
+            {keyedHeaders.map((h) => (
+              <tr key={h.key}>
+                <td className="mono syn-key">{h.name}</td>
                 <td className="mono" style={{ wordBreak: "break-all" }}>
-                  {v}
+                  {h.value}
                 </td>
               </tr>
             ))}
@@ -257,6 +395,7 @@ export function TrafficPane({
   onUpsertRewriteRule,
   onDeleteRewriteRule,
   onRefreshTraffic,
+  locale = "en",
 }: Props) {
   const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
     "queue",
@@ -270,9 +409,12 @@ export function TrafficPane({
   const [oastHits, setOastHits] = useState<OastCallbackItem[]>([]);
   const [searchMode, setSearchMode] = useState<"fts" | "httpql">("fts");
   const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
+  const [repSnippetLang, setRepSnippetLang] = useState<SnippetLang>("curl");
   const [annotations, setAnnotations] = useState<Record<number, TrafficAnnotationItem>>({});
+  const [annColor, setAnnColor] = useState<AnnotationColor>("accent");
   const [annTagsText, setAnnTagsText] = useState("");
   const [annNoteText, setAnnNoteText] = useState("");
+  const [purgeHost, setPurgeHost] = useState("");
   const [sessionCookies, setSessionCookies] = useState<SessionCookieItem[]>([]);
   const [authMacros, setAuthMacros] = useState<AuthMacroItem[]>([]);
   const [cookieDomain, setCookieDomain] = useState("127.0.0.1");
@@ -482,11 +624,13 @@ export function TrafficPane({
 
   useEffect(() => {
     if (selectedExchangeId === null) {
+      setAnnColor("accent");
       setAnnTagsText("");
       setAnnNoteText("");
       return;
     }
     const existing = annotations[selectedExchangeId];
+    setAnnColor(normalizeAnnotationColor(existing?.color));
     setAnnTagsText(existing ? existing.tags.join(", ") : "");
     setAnnNoteText(existing?.note ?? "");
   }, [selectedExchangeId, annotations]);
@@ -865,6 +1009,95 @@ export function TrafficPane({
     }
   };
 
+  const handleSaveAnnotation = async (overrides?: {
+    bookmarked?: boolean;
+    color?: AnnotationColor;
+  }) => {
+    if (!selected) {
+      return;
+    }
+    const cur = annotations[selected.id];
+    const nextColor = overrides?.color ?? annColor;
+    const nextBookmarked = overrides?.bookmarked ?? cur?.bookmarked ?? false;
+    const next: TrafficAnnotationItem = {
+      traffic_id: selected.id,
+      color: nextColor,
+      bookmarked: nextBookmarked,
+      tags: annTagsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      note: annNoteText.trim(),
+      updated_at_ms: Date.now(),
+    };
+    try {
+      const saved = await invokeNative<TrafficAnnotationItem>("upsert_traffic_annotation_cmd", {
+        trafficId: next.traffic_id,
+        color: next.color,
+        bookmarked: next.bookmarked,
+        tags: next.tags,
+        note: next.note,
+      });
+      setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
+      if (overrides?.bookmarked !== undefined) {
+        showNotice(
+          next.bookmarked
+            ? `Bookmarked exchange #${selected.id} (${next.color}).`
+            : `Removed bookmark on #${selected.id}.`,
+          "info",
+        );
+      } else {
+        showNotice(`Saved ${next.color} annotation on exchange #${selected.id}.`, "info");
+      }
+    } catch (err) {
+      showNotice(`Failed to save annotation: ${String(err)}`, "danger");
+    }
+  };
+
+  const handleCopyRepeaterCode = async () => {
+    const headers: Record<string, string> = {};
+    if (repAuthHeader.trim()) {
+      headers.Authorization = repAuthHeader.trim();
+    }
+    try {
+      const code = await invokeNative<string>("generate_request_snippet_cmd", {
+        method: repMethod,
+        url: repUrl,
+        headers,
+        bodyUtf8: repBody,
+        lang: repSnippetLang,
+        redactAuth: true,
+      });
+      const text =
+        code ?? buildRepeaterSnippetFallback(repMethod, repUrl, headers, repBody, repSnippetLang);
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+      }
+      const langMeta = CODE_SNIPPET_OPTIONS.find((o) => o.value === repSnippetLang);
+      showNotice(
+        `Copied ${langMeta?.label ?? repSnippetLang} snippet from Repeater (auth headers redacted).`,
+        "info",
+      );
+    } catch (err) {
+      showNotice(`Failed to copy ${repSnippetLang} snippet: ${String(err)}`, "danger");
+    }
+  };
+
+  const handlePurgeByHost = async () => {
+    const host = purgeHost.trim();
+    if (!host) {
+      return;
+    }
+    try {
+      const deleted = await invokeNative<number>("purge_traffic_cmd", { host });
+      showNotice(`Purged ${deleted ?? 0} traffic exchange(s) for host "${host}".`, "info");
+      setPurgeHost("");
+      onRefreshTraffic();
+    } catch (err) {
+      showNotice(`Failed to purge traffic for "${host}": ${String(err)}`, "danger");
+    }
+  };
+
   const handleAddRule = () => {
     if (!ruleName.trim() || !ruleKeyOrPattern.trim()) {
       return;
@@ -989,7 +1222,7 @@ export function TrafficPane({
                 title="Hide static asset requests (png, svg, css, js, fonts)"
                 onClick={() => setHideStatic((v) => !v)}
               >
-                Hide static
+                {tr(locale, "traffic.hideStatic")}
               </button>
             </div>
           </div>
@@ -997,13 +1230,7 @@ export function TrafficPane({
             <ProSelect
               ariaLabel="Code snippet language"
               value={snippetLang}
-              options={[
-                { value: "curl", label: "cURL" },
-                { value: "python_requests", label: "Python" },
-                { value: "js_fetch", label: "JS fetch" },
-                { value: "go_net_http", label: "Go" },
-                { value: "httpie", label: "HTTPie" },
-              ]}
+              options={CODE_SNIPPET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
               onChange={(v) => setSnippetLang(v as SnippetLang)}
             />
             <button
@@ -1043,52 +1270,23 @@ export function TrafficPane({
               }}
             >
               {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
-              Copy Code
+              {tr(locale, "traffic.copyCode")}
             </button>
             <button
               type="button"
               className="wb-btn"
               disabled={!selected}
-              onClick={async () => {
+              onClick={() => {
                 if (!selected) {
                   return;
                 }
                 const cur = annotations[selected.id];
-                const next: TrafficAnnotationItem = {
-                  traffic_id: selected.id,
-                  color: cur?.color ?? "accent",
-                  bookmarked: !cur?.bookmarked,
-                  tags: annTagsText
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                  note: annNoteText.trim(),
-                  updated_at_ms: Date.now(),
-                };
-                try {
-                  const saved = await invokeNative<TrafficAnnotationItem>(
-                    "upsert_traffic_annotation_cmd",
-                    {
-                      trafficId: next.traffic_id,
-                      color: next.color,
-                      bookmarked: next.bookmarked,
-                      tags: next.tags,
-                      note: next.note,
-                    },
-                  );
-                  setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
-                  showNotice(
-                    next.bookmarked
-                      ? `Bookmarked exchange #${selected.id}.`
-                      : `Removed bookmark on #${selected.id}.`,
-                    "info",
-                  );
-                } catch (err) {
-                  showNotice(`Failed to save bookmark: ${String(err)}`, "danger");
-                }
+                void handleSaveAnnotation({ bookmarked: !cur?.bookmarked });
               }}
             >
-              {selected && annotations[selected.id]?.bookmarked ? "★ Saved" : "☆ Bookmark"}
+              {selected && annotations[selected.id]?.bookmarked
+                ? tr(locale, "traffic.bookmarked")
+                : tr(locale, "traffic.bookmark")}
             </button>
             <button
               type="button"
@@ -1105,7 +1303,7 @@ export function TrafficPane({
               }}
             >
               <ArrowRightUpIcon size={14} />
-              Repeater
+              {tr(locale, "traffic.sendToRepeater")}
             </button>
             {onSendToIntruder && (
               <button
@@ -1122,7 +1320,7 @@ export function TrafficPane({
                   }
                 }}
               >
-                Intruder
+                {tr(locale, "traffic.sendToIntruder")}
               </button>
             )}
             {onSendToDecoder && (
@@ -1162,6 +1360,23 @@ export function TrafficPane({
               <DownloadMinimalisticIcon size={14} />
               HAR
             </button>
+            <input
+              aria-label={tr(locale, "traffic.purgeHostPlaceholder")}
+              className="wb-input mono"
+              style={{ width: 170 }}
+              value={purgeHost}
+              onChange={(e) => setPurgeHost(e.target.value)}
+              placeholder={selected?.host ?? tr(locale, "traffic.purgeHostPlaceholder")}
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={exchanges.length === 0 || !purgeHost.trim()}
+              onClick={() => void handlePurgeByHost()}
+            >
+              <TrashBinMinimalisticIcon size={13} />
+              {tr(locale, "traffic.purgeHost")}
+            </button>
             <button
               type="button"
               className="wb-btn"
@@ -1177,7 +1392,7 @@ export function TrafficPane({
               }}
             >
               <TrashBinMinimalisticIcon size={13} />
-              Purge
+              {tr(locale, "traffic.purgeAll")}
             </button>
           </div>
         </div>
@@ -1194,7 +1409,7 @@ export function TrafficPane({
 
         {exchanges.length === 0 ? (
           <div className="wb-empty">
-            <strong>No HTTP traffic captured yet</strong>
+            <strong>{tr(locale, "traffic.emptyHistory")}</strong>
             <span>
               Click the Proxy toggle in the top bar, send requests via Repeater, or route curl
               through <code className="penta-inline-code">HTTP_PROXY=http://127.0.0.1:8788</code>.
@@ -1276,8 +1491,22 @@ export function TrafficPane({
                     style={{
                       padding: "4px var(--space-sm)",
                       borderBottom: "1px solid var(--border-subtle)",
+                      flexWrap: "wrap",
+                      gap: "var(--space-xs)",
                     }}
                   >
+                    <ProSelect
+                      ariaLabel={tr(locale, "traffic.colorTag")}
+                      value={annColor}
+                      options={ANNOTATION_COLORS.map((c) => ({
+                        value: c.value,
+                        label: tr(locale, c.labelKey),
+                      }))}
+                      onChange={(nextColor) => {
+                        setAnnColor(nextColor);
+                        void handleSaveAnnotation({ color: nextColor });
+                      }}
+                    />
                     <input
                       aria-label="Exchange tags"
                       className="wb-input mono"
@@ -1289,16 +1518,23 @@ export function TrafficPane({
                     <input
                       aria-label="Exchange annotation note"
                       className="wb-input"
-                      style={{ flex: 1 }}
+                      style={{ flex: 1, minWidth: 140 }}
                       value={annNoteText}
                       onChange={(e) => setAnnNoteText(e.target.value)}
                       placeholder="Operator note on this exchange..."
                     />
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={() => void handleSaveAnnotation()}
+                    >
+                      {tr(locale, "traffic.saveAnnotation")}
+                    </button>
                   </div>
                 )}
                 <div className="wb-pane-header">
                   <div className="wb-toolbar-group">
-                    <span>Request</span>
+                    <span>{tr(locale, "traffic.request")}</span>
                     {selected && (
                       <span
                         className="mono"
@@ -1331,7 +1567,7 @@ export function TrafficPane({
               <div className="wb-pane">
                 <div className="wb-pane-header">
                   <div className="wb-toolbar-group">
-                    <span>Response</span>
+                    <span>{tr(locale, "traffic.response")}</span>
                     {selected && (
                       <RuneBadge
                         variant={
@@ -2073,7 +2309,17 @@ export function TrafficPane({
         </button>
       </div>
 
-      <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
+      <div
+        className="wb-toolbar"
+        style={{
+          gap: "var(--space-xs)",
+          flexWrap: "wrap",
+          height: "auto",
+          minHeight: "var(--toolbar-h)",
+          padding: "6px var(--space-md)",
+          rowGap: 6,
+        }}
+      >
         <div className="pro-request-bar">
           <ProSelect
             ariaLabel="Replay HTTP method"
@@ -2103,7 +2349,7 @@ export function TrafficPane({
           />
         </div>
 
-        <div className="wb-toolbar-group">
+        <div className="wb-toolbar-group" style={{ flexWrap: "wrap", rowGap: 6 }}>
           <button
             type="button"
             className={`wb-btn wb-btn-primary wb-btn-fixed ${repAction === "send" ? "busy" : ""}`}
@@ -2117,7 +2363,7 @@ export function TrafficPane({
             ) : (
               <PlayIcon size={13} />
             )}
-            <span>Send</span>
+            <span>{tr(locale, "action.send")}</span>
           </button>
           <button
             type="button"
@@ -2132,7 +2378,7 @@ export function TrafficPane({
             ) : (
               <Radar2Icon size={14} />
             )}
-            <span>Probe</span>
+            <span>{tr(locale, "traffic.probe")}</span>
           </button>
           <button
             type="button"
@@ -2147,8 +2393,44 @@ export function TrafficPane({
             ) : (
               <GitDiffIcon size={14} />
             )}
-            <span>Role Diff</span>
+            <span>{tr(locale, "traffic.roleDiff")}</span>
           </button>
+          <ProSelect
+            ariaLabel="Repeater code language"
+            value={repSnippetLang}
+            options={CODE_SNIPPET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={(v) => setRepSnippetLang(v as SnippetLang)}
+          />
+          <button type="button" className="wb-btn" onClick={() => void handleCopyRepeaterCode()}>
+            <CopyIcon size={13} />
+            <span>{tr(locale, "traffic.copyAsCode")}</span>
+          </button>
+          {onSendToDecoder && (
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={() =>
+                onSendToDecoder(
+                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
+                )
+              }
+            >
+              <span>{tr(locale, "traffic.sendToDecoder")}</span>
+            </button>
+          )}
+          {onSendToComparer && (
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={() =>
+                onSendToComparer(
+                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
+                )
+              }
+            >
+              <span>{tr(locale, "traffic.sendToComparer")}</span>
+            </button>
+          )}
         </div>
       </div>
 
