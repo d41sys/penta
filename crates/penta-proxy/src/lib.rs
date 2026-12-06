@@ -4,6 +4,7 @@
 
 pub mod alerts;
 pub mod api_import;
+pub mod audit_config;
 pub mod ca;
 pub mod codegen;
 pub mod comparer;
@@ -51,6 +52,18 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
+pub use audit_config::{
+    AuditConfigError, AuditExecutionConfig, AuditStrategy, AuthMacroRefreshEngine, AuthMacroStep,
+    AuthRefreshedResponse, FrequentInsertionPointTracker, IssueNoiseReducer,
+    MAX_AUDIT_ALERTS_PER_RULE_PER_ORIGIN, MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST,
+    MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES, MAX_AUDIT_INSERTION_POINTS_PER_REQUEST,
+    MAX_AUDIT_PAYLOADS_PER_POINT, MAX_AUTH_MACRO_RESPONSE_BYTES, MAX_AUTH_MACRO_STEPS,
+    MAX_AUTH_MACRO_TIMEOUT_MS, MAX_NOISE_BUCKETS, MAX_REFRESH_RETRIES, MAX_TRACKED_KEYS,
+    MIN_AUTH_MACRO_TIMEOUT_MS, NoiseDecision, PayloadRelocationRule, PayloadRelocationTarget,
+    RefreshedAuthMaterial, RelocatableRequest, SuppressedRuleSummary, TokenExtractor,
+    action_risk_for_method, apply_payload_relocation, is_forbidden_hop_by_hop_header,
+    validate_custom_header_name,
+};
 pub use ca::{CaError, WorkspaceCa};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
