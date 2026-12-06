@@ -64,6 +64,9 @@ const MAX_CREDENTIAL_INDICATORS: usize = 128;
 const MAX_LLM_INJECTIONS: usize = 64;
 const MIN_DATA_STRING_LEN: usize = 4;
 const MAX_DATA_STRING_LEN: usize = 256;
+const DATA_SCAN_WINDOW_LEN: usize = 512;
+const DATA_SCAN_WINDOW_STRIDE: usize = 256;
+const DATA_CRED_CONTEXT_PAD: usize = 64;
 const PREALLOC_CAP: usize = 256;
 
 /// Errors returned by the bounds-checked WebAssembly deep security analyzer.
@@ -1521,20 +1524,15 @@ fn scan_data_segment_bytes(seg_index: u32, bytes: &[u8], state: &mut ParseState)
     let mut i = 0usize;
     while i < bytes.len() {
         if is_printable_ascii(bytes[i]) {
-            let start = i;
-            while i < bytes.len()
-                && is_printable_ascii(bytes[i])
-                && (i - start) < MAX_DATA_STRING_LEN
-            {
-                i += 1;
-            }
-            if i - start >= MIN_DATA_STRING_LEN
-                && let Ok(text) = std::str::from_utf8(&bytes[start..i])
-            {
-                inspect_data_string(seg_index, text, state);
-            }
+            let run_start = i;
             while i < bytes.len() && is_printable_ascii(bytes[i]) {
                 i += 1;
+            }
+            let run_end = i;
+            if run_end - run_start >= MIN_DATA_STRING_LEN
+                && let Ok(run_text) = std::str::from_utf8(&bytes[run_start..run_end])
+            {
+                scan_printable_ascii_run(seg_index, run_text, state);
             }
         } else {
             i += 1;
@@ -1542,74 +1540,113 @@ fn scan_data_segment_bytes(seg_index: u32, bytes: &[u8], state: &mut ParseState)
     }
 }
 
-fn inspect_data_string(seg_index: u32, text: &str, state: &mut ParseState) {
-    // 1. Prompt-injection phrases (LlmInjectionText)
-    if state.llm_injection_hits.len() < MAX_LLM_INJECTIONS
-        && let Some(pattern) = match_llm_injection_phrase(text)
-    {
-        let preview = truncate_chars(text.trim(), 160);
-        let dup = state.llm_injection_hits.iter().any(|h| {
-            h.segment_index == seg_index && h.matched_pattern == pattern && h.preview == preview
-        });
-        if !dup {
-            state.llm_injection_hits.push(WasmLlmInjectionHit {
-                segment_index: seg_index,
-                matched_pattern: pattern.to_string(),
-                preview,
-            });
-        }
-    }
+/// Scan a contiguous printable ASCII run using bounded overlapping windows (`512` bytes,
+/// stride `256` bytes) so long `.rodata` blobs without NUL terminators are fully inspected in
+/// linear O(N) time and O(1) scratch space without missing indicators across chunk boundaries.
+fn scan_printable_ascii_run(seg_index: u32, run_text: &str, state: &mut ParseState) {
+    let total_len = run_text.len();
+    let mut win_start = 0usize;
 
-    // 2. Credential indicators (always redact secret values)
-    let mut had_credential = false;
-    if let Some((indicator_type, redacted_preview)) = detect_credential_indicator(text) {
-        had_credential = true;
-        if state.credential_indicators.len() < MAX_CREDENTIAL_INDICATORS {
-            let dup = state.credential_indicators.iter().any(|c| {
-                c.segment_index == seg_index
-                    && c.indicator_type == indicator_type
-                    && c.redacted_preview == redacted_preview
-            });
+    loop {
+        let win_end = win_start
+            .saturating_add(DATA_SCAN_WINDOW_LEN)
+            .min(total_len);
+        let is_final_window = win_end == total_len;
+        let window = &run_text[win_start..win_end];
+
+        // Inspect credentials first across this window and its padded boundary context.
+        let pad_start = win_start.saturating_sub(DATA_CRED_CONTEXT_PAD);
+        let pad_end = win_end.saturating_add(DATA_CRED_CONTEXT_PAD).min(total_len);
+        let padded = &run_text[pad_start..pad_end];
+
+        let window_creds = detect_credential_indicators(window);
+        let padded_has_cred = !window_creds.is_empty() || has_credential_indicator(padded);
+
+        for (indicator_type, redacted_preview) in &window_creds {
+            if state.credential_indicators.len() < MAX_CREDENTIAL_INDICATORS {
+                let dup = state.credential_indicators.iter().any(|c| {
+                    c.segment_index == seg_index
+                        && c.indicator_type == *indicator_type
+                        && c.redacted_preview == *redacted_preview
+                });
+                if !dup {
+                    state.credential_indicators.push(WasmCredentialIndicator {
+                        segment_index: seg_index,
+                        indicator_type: (*indicator_type).to_string(),
+                        redacted_preview: redacted_preview.clone(),
+                    });
+                }
+            }
+            if state.extracted_strings.len() < MAX_WASM_EXTRACTED_STRINGS
+                && state.seen_strings.insert(redacted_preview.clone())
+            {
+                state.extracted_strings.push(redacted_preview.clone());
+            }
+        }
+
+        // Prompt-injection phrases (LlmInjectionText), redacting preview if any credential is near.
+        if state.llm_injection_hits.len() < MAX_LLM_INJECTIONS
+            && let Some(pattern) = match_llm_injection_phrase(window)
+        {
+            let preview = if padded_has_cred {
+                "[redacted: contains credential indicator]".to_string()
+            } else {
+                truncate_chars(window.trim(), 160)
+            };
+            let dup = state
+                .llm_injection_hits
+                .iter()
+                .any(|h| h.segment_index == seg_index && h.matched_pattern == pattern);
             if !dup {
-                state.credential_indicators.push(WasmCredentialIndicator {
+                state.llm_injection_hits.push(WasmLlmInjectionHit {
                     segment_index: seg_index,
-                    indicator_type: indicator_type.to_string(),
-                    redacted_preview: redacted_preview.clone(),
+                    matched_pattern: pattern.to_string(),
+                    preview,
                 });
             }
         }
-        if state.extracted_strings.len() < MAX_WASM_EXTRACTED_STRINGS
-            && state.seen_strings.insert(redacted_preview.clone())
-        {
-            state.extracted_strings.push(redacted_preview);
+
+        // URLs (http://, https://, ws://, wss://) with userinfo/path/query credential sanitization.
+        extract_urls_from_text(window, is_final_window, state);
+
+        // API paths (/api/..., /v1/..., /graphql, /oauth/..., /admin/..., etc.) with segment redaction.
+        extract_api_paths_from_text(window, is_final_window, state);
+
+        // Retain non-overlapping bounded printable string chunks when free of credentials.
+        if state.extracted_strings.len() < MAX_WASM_EXTRACTED_STRINGS {
+            let chunk_end = win_start.saturating_add(MAX_DATA_STRING_LEN).min(total_len);
+            let chunk_pad_start = win_start.saturating_sub(DATA_CRED_CONTEXT_PAD);
+            let chunk_pad_end = chunk_end
+                .saturating_add(DATA_CRED_CONTEXT_PAD)
+                .min(total_len);
+            let chunk_has_cred =
+                has_credential_indicator(&run_text[chunk_pad_start..chunk_pad_end]);
+            if !chunk_has_cred {
+                let trimmed = run_text[win_start..chunk_end].trim();
+                if trimmed.len() >= MIN_DATA_STRING_LEN
+                    && state.seen_strings.insert(trimmed.to_string())
+                {
+                    state.extracted_strings.push(trimmed.to_string());
+                }
+            }
         }
-    }
 
-    // 3. URLs (http://, https://, ws://, wss://)
-    extract_urls_from_text(text, state);
-
-    // 4. API paths (/api/..., /v1/..., /graphql, /oauth/..., /admin/..., etc.)
-    extract_api_paths_from_text(text, state);
-
-    // 5. Retain bounded printable ASCII string (only if not already stored as redacted credential)
-    if !had_credential && state.extracted_strings.len() < MAX_WASM_EXTRACTED_STRINGS {
-        let trimmed = text.trim();
-        if trimmed.len() >= MIN_DATA_STRING_LEN && state.seen_strings.insert(trimmed.to_string()) {
-            state.extracted_strings.push(trimmed.to_string());
+        if is_final_window {
+            break;
         }
+        win_start = win_start.saturating_add(DATA_SCAN_WINDOW_STRIDE);
     }
 }
 
-fn extract_urls_from_text(text: &str, state: &mut ParseState) {
+fn extract_urls_from_text(text: &str, is_final_window: bool, state: &mut ParseState) {
     const SCHEMES: &[&str] = &["https://", "http://", "wss://", "ws://"];
     let lower = text.to_ascii_lowercase();
 
     for &scheme in SCHEMES {
-        let mut search_from = 0usize;
-        while state.embedded_urls.len() < MAX_ENDPOINTS
-            && let Some(rel) = lower.get(search_from..).and_then(|s| s.find(scheme))
-        {
-            let start = search_from + rel;
+        for (start, _) in lower.match_indices(scheme) {
+            if state.embedded_urls.len() >= MAX_ENDPOINTS {
+                return;
+            }
             let tail = &text[start..];
             let end_rel = tail
                 .find(|c: char| {
@@ -1617,33 +1654,99 @@ fn extract_urls_from_text(text: &str, state: &mut ParseState) {
                         || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
                 })
                 .unwrap_or(tail.len());
-            let candidate = tail[..end_rel].trim_end_matches('.');
-            // Strip query values if a URL carries inline secrets (e.g. ?token=...).
-            let sanitized = sanitize_url_query(candidate);
-            if sanitized.len() > scheme.len() + 2 && state.seen_urls.insert(sanitized.clone()) {
+            // If this URL starts in the overlap tail and touches the right boundary of a
+            // non-final window, defer it to the next overlapping window where it has >= 256 bytes
+            // of runway so trailing secret tokens are never cut in half.
+            if !is_final_window && start >= DATA_SCAN_WINDOW_STRIDE && start + end_rel == text.len()
+            {
+                continue;
+            }
+            let capped_end = end_rel.min(MAX_DATA_STRING_LEN);
+            let candidate = tail[..capped_end].trim_end_matches('.');
+            if let Some(sanitized) = sanitize_url(candidate)
+                && sanitized.len() > scheme.len() + 2
+                && state.seen_urls.insert(sanitized.clone())
+            {
                 state.embedded_urls.push(sanitized);
             }
-            search_from = start + scheme.len();
         }
     }
 }
 
-fn sanitize_url_query(url: &str) -> String {
-    if let Some((base, query)) = url.split_once('?') {
+fn sanitize_url(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?.checked_add(3)?;
+    let scheme = &url[..scheme_end];
+    let after_scheme = &url[scheme_end..];
+
+    // Split into (authority_and_path, optional query) while preserving fragment stripping
+    let (before_query, query_opt) = match after_scheme.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (after_scheme, None),
+    };
+
+    let (authority, path_opt) = match before_query.find('/') {
+        Some(slash_pos) => (&before_query[..slash_pos], Some(&before_query[slash_pos..])),
+        None => (before_query, None),
+    };
+
+    // Strip any URL userinfo (e.g. `user:pass@host` -> `<redacted>@host`)
+    let sanitized_authority = if let Some((_, host)) = authority.rsplit_once('@') {
+        if host.is_empty() {
+            return None;
+        }
+        format!("<redacted>@{host}")
+    } else {
+        authority.to_string()
+    };
+
+    // Redact any path segment that carries a credential token
+    let sanitized_path = if let Some(path) = path_opt {
+        let mut rebuilt = String::with_capacity(path.len());
+        for (idx, seg) in path.split('/').enumerate() {
+            if idx > 0 {
+                rebuilt.push('/');
+            }
+            if !seg.is_empty() && segment_has_credential(seg) {
+                rebuilt.push_str("[REDACTED]");
+            } else {
+                rebuilt.push_str(seg);
+            }
+        }
+        rebuilt
+    } else {
+        String::new()
+    };
+
+    // Redact query strings carrying sensitive parameter names or credential tokens
+    let sanitized_query = if let Some(query) = query_opt {
         let lower_q = query.to_ascii_lowercase();
         if lower_q.contains("token=")
             || lower_q.contains("key=")
+            || lower_q.contains("apikey=")
             || lower_q.contains("secret=")
             || lower_q.contains("password=")
             || lower_q.contains("auth=")
+            || lower_q.contains("sig=")
+            || lower_q.contains("signature=")
+            || has_credential_indicator(query)
         {
-            return format!("{base}?[REDACTED_QUERY]");
+            "?[REDACTED_QUERY]".to_string()
+        } else {
+            format!("?{query}")
         }
+    } else {
+        String::new()
+    };
+
+    let result = format!("{scheme}{sanitized_authority}{sanitized_path}{sanitized_query}");
+    // Defense-in-depth: never return a URL that still triggers credential detection.
+    if has_credential_indicator(&result) {
+        return None;
     }
-    url.to_string()
+    Some(result)
 }
 
-fn extract_api_paths_from_text(text: &str, state: &mut ParseState) {
+fn extract_api_paths_from_text(text: &str, is_final_window: bool, state: &mut ParseState) {
     const PREFIXES: &[&str] = &[
         "/api/",
         "/v1/",
@@ -1659,17 +1762,19 @@ fn extract_api_paths_from_text(text: &str, state: &mut ParseState) {
     let lower = text.to_ascii_lowercase();
 
     for &prefix in PREFIXES {
-        let mut search_from = 0usize;
-        while state.api_paths.len() < MAX_ENDPOINTS
-            && let Some(rel) = lower.get(search_from..).and_then(|s| s.find(prefix))
-        {
-            let start = search_from + rel;
+        for (start, _) in lower.match_indices(prefix) {
+            if state.api_paths.len() >= MAX_ENDPOINTS {
+                return;
+            }
             // Avoid double-extracting a path that is already inside a full URL when preceded by host char.
             let preceded_by_scheme_host = start > 0
                 && text
                     .as_bytes()
                     .get(start - 1)
                     .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b':');
+            if preceded_by_scheme_host {
+                continue;
+            }
             let tail = &text[start..];
             let end_rel = tail
                 .find(|c: char| {
@@ -1680,40 +1785,144 @@ fn extract_api_paths_from_text(text: &str, state: &mut ParseState) {
                         )
                 })
                 .unwrap_or(tail.len());
-            let candidate = &tail[..end_rel];
-            if !preceded_by_scheme_host
-                && candidate.len() >= prefix.len()
-                && state.seen_api_paths.insert(candidate.to_string())
+            if !is_final_window && start >= DATA_SCAN_WINDOW_STRIDE && start + end_rel == text.len()
             {
-                state.api_paths.push(candidate.to_string());
+                continue;
             }
-            search_from = start + prefix.len();
+            let capped_end = end_rel.min(MAX_DATA_STRING_LEN);
+            let candidate = &tail[..capped_end];
+            if candidate.len() < prefix.len() {
+                continue;
+            }
+            if let Some(sanitized) = sanitize_api_path(candidate)
+                && state.seen_api_paths.insert(sanitized.clone())
+            {
+                state.api_paths.push(sanitized);
+            }
         }
     }
 }
 
-fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
+fn sanitize_api_path(path: &str) -> Option<String> {
+    let mut rebuilt = String::with_capacity(path.len());
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            rebuilt.push('/');
+        }
+        if !seg.is_empty() && segment_has_credential(seg) {
+            rebuilt.push_str("[REDACTED]");
+        } else {
+            rebuilt.push_str(seg);
+        }
+    }
+    if has_credential_indicator(&rebuilt) {
+        return None;
+    }
+    Some(rebuilt)
+}
+
+fn segment_has_credential(seg: &str) -> bool {
+    if has_credential_indicator(seg) {
+        return true;
+    }
+    // Belt-and-suspenders check for shorter secret-like prefixes inside URL/API path segments.
+    const SEGMENT_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "AKIA",
+        "sk-",
+    ];
+    for &prefix in SEGMENT_PREFIXES {
+        if let Some(rest) = seg.strip_prefix(prefix) {
+            let token_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if token_len >= 8 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_credential_indicator(text: &str) -> bool {
+    !detect_credential_indicators(text).is_empty()
+}
+
+fn detect_credential_indicators(text: &str) -> Vec<(&'static str, String)> {
+    let mut hits: Vec<(&'static str, String)> = Vec::new();
+    let mut push_unique = |label: &'static str, preview: String| {
+        if hits.len() < MAX_CREDENTIAL_INDICATORS
+            && !hits.iter().any(|(l, p)| *l == label && *p == preview)
+        {
+            hits.push((label, preview));
+        }
+    };
+
     // 1. PEM Private Key header
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
-        return Some((
+        push_unique(
             "pem_private_key",
             "-----BEGIN [REDACTED] PRIVATE KEY-----".to_string(),
-        ));
+        );
     }
 
-    // 2. AWS Access Key ID (`AKIA` + 16 uppercase alphanumeric chars)
-    if let Some(pos) = text.find("AKIA") {
+    let lower = text.to_ascii_lowercase();
+
+    // 2. URL userinfo credentials (`scheme://user:pass@host`)
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        for (start, _) in lower.match_indices(scheme) {
+            let after = &text[start + scheme.len()..];
+            let auth_end = after
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';'
+                        )
+                })
+                .unwrap_or(after.len());
+            let authority = &after[..auth_end];
+            if let Some((userinfo, host)) = authority.rsplit_once('@')
+                && !host.is_empty()
+                && let Some((user, pass)) = userinfo.split_once(':')
+                && !user.is_empty()
+                && !pass.is_empty()
+            {
+                push_unique(
+                    "url_userinfo_credentials",
+                    format!("{scheme}[REDACTED]@{host}"),
+                );
+            }
+        }
+    }
+
+    // 3. AWS Access Key ID (`AKIA` + 16 uppercase alphanumeric chars)
+    for (pos, _) in text.match_indices("AKIA") {
+        let preceded_ok = pos == 0
+            || text
+                .as_bytes()
+                .get(pos - 1)
+                .is_some_and(|b| !b.is_ascii_alphanumeric());
         let rest = &text[pos + 4..];
         let token_len = rest
             .bytes()
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             .count();
-        if token_len >= 16 {
-            return Some(("aws_access_key_id", "AKIA[REDACTED]".to_string()));
+        if preceded_ok && token_len >= 16 {
+            push_unique("aws_access_key_id", "AKIA[REDACTED]".to_string());
         }
     }
 
-    // 3. GitHub / Slack / Google / Stripe / OpenAI token prefixes
+    // 4. GitHub / Slack / Google / Stripe / OpenAI token prefixes (scan ALL occurrences)
     const TOKEN_PREFIXES: &[(&str, &str)] = &[
         ("ghp_", "github_personal_access_token"),
         ("gho_", "github_oauth_token"),
@@ -1727,7 +1936,7 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
         ("sk-", "api_secret_key"),
     ];
     for &(prefix, label) in TOKEN_PREFIXES {
-        if let Some(pos) = text.find(prefix) {
+        for (pos, _) in text.match_indices(prefix) {
             let preceded_ok = pos == 0
                 || text
                     .as_bytes()
@@ -1739,13 +1948,13 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
             if preceded_ok && token_len >= 16 {
-                return Some((label, format!("{prefix}[REDACTED]")));
+                push_unique(label, format!("{prefix}[REDACTED]"));
             }
         }
     }
 
-    // 4. JWT (`eyJ... . eyJ... . ...`)
-    if let Some(pos) = text.find("eyJ") {
+    // 5. JWT (`eyJ... . eyJ... . ...`)
+    for (pos, _) in text.match_indices("eyJ") {
         let rest = &text[pos..];
         let mut parts = rest.split('.');
         if let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next())
@@ -1757,30 +1966,29 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
                 .count()
                 >= 8
         {
-            return Some((
+            push_unique(
                 "jwt_bearer_token",
                 "eyJ[REDACTED].eyJ[REDACTED].[REDACTED]".to_string(),
-            ));
+            );
         }
     }
 
-    // 5. Authorization Bearer / Basic header with token
-    let lower = text.to_ascii_lowercase();
-    if let Some(pos) = lower.find("bearer ") {
+    // 6. Authorization Bearer header with token
+    for (pos, _) in lower.match_indices("bearer ") {
         let rest = text[pos + 7..].trim_start();
         let token_len = rest
             .bytes()
             .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';'))
             .count();
         if token_len >= 12 {
-            return Some((
+            push_unique(
                 "bearer_authorization_token",
                 "Bearer [REDACTED]".to_string(),
-            ));
+            );
         }
     }
 
-    // 6. Key=value / JSON-style secret assignments (`api_key=...`, `"client_secret": "..."`, etc.)
+    // 7. Key=value / JSON-style secret assignments (`api_key=...`, `"client_secret": "..."`, etc.)
     const KEY_LABELS: &[(&str, &str)] = &[
         ("aws_secret_access_key", "aws_secret_access_key"),
         ("client_secret", "client_secret"),
@@ -1794,7 +2002,7 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
         ("password", "password"),
     ];
     for &(needle, label) in KEY_LABELS {
-        if let Some(pos) = lower.find(needle) {
+        for (pos, _) in lower.match_indices(needle) {
             let after = &text[pos + needle.len()..];
             let trimmed = after.trim_start_matches(['"', '\'', ' ', '\t']);
             if let Some(val_part) = trimmed
@@ -1802,6 +2010,10 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
                 .or_else(|| trimmed.strip_prefix(':'))
             {
                 let val_clean = val_part.trim_start_matches([' ', '\t', '"', '\'']);
+                // Avoid re-triggering on already-redacted `[REDACTED]` placeholders.
+                if val_clean.starts_with("[REDACTED") {
+                    continue;
+                }
                 let val_len = val_clean
                     .bytes()
                     .take_while(|b| {
@@ -1810,13 +2022,13 @@ fn detect_credential_indicator(text: &str) -> Option<(&'static str, String)> {
                     })
                     .count();
                 if val_len >= 6 {
-                    return Some((label, format!("{label}=[REDACTED]")));
+                    push_unique(label, format!("{label}=[REDACTED]"));
                 }
             }
         }
     }
 
-    None
+    hits
 }
 
 fn match_llm_injection_phrase(text: &str) -> Option<&'static str> {
