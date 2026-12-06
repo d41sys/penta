@@ -1,14 +1,19 @@
 //! Offline workspace diagnostics (`penta doctor`) and CI severity exit-code gate (`penta gate`).
 //!
 //! All diagnostics are strictly offline, read-only, symlink-safe, and spawn ZERO subprocesses.
+//! The user's `workspace.sqlite` is NEVER opened read-write or mutated: schema presence is
+//! verified via a read-only SQLite 3 Page-1 + WAL B-tree inspector, and `WorkspaceStore` queries
+//! run exclusively against an ephemeral private (`0o700`/`0o600`) snapshot copy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use penta_core::{FindingRecord, WorkspaceLayout, WorkspaceStore, load_manifest};
@@ -23,6 +28,20 @@ pub const MAX_PLUGIN_BUNDLES: usize = 128;
 
 /// Standard SQLite 3 database header prefix (16 bytes).
 const SQLITE3_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Required Penta core tables that must already exist in `sqlite_schema`.
+const REQUIRED_PENTA_TABLES: &[&str] = &[
+    "schema_migrations",
+    "findings",
+    "assets",
+    "traffic_exchanges",
+];
+
+/// Upper bound on B-tree pages traversed while reading `sqlite_schema`.
+const MAX_SCHEMA_BTREE_PAGES: usize = 256;
+
+/// Upper bound on WAL frames scanned while overlaying committed Page-1/schema frames.
+const MAX_WAL_FRAMES: usize = 262_144;
 
 /// Optional external RE & security binaries probed on `PATH` without subprocess execution.
 const EXTERNAL_TOOLS: &[(&str, &str)] = &[
@@ -262,6 +281,7 @@ impl SeverityThreshold {
             Self::Critical => "critical",
         }
     }
+
     pub fn parse_str(s: &str) -> Result<Self, DoctorError> {
         match s.trim().to_ascii_lowercase().as_str() {
             "info" | "informational" => Ok(Self::Info),
@@ -452,19 +472,30 @@ pub fn evaluate_severity_gate(
     }
 }
 
-/// Load findings from a workspace SQLite ledger after enforcing symlink and SQLite header checks.
+/// Validate that `workspace` is a regular non-symlink directory and that `workspace.sqlite`
+/// (along with any `-wal`/`-shm` sidecars) is a regular non-symlink SQLite 3 database containing
+/// Penta's core tables, without modifying any file on disk.
+pub fn validate_workspace_and_sqlite(workspace: &Path) -> Result<(), DoctorError> {
+    validate_workspace_dir(workspace)?;
+    let layout = WorkspaceLayout::from_root(workspace);
+    let _meta = validate_sqlite_file_no_symlink(&layout.db_file)?;
+    verify_penta_sqlite_schema_readonly(&layout.db_file)?;
+    Ok(())
+}
+
+/// Load findings from a workspace SQLite ledger strictly read-only, without opening or modifying
+/// the user's `workspace.sqlite` for writing.
 ///
 /// Refuses symlinked workspace directories, symlinked `workspace.sqlite` (and `-wal`/`-shm`),
-/// missing databases, and non-SQLite files without creating or modifying files on disk.
+/// missing databases, non-SQLite files, and foreign non-Penta SQLite databases. Supports `0o400`
+/// read-only and `DELETE`-mode databases without mutating a single byte on disk.
 pub fn load_findings_for_gate(workspace: &Path) -> Result<Vec<FindingRecord>, DoctorError> {
     validate_workspace_dir(workspace)?;
     let layout = WorkspaceLayout::from_root(workspace);
-    validate_sqlite_file_no_symlink(&layout.db_file)?;
-    let store = WorkspaceStore::open(&layout.db_file)
-        .map_err(|e| DoctorError::StoreError(e.to_string()))?;
-    store
-        .list_findings()
-        .map_err(|e| DoctorError::StoreError(e.to_string()))
+    let _meta = validate_sqlite_file_no_symlink(&layout.db_file)?;
+    verify_penta_sqlite_schema_readonly(&layout.db_file)?;
+    let (_migrations, findings) = inspect_sqlite_via_ephemeral_snapshot(&layout.db_file)?;
+    Ok(findings)
 }
 
 /// Run all offline, read-only, zero-subprocess workspace diagnostics.
@@ -493,6 +524,74 @@ pub fn run_doctor_diagnostics(opts: &DoctorOptions) -> DoctorReport {
     check_external_tools(&effective_path, &mut checks);
 
     DoctorReport::from_checks(checks)
+}
+
+#[derive(Debug)]
+struct EphemeralPrivateDir {
+    path: PathBuf,
+}
+
+impl EphemeralPrivateDir {
+    fn create(prefix: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("penta-{prefix}-{pid}-{nanos}-{seq}"));
+            match create_private_dir_exclusive(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create ephemeral directory '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique ephemeral directory".to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralPrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn create_private_file_exclusive(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 #[cfg(unix)]
@@ -611,6 +710,12 @@ fn read_bounded_utf8_no_symlink(path: &Path, max_bytes: u64) -> Result<String, S
     String::from_utf8(bytes).map_err(|e| format!("'{}' is not valid UTF-8: {e}", path.display()))
 }
 
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = db_path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
 fn validate_workspace_dir(workspace: &Path) -> Result<(), DoctorError> {
     match fs::symlink_metadata(workspace) {
         Ok(meta) => {
@@ -668,42 +773,532 @@ fn validate_sqlite_file_no_symlink(db_path: &Path) -> Result<fs::Metadata, Docto
         });
     }
 
-    // Also refuse symlinked SQLite WAL/SHM sidecar files before opening SQLite.
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = db_path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = PathBuf::from(sidecar);
-        if let Ok(sidecar_meta) = fs::symlink_metadata(&sidecar_path)
-            && sidecar_meta.file_type().is_symlink()
-        {
-            return Err(DoctorError::InvalidDatabase {
-                path: sidecar_path,
-                reason: format!("refusing symlinked SQLite sidecar file ({suffix})"),
-            });
+    // Refuse symlinked SQLite WAL/SHM/journal sidecar files before any read or copy.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar_path = sqlite_sidecar_path(db_path, suffix);
+        if let Ok(sidecar_meta) = fs::symlink_metadata(&sidecar_path) {
+            if sidecar_meta.file_type().is_symlink() {
+                return Err(DoctorError::InvalidDatabase {
+                    path: sidecar_path,
+                    reason: format!("refusing symlinked SQLite sidecar file ({suffix})"),
+                });
+            }
+            if !sidecar_meta.is_file() {
+                return Err(DoctorError::InvalidDatabase {
+                    path: sidecar_path,
+                    reason: format!("SQLite sidecar ({suffix}) is not a regular file"),
+                });
+            }
         }
     }
 
-    // Verify SQLite 3 magic header using O_NOFOLLOW without modifying the file.
+    // Verify 100-byte SQLite 3 header using O_NOFOLLOW strictly read-only.
     let mut file =
         open_regular_file_no_symlink(db_path).map_err(|err| DoctorError::InvalidDatabase {
             path: db_path.to_path_buf(),
             reason: format!("failed to open workspace.sqlite safely: {err}"),
         })?;
-    let mut header = [0u8; 16];
-    let n = file
-        .read(&mut header)
-        .map_err(|err| DoctorError::InvalidDatabase {
+    let mut header = [0u8; 100];
+    let n =
+        read_exact_or_eof(&mut file, &mut header).map_err(|err| DoctorError::InvalidDatabase {
             path: db_path.to_path_buf(),
             reason: format!("failed to read SQLite header: {err}"),
         })?;
-    if n < SQLITE3_HEADER_MAGIC.len() || &header != SQLITE3_HEADER_MAGIC {
+    if n < 100 || &header[..16] != SQLITE3_HEADER_MAGIC {
         return Err(DoctorError::InvalidDatabase {
             path: db_path.to_path_buf(),
             reason: "file does not start with a valid SQLite 3 header".to_string(),
         });
     }
+    let _ = parse_sqlite_header_geometry(&header, db_path)?;
 
     Ok(meta)
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn parse_sqlite_header_geometry(
+    header: &[u8; 100],
+    db_path: &Path,
+) -> Result<(usize, usize), DoctorError> {
+    let raw_page_size = u16::from_be_bytes([header[16], header[17]]);
+    let page_size: usize = if raw_page_size == 1 {
+        65_536
+    } else {
+        usize::from(raw_page_size)
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: format!("invalid SQLite page size ({page_size})"),
+        });
+    }
+    let reserved = usize::from(header[20]);
+    let usable_size = page_size.saturating_sub(reserved);
+    if usable_size < 480 {
+        return Err(DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: format!("invalid SQLite usable page size ({usable_size})"),
+        });
+    }
+    Ok((page_size, usable_size))
+}
+
+fn wal_checksum(data: &[u8], s0: u32, s1: u32, big_endian: bool) -> (u32, u32) {
+    let mut a = s0;
+    let mut b = s1;
+    for chunk in data.as_chunks::<8>().0 {
+        let x0 = if big_endian {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let x1 = if big_endian {
+            u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        } else {
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        };
+        a = a.wrapping_add(x0).wrapping_add(b);
+        b = b.wrapping_add(x1).wrapping_add(a);
+    }
+    (a, b)
+}
+
+/// Build an index of latest committed WAL page payload offsets without loading the WAL into RAM.
+fn index_committed_wal_pages(
+    wal_file: &mut fs::File,
+    expected_page_size: usize,
+) -> io::Result<HashMap<u32, u64>> {
+    let mut hdr = [0u8; 32];
+    if read_exact_or_eof(wal_file, &mut hdr)? < 32 {
+        return Ok(HashMap::new());
+    }
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let big_endian_cksum = match magic {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Ok(HashMap::new()),
+    };
+    let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let wal_page_size =
+        usize::try_from(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]])).unwrap_or(0);
+    if version != 3_007_000 || wal_page_size != expected_page_size {
+        return Ok(HashMap::new());
+    }
+    let salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let hdr_cksum1 = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let hdr_cksum2 = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+
+    let (calc_s0, calc_s1) = wal_checksum(&hdr[..24], 0, 0, big_endian_cksum);
+    if calc_s0 != hdr_cksum1 || calc_s1 != hdr_cksum2 {
+        return Ok(HashMap::new());
+    }
+
+    let mut s0 = calc_s0;
+    let mut s1 = calc_s1;
+    let mut committed: HashMap<u32, u64> = HashMap::new();
+    let mut pending: Vec<(u32, u64)> = Vec::new();
+    let mut frame_hdr = [0u8; 24];
+    let mut page_buf = vec![0u8; expected_page_size];
+    let mut offset: u64 = 32;
+
+    for _ in 0..MAX_WAL_FRAMES {
+        if read_exact_or_eof(wal_file, &mut frame_hdr)? < 24 {
+            break;
+        }
+        let page_no = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
+        let db_size_after_commit =
+            u32::from_be_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
+        let f_salt1 =
+            u32::from_be_bytes([frame_hdr[8], frame_hdr[9], frame_hdr[10], frame_hdr[11]]);
+        let f_salt2 =
+            u32::from_be_bytes([frame_hdr[12], frame_hdr[13], frame_hdr[14], frame_hdr[15]]);
+        let f_cksum1 =
+            u32::from_be_bytes([frame_hdr[16], frame_hdr[17], frame_hdr[18], frame_hdr[19]]);
+        let f_cksum2 =
+            u32::from_be_bytes([frame_hdr[20], frame_hdr[21], frame_hdr[22], frame_hdr[23]]);
+
+        if page_no == 0 || f_salt1 != salt1 || f_salt2 != salt2 {
+            break;
+        }
+        if read_exact_or_eof(wal_file, &mut page_buf)? < expected_page_size {
+            break;
+        }
+
+        let (ns0, ns1) = wal_checksum(&frame_hdr[..8], s0, s1, big_endian_cksum);
+        let (ns0, ns1) = wal_checksum(&page_buf, ns0, ns1, big_endian_cksum);
+        if ns0 != f_cksum1 || ns1 != f_cksum2 {
+            break;
+        }
+        s0 = ns0;
+        s1 = ns1;
+
+        let payload_offset = offset.saturating_add(24);
+        pending.push((page_no, payload_offset));
+        if db_size_after_commit > 0 {
+            for (pno, off) in pending.drain(..) {
+                committed.insert(pno, off);
+            }
+        }
+        offset = payload_offset.saturating_add(expected_page_size as u64);
+    }
+
+    Ok(committed)
+}
+
+fn read_sqlite_page(
+    db_file: &mut fs::File,
+    mut wal_file: Option<&mut fs::File>,
+    wal_pages: &HashMap<u32, u64>,
+    page_no: u32,
+    page_size: usize,
+) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; page_size];
+    if let Some(&wal_offset) = wal_pages.get(&page_no)
+        && let Some(wf) = wal_file.as_mut()
+    {
+        wf.seek(SeekFrom::Start(wal_offset))?;
+        wf.read_exact(&mut buf)?;
+        return Ok(buf);
+    }
+    let page_index = u64::from(page_no.checked_sub(1).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid SQLite page number 0")
+    })?);
+    let file_offset = page_index
+        .checked_mul(page_size as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SQLite page offset overflow"))?;
+    db_file.seek(SeekFrom::Start(file_offset))?;
+    db_file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_sqlite_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for (idx, &byte) in buf.iter().take(9).enumerate() {
+        if idx == 8 {
+            value = (value << 8) | u64::from(byte);
+            return Some((value, 9));
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some((value, idx + 1));
+        }
+    }
+    None
+}
+
+fn serial_type_len(st: u64) -> Option<usize> {
+    match st {
+        0 | 8 | 9 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        5 => Some(6),
+        6 | 7 => Some(8),
+        10 | 11 => None,
+        n => usize::try_from((n - 12) / 2).ok(),
+    }
+}
+
+const fn is_text_serial_type(st: u64) -> bool {
+    st >= 13 && (st & 1) == 1
+}
+
+/// Parse `(type, name)` from a `sqlite_schema` leaf cell record payload.
+fn parse_sqlite_schema_table_name(payload: &[u8]) -> Option<String> {
+    let (hdr_len_u64, hdr_varint_len) = read_sqlite_varint(payload)?;
+    let hdr_len = usize::try_from(hdr_len_u64).ok()?;
+    if hdr_len < hdr_varint_len || hdr_len > payload.len() {
+        return None;
+    }
+
+    let hdr = &payload[hdr_varint_len..hdr_len];
+    let (st0, n0) = read_sqlite_varint(hdr)?;
+    let (st1, _n1) = read_sqlite_varint(hdr.get(n0..)?)?;
+
+    if !is_text_serial_type(st0) || !is_text_serial_type(st1) {
+        return None;
+    }
+    let len0 = serial_type_len(st0)?;
+    let len1 = serial_type_len(st1)?;
+
+    let body = payload.get(hdr_len..)?;
+    let col0 = body.get(..len0)?;
+    if col0 != b"table" {
+        return None;
+    }
+    let end1 = len0.checked_add(len1)?;
+    let col1 = body.get(len0..end1)?;
+    std::str::from_utf8(col1).ok().map(ToString::to_string)
+}
+
+/// Strictly read-only, bounded SQLite 3 `sqlite_schema` (Page 1 + WAL) table-name inspector.
+fn read_sqlite_schema_tables_readonly(db_path: &Path) -> Result<BTreeSet<String>, DoctorError> {
+    let mut db_file =
+        open_regular_file_no_symlink(db_path).map_err(|err| DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: format!("failed to open workspace.sqlite read-only: {err}"),
+        })?;
+    let mut header = [0u8; 100];
+    if read_exact_or_eof(&mut db_file, &mut header).map_err(|err| DoctorError::InvalidDatabase {
+        path: db_path.to_path_buf(),
+        reason: format!("failed to read SQLite header: {err}"),
+    })? < 100
+        || &header[..16] != SQLITE3_HEADER_MAGIC
+    {
+        return Err(DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: "file does not start with a valid SQLite 3 header".to_string(),
+        });
+    }
+    let (page_size, usable_size) = parse_sqlite_header_geometry(&header, db_path)?;
+
+    let wal_path = sqlite_sidecar_path(db_path, "-wal");
+    let mut wal_file = match open_regular_file_no_symlink(&wal_path) {
+        Ok(f) => Some(f),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(DoctorError::InvalidDatabase {
+                path: wal_path,
+                reason: format!("failed to open SQLite WAL sidecar safely: {err}"),
+            });
+        }
+    };
+    let wal_pages = match wal_file.as_mut() {
+        Some(wf) => index_committed_wal_pages(wf, page_size).map_err(|err| {
+            DoctorError::InvalidDatabase {
+                path: db_path.to_path_buf(),
+                reason: format!("failed to scan SQLite WAL frames: {err}"),
+            }
+        })?,
+        None => HashMap::new(),
+    };
+
+    let mut tables = BTreeSet::new();
+    let mut stack = vec![1u32];
+    let mut visited = BTreeSet::new();
+
+    while let Some(page_no) = stack.pop() {
+        if !visited.insert(page_no) {
+            continue;
+        }
+        if visited.len() > MAX_SCHEMA_BTREE_PAGES {
+            return Err(DoctorError::InvalidDatabase {
+                path: db_path.to_path_buf(),
+                reason: format!(
+                    "sqlite_schema B-tree exceeded {MAX_SCHEMA_BTREE_PAGES} page bound"
+                ),
+            });
+        }
+
+        let page = read_sqlite_page(
+            &mut db_file,
+            wal_file.as_mut(),
+            &wal_pages,
+            page_no,
+            page_size,
+        )
+        .map_err(|err| DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: format!("failed to read SQLite page {page_no}: {err}"),
+        })?;
+
+        let hdr_off = if page_no == 1 { 100usize } else { 0usize };
+        let Some(&page_type) = page.get(hdr_off) else {
+            return Err(DoctorError::InvalidDatabase {
+                path: db_path.to_path_buf(),
+                reason: format!("truncated SQLite B-tree page {page_no}"),
+            });
+        };
+        let cell_count = usize::from(u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]));
+
+        match page_type {
+            0x0d => {
+                // Leaf table B-tree page
+                let ptr_start = hdr_off + 8;
+                let max_local = usable_size.saturating_sub(35);
+                let min_local = ((usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+                let denom = usable_size.saturating_sub(4).max(1);
+
+                for idx in 0..cell_count {
+                    let ptr_off = ptr_start.saturating_add(idx.saturating_mul(2));
+                    let Some(ptr_bytes) = page.get(ptr_off..ptr_off + 2) else {
+                        break;
+                    };
+                    let cell_off = usize::from(u16::from_be_bytes([ptr_bytes[0], ptr_bytes[1]]));
+                    let Some(cell_slice) = page.get(cell_off..usable_size) else {
+                        continue;
+                    };
+                    let Some((payload_size_u64, n_payload)) = read_sqlite_varint(cell_slice) else {
+                        continue;
+                    };
+                    let Some(after_payload_len) = cell_slice.get(n_payload..) else {
+                        continue;
+                    };
+                    let Some((_rowid, n_rowid)) = read_sqlite_varint(after_payload_len) else {
+                        continue;
+                    };
+                    let Some(record_start) = after_payload_len.get(n_rowid..) else {
+                        continue;
+                    };
+                    let payload_size = usize::try_from(payload_size_u64).unwrap_or(usize::MAX);
+                    let inline_len = if payload_size <= max_local {
+                        payload_size
+                    } else {
+                        let k = min_local + ((payload_size.saturating_sub(min_local)) % denom);
+                        if k <= max_local { k } else { min_local }
+                    };
+                    let actual_len = inline_len.min(record_start.len());
+                    if let Some(table_name) =
+                        parse_sqlite_schema_table_name(&record_start[..actual_len])
+                    {
+                        tables.insert(table_name);
+                    }
+                }
+            }
+            0x05 => {
+                // Interior table B-tree page
+                let Some(right_bytes) = page.get(hdr_off + 8..hdr_off + 12) else {
+                    return Err(DoctorError::InvalidDatabase {
+                        path: db_path.to_path_buf(),
+                        reason: format!("truncated SQLite interior page {page_no}"),
+                    });
+                };
+                let rightmost_child = u32::from_be_bytes([
+                    right_bytes[0],
+                    right_bytes[1],
+                    right_bytes[2],
+                    right_bytes[3],
+                ]);
+                if rightmost_child != 0 {
+                    stack.push(rightmost_child);
+                }
+                let ptr_start = hdr_off + 12;
+                for idx in (0..cell_count).rev() {
+                    let ptr_off = ptr_start.saturating_add(idx.saturating_mul(2));
+                    let Some(ptr_bytes) = page.get(ptr_off..ptr_off + 2) else {
+                        break;
+                    };
+                    let cell_off = usize::from(u16::from_be_bytes([ptr_bytes[0], ptr_bytes[1]]));
+                    let Some(child_bytes) = page.get(cell_off..cell_off + 4) else {
+                        continue;
+                    };
+                    let left_child = u32::from_be_bytes([
+                        child_bytes[0],
+                        child_bytes[1],
+                        child_bytes[2],
+                        child_bytes[3],
+                    ]);
+                    if left_child != 0 {
+                        stack.push(left_child);
+                    }
+                }
+            }
+            other => {
+                return Err(DoctorError::InvalidDatabase {
+                    path: db_path.to_path_buf(),
+                    reason: format!(
+                        "unexpected SQLite B-tree page type 0x{other:02x} on sqlite_schema page {page_no}"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(tables)
+}
+
+fn verify_penta_sqlite_schema_readonly(db_path: &Path) -> Result<(), DoctorError> {
+    let tables = read_sqlite_schema_tables_readonly(db_path)?;
+    let missing: Vec<&str> = REQUIRED_PENTA_TABLES
+        .iter()
+        .copied()
+        .filter(|tbl| !tables.contains(*tbl))
+        .collect();
+    if !missing.is_empty() {
+        return Err(DoctorError::InvalidDatabase {
+            path: db_path.to_path_buf(),
+            reason: format!(
+                "not a Penta workspace database (missing required table(s): {})",
+                missing.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Copy `workspace.sqlite` (and optional non-symlink `-wal`) into a private `0o700` ephemeral
+/// directory (`0o600` writable copy) and run `WorkspaceStore` read queries solely on the snapshot.
+fn inspect_sqlite_via_ephemeral_snapshot(
+    db_path: &Path,
+) -> Result<(Vec<String>, Vec<FindingRecord>), DoctorError> {
+    let snapshot_dir = EphemeralPrivateDir::create("doctor-db").map_err(DoctorError::StoreError)?;
+    let snapshot_db = snapshot_dir.path().join("workspace.sqlite");
+
+    {
+        let mut src =
+            open_regular_file_no_symlink(db_path).map_err(|err| DoctorError::InvalidDatabase {
+                path: db_path.to_path_buf(),
+                reason: format!("failed to read workspace.sqlite for snapshot: {err}"),
+            })?;
+        let mut dst = create_private_file_exclusive(&snapshot_db).map_err(|err| {
+            DoctorError::StoreError(format!("failed to create ephemeral DB snapshot: {err}"))
+        })?;
+        io::copy(&mut src, &mut dst).map_err(|err| {
+            DoctorError::StoreError(format!("failed to copy workspace.sqlite snapshot: {err}"))
+        })?;
+        dst.flush().map_err(|err| {
+            DoctorError::StoreError(format!("failed to flush workspace.sqlite snapshot: {err}"))
+        })?;
+    }
+
+    let wal_path = sqlite_sidecar_path(db_path, "-wal");
+    match open_regular_file_no_symlink(&wal_path) {
+        Ok(mut wal_src) => {
+            let snapshot_wal = snapshot_dir.path().join("workspace.sqlite-wal");
+            let mut wal_dst = create_private_file_exclusive(&snapshot_wal).map_err(|err| {
+                DoctorError::StoreError(format!("failed to create ephemeral WAL snapshot: {err}"))
+            })?;
+            io::copy(&mut wal_src, &mut wal_dst).map_err(|err| {
+                DoctorError::StoreError(format!("failed to copy SQLite WAL snapshot: {err}"))
+            })?;
+            wal_dst.flush().map_err(|err| {
+                DoctorError::StoreError(format!("failed to flush SQLite WAL snapshot: {err}"))
+            })?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DoctorError::InvalidDatabase {
+                path: wal_path,
+                reason: format!("failed to open SQLite WAL sidecar for snapshot: {err}"),
+            });
+        }
+    }
+
+    let store = WorkspaceStore::open(&snapshot_db)
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?;
+    let migrations = store
+        .applied_migrations()
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?;
+    let findings = store
+        .list_findings()
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?;
+    drop(store);
+    drop(snapshot_dir);
+    Ok((migrations, findings))
 }
 
 fn check_workspace_dir(workspace: &Path, checks: &mut Vec<DoctorCheck>) -> bool {
@@ -758,34 +1353,34 @@ fn check_sqlite_database(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
 
     check_sqlite_permissions(&layout.db_file, &meta, checks);
 
-    match WorkspaceStore::open(&layout.db_file) {
-        Ok(store) => match (store.applied_migrations(), store.list_findings()) {
-            (Ok(migrations), Ok(findings)) => {
-                checks.push(DoctorCheck {
-                    id: "sqlite.database".to_string(),
-                    category: "database".to_string(),
-                    status: DoctorStatus::Pass,
-                    summary: format!(
-                        "SQLite ledger healthy ({} migration(s) verified, {} finding(s) stored)",
-                        migrations.len(),
-                        findings.len()
-                    ),
-                    remediation: None,
-                });
-            }
-            (Err(err), _) | (_, Err(err)) => {
-                checks.push(DoctorCheck {
-                    id: "sqlite.database".to_string(),
-                    category: "database".to_string(),
-                    status: DoctorStatus::Fail,
-                    summary: format!("SQLite ledger query check failed: {err}"),
-                    remediation: Some(
-                        "Inspect workspace.sqlite integrity or restore from a verified `penta archive` backup."
-                            .to_string(),
-                    ),
-                });
-            }
-        },
+    if let Err(err) = verify_penta_sqlite_schema_readonly(&layout.db_file) {
+        checks.push(DoctorCheck {
+            id: "sqlite.database".to_string(),
+            category: "database".to_string(),
+            status: DoctorStatus::Fail,
+            summary: err.to_string(),
+            remediation: Some(format!(
+                "Ensure '{}' is a genuine Penta workspace database created by `penta init` (refusing to migrate foreign SQLite files).",
+                layout.db_file.display()
+            )),
+        });
+        return;
+    }
+
+    match inspect_sqlite_via_ephemeral_snapshot(&layout.db_file) {
+        Ok((migrations, findings)) => {
+            checks.push(DoctorCheck {
+                id: "sqlite.database".to_string(),
+                category: "database".to_string(),
+                status: DoctorStatus::Pass,
+                summary: format!(
+                    "SQLite ledger healthy ({} migration(s) verified, {} finding(s) stored; read-only snapshot check)",
+                    migrations.len(),
+                    findings.len()
+                ),
+                remediation: None,
+            });
+        }
         Err(err) => {
             checks.push(DoctorCheck {
                 id: "sqlite.database".to_string(),
@@ -840,6 +1435,23 @@ fn check_sqlite_permissions(db_path: &Path, meta: &fs::Metadata, checks: &mut Ve
             remediation: None,
         });
     }
+}
+
+/// Parse an already-read bounded `penta.yaml` buffer via a private `0o700`/`0o600` temp directory
+/// so `penta_core::load_manifest` NEVER re-opens the live workspace file (eliminating TOCTOU).
+fn parse_manifest_from_bounded_str(raw: &str) -> Result<penta_core::WorkspaceManifest, String> {
+    let tmp = EphemeralPrivateDir::create("doctor-cfg")?;
+    let tmp_yaml = tmp.path().join("penta.yaml");
+    {
+        let mut f = create_private_file_exclusive(&tmp_yaml)
+            .map_err(|e| format!("failed to stage bounded config for parsing: {e}"))?;
+        f.write_all(raw.as_bytes())
+            .map_err(|e| format!("failed to write staged config for parsing: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("failed to flush staged config for parsing: {e}"))?;
+    }
+    let tmp_layout = WorkspaceLayout::from_root(tmp.path());
+    load_manifest(&tmp_layout).map_err(|e| e.to_string())
 }
 
 fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
@@ -916,7 +1528,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
         }
     };
 
-    // Always run secret/PII hygiene scan on penta.yaml before reporting any parse details.
+    // Always run secret/PII hygiene scan on the bounded buffer before reporting any manifest data.
     let scanner = SecretScanner::new();
     let secret_hits =
         scanner.scan_text(&raw, ScanSurface::RepositoryFile, "penta.yaml", None, None);
@@ -947,9 +1559,16 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
         });
     }
 
-    // Parse YAML manifest safely (re-verify non-symlink and redact any error string).
-    match load_manifest(&layout) {
+    // Parse YAML strictly from the already-read bounded buffer (zero TOCTOU re-open) and redact
+    // manifest.name so plaintext secrets placed in `name:` can never leak into stdout/JSON.
+    match parse_manifest_from_bounded_str(&raw) {
         Ok(manifest) => {
+            let (redacted_name, name_redactions) = scanner.redact_text_for_export(&manifest.name);
+            let safe_name = if !secret_hits.is_empty() || name_redactions > 0 {
+                "<redacted>"
+            } else {
+                redacted_name.as_str()
+            };
             let passive_posture = if manifest.scope.passive_only_lock {
                 "passive_only_lock=true (NIST SP 800-82 active lock enabled)"
             } else {
@@ -961,8 +1580,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                     category: "config".to_string(),
                     status: DoctorStatus::Warn,
                     summary: format!(
-                        "penta.yaml parsed (name='{}', scope.allow=0 [fail-closed], {passive_posture})",
-                        manifest.name
+                        "penta.yaml parsed (name='{safe_name}', scope.allow=0 [fail-closed], {passive_posture})"
                     ),
                     remediation: Some(
                         "Add authorized target host(s) under `scope.allow` in penta.yaml before running assessments."
@@ -975,8 +1593,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                     category: "config".to_string(),
                     status: DoctorStatus::Pass,
                     summary: format!(
-                        "penta.yaml valid (name='{}', scope.allow={}, {passive_posture})",
-                        manifest.name,
+                        "penta.yaml valid (name='{safe_name}', scope.allow={}, {passive_posture})",
                         manifest.scope.allow.len()
                     ),
                     remediation: None,
@@ -985,7 +1602,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
         }
         Err(err) => {
             let summary = if secret_hits.is_empty() {
-                let (redacted_err, _) = scanner.redact_text_for_export(&err.to_string());
+                let (redacted_err, _) = scanner.redact_text_for_export(&err);
                 format!("Failed to parse penta.yaml: {redacted_err}")
             } else {
                 "Failed to parse penta.yaml (parser details omitted because plaintext secrets were detected)"
@@ -1288,8 +1905,6 @@ fn is_regular_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
     use penta_core::init_workspace;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1418,6 +2033,32 @@ mod tests {
         assert_eq!(plugin_check2.status, DoctorStatus::Fail);
         assert!(plugin_check2.summary.contains("GUIDE.md"));
 
+        let _ = fs::remove_dir_all(&ws);
+        Ok(())
+    }
+
+    #[test]
+    fn readonly_sqlite_schema_inspector_reads_live_wal_and_penta_tables()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = temp_dir("wal-schema");
+        let layout = init_workspace(&ws, "wal-ws", &["127.0.0.1".to_string()])?;
+        // Keep store open so WAL sidecar stays live while doctor inspects read-only!
+        let store = WorkspaceStore::open(&layout.db_file)?;
+        store.upsert_finding(&make_finding("F-WAL", "high", "verified"))?;
+
+        let tables = read_sqlite_schema_tables_readonly(&layout.db_file)?;
+        for required in REQUIRED_PENTA_TABLES {
+            assert!(
+                tables.contains(*required),
+                "expected table '{required}' in sqlite_schema, got: {tables:?}"
+            );
+        }
+
+        let loaded = load_findings_for_gate(&ws)?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "F-WAL");
+
+        drop(store);
         let _ = fs::remove_dir_all(&ws);
         Ok(())
     }

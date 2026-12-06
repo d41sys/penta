@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
     DoctorOptions, SeverityThreshold, evaluate_severity_gate, load_findings_for_gate,
-    run_doctor_diagnostics,
+    run_doctor_diagnostics, validate_workspace_and_sqlite,
 };
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
@@ -1772,6 +1772,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             no_redact,
             fail_on,
         } => {
+            validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;

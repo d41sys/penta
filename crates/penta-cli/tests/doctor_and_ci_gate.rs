@@ -547,3 +547,271 @@ fn doctor_rejects_symlinked_plugin_manifest_via_plugins_dir()
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+/// Build a valid 2-page SQLite 3 database in DELETE mode containing only `user_data` (no Penta tables).
+fn build_foreign_sqlite_db_bytes() -> Vec<u8> {
+    const PAGE_SIZE: usize = 4096;
+    let mut db = vec![0u8; PAGE_SIZE * 2];
+
+    // 100-byte SQLite 3 database header (DELETE journal mode: bytes 18..20 = [1, 1])
+    db[0..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    db[18] = 1;
+    db[19] = 1;
+    db[20] = 0;
+    db[21] = 64;
+    db[22] = 32;
+    db[23] = 32;
+    db[24..28].copy_from_slice(&1u32.to_be_bytes());
+    db[28..32].copy_from_slice(&2u32.to_be_bytes());
+    db[40..44].copy_from_slice(&1u32.to_be_bytes());
+    db[44..48].copy_from_slice(&4u32.to_be_bytes());
+    db[56..60].copy_from_slice(&1u32.to_be_bytes());
+    db[92..96].copy_from_slice(&1u32.to_be_bytes());
+    db[96..100].copy_from_slice(&3_046_000u32.to_be_bytes());
+
+    // Build sqlite_schema record for `CREATE TABLE user_data(id INTEGER PRIMARY KEY, note TEXT)`
+    let tbl_type = b"table";
+    let tbl_name = b"user_data";
+    let sql = b"CREATE TABLE user_data(id INTEGER PRIMARY KEY, note TEXT)";
+    let mut record = vec![
+        6u8, // record header length (1 + 5 single-byte serial types)
+        u8::try_from(13 + 2 * tbl_type.len()).unwrap_or(0),
+        u8::try_from(13 + 2 * tbl_name.len()).unwrap_or(0),
+        u8::try_from(13 + 2 * tbl_name.len()).unwrap_or(0),
+        1u8, // 1-byte signed integer for rootpage = 2
+        u8::try_from(13 + 2 * sql.len()).unwrap_or(0),
+    ];
+    record.extend_from_slice(tbl_type);
+    record.extend_from_slice(tbl_name);
+    record.extend_from_slice(tbl_name);
+    record.push(2u8);
+    record.extend_from_slice(sql);
+
+    // Leaf table cell: payload_size varint (< 128), rowid varint (1), payload
+    let mut cell = vec![u8::try_from(record.len()).unwrap_or(0), 1u8];
+    cell.extend_from_slice(&record);
+
+    let cell_offset = PAGE_SIZE - cell.len();
+    db[cell_offset..PAGE_SIZE].copy_from_slice(&cell);
+
+    // Page 1 B-tree leaf table header at byte offset 100
+    db[100] = 0x0d;
+    db[103..105].copy_from_slice(&1u16.to_be_bytes());
+    db[105..107].copy_from_slice(&(cell_offset as u16).to_be_bytes());
+    db[108..110].copy_from_slice(&(cell_offset as u16).to_be_bytes());
+
+    // Page 2: empty leaf table B-tree for `user_data`
+    db[PAGE_SIZE] = 0x0d;
+    db
+}
+
+#[test]
+fn doctor_and_gate_reject_foreign_sqlite_db_without_mutating_a_single_byte()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_temp_dir("foreign-db");
+    let ws_dir = root.join("ws");
+    let layout = init_test_workspace(&ws_dir, false)?;
+    let ws = path_str(&ws_dir);
+
+    // Replace workspace.sqlite with a foreign SQLite DB containing only `user_data`
+    let _ = fs::remove_file(ws_dir.join("workspace.sqlite-wal"));
+    let _ = fs::remove_file(ws_dir.join("workspace.sqlite-shm"));
+    let foreign_bytes = build_foreign_sqlite_db_bytes();
+    fs::write(&layout.db_file, &foreign_bytes)?;
+
+    let doc_out = run_penta_with_path(&["doctor", "--workspace", &ws, "--json"], OsStr::new(""))?;
+    assert_eq!(
+        doc_out.status.code(),
+        Some(1),
+        "foreign SQLite DB must fail penta doctor; stdout={} stderr={}",
+        stdout_str(&doc_out),
+        stderr_str(&doc_out)
+    );
+    let doc_json: Value = serde_json::from_str(&stdout_str(&doc_out))?;
+    assert_eq!(doc_json["overall"], "Fail");
+    let db_check = find_check(&doc_json, "sqlite.database")?;
+    assert_eq!(db_check["status"], "Fail");
+    assert!(
+        db_check["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not a Penta workspace database"),
+        "expected foreign DB rejection message, got: {db_check}"
+    );
+
+    // `penta gate` must also reject the foreign DB with exit 1
+    let gate_out = run_penta(&["gate", "--workspace", &ws, "--fail-on", "high", "--json"])?;
+    assert_eq!(gate_out.status.code(), Some(1));
+
+    // Bit-for-bit unchanged and no WAL/SHM sidecars created
+    let after_bytes = fs::read(&layout.db_file)?;
+    assert_eq!(
+        foreign_bytes, after_bytes,
+        "foreign workspace.sqlite MUST remain bit-for-bit unchanged"
+    );
+    assert!(
+        !ws_dir.join("workspace.sqlite-wal").exists(),
+        "doctor/gate must not create -wal on foreign DB"
+    );
+    assert!(
+        !ws_dir.join("workspace.sqlite-shm").exists(),
+        "doctor/gate must not create -shm on foreign DB"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_gate_succeed_on_readonly_0400_delete_mode_db_without_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_temp_dir("readonly-delete-db");
+    let ws_dir = root.join("ws");
+    let layout = init_test_workspace(&ws_dir, false)?;
+    let ws = path_str(&ws_dir);
+
+    // Seed an open High finding and close cleanly so WAL is checkpointed into workspace.sqlite
+    {
+        let store = WorkspaceStore::open(&layout.db_file)?;
+        seed_finding(&store, "F-RO-HIGH", "high", "verified")?;
+    }
+    assert!(
+        !ws_dir.join("workspace.sqlite-wal").exists(),
+        "clean close should checkpoint WAL"
+    );
+
+    // Switch header journal format version bytes [18..20] to DELETE mode ([1, 1]) and lock 0o400
+    let mut before_bytes = fs::read(&layout.db_file)?;
+    before_bytes[18] = 1;
+    before_bytes[19] = 1;
+    fs::write(&layout.db_file, &before_bytes)?;
+    fs::set_permissions(&layout.db_file, fs::Permissions::from_mode(0o400))?;
+
+    // 1. `penta doctor` must pass sqlite checks and exit 0
+    let doc_out = run_penta_with_path(&["doctor", "--workspace", &ws, "--json"], OsStr::new(""))?;
+    assert_eq!(
+        doc_out.status.code(),
+        Some(0),
+        "0o400 DELETE-mode Penta DB must succeed in penta doctor; stdout={} stderr={}",
+        stdout_str(&doc_out),
+        stderr_str(&doc_out)
+    );
+    let doc_json: Value = serde_json::from_str(&stdout_str(&doc_out))?;
+    assert_eq!(doc_json["fail_count"], 0);
+    assert_eq!(find_check(&doc_json, "sqlite.database")?["status"], "Pass");
+    assert_eq!(
+        find_check(&doc_json, "sqlite.permissions")?["status"],
+        "Pass"
+    );
+
+    // 2. `penta gate --fail-on high` must read the open High finding and exit 2
+    let gate_out = run_penta(&["gate", "--workspace", &ws, "--fail-on", "high", "--json"])?;
+    assert_eq!(
+        gate_out.status.code(),
+        Some(2),
+        "0o400 DELETE-mode Penta DB with open High finding must exit 2; stdout={} stderr={}",
+        stdout_str(&gate_out),
+        stderr_str(&gate_out)
+    );
+    let gate_json: Value = serde_json::from_str(&stdout_str(&gate_out))?;
+    assert_eq!(gate_json["breached"], true);
+    assert_eq!(gate_json["breaching_count"], 1);
+
+    // 3. Verify workspace.sqlite is bit-for-bit identical (still DELETE mode [1, 1], no -wal/-shm)
+    let after_bytes = fs::read(&layout.db_file)?;
+    assert_eq!(
+        before_bytes, after_bytes,
+        "0o400 DELETE-mode workspace.sqlite MUST remain bit-for-bit unchanged"
+    );
+    assert!(!ws_dir.join("workspace.sqlite-wal").exists());
+    assert!(!ws_dir.join("workspace.sqlite-shm").exists());
+
+    // Restore write bit before cleanup
+    let _ = fs::set_permissions(&layout.db_file, fs::Permissions::from_mode(0o600));
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn doctor_redacts_secret_placed_in_manifest_name_field() -> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_temp_dir("secret-in-name");
+    let ws_dir = root.join("ws");
+    let layout = init_test_workspace(&ws_dir, false)?;
+
+    let synthetic_secret = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+    let yaml = format!(
+        "apiVersion: penta/v1\nname: {synthetic_secret}\nmode: guided_learn\nscope:\n  allow:\n    - 127.0.0.1\n  deny: []\n  allow_loopback_lab: true\n  passive_only_lock: false\nplugins: []\n"
+    );
+    fs::write(&layout.config_file, yaml)?;
+
+    let ws = path_str(&ws_dir);
+    let out = run_penta_with_path(&["doctor", "--workspace", &ws, "--json"], OsStr::new(""))?;
+    assert_eq!(out.status.code(), Some(1));
+
+    let stdout = stdout_str(&out);
+    let stderr = stderr_str(&out);
+    assert!(
+        !stdout.contains(&synthetic_secret),
+        "raw credential in manifest.name MUST NEVER appear in stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains(&synthetic_secret),
+        "raw credential in manifest.name MUST NEVER appear in stderr: {stderr}"
+    );
+
+    let report: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(report["overall"], "Fail");
+    assert_eq!(
+        find_check(&report, "config.secret_hygiene")?["status"],
+        "Fail"
+    );
+    let manifest_check = find_check(&report, "config.manifest")?;
+    assert!(
+        manifest_check["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<redacted>"),
+        "expected redacted manifest name in config.manifest summary: {manifest_check}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn export_fail_on_refuses_symlinked_sqlite_with_exit_code_1()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("export-symlink");
+    let ws_dir = root.join("ws");
+    let layout = init_test_workspace(&ws_dir, false)?;
+    let external_db = root.join("real.sqlite");
+    fs::rename(&layout.db_file, &external_db)?;
+    symlink(&external_db, &layout.db_file)?;
+
+    let out = run_penta(&[
+        "export",
+        "--workspace",
+        &path_str(&ws_dir),
+        "--format",
+        "json",
+        "--fail-on",
+        "high",
+    ])?;
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "penta export --fail-on against symlinked workspace.sqlite must exit 1; stdout={} stderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
