@@ -10,7 +10,11 @@ pub mod mcp_http;
 pub mod registry;
 pub mod runner;
 
-pub use custom_tool::{CustomToolDryRunResult, CustomToolTemplate, dry_run_custom_tool};
+pub use custom_tool::{
+    CustomToolDryRunResult, CustomToolExecResult, CustomToolTemplate,
+    DEFAULT_CUSTOM_TOOL_TIMEOUT_MS, MAX_CUSTOM_TOOL_OUTPUT_BYTES, MAX_CUSTOM_TOOL_TIMEOUT_MS,
+    MAX_SCHEMA_DEPTH, dry_run_custom_tool, execute_custom_tool, validate_params_against_schema,
+};
 pub use installer::{
     InstallError, InstalledArtifact, PluginExecutionReport, current_platform_key,
     execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe, install_artifact_bytes,
