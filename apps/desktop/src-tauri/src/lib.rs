@@ -297,6 +297,7 @@ struct ValidatedCustomTool {
     record: CustomToolRecord,
     template: CustomToolTemplate,
     dry_run: CustomToolDryRunResult,
+    command_argv: Option<(String, Vec<String>)>,
 }
 
 fn validate_custom_tool_name(tool_name: &str) -> Result<(), String> {
@@ -514,6 +515,146 @@ fn cap_output_utf8(raw: &str, max_bytes: usize) -> (String, bool) {
     (raw[..end].to_string(), true)
 }
 
+fn is_forbidden_shell_interpreter(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let trimmed = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        trimmed,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn validate_command_arg_scalar(key: &str, val: &Value) -> Result<String, String> {
+    let scalar = match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            return Err(format!(
+                "custom command tool argument '{key}' must be a scalar string, number, or boolean"
+            ));
+        }
+    };
+    if scalar.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\0' | '\r'
+                    | '\n'
+                    | '\t'
+                    | ' '
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '#'
+            )
+    }) {
+        return Err(format!(
+            "custom command tool argument '{key}' contains disallowed whitespace, control, or shell metacharacters"
+        ));
+    }
+    Ok(scalar)
+}
+
+fn quote_for_policy_eval(token: &str) -> String {
+    if token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | '\\' | '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '#'
+                )
+        })
+    {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    } else {
+        token.to_string()
+    }
+}
+
+fn render_validated_custom_command(
+    tool_name: &str,
+    template_target: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<(String, Vec<String>, String), String> {
+    let parsed = parse_shell_commands(template_target)
+        .map_err(|e| format!("failed to parse custom tool command template '{tool_name}': {e}"))?;
+    if parsed.len() != 1 {
+        return Err(format!(
+            "custom command tool '{tool_name}' template must parse to a single simple command (found {})",
+            parsed.len()
+        ));
+    }
+    let Some(cmd) = parsed.into_iter().next() else {
+        return Err(format!(
+            "custom command tool '{tool_name}' template resolved to empty command"
+        ));
+    };
+    if cmd.program.is_empty() || cmd.program.contains("{{") || cmd.program.contains("}}") {
+        return Err(format!(
+            "custom command tool '{tool_name}' program must be a static executable without template placeholders"
+        ));
+    }
+    if is_forbidden_shell_interpreter(&cmd.program) {
+        return Err(format!(
+            "custom command tool '{tool_name}' cannot execute shell interpreter '{}'",
+            cmd.program
+        ));
+    }
+
+    let mut safe_params = BTreeMap::new();
+    for (key, val) in params {
+        safe_params.insert(key.clone(), validate_command_arg_scalar(key, val)?);
+    }
+
+    let mut rendered_args = Vec::with_capacity(cmd.args.len());
+    for token in &cmd.args {
+        let mut rendered = token.clone();
+        for (key, val) in &safe_params {
+            let placeholder = format!("{{{{{key}}}}}");
+            if token == &placeholder && val.starts_with('-') {
+                return Err(format!(
+                    "custom command tool argument '{key}' cannot start with '-' in standalone argument position"
+                ));
+            }
+            if rendered.contains(&placeholder) {
+                rendered = rendered.replace(&placeholder, val);
+            }
+        }
+        if rendered.contains("{{") || rendered.contains("}}") {
+            return Err(format!(
+                "custom command tool '{tool_name}' has unresolved placeholder in argument '{rendered}'"
+            ));
+        }
+        rendered_args.push(rendered);
+    }
+
+    let mut policy_parts = Vec::with_capacity(1 + rendered_args.len());
+    policy_parts.push(quote_for_policy_eval(&cmd.program));
+    for arg in &rendered_args {
+        policy_parts.push(quote_for_policy_eval(arg));
+    }
+    let rendered_for_policy = policy_parts.join(" ");
+
+    Ok((cmd.program, rendered_args, rendered_for_policy))
+}
+
 fn validate_custom_tool_execution(
     workspace_dir: &Path,
     store: &WorkspaceStore,
@@ -557,17 +698,32 @@ fn validate_custom_tool_execution(
     }
 
     let params = validate_custom_tool_arguments(&record.schema_json, arguments)?;
-    if record.kind.eq_ignore_ascii_case("command") {
-        for (key, val) in &params {
-            if let Some(s) = val.as_str()
-                && s.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
-            {
+
+    let command_argv = if record.kind.eq_ignore_ascii_case("command") {
+        let (program, args, rendered_for_policy) =
+            render_validated_custom_command(tool_name, &template.target, &params)?;
+        match evaluate_shell_command(&rendered_for_policy) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::RequireApproval { reason } => {
                 return Err(format!(
-                    "custom tool argument '{key}' contains disallowed control or newline characters"
+                    "custom tool '{tool_name}' blocked by policy (ask): {reason}"
+                ));
+            }
+            PolicyDecision::Deny { reason } => {
+                return Err(format!(
+                    "custom tool '{tool_name}' blocked by policy (deny): {reason}"
                 ));
             }
         }
-    }
+        Some((program, args))
+    } else if record.kind.eq_ignore_ascii_case("http") {
+        None
+    } else {
+        return Err(format!(
+            "unsupported custom tool kind '{}' for '{tool_name}'",
+            record.kind
+        ));
+    };
 
     let dry_run = dry_run_custom_tool(&record.kind, &template, &params, scope);
     if dry_run.policy_decision != "allow" {
@@ -579,20 +735,6 @@ fn validate_custom_tool_execution(
 
     if record.kind.eq_ignore_ascii_case("http") {
         validate_outbound_endpoint_against_scope(&dry_run.rendered_target, scope, "custom tool")?;
-    } else if record.kind.eq_ignore_ascii_case("command") {
-        let parsed = parse_shell_commands(&dry_run.rendered_target)
-            .map_err(|e| format!("failed to parse custom tool command '{tool_name}': {e}"))?;
-        if parsed.len() != 1 {
-            return Err(format!(
-                "custom command tool '{tool_name}' must resolve to a single simple command (found {})",
-                parsed.len()
-            ));
-        }
-    } else {
-        return Err(format!(
-            "unsupported custom tool kind '{}' for '{tool_name}'",
-            record.kind
-        ));
     }
 
     Ok(ValidatedCustomTool {
@@ -600,6 +742,7 @@ fn validate_custom_tool_execution(
         record,
         template,
         dry_run,
+        command_argv,
     })
 }
 
@@ -652,11 +795,9 @@ async fn execute_custom_tool_in_workspace(
         });
     }
 
-    let parsed = parse_shell_commands(&validated.dry_run.rendered_target)
-        .map_err(|e| format!("failed to parse custom tool command '{tool_name}': {e}"))?;
-    let Some(cmd) = parsed.into_iter().next() else {
+    let Some((program, args)) = validated.command_argv else {
         return Err(format!(
-            "custom command tool '{tool_name}' resolved to empty command"
+            "custom command tool '{tool_name}' missing validated argv"
         ));
     };
 
@@ -668,7 +809,7 @@ async fn execute_custom_tool_in_workspace(
     profile.timeout_secs = CUSTOM_TOOL_TIMEOUT_SECS;
     profile.max_output_bytes = MAX_CUSTOM_TOOL_OUTPUT_BYTES;
 
-    let outcome = run_sandboxed_command(&cmd.program, &cmd.args, &profile)
+    let outcome = run_sandboxed_command(&program, &args, &profile)
         .await
         .map_err(|e| format!("custom tool '{tool_name}' execution failed: {e}"))?;
     let (stdout, out_trunc) = cap_output_utf8(&outcome.stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
@@ -6968,6 +7109,157 @@ mod tests {
         assert!(truncated);
         assert!(capped.len() <= MAX_CUSTOM_TOOL_OUTPUT_BYTES);
         assert!(capped.ends_with('🦀'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_custom_tool_blocks_argument_flag_and_shell_injection() {
+        let dir = unique_test_dir("custom-tool-injection");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+
+        let save_cmd_tool = |id: &str, target: &str| {
+            store
+                .upsert_custom_tool(&CustomToolRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: "Command tool security fixture".to_string(),
+                    kind: "command".to_string(),
+                    schema_json: "{}".to_string(),
+                    template_json: serde_json::json!({
+                        "method": "GET",
+                        "target": target,
+                        "body": ""
+                    })
+                    .to_string(),
+                    enabled: true,
+                    updated_at_ms: 1_000,
+                })
+                .expect("save command fixture");
+        };
+
+        save_cmd_tool("curl_probe", "curl -sI {{url}} --max-time 5");
+        save_cmd_tool("placeholder_prog", "{{bin}} --version");
+        save_cmd_tool("sh_prog", "sh -c {{arg}}");
+        save_cmd_tool("bash_prog", "/bin/bash -c {{arg}}");
+        save_cmd_tool("pwsh_prog", "pwsh -c {{arg}}");
+        save_cmd_tool("cmd_prog", "cmd.exe /c {{arg}}");
+        save_cmd_tool("unresolved_arg", "curl -sI {{url}} {{missing}}");
+
+        // Benign scalar argument succeeds and substitutes strictly per-argv token
+        let valid = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &scope,
+            "curl_probe",
+            &serde_json::json!({ "url": "http://127.0.0.1:3000/api/invoices/101" }),
+            None,
+        )
+        .expect("benign URL scalar must pass");
+        assert_eq!(
+            valid.command_argv,
+            Some((
+                "curl".to_string(),
+                vec![
+                    "-sI".to_string(),
+                    "http://127.0.0.1:3000/api/invoices/101".to_string(),
+                    "--max-time".to_string(),
+                    "5".to_string(),
+                ],
+            ))
+        );
+
+        // Space/flag injection, leading-dash option injection, quote breakout, comment truncation,
+        // and all shell metacharacters must be rejected fail-closed
+        let hostile_strings = [
+            "http://127.0.0.1:3000 -o pwn.txt",
+            "-o",
+            "--output=/tmp/pwn.txt",
+            "foo' -o pwn 'bar",
+            "foo\" -o pwn \"bar",
+            "http://127.0.0.1:3000#comment",
+            "http://127.0.0.1:3000;id",
+            "http://127.0.0.1:3000&&whoami",
+            "http://127.0.0.1:3000|cat",
+            "$(id)",
+            "`id`",
+            "http://127.0.0.1:3000>/tmp/out",
+            "http://127.0.0.1:3000</etc/passwd",
+            "foo\\bar",
+            "foo\tbar",
+            "foo\nbar",
+            "foo\0bar",
+        ];
+        for payload in hostile_strings {
+            assert!(
+                validate_custom_tool_execution(
+                    &dir,
+                    &store,
+                    &scope,
+                    "curl_probe",
+                    &serde_json::json!({ "url": payload }),
+                    None,
+                )
+                .is_err(),
+                "expected hostile payload '{payload}' to be rejected"
+            );
+        }
+
+        // Non-scalar JSON arguments (object, array, null) must be rejected fail-closed
+        for non_scalar in [
+            serde_json::json!({ "url": { "nested": "obj" } }),
+            serde_json::json!({ "url": ["http://127.0.0.1:3000", "-o", "pwn"] }),
+            serde_json::json!({ "url": null }),
+        ] {
+            assert!(
+                validate_custom_tool_execution(&dir, &store, &scope, "curl_probe", &non_scalar, None)
+                    .is_err(),
+                "expected non-scalar JSON argument '{non_scalar}' to be rejected"
+            );
+        }
+
+        // Placeholder in program must be rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &scope,
+                "placeholder_prog",
+                &serde_json::json!({ "bin": "echo" }),
+                None,
+            )
+            .is_err()
+        );
+
+        // Shell interpreters as program must be rejected (both bare and full path)
+        for interp_tool in ["sh_prog", "bash_prog", "pwsh_prog", "cmd_prog"] {
+            assert!(
+                validate_custom_tool_execution(
+                    &dir,
+                    &store,
+                    &scope,
+                    interp_tool,
+                    &serde_json::json!({ "arg": "ok" }),
+                    None,
+                )
+                .is_err(),
+                "expected shell interpreter tool '{interp_tool}' to be rejected"
+            );
+        }
+
+        // Unresolved template placeholders must be rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &scope,
+                "unresolved_arg",
+                &serde_json::json!({ "url": "http://127.0.0.1:3000" }),
+                None,
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
