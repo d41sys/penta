@@ -466,6 +466,20 @@ fn canary_correlator_enforces_limits_validation_and_honeytoken_bridge() -> TestR
         Err(SweeperError::InvalidCanary(_))
     ));
 
+    let mut correlator = CanaryTripwireCorrelator::new();
+    let empty_id_canary = RegisteredCanary {
+        canary_id: "   ".to_string(),
+        label: "blank-id".to_string(),
+        workspace_id: "ws".to_string(),
+        deployed_surface: "env".to_string(),
+        token_fingerprint_hex: fingerprint_canary_token("valid-token-123"),
+        created_at_ms: 1,
+    };
+    assert!(matches!(
+        correlator.register(empty_id_canary),
+        Err(SweeperError::InvalidCanary(_))
+    ));
+
     let bad_canary = RegisteredCanary {
         canary_id: "bad-hex".to_string(),
         label: "bad".to_string(),
@@ -610,7 +624,7 @@ fn exposure_auditor_detects_scanner_and_vault_fingerprints_with_zero_secret_leak
         assert!(!report_json.contains(secret.as_str()));
     }
     for finding in &report.findings {
-        assert!(finding.redacted_context.contains("[REDACTED:"));
+        assert!(finding.redacted_context.contains("[REDACTED]"));
     }
 
     Ok(())
@@ -761,6 +775,126 @@ fn exposure_auditor_validates_fingerprints_and_workspace_roots() -> TestResult {
         audit_workspace_exposures(&[("missing".to_string(), missing)], &[]),
         Err(SweeperError::WorkspaceIo { workspace, .. }) if workspace == "missing"
     ));
+
+    Ok(())
+}
+
+#[test]
+fn exposure_auditor_never_leaks_nested_partial_or_adjacent_secrets_in_redacted_context()
+-> TestResult {
+    let ws = TempDirGuard::new("ws-zero-leak-regressions")?;
+
+    // 1. Vault secret wrapping an inner scanner pattern (e.g., AWS Access Key ID).
+    let inner_aws = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+    let compound_tail = "SecretTail99";
+    let compound_vault_secret = format!("prod-{inner_aws}-{compound_tail}");
+    let fp_compound =
+        VaultSecretFingerprint::from_secret("prod/compound/token", &compound_vault_secret)?;
+
+    // 2. Single-line >120-char assignment secret (exceeding 96-char SEC-GENERIC-ASSIGN capture),
+    //    plus single-line PEM private key body and single-line GCP service account JSON body.
+    let long_tail = "UnmatchedLongSecretTailZZ99887766554433";
+    let overlong_secret = format!(
+        "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2G3h4I5j6K7l8M9n0P1q2R3s4T5u6V7w8X9y0{long_tail}"
+    );
+    let pem_body_secret = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDummyPrivateBody77";
+    let gcp_priv_key_fragment = "gcp_private_key_id_9a8b7c6d5e4f3a2b1c0d";
+
+    // 3. Adjacent un-fingerprinted secrets sharing a line with a detected pattern.
+    let adjacent_aws_secret = format!("SuperAdjacent{}", "SecretValue1234567890");
+    let adjacent_basic_pass = "MyBasicPass987!";
+    let gh_pat = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+
+    fs::write(
+        ws.path().join("tricky_leaks.env"),
+        format!(
+            concat!(
+                "COMPOUND={compound}\n",
+                "api_key={overlong}\n",
+                "PEM=\"-----BEGIN RSA PRIVATE KEY-----\\n{pem_body}\\n-----END RSA PRIVATE KEY-----\"\n",
+                "GCP={{\"type\": \"service_account\", \"private_key_id\": \"{gcp_id}\", \"private_key\": \"{pem_body}\"}}\n",
+                "AWS_ACCESS_KEY_ID={aws} AWS_SECRET_ACCESS_KEY={adj_aws}\n",
+                "curl -u admin:{basic_pass} -H \"Authorization: Bearer {gh}\" https://api.internal/v1\n",
+            ),
+            compound = compound_vault_secret,
+            overlong = overlong_secret,
+            pem_body = pem_body_secret,
+            gcp_id = gcp_priv_key_fragment,
+            aws = inner_aws,
+            adj_aws = adjacent_aws_secret,
+            basic_pass = adjacent_basic_pass,
+            gh = gh_pat,
+        ),
+    )?;
+
+    let report = audit_workspace_exposures(
+        &[("regression".to_string(), ws.path().to_path_buf())],
+        &[fp_compound],
+    )?;
+
+    // Confirm all expected detectors fired across all 6 lines.
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 1
+            && f.detector == ExposureDetector::VaultFingerprintMatch("prod/compound/token".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 1
+            && f.detector == ExposureDetector::ScannerPattern("SEC-AWS-ACCESS-KEY".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 2
+            && f.detector == ExposureDetector::ScannerPattern("SEC-GENERIC-ASSIGN".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 3
+            && f.detector == ExposureDetector::ScannerPattern("SEC-PRIVATE-KEY".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 4
+            && f.detector == ExposureDetector::ScannerPattern("SEC-GCP-SERVICE-ACCOUNT".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 5
+            && f.detector == ExposureDetector::ScannerPattern("SEC-AWS-ACCESS-KEY".into())
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.line_number == 6
+            && f.detector == ExposureDetector::ScannerPattern("SEC-GITHUB-PAT".into())
+    }));
+
+    // Verify ZERO raw secret material or adjacent secret fragments appear in any finding, Debug, or JSON.
+    let report_debug = format!("{report:?}");
+    let report_json = serde_json::to_string(&report)?;
+    let forbidden_substrings = [
+        inner_aws.as_str(),
+        compound_tail,
+        compound_vault_secret.as_str(),
+        long_tail,
+        overlong_secret.as_str(),
+        pem_body_secret,
+        gcp_priv_key_fragment,
+        adjacent_aws_secret.as_str(),
+        adjacent_basic_pass,
+        gh_pat.as_str(),
+    ];
+
+    for forbidden in forbidden_substrings {
+        assert!(
+            !report_debug.contains(forbidden),
+            "secret fragment leaked in Debug output"
+        );
+        assert!(
+            !report_json.contains(forbidden),
+            "secret fragment leaked in JSON output"
+        );
+        for finding in &report.findings {
+            assert!(
+                !finding.redacted_context.contains(forbidden),
+                "secret fragment leaked in redacted_context"
+            );
+            assert!(finding.redacted_context.contains("[REDACTED]"));
+        }
+    }
 
     Ok(())
 }

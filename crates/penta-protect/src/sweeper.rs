@@ -12,11 +12,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -46,8 +49,61 @@ pub const MIN_SECRET_FINGERPRINT_LEN: usize = 12;
 
 const CANARY_FINGERPRINT_DOMAIN: &[u8] = b"penta-canary-fp-v1\0";
 const VAULT_SECRET_FINGERPRINT_DOMAIN: &[u8] = b"penta-vault-secret-fp-v1\0";
-const REDACTED_VAULT_SECRET_TAG: &str = "[REDACTED:VAULT_SECRET]";
-const MAX_REDACTED_CONTEXT_CHARS: usize = 160;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_ELOOP: i32 = 62;
+#[cfg(target_os = "linux")]
+const UNIX_ELOOP: i32 = 40;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_ELOOP: i32 = -1;
 
 /// Errors returned by the lease sweeper, canary correlator, and exposure auditor.
 ///
@@ -98,20 +154,13 @@ impl AlertSeverity {
     }
 }
 
-/// Constant-time byte-slice comparison using bitwise XOR accumulation.
+/// Constant-time byte-slice comparison backed by [`subtle::ConstantTimeEq`].
 ///
 /// Compares every byte of equal-length slices without short-circuiting and without `unsafe`.
 /// Returns `false` if the two slices have different lengths.
 #[must_use]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    std::hint::black_box(diff) == 0
+    bool::from(a.ct_eq(b))
 }
 
 fn decode_digest_32(hex_str: &str) -> Option<Zeroizing<[u8; 32]>> {
@@ -572,6 +621,11 @@ impl CanaryTripwireCorrelator {
     }
 
     pub fn register(&mut self, canary: RegisteredCanary) -> Result<(), SweeperError> {
+        if canary.canary_id.trim().is_empty() {
+            return Err(SweeperError::InvalidCanary(
+                "canary_id must not be empty".to_string(),
+            ));
+        }
         if decode_digest_32(&canary.token_fingerprint_hex).is_none() {
             return Err(SweeperError::InvalidDigestHex {
                 context: canary.canary_id,
@@ -1064,7 +1118,8 @@ fn walk_workspace_iteratively(
                 continue;
             }
 
-            let Some(text) = read_bounded_utf8_file(workspace_name, &entry_path, report)? else {
+            let Some(text) = read_bounded_utf8_file(workspace_name, &entry_path, &meta, report)?
+            else {
                 continue;
             };
 
@@ -1074,7 +1129,7 @@ fn walk_workspace_iteratively(
                 scanner,
                 workspace_name,
                 &rel_path,
-                &text,
+                text.as_str(),
                 compiled_fps,
                 &mut report.findings,
             );
@@ -1092,16 +1147,59 @@ fn walk_workspace_iteratively(
 fn read_bounded_utf8_file(
     workspace_name: &str,
     path: &Path,
+    pre_meta: &fs::Metadata,
     report: &mut WorkspaceExposureReport,
-) -> Result<Option<String>, SweeperError> {
-    let file = fs::File::open(path).map_err(|source| SweeperError::WorkspaceIo {
-        workspace: workspace_name.to_string(),
-        path: path.display().to_string(),
-        source,
-    })?;
+) -> Result<Option<Zeroizing<String>>, SweeperError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+            opts.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+        }
+    }
 
-    // Guard against TOCTOU file growth beyond MAX_AUDIT_FILE_BYTES by reading at most limit + 1 bytes.
-    let mut bytes = Vec::new();
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(source) => {
+            #[cfg(unix)]
+            if UNIX_ELOOP >= 0 && source.raw_os_error() == Some(UNIX_ELOOP) {
+                report.skipped_symlinks += 1;
+                return Ok(None);
+            }
+            return Err(SweeperError::WorkspaceIo {
+                workspace: workspace_name.to_string(),
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+
+    // Re-validate the opened file descriptor to defeat TOCTOU symlink/FIFO swaps.
+    let fd_meta = file
+        .metadata()
+        .map_err(|source| SweeperError::WorkspaceIo {
+            workspace: workspace_name.to_string(),
+            path: path.display().to_string(),
+            source,
+        })?;
+    if !fd_meta.file_type().is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    if (fd_meta.dev(), fd_meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+        return Ok(None);
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+
+    if fd_meta.len() > MAX_AUDIT_FILE_BYTES {
+        report.skipped_oversized += 1;
+        return Ok(None);
+    }
+
+    // Guard against concurrent file growth beyond MAX_AUDIT_FILE_BYTES by reading at most limit + 1 bytes.
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| SweeperError::WorkspaceIo {
@@ -1120,9 +1218,12 @@ fn read_bounded_utf8_file(
         return Ok(None);
     }
 
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(Some(text)),
-        Err(_) => {
+    let raw_vec = std::mem::take(&mut *bytes);
+    match String::from_utf8(raw_vec) {
+        Ok(text) => Ok(Some(Zeroizing::new(text))),
+        Err(err) => {
+            let mut invalid = err.into_bytes();
+            invalid.zeroize();
             report.skipped_binary += 1;
             Ok(None)
         }
@@ -1147,17 +1248,16 @@ fn scan_file_lines(
 ) {
     for (idx, line) in text.lines().enumerate() {
         let line_number = idx + 1;
+        let line_len = line.len();
         let scanner_hits =
             scanner.scan_text(line, ScanSurface::RepositoryFile, relative_path, None, None);
 
         // Match whitespace/quote/delimiter-delimited candidate tokens against Vault fingerprints.
         let mut matched_secret_refs: BTreeSet<&str> = BTreeSet::new();
-        let mut matched_raw_tokens: Vec<Zeroizing<String>> = Vec::new();
 
         if !compiled_fps.is_empty() {
             let candidates = extract_candidate_tokens(line);
             for token in candidates {
-                let mut token_matched = false;
                 if token.len() < MIN_SECRET_FINGERPRINT_LEN {
                     continue;
                 }
@@ -1165,11 +1265,7 @@ fn scan_file_lines(
                 for fp in compiled_fps {
                     if token.len() >= fp.min_token_len && ct_eq_bytes(&digest[..], &fp.digest[..]) {
                         matched_secret_refs.insert(fp.secret_ref);
-                        token_matched = true;
                     }
-                }
-                if token_matched {
-                    matched_raw_tokens.push(Zeroizing::new(token.to_string()));
                 }
             }
         }
@@ -1178,22 +1274,19 @@ fn scan_file_lines(
             continue;
         }
 
-        let redacted_context = build_redacted_context(scanner, line, &matched_raw_tokens);
-        // Explicitly wipe temporary matched token copies as soon as redaction completes.
-        drop(matched_raw_tokens);
-
         let mut seen_detectors: BTreeSet<ExposureDetector> = BTreeSet::new();
 
         for hit in scanner_hits {
             let detector = ExposureDetector::ScannerPattern(hit.detector_id);
             if seen_detectors.insert(detector.clone()) {
+                let redacted_context = build_redacted_context(line_number, line_len, &detector);
                 out.push(ExposureFinding {
                     workspace_name: workspace_name.to_string(),
                     relative_path: relative_path.to_string(),
                     line_number,
                     detector,
                     severity: AlertSeverity::from_scanner_label(&hit.severity),
-                    redacted_context: redacted_context.clone(),
+                    redacted_context,
                 });
             }
         }
@@ -1201,13 +1294,14 @@ fn scan_file_lines(
         for secret_ref in matched_secret_refs {
             let detector = ExposureDetector::VaultFingerprintMatch(secret_ref.to_string());
             if seen_detectors.insert(detector.clone()) {
+                let redacted_context = build_redacted_context(line_number, line_len, &detector);
                 out.push(ExposureFinding {
                     workspace_name: workspace_name.to_string(),
                     relative_path: relative_path.to_string(),
                     line_number,
                     detector,
                     severity: AlertSeverity::Critical,
-                    redacted_context: redacted_context.clone(),
+                    redacted_context,
                 });
             }
         }
@@ -1257,32 +1351,25 @@ fn extract_candidate_tokens<'a>(line: &'a str) -> Vec<&'a str> {
     out
 }
 
+/// Build strictly non-secret structural metadata context for an [`ExposureFinding`].
+///
+/// Never copies raw line text, values, quoted literals, URLs, or adjacent tokens so that
+/// partial matches, nested secrets, and adjacent un-fingerprinted credentials cannot leak.
 fn build_redacted_context(
-    scanner: &SecretScanner,
-    line: &str,
-    matched_vault_tokens: &[Zeroizing<String>],
+    line_number: usize,
+    line_len: usize,
+    detector: &ExposureDetector,
 ) -> String {
-    let (mut scrubbed, _) = scanner.redact_text_for_export(line);
-
-    // Replace matched vault tokens longest-first so substrings never leave partial secret fragments.
-    let mut sorted_tokens: Vec<&str> = matched_vault_tokens.iter().map(|t| t.as_str()).collect();
-    sorted_tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    for tok in sorted_tokens {
-        if !tok.is_empty() && scrubbed.contains(tok) {
-            scrubbed = scrubbed.replace(tok, REDACTED_VAULT_SECRET_TAG);
+    match detector {
+        ExposureDetector::ScannerPattern(id) => {
+            format!(
+                "line {line_number}: scanner pattern '{id}' detected ([REDACTED], line_len={line_len})"
+            )
         }
-    }
-
-    let trimmed = scrubbed.trim();
-    truncate_utf8_chars(trimmed, MAX_REDACTED_CONTEXT_CHARS)
-}
-
-fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
-    let mut chars = input.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}...")
-    } else {
-        prefix
+        ExposureDetector::VaultFingerprintMatch(secret_ref) => {
+            format!(
+                "line {line_number}: vault secret '{secret_ref}' detected ([REDACTED], line_len={line_len})"
+            )
+        }
     }
 }
