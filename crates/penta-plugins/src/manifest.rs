@@ -2,11 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use penta_policy::ActionRisk;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
+
+const ALLOWED_NETWORK_MODES: &[&str] = &["proxy_required", "none"];
+const ALLOWED_FILESYSTEM_MODES: &[&str] = &["workspace_ro", "workspace_rw", "none"];
+const ALLOWED_MCP_TRANSPORTS: &[&str] = &["stdio", "streamable-http", "sse"];
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -176,13 +181,183 @@ fn has_unsupported_archive_ext(url: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+fn is_valid_plugin_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_strict_relative_path(raw: &str, field: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if raw != raw.trim() {
+        return Err(format!(
+            "{field} must not have leading or trailing whitespace"
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!(
+            "{field} must not contain control characters or NUL bytes"
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(format!("{field} must not contain backslashes"));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(format!(
+            "{field} must be a relative file path without leading or trailing '/'"
+        ));
+    }
+    if has_windows_drive_prefix(raw) {
+        return Err(format!("{field} must not contain a drive prefix"));
+    }
+    if raw.split('/').any(str::is_empty) {
+        return Err(format!("{field} must not contain empty path segments"));
+    }
+
+    let mut has_normal = false;
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "{field} must be a strict relative path without '..' or root/prefix components"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("{field} must reference a file path"));
+    }
+    Ok(())
+}
+
+fn validate_binary_entrypoint(entrypoint: &str) -> Result<(), String> {
+    validate_strict_relative_path(entrypoint, "runtime.binary.entrypoint")?;
+    if !entrypoint
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        return Err(
+            "runtime.binary.entrypoint may only contain ASCII letters, digits, '/', '.', '_', and '-'"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_artifact_url(plat: &str, raw_url: &str) -> Result<(), String> {
+    if raw_url.trim().is_empty()
+        || raw_url != raw_url.trim()
+        || raw_url.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "platform '{plat}' archive URL must be a valid HTTPS URL without whitespace or control characters"
+        ));
+    }
+    let Some(after_scheme) = raw_url.strip_prefix("https://") else {
+        return Err(format!(
+            "platform '{plat}' archive URL '{raw_url}' must use the https:// scheme"
+        ));
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with(['/', '\\']) {
+        return Err(format!(
+            "platform '{plat}' archive URL '{raw_url}' must include a non-empty host"
+        ));
+    }
+    let parsed = Url::parse(raw_url).map_err(|e| {
+        format!("platform '{plat}' archive URL '{raw_url}' is not a valid URL: {e}")
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "platform '{plat}' archive URL '{raw_url}' must use the https scheme"
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!(
+            "platform '{plat}' archive URL '{raw_url}' must include a non-empty host"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "platform '{plat}' archive URL must not embed credentials"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_contained_guide_path(
+    canonical_dir: &Path,
+    manifest: &PluginManifest,
+) -> Result<PathBuf, ManifestError> {
+    let mut current = canonical_dir.to_path_buf();
+    for comp in Path::new(&manifest.guide).components() {
+        match comp {
+            Component::Normal(part) => {
+                current.push(part);
+                let meta = fs::symlink_metadata(&current)?;
+                if meta.file_type().is_symlink() {
+                    return Err(ManifestError::Invalid {
+                        id: manifest.id.clone(),
+                        reason: format!(
+                            "guide path '{}' must not traverse or point through a symlink",
+                            manifest.guide
+                        ),
+                    });
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ManifestError::Invalid {
+                    id: manifest.id.clone(),
+                    reason: format!("guide path '{}' escapes plugin directory", manifest.guide),
+                });
+            }
+        }
+    }
+
+    let canonical_guide = fs::canonicalize(&current)?;
+    if !canonical_guide.starts_with(canonical_dir) || canonical_guide == canonical_dir {
+        return Err(ManifestError::Invalid {
+            id: manifest.id.clone(),
+            reason: format!(
+                "guide path '{}' resolves outside plugin directory",
+                manifest.guide
+            ),
+        });
+    }
+    if !canonical_guide.is_file() {
+        return Err(ManifestError::Invalid {
+            id: manifest.id.clone(),
+            reason: format!("guide path '{}' must be a regular file", manifest.guide),
+        });
+    }
+    Ok(canonical_guide)
+}
+
 impl PluginManifest {
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<(Self, String), ManifestError> {
         let dir = dir.as_ref();
-        let raw = fs::read_to_string(dir.join("plugin.yaml"))?;
+        let canonical_dir = fs::canonicalize(dir)?;
+        let raw = fs::read_to_string(canonical_dir.join("plugin.yaml"))?;
         let manifest: Self = serde_yaml_ng::from_str(&raw)?;
         manifest.validate()?;
-        let guide = fs::read_to_string(dir.join(&manifest.guide))?;
+        let canonical_guide = resolve_contained_guide_path(&canonical_dir, &manifest)?;
+        let guide = fs::read_to_string(&canonical_guide)?;
         Ok((manifest, guide))
     }
 
@@ -193,16 +368,42 @@ impl PluginManifest {
                 reason: format!("unsupported apiVersion '{}'", self.api_version),
             });
         }
-        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+        if !is_valid_plugin_id(&self.id) {
             return Err(ManifestError::Invalid {
                 id: self.id.clone(),
-                reason: "id and name are required".to_string(),
+                reason: "id must be 1..=64 ASCII characters starting with [a-z0-9] and containing only [a-z0-9_-]".to_string(),
+            });
+        }
+        if self.name.trim().is_empty() {
+            return Err(ManifestError::Invalid {
+                id: self.id.clone(),
+                reason: "name is required".to_string(),
             });
         }
         if self.summary.chars().count() > 120 {
             return Err(ManifestError::Invalid {
                 id: self.id.clone(),
                 reason: "summary must be concise (<= 120 chars)".to_string(),
+            });
+        }
+        if !ALLOWED_NETWORK_MODES.contains(&self.runtime.network.as_str()) {
+            return Err(ManifestError::Invalid {
+                id: self.id.clone(),
+                reason: format!(
+                    "unsupported runtime.network '{}' (expected one of: {})",
+                    self.runtime.network,
+                    ALLOWED_NETWORK_MODES.join(", ")
+                ),
+            });
+        }
+        if !ALLOWED_FILESYSTEM_MODES.contains(&self.runtime.filesystem.as_str()) {
+            return Err(ManifestError::Invalid {
+                id: self.id.clone(),
+                reason: format!(
+                    "unsupported runtime.filesystem '{}' (expected one of: {})",
+                    self.runtime.filesystem,
+                    ALLOWED_FILESYSTEM_MODES.join(", ")
+                ),
             });
         }
         match self.runtime.tier {
@@ -213,27 +414,6 @@ impl PluginManifest {
                         reason: "tier 1 plugin must declare either runtime.binary or runtime.mcp"
                             .to_string(),
                     });
-                }
-                if let Some(bin) = &self.runtime.binary {
-                    for (plat, art) in &bin.artifacts {
-                        if !is_valid_sha256_hex(&art.sha256) {
-                            return Err(ManifestError::Invalid {
-                                id: self.id.clone(),
-                                reason: format!(
-                                    "platform '{plat}' sha256 must be a 64-character lowercase hex digest"
-                                ),
-                            });
-                        }
-                        if has_unsupported_archive_ext(&art.url) {
-                            return Err(ManifestError::Invalid {
-                                id: self.id.clone(),
-                                reason: format!(
-                                    "platform '{plat}' archive URL '{}' uses an unsupported installer format (use .tar.gz, .tgz, .zip, raw binary, or Tier 2 container)",
-                                    art.url
-                                ),
-                            });
-                        }
-                    }
                 }
             }
             2 => {
@@ -266,6 +446,49 @@ impl PluginManifest {
                 });
             }
         }
+        if let Some(bin) = &self.runtime.binary {
+            validate_binary_entrypoint(&bin.entrypoint).map_err(|reason| {
+                ManifestError::Invalid {
+                    id: self.id.clone(),
+                    reason,
+                }
+            })?;
+            for (plat, art) in &bin.artifacts {
+                if !is_valid_sha256_hex(&art.sha256) {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: format!(
+                            "platform '{plat}' sha256 must be a 64-character lowercase hex digest"
+                        ),
+                    });
+                }
+                validate_artifact_url(plat, &art.url).map_err(|reason| ManifestError::Invalid {
+                    id: self.id.clone(),
+                    reason,
+                })?;
+                if has_unsupported_archive_ext(&art.url) {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: format!(
+                            "platform '{plat}' archive URL '{}' uses an unsupported installer format (use .tar.gz, .tgz, .zip, raw binary, or Tier 2 container)",
+                            art.url
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(mcp) = &self.runtime.mcp
+            && !ALLOWED_MCP_TRANSPORTS.contains(&mcp.transport.as_str())
+        {
+            return Err(ManifestError::Invalid {
+                id: self.id.clone(),
+                reason: format!(
+                    "unsupported runtime.mcp.transport '{}' (expected one of: {})",
+                    mcp.transport,
+                    ALLOWED_MCP_TRANSPORTS.join(", ")
+                ),
+            });
+        }
         for action in &self.actions {
             for arg in &action.args_template {
                 let placeholders = extract_template_placeholders(arg).map_err(|reason| {
@@ -287,12 +510,12 @@ impl PluginManifest {
                 }
             }
         }
-        if self.guide.trim().is_empty() {
-            return Err(ManifestError::Invalid {
+        validate_strict_relative_path(&self.guide, "guide").map_err(|reason| {
+            ManifestError::Invalid {
                 id: self.id.clone(),
-                reason: "every plugin must provide a beginner GUIDE.md".to_string(),
-            });
-        }
+                reason,
+            }
+        })?;
         Ok(())
     }
 }
