@@ -17,6 +17,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
+penta-protect = { path = "../penta-protect" }
 rcgen.workspace = true
 regex.workspace = true
 reqwest.workspace = true

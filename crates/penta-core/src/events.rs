@@ -50,6 +50,16 @@ pub enum EventKind {
     MentorExplanationReady,
     AgentToolInvoked,
     AgentTurnCompleted,
+    SecretLeakDetected,
+    SecretBindingAllowed,
+    SecretBindingBlocked,
+    HoneytokenTriggered,
+    WorkflowStarted,
+    WorkflowNodeCompleted,
+    WorkflowPausedForApproval,
+    WorkflowCompleted,
+    WorkflowCleanupFinished,
+    BaselineDeltaDetected,
 }
 
 /// Typed event published across terminal, proxy, plugins, LLM, and Mentor Lens.

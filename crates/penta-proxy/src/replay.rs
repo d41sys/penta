@@ -12,6 +12,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use penta_protect::AgentVaultBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -79,7 +80,47 @@ pub async fn replay_request(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<ReplayResponse, ReplayError> {
-    let parsed = Url::parse(&req.url)
+    replay_request_with_vault(req, policy, store, blobs, bus, None, "operator").await
+}
+
+/// Execute an HTTP/HTTPS replay with optional Zero-Leak `AgentVaultBroker` boundary credential
+/// injection and automatic response/ledger redaction.
+///
+/// Any `{{vault:<key>}}` handles in headers, URL, or body are validated against `ScopePolicy`
+/// AND the secret's `AccessBundle` strictly at the network boundary. Raw injected credentials
+/// are NEVER persisted into SQLite FTS5, BLAKE3 blobs, or returned in `ReplayResponse`.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_request_with_vault(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    vault_broker: Option<&AgentVaultBroker>,
+    actor_label: &str,
+) -> Result<ReplayResponse, ReplayError> {
+    let injected = match vault_broker {
+        Some(broker) => Some(
+            broker
+                .inject_http_request(
+                    actor_label,
+                    &req.method,
+                    &req.url,
+                    &req.headers,
+                    &req.body,
+                    policy,
+                    bus,
+                )
+                .map_err(|e| ReplayError::PolicyDenied(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let wire_url = injected.as_ref().map_or(req.url.as_str(), |i| i.url.as_str());
+    let wire_headers = injected.as_ref().map_or(&req.headers, |i| &i.headers);
+    let wire_body = injected.as_ref().map_or(req.body.as_slice(), |i| i.body.as_slice());
+
+    let parsed = Url::parse(wire_url)
         .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -100,6 +141,13 @@ pub async fn replay_request(
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
+    let stored_path_and_query = Url::parse(&req.url).ok().map_or_else(
+        || path_and_query.clone(),
+        |u| match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_string(),
+        },
+    );
 
     let risk = match req.method.to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
@@ -127,7 +175,7 @@ pub async fn replay_request(
         .method(req.method.as_str())
         .uri(&path_and_query);
     let mut has_host = false;
-    for (k, v) in &req.headers {
+    for (k, v) in wire_headers {
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
         }
@@ -137,7 +185,7 @@ pub async fn replay_request(
         builder = builder.header(hyper::header::HOST, &host_port);
     }
     let hyper_req = builder
-        .body(Full::new(Bytes::from(req.body.clone())))
+        .body(Full::new(Bytes::from(wire_body.to_vec())))
         .map_err(|e| ReplayError::Transport(e.to_string()))?;
 
     let upstream_resp = if scheme == "https" {
@@ -174,7 +222,7 @@ pub async fn replay_request(
             resp_headers.insert(k.as_str().to_string(), val.to_string());
         }
     }
-    let resp_bytes = upstream_resp
+    let mut resp_bytes = upstream_resp
         .into_body()
         .collect()
         .await
@@ -186,8 +234,21 @@ pub async fn replay_request(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.as_str());
-    let body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
+    let mut body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
 
+    // Zero-Leak boundary redaction: scrub echoed injected secrets from headers, UTF-8 body, and stored bytes
+    if let Some(ref inj) = injected
+        && !inj.injected_handles.is_empty()
+    {
+        resp_headers = inj.redactor.redact_headers(&resp_headers);
+        let redacted_body = inj.redactor.redact_text(&body_utf8);
+        if redacted_body != body_utf8 {
+            body_utf8 = redacted_body;
+            resp_bytes = body_utf8.as_bytes().to_vec();
+        }
+    }
+
+    // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
     let req_hash = if req.body.is_empty() {
         None
     } else {
@@ -208,7 +269,7 @@ pub async fn replay_request(
         timestamp_ms: ts_ms,
         method: req.method.to_ascii_uppercase(),
         host: host_port.clone(),
-        path: path_and_query.clone(),
+        path: stored_path_and_query.clone(),
         status_code,
         request_blob_hash: req_hash,
         response_blob_hash: resp_hash,
@@ -225,7 +286,7 @@ pub async fn replay_request(
         store,
         traffic_id,
         &host_port,
-        &path_and_query,
+        &stored_path_and_query,
         &resp_headers,
         &body_utf8,
         ts_ms,
@@ -244,16 +305,17 @@ pub async fn replay_request(
             EventKind::TrafficExchangeCaptured,
             format!(
                 "Replayed {} {}{} -> {} ({duration_ms}ms)",
-                req.method, host_port, path_and_query, status_code
+                req.method, host_port, stored_path_and_query, status_code
             ),
             json!({
                 "traffic_id": traffic_id,
                 "replay": true,
                 "method": req.method,
                 "host": host_port,
-                "path": path_and_query,
+                "path": stored_path_and_query,
                 "status": status_code,
                 "duration_ms": duration_ms,
+                "vault_handles_injected": injected.as_ref().map_or(0, |i| i.injected_handles.len()),
             }),
         );
     }

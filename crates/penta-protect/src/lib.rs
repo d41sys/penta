@@ -1,0 +1,58 @@
+//! `penta-protect` — Full Infisical-class Protection Plane for Penta.
+//!
+//! Built directly on NIST CSF 2.0 (*Protect*), NIST SP 800-207 (Zero Trust),
+//! OWASP Secrets Management Cheat Sheet, and OWASP Top 10 for LLM/Agentic Applications:
+//! - [`SecretVault`]: Hierarchical AES-256-GCM encrypted vault with `zeroize` key hygiene,
+//!   versioning, point-in-time rollback, and fail-closed [`AccessBundle`] policies.
+//! - [`AgentVaultBroker`]: Zero-leak credential proxy broker resolving `{{vault:<key>}}`
+//!   handles strictly at the network/MCP boundary and redacting echoed secrets from responses.
+//! - [`SecretScanner`]: 3-stage multi-surface Secret & PII/DSPM scanner with contextual
+//!   false-positive filtering and mandatory report export redaction.
+//! - [`HoneytokenRegistry`]: Canary credential generator & zero-false-positive trigger monitor.
+//! - [`LocalKms`]: Pure-Rust envelope encryption (KEK/DEK rotation) and Ed25519 signing/verification.
+//! - [`PrivatePkiCa`]: Pure-Rust internal Private Root CA, X.509 issuance, expiry alerts, and CRL.
+//! - [`PamAndLeaseBroker`]: Machine Identities (Universal Auth), TTL Dynamic Leases, and JIT PAM.
+//! - [`map_secret_blast_radius`] & [`build_infisical_sync_plan`]: Blast-radius topology & Infisical sync.
+//! - [`ProtectionAuditLog`]: Tamper-evident BLAKE3 hash-chained audit ledger.
+
+pub mod agent_vault;
+pub mod audit;
+pub mod honeytokens;
+pub mod keychain;
+pub mod kms;
+pub mod pam;
+pub mod pki;
+pub mod scanner;
+pub mod topology;
+pub mod vault;
+
+pub use agent_vault::{
+    AgentVaultBroker, AgentVaultError, InjectedHttpRequest, McpBrokerDecision, ResponseRedactor,
+    extract_vault_handles,
+};
+pub use audit::{
+    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
+};
+pub use honeytokens::{
+    HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger,
+};
+pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
+pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
+pub use pam::{
+    DynamicLeaseKind, DynamicLeaseRecord, IssuedDynamicLease, MachineIdentitySummary,
+    PamAndLeaseBroker, PamDecisionStatus, PamElevationRecord, PamError, ScopedSessionToken,
+};
+pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa};
+pub use scanner::{
+    FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner,
+    iban_mod97_valid, luhn_valid, shannon_entropy,
+};
+pub use topology::{
+    BlastRadiusNode, InfisicalSyncConfig, InfisicalSyncError, InfisicalSyncOutcome,
+    InfisicalSyncPlan, SecretTopologyReport, build_infisical_sync_plan, map_secret_blast_radius,
+    sync_from_infisical,
+};
+pub use vault::{
+    AccessBundle, ProtectVaultError, SealedSecretRecord, SealedSecretVersion, SealedVaultSnapshot,
+    SecretMetadataSummary, SecretVault, host_matches_pattern,
+};

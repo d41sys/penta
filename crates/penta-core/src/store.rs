@@ -411,6 +411,104 @@ CREATE TABLE IF NOT EXISTS proxy_pool (
 );
 "#;
 
+const MIGRATION_0007_NAME: &str = "0007_protect_and_workflow";
+const MIGRATION_0007_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS vault_secrets (
+    canonical_key TEXT PRIMARY KEY,
+    env TEXT NOT NULL,
+    folder TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    sealed_record_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS protection_audit_log (
+    seq INTEGER PRIMARY KEY,
+    timestamp_ms INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS honeytokens (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    decoy_value TEXT NOT NULL,
+    placement TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    trigger_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pki_certificates (
+    serial TEXT PRIMARY KEY,
+    common_name TEXT NOT NULL,
+    template TEXT NOT NULL,
+    issued_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    fingerprint_blake3 TEXT NOT NULL,
+    cert_pem TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    run_id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_0008_NAME: &str = "0008_kms_and_pam";
+const MIGRATION_0008_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS kms_keys (
+    key_id TEXT PRIMARY KEY,
+    key_kind TEXT NOT NULL,
+    active_version INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sealed_material_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pam_machine_identities (
+    client_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    allowed_scopes_json TEXT NOT NULL DEFAULT '[]',
+    revoked INTEGER NOT NULL DEFAULT 0,
+    sealed_auth_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pam_dynamic_leases (
+    lease_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    issued_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    workflow_run_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pam_elevations (
+    request_id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    target_resource TEXT NOT NULL,
+    justification TEXT NOT NULL,
+    ttl_seconds INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    approved_by TEXT,
+    expires_at_ms INTEGER,
+    session_audit_hash TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -602,6 +700,8 @@ impl WorkspaceStore {
         apply_migration(&conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
         apply_migration(&conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
         apply_migration(&conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
+        apply_migration(&conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
+        apply_migration(&conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2939,6 +3039,565 @@ pub struct RsiLessonRecord {
     pub evidence_count: i64,
     pub withdrawn: bool,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSecretRow {
+    pub canonical_key: String,
+    pub env: String,
+    pub folder: String,
+    pub name: String,
+    pub sealed_record_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionAuditRow {
+    pub seq: i64,
+    pub timestamp_ms: i64,
+    pub actor: String,
+    pub action: String,
+    pub resource: String,
+    pub decision: String,
+    pub detail: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoneytokenRow {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub decoy_value: String,
+    pub placement: String,
+    pub created_at_ms: i64,
+    pub trigger_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkiCertificateRow {
+    pub serial: String,
+    pub common_name: String,
+    pub template: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked: bool,
+    pub fingerprint_blake3: String,
+    pub cert_pem: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRow {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub status: String,
+    pub state_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsKeyRow {
+    pub key_id: String,
+    pub key_kind: String,
+    pub active_version: u32,
+    pub enabled: bool,
+    pub sealed_material_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PamMachineIdentityRow {
+    pub client_id: String,
+    pub name: String,
+    pub allowed_scopes_json: String,
+    pub revoked: bool,
+    pub sealed_auth_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PamDynamicLeaseRow {
+    pub lease_id: String,
+    pub kind: String,
+    pub resource: String,
+    pub principal: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked: bool,
+    pub workflow_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PamElevationRow {
+    pub request_id: String,
+    pub actor: String,
+    pub target_resource: String,
+    pub justification: String,
+    pub ttl_seconds: i64,
+    pub status: String,
+    pub approved_by: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub session_audit_hash: String,
+    pub updated_at_ms: i64,
+}
+
+impl WorkspaceStore {
+    /// Persist a sealed Vault secret record (ciphertext + AccessBundle metadata only; zero plaintext).
+    pub fn upsert_vault_secret_row(&self, row: &VaultSecretRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(canonical_key) DO UPDATE SET
+               env = excluded.env,
+               folder = excluded.folder,
+               name = excluded.name,
+               sealed_record_json = excluded.sealed_record_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.canonical_key,
+                row.env,
+                row.folder,
+                row.name,
+                row.sealed_record_json,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_vault_secret_rows(&self) -> Result<Vec<VaultSecretRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT canonical_key, env, folder, name, sealed_record_json, updated_at_ms
+             FROM vault_secrets ORDER BY canonical_key ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(VaultSecretRow {
+                    canonical_key: r.get(0)?,
+                    env: r.get(1)?,
+                    folder: r.get(2)?,
+                    name: r.get(3)?,
+                    sealed_record_json: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn append_protection_audit_row(&self, row: &ProtectionAuditRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR REPLACE INTO protection_audit_log
+             (seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.seq,
+                row.timestamp_ms,
+                row.actor,
+                row.action,
+                row.resource,
+                row.decision,
+                row.detail,
+                row.prev_hash,
+                row.entry_hash
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_protection_audit_rows(&self, limit: usize) -> Result<Vec<ProtectionAuditRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash
+             FROM protection_audit_log ORDER BY seq ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).unwrap_or(1000)], |r| {
+                Ok(ProtectionAuditRow {
+                    seq: r.get(0)?,
+                    timestamp_ms: r.get(1)?,
+                    actor: r.get(2)?,
+                    action: r.get(3)?,
+                    resource: r.get(4)?,
+                    decision: r.get(5)?,
+                    detail: r.get(6)?,
+                    prev_hash: r.get(7)?,
+                    entry_hash: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_honeytoken_row(&self, row: &HoneytokenRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO honeytokens (id, label, kind, decoy_value, placement, created_at_ms, trigger_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET trigger_count = excluded.trigger_count",
+            params![
+                row.id,
+                row.label,
+                row.kind,
+                row.decoy_value,
+                row.placement,
+                row.created_at_ms,
+                row.trigger_count
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_honeytoken_rows(&self) -> Result<Vec<HoneytokenRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, label, kind, decoy_value, placement, created_at_ms, trigger_count
+             FROM honeytokens ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(HoneytokenRow {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    kind: r.get(2)?,
+                    decoy_value: r.get(3)?,
+                    placement: r.get(4)?,
+                    created_at_ms: r.get(5)?,
+                    trigger_count: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_pki_cert_row(&self, row: &PkiCertificateRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO pki_certificates
+             (serial, common_name, template, issued_at_ms, expires_at_ms, revoked, fingerprint_blake3, cert_pem)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(serial) DO UPDATE SET revoked = excluded.revoked",
+            params![
+                row.serial,
+                row.common_name,
+                row.template,
+                row.issued_at_ms,
+                row.expires_at_ms,
+                i64::from(row.revoked),
+                row.fingerprint_blake3,
+                row.cert_pem
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pki_cert_rows(&self) -> Result<Vec<PkiCertificateRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT serial, common_name, template, issued_at_ms, expires_at_ms, revoked, fingerprint_blake3, cert_pem
+             FROM pki_certificates ORDER BY issued_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let rev: i64 = r.get(5)?;
+                Ok(PkiCertificateRow {
+                    serial: r.get(0)?,
+                    common_name: r.get(1)?,
+                    template: r.get(2)?,
+                    issued_at_ms: r.get(3)?,
+                    expires_at_ms: r.get(4)?,
+                    revoked: rev != 0,
+                    fingerprint_blake3: r.get(6)?,
+                    cert_pem: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persist a resumable `penta-workflow` DAG run checkpoint into SQLite WAL.
+    pub fn upsert_workflow_run_row(&self, row: &WorkflowRunRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, status, state_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(run_id) DO UPDATE SET
+               status = excluded.status,
+               state_json = excluded.state_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.run_id,
+                row.workflow_id,
+                row.status,
+                row.state_json,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_workflow_run_row(&self, run_id: &str) -> Result<Option<WorkflowRunRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT run_id, workflow_id, status, state_json, updated_at_ms
+             FROM workflow_runs WHERE run_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![run_id], |r| {
+            Ok(WorkflowRunRow {
+                run_id: r.get(0)?,
+                workflow_id: r.get(1)?,
+                status: r.get(2)?,
+                state_json: r.get(3)?,
+                updated_at_ms: r.get(4)?,
+            })
+        })?;
+        match rows.next() {
+            Some(Ok(row)) => Ok(Some(row)),
+            Some(Err(e)) => Err(StoreError::Sqlite(e)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_workflow_run_rows(&self, limit: usize) -> Result<Vec<WorkflowRunRow>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT run_id, workflow_id, status, state_json, updated_at_ms
+             FROM workflow_runs ORDER BY updated_at_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).unwrap_or(50)], |r| {
+                Ok(WorkflowRunRow {
+                    run_id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    status: r.get(2)?,
+                    state_json: r.get(3)?,
+                    updated_at_ms: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persist a sealed KMS key row (ciphertext material only; zero plaintext key bytes).
+    pub fn upsert_kms_key_row(&self, row: &KmsKeyRow) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO kms_keys (key_id, key_kind, active_version, enabled, sealed_material_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key_id) DO UPDATE SET
+               key_kind = excluded.key_kind,
+               active_version = excluded.active_version,
+               enabled = excluded.enabled,
+               sealed_material_json = excluded.sealed_material_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.key_id,
+                row.key_kind,
+                i64::from(row.active_version),
+                i64::from(row.enabled),
+                row.sealed_material_json,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_kms_key_rows(&self) -> Result<Vec<KmsKeyRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT key_id, key_kind, active_version, enabled, sealed_material_json, updated_at_ms
+             FROM kms_keys ORDER BY key_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let ver: i64 = r.get(2)?;
+                let en: i64 = r.get(3)?;
+                Ok(KmsKeyRow {
+                    key_id: r.get(0)?,
+                    key_kind: r.get(1)?,
+                    active_version: u32::try_from(ver).unwrap_or(1),
+                    enabled: en != 0,
+                    sealed_material_json: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persist a PAM Machine Identity row with encrypted salt + keyed BLAKE3 verifier.
+    pub fn upsert_pam_identity_row(&self, row: &PamMachineIdentityRow) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO pam_machine_identities
+             (client_id, name, allowed_scopes_json, revoked, sealed_auth_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(client_id) DO UPDATE SET
+               name = excluded.name,
+               allowed_scopes_json = excluded.allowed_scopes_json,
+               revoked = excluded.revoked,
+               sealed_auth_json = excluded.sealed_auth_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.client_id,
+                row.name,
+                row.allowed_scopes_json,
+                i64::from(row.revoked),
+                row.sealed_auth_json,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pam_identity_rows(&self) -> Result<Vec<PamMachineIdentityRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT client_id, name, allowed_scopes_json, revoked, sealed_auth_json, updated_at_ms
+             FROM pam_machine_identities ORDER BY client_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let rev: i64 = r.get(3)?;
+                Ok(PamMachineIdentityRow {
+                    client_id: r.get(0)?,
+                    name: r.get(1)?,
+                    allowed_scopes_json: r.get(2)?,
+                    revoked: rev != 0,
+                    sealed_auth_json: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_pam_lease_row(&self, row: &PamDynamicLeaseRow) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO pam_dynamic_leases
+             (lease_id, kind, resource, principal, issued_at_ms, expires_at_ms, revoked, workflow_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(lease_id) DO UPDATE SET
+               revoked = excluded.revoked,
+               expires_at_ms = excluded.expires_at_ms",
+            params![
+                row.lease_id,
+                row.kind,
+                row.resource,
+                row.principal,
+                row.issued_at_ms,
+                row.expires_at_ms,
+                i64::from(row.revoked),
+                row.workflow_run_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pam_lease_rows(&self) -> Result<Vec<PamDynamicLeaseRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT lease_id, kind, resource, principal, issued_at_ms, expires_at_ms, revoked, workflow_run_id
+             FROM pam_dynamic_leases ORDER BY issued_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let rev: i64 = r.get(6)?;
+                Ok(PamDynamicLeaseRow {
+                    lease_id: r.get(0)?,
+                    kind: r.get(1)?,
+                    resource: r.get(2)?,
+                    principal: r.get(3)?,
+                    issued_at_ms: r.get(4)?,
+                    expires_at_ms: r.get(5)?,
+                    revoked: rev != 0,
+                    workflow_run_id: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_pam_elevation_row(&self, row: &PamElevationRow) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO pam_elevations
+             (request_id, actor, target_resource, justification, ttl_seconds, status, approved_by, expires_at_ms, session_audit_hash, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(request_id) DO UPDATE SET
+               status = excluded.status,
+               approved_by = excluded.approved_by,
+               expires_at_ms = excluded.expires_at_ms,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.request_id,
+                row.actor,
+                row.target_resource,
+                row.justification,
+                row.ttl_seconds,
+                row.status,
+                row.approved_by,
+                row.expires_at_ms,
+                row.session_audit_hash,
+                row.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pam_elevation_rows(&self) -> Result<Vec<PamElevationRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT request_id, actor, target_resource, justification, ttl_seconds, status, approved_by, expires_at_ms, session_audit_hash, updated_at_ms
+             FROM pam_elevations ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PamElevationRow {
+                    request_id: r.get(0)?,
+                    actor: r.get(1)?,
+                    target_resource: r.get(2)?,
+                    justification: r.get(3)?,
+                    ttl_seconds: r.get(4)?,
+                    status: r.get(5)?,
+                    approved_by: r.get(6)?,
+                    expires_at_ms: r.get(7)?,
+                    session_audit_hash: r.get(8)?,
+                    updated_at_ms: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingEvidenceRecord> {

@@ -95,6 +95,8 @@ export const PANE_ICONS: Record<string, typeof CodeSquareIcon> = {
   findings: ShieldCheckIcon,
   graph: Routing2Icon,
   agent: BotIcon,
+  workflows: Radar2Icon,
+  protect: LockKeyholeIcon,
   dashboard: ChecklistMinimalisticIcon,
   tools: ToolboxIcon,
   notes: NotesMinimalisticIcon,

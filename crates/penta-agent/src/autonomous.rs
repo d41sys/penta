@@ -19,7 +19,8 @@ use penta_core::{
 use penta_policy::{
     EgressPacer, NoiseProfile, ScopePolicy, frame_untrusted_output, generate_run_nonce,
 };
-use penta_proxy::{ReplayRequest, diff_role_replay, replay_request};
+use penta_protect::AgentVaultBroker;
+use penta_proxy::{ReplayRequest, diff_role_replay, replay_request_with_vault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -403,6 +404,27 @@ pub async fn run_autonomous_loop(
     vault: &CredentialVault,
     proxy_url: Option<&str>,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
+    run_autonomous_loop_with_vault(
+        backend, config, objective, policy, store, blobs, bus, vault, None, proxy_url,
+    )
+    .await
+}
+
+/// Run the multi-turn autonomous security assessment loop with optional Zero-Leak `AgentVaultBroker`
+/// credential injection & echo redaction on every `http_request` tool call.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_loop_with_vault(
+    backend: &dyn LlmBackend,
+    config: &AutonomousConfig,
+    objective: &str,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: &EventBus,
+    vault: &CredentialVault,
+    vault_broker: Option<&AgentVaultBroker>,
+    proxy_url: Option<&str>,
+) -> Result<AutonomousRunSummary, AgentLoopError> {
     let run_nonce = generate_run_nonce();
     let pacer = EgressPacer::from_profile(config.noise_profile);
     let mut anti_poll = AntiPollDetector::new(8);
@@ -536,7 +558,16 @@ pub async fn run_autonomous_loop(
             );
 
             let (mut result_text, maybe_finding) = execute_agent_tool(
-                call, &run_nonce, policy, &pacer, store, blobs, bus, vault, proxy_url,
+                call,
+                &run_nonce,
+                policy,
+                &pacer,
+                store,
+                blobs,
+                bus,
+                vault,
+                vault_broker,
+                proxy_url,
             )
             .await;
 
@@ -579,6 +610,7 @@ async fn execute_agent_tool(
     blobs: Option<&BlobStore>,
     bus: &EventBus,
     vault: &CredentialVault,
+    vault_broker: Option<&AgentVaultBroker>,
     proxy_url: Option<&str>,
 ) -> (String, Option<FindingRecord>) {
     match call.name.as_str() {
@@ -621,7 +653,17 @@ async fn execute_agent_tool(
                 headers,
                 body,
             };
-            match replay_request(&req, policy, store, blobs, Some(bus)).await {
+            match replay_request_with_vault(
+                &req,
+                policy,
+                store,
+                blobs,
+                Some(bus),
+                vault_broker,
+                "autonomous-agent",
+            )
+            .await
+            {
                 Ok(resp) => {
                     if let Some(host) = &parsed_host {
                         pacer.record_status(host, resp.status_code);

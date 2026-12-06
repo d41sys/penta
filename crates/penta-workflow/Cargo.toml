@@ -1,0 +1,34 @@
+[package]
+name = "penta-workflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hybrid deterministic YAML DAG + bounded AI workflow engine, delta recon diffing, context distiller, and 12 canonical standards-grounded security workflows for Penta."
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+penta-agent = { path = "../penta-agent" }
+penta-core = { path = "../penta-core" }
+penta-plugins = { path = "../penta-plugins" }
+penta-policy = { path = "../penta-policy" }
+penta-protect = { path = "../penta-protect" }
+penta-proxy = { path = "../penta-proxy" }
+petgraph.workspace = true
+regex.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

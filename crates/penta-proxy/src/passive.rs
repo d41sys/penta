@@ -233,6 +233,32 @@ pub fn scan_exchange_passively(
         );
     }
 
+    // 7. Infisical-class 3-stage Secret & PII/DSPM passive leak detection (masked preview only)
+    let secret_scanner = penta_protect::SecretScanner::new();
+    let location = format!("{host}{path}");
+    for hit in secret_scanner.scan_text(
+        resp_body_text,
+        penta_protect::ScanSurface::HttpProxyTraffic,
+        &location,
+        None,
+        None,
+    ) {
+        if hit.detector_id == "SEC-JWT-TOKEN" {
+            continue;
+        }
+        push(
+            &mut out,
+            &hit.detector_id,
+            &hit.severity,
+            &hit.title,
+            format!(
+                "Masked preview: {} (blake3:{}..)",
+                hit.masked_preview,
+                &hit.fingerprint_blake3[..12.min(hit.fingerprint_blake3.len())]
+            ),
+        );
+    }
+
     out
 }
 

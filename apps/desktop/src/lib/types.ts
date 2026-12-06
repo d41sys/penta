@@ -11,6 +11,8 @@ export type PaneKind =
   | "findings"
   | "graph"
   | "agent"
+  | "workflows"
+  | "protect"
   | "dashboard"
   | "tools"
   | "notes"

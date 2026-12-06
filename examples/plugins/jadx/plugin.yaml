@@ -1,0 +1,54 @@
+apiVersion: penta/v1
+id: jadx
+name: jadx
+version: 1.5.1
+summary: Passive Android APK/DEX decompiler for OWASP MASVS mobile audits and secret sweeps.
+license: Apache-2.0
+
+capabilities:
+  - mobile-decompile
+  - static-mobile-audit
+
+suggest_when:
+  asset_types:
+    - mobile_app
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_rw
+  binary:
+    entrypoint: jadx
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+      linux-amd64:
+        url: https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+
+actions:
+  - name: decompile_apk
+    description: Decompile an authorized APK into readable Java/Kotlin sources inside the workspace.
+    risk: passive
+    args_template:
+      - "-d"
+      - "{{out_dir}}"
+      - "{{apk_path}}"
+    params:
+      apk_path:
+        type: string
+        required: true
+        scope_checked: false
+      out_dir:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: mobile_sources
+
+guide: GUIDE.md

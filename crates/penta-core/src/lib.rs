@@ -22,8 +22,10 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    EnrichedFinding, enrich_findings, export_executive_report_html, export_findings_csv,
+    CvssV4Error, CvssV4Score, EnrichedFinding, LivingRemediation, deduplicate_enriched_findings,
+    default_cvss4_for_finding, enrich_findings, export_executive_report_html, export_findings_csv,
     export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
 };
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
@@ -39,10 +41,12 @@ pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord,
-    HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord, OastCallbackRecord,
-    PassiveAlertRecord, PersistedRewriteRule, PocReplayRecord, ProxyPoolRecord, RsiLessonRecord,
-    SessionCookieRecord, SseEventRecord, StoreError, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceStore,
+    HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow, LlmTurnRecord, LuauHookRecord,
+    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
+    PocReplayRecord, ProtectionAuditRow, ProxyPoolRecord, RsiLessonRecord, SessionCookieRecord,
+    SseEventRecord, StoreError, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
+    TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -109,7 +113,9 @@ mod tests {
                 "0003_artex_parity_ledgers",
                 "0004_hypotheses_and_extensions",
                 "0005_full_security_workbench",
-                "0006_round3_workbench"
+                "0006_round3_workbench",
+                "0007_protect_and_workflow",
+                "0008_kms_and_pam"
             ]
         );
 

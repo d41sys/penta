@@ -14,6 +14,7 @@ pub mod intercept;
 pub mod intruder;
 pub mod oast;
 pub mod passive;
+pub mod race;
 pub mod replay;
 pub mod rewrite;
 pub mod sequencer;
@@ -36,6 +37,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use penta_protect::AgentVaultBroker;
 use rustls::pki_types::ServerName;
 use serde_json::json;
 use thiserror::Error;
@@ -70,9 +72,13 @@ pub use passive::{
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
     scan_exchange_passively,
 };
+pub use race::{
+    AppFlowJourney, AppFlowStep, MAX_RACE_CONCURRENCY, RaceAttemptOutcome, RaceBurstReport,
+    StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
+};
 pub use replay::{
     ReplayError, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay, replay_request,
-    replay_traffic_by_id,
+    replay_request_with_vault, replay_traffic_by_id,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -159,6 +165,7 @@ struct ProxyState {
     ca: WorkspaceCa,
     rewrite: RewriteEngine,
     intercept: InterceptController,
+    vault_broker: Option<AgentVaultBroker>,
 }
 
 /// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
@@ -189,6 +196,23 @@ pub async fn start_proxy(
     bus: EventBus,
     workspace_name: &str,
 ) -> Result<RunningProxy, ProxyError> {
+    start_proxy_with_vault(config, policy, store, blobs, bus, workspace_name, None).await
+}
+
+/// Start the local scoped MITM recording proxy with an optional Zero-Leak `AgentVaultBroker`.
+///
+/// Any `{{vault:<key>}}` handles sent by terminal commands, plugins, or ACP agents through this
+/// proxy are validated against `ScopePolicy` + `AccessBundle`, injected strictly on the wire,
+/// and scrubbed from returned responses, SQLite FTS5, and BLAKE3 blobs.
+pub async fn start_proxy_with_vault(
+    config: ProxyConfig,
+    policy: ScopePolicy,
+    store: WorkspaceStore,
+    blobs: BlobStore,
+    bus: EventBus,
+    workspace_name: &str,
+    vault_broker: Option<AgentVaultBroker>,
+) -> Result<RunningProxy, ProxyError> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let ca = WorkspaceCa::generate(workspace_name)?;
@@ -215,6 +239,7 @@ pub async fn start_proxy(
         ca,
         rewrite: rewrite.clone(),
         intercept: intercept.clone(),
+        vault_broker,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -380,10 +405,59 @@ async fn forward_http_request(
         }
     }
 
-    // Recompute Content-Length if body changed during rewrite/intercept
-    if !req_bytes.is_empty() {
-        remove_header_ci(&mut req_headers_map, "content-length");
-        req_headers_map.insert("content-length".to_string(), req_bytes.len().to_string());
+    // 2b. Zero-Leak Agent Vault Proxy boundary credential injection (live MITM traffic)
+    let full_target_url = format!(
+        "{}://{}{}",
+        if upstream_tls { "https" } else { "http" },
+        host_port,
+        path_and_query
+    );
+    let vault_injected = if let Some(ref broker) = state.vault_broker {
+        match broker.inject_http_request(
+            "mitm-proxy",
+            &method_str,
+            &full_target_url,
+            &req_headers_map,
+            &req_bytes,
+            &state.policy,
+            Some(&state.bus),
+        ) {
+            Ok(inj) => Some(inj),
+            Err(err) => {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    &format!("Agent Vault denied request: {err}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let wire_path = vault_injected
+        .as_ref()
+        .and_then(|inj| url::Url::parse(&inj.url).ok())
+        .map_or_else(
+            || path_and_query.clone(),
+            |u| match u.query() {
+                Some(q) => format!("{}?{q}", u.path()),
+                None => u.path().to_string(),
+            },
+        );
+    let mut wire_headers_map = vault_injected
+        .as_ref()
+        .map_or_else(|| req_headers_map.clone(), |inj| inj.headers.clone());
+    let wire_req_bytes = vault_injected
+        .as_ref()
+        .map_or_else(|| req_bytes.clone(), |inj| inj.body.clone());
+
+    // Recompute Content-Length if body changed during rewrite/intercept/vault injection
+    if !wire_req_bytes.is_empty() {
+        remove_header_ci(&mut wire_headers_map, "content-length");
+        wire_headers_map.insert(
+            "content-length".to_string(),
+            wire_req_bytes.len().to_string(),
+        );
     }
 
     let stream = match TcpStream::connect(target_addr).await {
@@ -396,9 +470,9 @@ async fn forward_http_request(
         }
     };
 
-    let mut upstream_builder = Request::builder().method(parts.method).uri(&path_and_query);
+    let mut upstream_builder = Request::builder().method(parts.method).uri(&wire_path);
     let mut has_host = false;
-    for (name, value) in &req_headers_map {
+    for (name, value) in &wire_headers_map {
         if name.eq_ignore_ascii_case("proxy-connection") {
             continue;
         }
@@ -411,7 +485,7 @@ async fn forward_http_request(
         upstream_builder = upstream_builder.header(hyper::header::HOST, &host_port);
     }
 
-    let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(req_bytes.clone()))) else {
+    let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(wire_req_bytes))) else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to build upstream request",
@@ -482,6 +556,23 @@ async fn forward_http_request(
         Ok(collected) => collected.to_bytes().to_vec(),
         Err(_) => Vec::new(),
     };
+
+    // 2c. Zero-Leak response echo redaction before rewrite/intercept/storage/client return
+    if let Some(ref inj) = vault_injected
+        && !inj.injected_handles.is_empty()
+    {
+        resp_headers_map = inj.redactor.redact_headers(&resp_headers_map);
+        let resp_enc = resp_headers_map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str());
+        let decoded = encoding::decode_body_for_text(resp_enc, &resp_bytes);
+        let redacted = inj.redactor.redact_text(&decoded);
+        if redacted != decoded {
+            remove_header_ci(&mut resp_headers_map, "content-encoding");
+            resp_bytes = redacted.into_bytes();
+        }
+    }
 
     // 3. Response-phase compiled rewrite rules
     let resp_trace = state.rewrite.apply_response(

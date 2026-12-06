@@ -2873,6 +2873,75 @@ fn is_binary_on_path(bin: &str) -> bool {
     false
 }
 
+#[tauri::command]
+fn list_canonical_workflows_cmd() -> Vec<penta_workflow::WorkflowSpec> {
+    penta_workflow::builtin_workflows()
+}
+
+#[tauri::command]
+fn list_domain_suites_cmd() -> Result<serde_json::Value, String> {
+    let reg_path = PathBuf::from("registry/registry.json");
+    if let Ok(reg) = penta_plugins::PluginRegistry::load(&reg_path) {
+        serde_json::to_value(reg).map_err(|e| e.to_string())
+    } else {
+        Ok(serde_json::json!({
+            "suites": penta_workflow::builtin_workflows()
+                .into_iter()
+                .map(|w| w.suite.as_str().to_string())
+                .collect::<Vec<_>>()
+        }))
+    }
+}
+
+#[tauri::command]
+fn scan_text_secrets_cmd(text: String, location: String) -> Vec<penta_protect::SecretScanHit> {
+    penta_protect::SecretScanner::new().scan_text(
+        &text,
+        penta_protect::ScanSurface::HttpProxyTraffic,
+        &location,
+        None,
+        None,
+    )
+}
+
+#[tauri::command]
+fn redact_text_export_cmd(text: String) -> serde_json::Value {
+    let (redacted, count) = penta_protect::SecretScanner::new().redact_text_for_export(&text);
+    serde_json::json!({ "redacted": redacted, "redacted_count": count })
+}
+
+#[tauri::command]
+fn mint_honeytoken_cmd(
+    label: String,
+    kind: String,
+    placement: String,
+    oast_url: Option<String>,
+) -> penta_protect::HoneytokenRecord {
+    let mut reg = penta_protect::HoneytokenRegistry::new();
+    let ht_kind = match kind.to_ascii_lowercase().as_str() {
+        "bearer" => penta_protect::HoneytokenKind::BearerToken,
+        "aws" => penta_protect::HoneytokenKind::AwsStyleKey,
+        "oast" => penta_protect::HoneytokenKind::OastCallbackUrl,
+        _ => penta_protect::HoneytokenKind::GenericCanary,
+    };
+    reg.mint(label, ht_kind, placement, oast_url.as_deref())
+}
+
+#[tauri::command]
+fn lookup_living_remediation_cmd(vuln_class: String) -> penta_core::LivingRemediation {
+    penta_core::lookup_living_remediation(&vuln_class)
+}
+
+#[tauri::command]
+fn analyze_cbom_text_cmd(text: String, location: String) -> penta_workflow::CbomReadinessReport {
+    penta_workflow::analyze_cbom_text(&text, &location)
+}
+
+#[tauri::command]
+async fn run_regression_benchmark_cmd() -> penta_workflow::BenchmarkReport {
+    penta_workflow::run_regression_benchmark().await
+}
+
 fn default_workspace_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let p = PathBuf::from(home).join(".penta").join("workspace");
@@ -3080,6 +3149,14 @@ pub fn run() {
             save_assessment_identity_cmd,
             purge_traffic_cmd,
             compact_and_gc_storage_cmd,
+            list_canonical_workflows_cmd,
+            list_domain_suites_cmd,
+            scan_text_secrets_cmd,
+            redact_text_export_cmd,
+            mint_honeytoken_cmd,
+            lookup_living_remediation_cmd,
+            analyze_cbom_text_cmd,
+            run_regression_benchmark_cmd,
         ])
         .run(tauri::generate_context!());
 }

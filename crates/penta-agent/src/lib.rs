@@ -23,7 +23,7 @@ pub use acp::{
 pub use autonomous::{
     AgentLoopError, AgentMessage, AutonomousConfig, AutonomousRunSummary, HttpLlmBackend,
     LlmBackend, LlmTurnResponse, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema,
-    agent_tool_schemas, run_autonomous_loop,
+    agent_tool_schemas, run_autonomous_loop, run_autonomous_loop_with_vault,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::AntiPollDetector;

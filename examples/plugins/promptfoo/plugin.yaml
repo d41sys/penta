@@ -1,0 +1,52 @@
+apiVersion: penta/v1
+id: promptfoo
+name: promptfoo
+version: 0.105.0
+summary: Adversarial LLM, RAG, and MCP red-team evaluation harness (OWASP LLM & Agentic Top 10).
+license: MIT
+
+capabilities:
+  - llm-redteam
+  - mcp-audit
+
+suggest_when:
+  asset_types:
+    - ai_endpoint
+    - mcp_server
+
+risk: active
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: promptfoo
+    artifacts:
+      darwin-arm64:
+        url: https://registry.npmjs.org/promptfoo/-/promptfoo-0.105.0.tgz
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+      linux-amd64:
+        url: https://registry.npmjs.org/promptfoo/-/promptfoo-0.105.0.tgz
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+
+actions:
+  - name: redteam_eval
+    description: Execute scoped OWASP LLM01/LLM02/ASI adversarial prompt suites through Penta proxy.
+    risk: active
+    args_template:
+      - "redteam"
+      - "run"
+      - "--config"
+      - "{{config_path}}"
+    params:
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_redteam_report
+
+guide: GUIDE.md

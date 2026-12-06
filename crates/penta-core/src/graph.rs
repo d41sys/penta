@@ -7,7 +7,7 @@ use petgraph::algo::astar;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
-/// Category of a discovered target entity in the Asset Graph.
+/// Category of a discovered target entity in the Unified Cross-Plane Asset Graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
@@ -17,6 +17,22 @@ pub enum AssetKind {
     Parameter,
     Technology,
     Credential,
+    Repository,
+    PackageDependency,
+    CiPipeline,
+    IdentityPrincipal,
+    CloudResource,
+    ClusterWorkload,
+    DatabaseInstance,
+    BinaryArtifact,
+    MobileApp,
+    Certificate,
+    AiEndpoint,
+    McpServer,
+    SmartContract,
+    HardwareDevice,
+    ExposedSecret,
+    DetectionRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -25,7 +25,10 @@ pub use mcp_http::{
     McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
     RemoteMcpToolInfo, call_remote_mcp_tool, probe_remote_mcp_tools,
 };
-pub use registry::{PluginRegistry, RegistryEntry, RegistryError, sha256_hex, verify_sha256};
+pub use registry::{
+    DataPackEntry, DomainSuiteMeta, PluginRegistry, RegistryEntry, RegistryError, sha256_hex,
+    verify_sha256,
+};
 pub use runner::{
     EphemeralPluginDir, RunnerError, Tier0ProbeResult, build_remote_ssh_argv,
     build_tier2_container_argv, render_and_gate_action_args, run_tier0_http_probe,
@@ -129,10 +132,10 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 11);
 
         let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 6);
+        assert_eq!(reg.plugins.len(), 11);
         assert_eq!(reg.suggest_by_capability("sqli-test").len(), 1);
         assert_eq!(reg.suggest_by_tech("jwt").len(), 1);
 
@@ -166,7 +169,7 @@ mod tests {
         let sig = kp.sign_hex(&raw_reg);
 
         let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 6);
+        assert_eq!(verified.plugins.len(), 11);
         assert!(matches!(
             verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
             Err(InstallError::Signature(_))

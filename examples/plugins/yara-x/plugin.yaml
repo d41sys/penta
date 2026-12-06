@@ -1,0 +1,57 @@
+apiVersion: penta/v1
+id: yara-x
+name: yara-x
+version: 0.12.0
+summary: Pure-Rust high-speed YARA-X malware, firmware, and forensic artifact signature scanner.
+license: BSD-3-Clause
+
+capabilities:
+  - yara-scan
+  - dfir-triage
+
+suggest_when:
+  asset_types:
+    - binary_artifact
+    - detection_rule
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: yr
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-aarch64-apple-darwin.tar.gz
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+      linux-amd64:
+        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-x86_64-unknown-linux-gnu.tar.gz
+        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+
+actions:
+  - name: scan_artifact
+    description: Passively scan a binary, firmware dump, or forensic artifact against YARA-X rules.
+    risk: passive
+    args_template:
+      - "scan"
+      - "--output-format"
+      - "ndjson"
+      - "{{rules_path}}"
+      - "{{artifact_path}}"
+    params:
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: dfir_matches
+
+guide: GUIDE.md

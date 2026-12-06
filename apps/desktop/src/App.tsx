@@ -37,11 +37,13 @@ import {
 } from "./components/PentaIcons";
 import { PentaSpinner } from "./components/PentaSpinner";
 import { PluginSidebar } from "./components/PluginSidebar";
+import { ProtectionPane } from "./components/ProtectionPane";
 import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
 import { SettingsPane } from "./components/SettingsPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { TrafficPane } from "./components/TrafficPane";
+import { WorkflowPane } from "./components/WorkflowPane";
 import {
   type AppearanceConfig,
   applyAppearanceToDocument,
@@ -1112,6 +1114,10 @@ export function App() {
         );
       case "dashboard":
         return <DashboardPane />;
+      case "protect":
+        return <ProtectionPane />;
+      case "workflows":
+        return <WorkflowPane onSendToTerminal={sendCommandToTerminal} />;
       case "findings":
         return (
           <FindingsPane

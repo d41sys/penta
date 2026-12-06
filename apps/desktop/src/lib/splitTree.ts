@@ -54,6 +54,16 @@ export const PANE_CATALOG: Array<{
   },
   { kind: "agent", title: "Agent", shortcut: "⌘6", desc: "Mentor, Autonomous loop, ACP bridge" },
   {
+    kind: "workflows",
+    title: "Workflows & Suites",
+    desc: "12 canonical DAG workflows across 6 suites, penta-bench & PQC CBOM",
+  },
+  {
+    kind: "protect",
+    title: "Protect & Vault",
+    desc: "Infisical-class secret/PII gate, export redaction, honeytokens & remediation",
+  },
+  {
     kind: "dashboard",
     title: "Analytics & Logs",
     desc: "Workspace metrics, LLM telemetry, audit log, goals & RSI",

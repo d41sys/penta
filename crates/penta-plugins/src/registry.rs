@@ -21,11 +21,38 @@ pub enum RegistryError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainSuiteMeta {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub standards: Vec<String>,
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub default_passive_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataPackEntry {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub layer: u8,
+    #[serde(default)]
+    pub air_gap_safe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryEntry {
     pub id: String,
     pub name: String,
     pub version: String,
     pub summary: String,
+    /// Parent consolidated Domain Suite (`app-web`, `appsec-supply-chain`, `infra-ad-cloud`,
+    /// `client-binary`, `frontier-specialists`, `dfir-purple`).
+    #[serde(default = "default_suite")]
+    pub suite: String,
     pub tier: u8,
     pub risk: ActionRisk,
     pub capabilities: Vec<String>,
@@ -35,9 +62,17 @@ pub struct RegistryEntry {
     pub ephemeral_supported: bool,
 }
 
+fn default_suite() -> String {
+    "app-web".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRegistry {
     pub registry_version: String,
+    #[serde(default)]
+    pub suites: Vec<DomainSuiteMeta>,
+    #[serde(default)]
+    pub data_packs: Vec<DataPackEntry>,
     pub plugins: Vec<RegistryEntry>,
 }
 
@@ -45,6 +80,14 @@ impl PluginRegistry {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RegistryError> {
         let raw = fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    #[must_use]
+    pub fn plugins_in_suite(&self, suite_id: &str) -> Vec<&RegistryEntry> {
+        self.plugins
+            .iter()
+            .filter(|p| p.suite.eq_ignore_ascii_case(suite_id))
+            .collect()
     }
 
     #[must_use]

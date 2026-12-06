@@ -29,6 +29,9 @@ pub struct ScopePolicy {
     allow_hosts: Vec<String>,
     deny_hosts: Vec<String>,
     allow_loopback_lab: bool,
+    /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock (denies all Active/Intrusive actions).
+    #[serde(default)]
+    passive_only_lock: bool,
 }
 
 impl ScopePolicy {
@@ -48,7 +51,19 @@ impl ScopePolicy {
                 .map(|h| normalize_host_rule(&h))
                 .collect(),
             allow_loopback_lab,
+            passive_only_lock: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_passive_only_lock(mut self, locked: bool) -> Self {
+        self.passive_only_lock = locked;
+        self
+    }
+
+    #[must_use]
+    pub const fn passive_only_lock(&self) -> bool {
+        self.passive_only_lock
     }
 
     #[must_use]
@@ -93,6 +108,13 @@ impl ScopePolicy {
         {
             return PolicyDecision::Deny {
                 reason: format!("target '{normalized}' is outside workspace scope"),
+            };
+        }
+        if self.passive_only_lock && !matches!(risk, ActionRisk::Passive) {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "passive_only_lock is active (NIST SP 800-82 safety lock): {risk:?} action against '{normalized}' denied"
+                ),
             };
         }
         match risk {
