@@ -20,6 +20,7 @@ pub mod rewrite;
 pub mod sequencer;
 pub mod session;
 pub mod socks5;
+pub mod suite;
 pub mod templates;
 pub mod websocket;
 
@@ -97,6 +98,14 @@ pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
     DEFAULT_SOCKS5_MAX_CONNECTIONS, RunningSocks5Proxy, Socks5Config, start_socks5_proxy,
     start_socks5_proxy_with_config,
+};
+pub use suite::{
+    DEFAULT_MAX_INSERTION_BODY_BYTES, DEFAULT_MAX_INSERTION_DEPTH, DEFAULT_MAX_INSERTION_POINTS,
+    DEFAULT_MAX_LOG_ENTRIES, ExtractionReport, HttpExchange, InsertionPoint, InsertionPointConfig,
+    InsertionPointKind, MAX_PARAMS_PER_NODE, MAX_SINK_QUEUE, MAX_SITEMAP_DEPTH, MAX_SITEMAP_NODES,
+    MessageSinkRegistry, ResourceKind, Severity, SinkDescriptor, SinkDispatchError, SinkMessage,
+    SiteMapFindingSummary, SiteMapNode, SiteMapOrigin, SiteMapTree, SuiteLogEntry, SuiteLogFilter,
+    SuiteLogger, ToolSource, extract_insertion_points,
 };
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
