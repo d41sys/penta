@@ -1,6 +1,8 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
+pub mod apk_axml;
 pub mod archive;
+pub mod binary_diff;
 pub mod blobs;
 pub mod dsl;
 pub mod events;
@@ -15,9 +17,23 @@ pub mod static_re;
 pub mod store;
 pub mod workspace;
 
+pub use apk_axml::{
+    ApkManifestReport, ApkSecurityFinding, AxmlError, EXCESSIVE_DANGEROUS_PERMISSIONS_THRESHOLD,
+    ExportedComponent, MAX_AXML_ATTRS_PER_ELEM, MAX_AXML_BYTES, MAX_AXML_CHUNKS, MAX_AXML_DEPTH,
+    MAX_AXML_STRINGS, MIN_SAFE_SDK_VERSION, RES_STRING_POOL_TYPE, RES_XML_CDATA_TYPE,
+    RES_XML_END_ELEMENT_TYPE, RES_XML_END_NAMESPACE_TYPE, RES_XML_RESOURCE_MAP_TYPE,
+    RES_XML_START_ELEMENT_TYPE, RES_XML_START_NAMESPACE_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
+    TYPE_INT_DEC, TYPE_INT_HEX, TYPE_STRING, UTF8_FLAG, is_dangerous_android_permission,
+    parse_apk_manifest_axml,
+};
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
     restore_workspace_archive,
+};
+pub use binary_diff::{
+    BinaryDiffReport, CorpusPivotIndex, DiffStatus, MAX_CORPUS_SAMPLES, MAX_DIFF_ITEMS,
+    MAX_DIFF_SECTIONS, MAX_FAMILY_YARA_INDICATORS, MAX_INDICATORS_PER_SAMPLE, MitigationDelta,
+    SectionDiff, diff_binary_reports,
 };
 pub use blobs::{BlobError, BlobGcReport, BlobStore};
 pub use dsl::{
