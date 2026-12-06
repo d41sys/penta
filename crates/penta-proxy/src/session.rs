@@ -4,6 +4,7 @@
 //! and executes scope-gated auth macros to extract fresh CSRF/JWT tokens from login responses.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use penta_core::{AuthMacroRecord, BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
 use penta_policy::ScopePolicy;
@@ -24,34 +25,60 @@ pub struct AuthMacroOutcome {
 }
 
 /// Parse a `Set-Cookie` header value into a `SessionCookieRecord`.
+///
+/// Enforces RFC 6265 §5.3 domain-match validation, rejects control/CRLF characters,
+/// honors `Max-Age <= 0` expiry, and encodes domain-scoped cookies with a leading `.`
+/// while preserving host-only cookies without a leading `.`.
 #[must_use]
 pub fn parse_set_cookie(
     domain: &str,
     raw_header: &str,
     now_ms: i64,
 ) -> Option<SessionCookieRecord> {
+    let origin_host = normalize_host(domain)?;
+    let origin_is_ip = origin_host.parse::<IpAddr>().is_ok();
+
     let mut parts = raw_header.split(';').map(str::trim);
     let first = parts.next()?;
     let (name, value) = first.split_once('=')?;
     let clean_name = name.trim();
-    if clean_name.is_empty() {
+    let clean_value = value.trim();
+    if !is_valid_cookie_name(clean_name) || !is_valid_cookie_value(clean_value) {
         return None;
     }
+
     let mut path = "/".to_string();
-    let mut cookie_domain = domain.to_ascii_lowercase();
+    let mut cookie_domain = origin_host.clone();
     let mut secure = false;
     let mut http_only = false;
 
     for attr in parts {
+        if attr.is_empty() {
+            continue;
+        }
         if attr.eq_ignore_ascii_case("secure") {
             secure = true;
         } else if attr.eq_ignore_ascii_case("httponly") {
             http_only = true;
         } else if let Some((k, v)) = attr.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("path") && !v.trim().is_empty() {
-                path = v.trim().to_string();
-            } else if k.trim().eq_ignore_ascii_case("domain") && !v.trim().is_empty() {
-                cookie_domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
+            let attr_key = k.trim();
+            let attr_val = v.trim();
+            if attr_key.eq_ignore_ascii_case("path") {
+                if contains_ctl_or_crlf(attr_val) {
+                    return None;
+                }
+                if attr_val.starts_with('/') {
+                    path = attr_val.to_string();
+                } else {
+                    path = "/".to_string();
+                }
+            } else if attr_key.eq_ignore_ascii_case("domain") {
+                cookie_domain = validate_cookie_domain_attr(&origin_host, origin_is_ip, attr_val)?;
+            } else if attr_key.eq_ignore_ascii_case("max-age")
+                && let Ok(secs) = attr_val.parse::<i64>()
+                && secs <= 0
+            {
+                return None;
             }
         }
     }
@@ -61,7 +88,7 @@ pub fn parse_set_cookie(
         domain: cookie_domain,
         path,
         name: clean_name.to_string(),
-        value: value.trim().to_string(),
+        value: clean_value.to_string(),
         secure,
         http_only,
         updated_at_ms: now_ms,
@@ -75,7 +102,8 @@ pub fn build_cookie_header_for_url(
     target_url: &str,
 ) -> Option<String> {
     let parsed = Url::parse(target_url).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = normalize_host(parsed.host_str()?)?;
+    let host_is_ip = host.parse::<IpAddr>().is_ok();
     let path = parsed.path();
     let is_https = parsed.scheme().eq_ignore_ascii_case("https");
 
@@ -85,8 +113,11 @@ pub fn build_cookie_header_for_url(
             if c.secure && !is_https {
                 return false;
             }
-            let dom_ok = host == c.domain || host.ends_with(&format!(".{}", c.domain));
-            let path_ok = path.starts_with(&c.path);
+            if !is_valid_cookie_name(&c.name) || !is_valid_cookie_value(&c.value) {
+                return false;
+            }
+            let dom_ok = cookie_domain_matches(&host, host_is_ip, &c.domain);
+            let path_ok = cookie_path_matches(path, &c.path);
             dom_ok && path_ok
         })
         .map(|c| format!("{}={}", c.name, c.value))
@@ -105,12 +136,12 @@ pub fn extract_macro_token(
     resp_headers: &BTreeMap<String, String>,
     resp_body: &str,
 ) -> Result<String, String> {
-    match extract_kind.to_ascii_lowercase().as_str() {
+    let token = match extract_kind.trim().to_ascii_lowercase().as_str() {
         "header" => resp_headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(extract_pattern))
             .map(|(_, v)| v.clone())
-            .ok_or_else(|| format!("Response header '{extract_pattern}' not found")),
+            .ok_or_else(|| format!("Response header '{extract_pattern}' not found"))?,
         "regex" => {
             let re = RegexBuilder::new(extract_pattern)
                 .size_limit(256 * 1024)
@@ -119,26 +150,42 @@ pub fn extract_macro_token(
             let caps = re
                 .captures(resp_body)
                 .ok_or_else(|| "Regex extractor did not match response body".to_string())?;
-            Ok(caps
-                .get(1)
+            caps.get(1)
                 .or_else(|| caps.get(0))
-                .map_or_else(String::new, |m| m.as_str().to_string()))
+                .map_or_else(String::new, |m| m.as_str().to_string())
         }
-        _ => {
+        "json_key" => {
             // Dotted JSON path (e.g. `data.access_token` or `token`)
             let val: Value = serde_json::from_str(resp_body)
                 .map_err(|e| format!("Macro response is not valid JSON: {e}"))?;
             let mut cur = &val;
-            for seg in extract_pattern.split('.').filter(|s| !s.is_empty()) {
+            let segments: Vec<&str> = extract_pattern
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if segments.is_empty() {
+                return Err("JSON key extract pattern cannot be empty".to_string());
+            }
+            for seg in segments {
                 cur = cur.get(seg).ok_or_else(|| {
                     format!("JSON key '{extract_pattern}' missing segment '{seg}'")
                 })?;
             }
             cur.as_str()
                 .map(ToString::to_string)
-                .ok_or_else(|| format!("JSON key '{extract_pattern}' is not a string"))
+                .ok_or_else(|| format!("JSON key '{extract_pattern}' is not a string"))?
         }
+        other => {
+            return Err(format!(
+                "Unsupported extract_kind '{other}'; expected 'json_key', 'header', or 'regex'"
+            ));
+        }
+    };
+
+    if contains_crlf_or_nul(&token) {
+        return Err("Extracted macro token contains forbidden CR/LF/NUL characters".to_string());
     }
+    Ok(token)
 }
 
 /// Execute a persisted `AuthMacroRecord` strictly within `ScopePolicy` + `PinnedResolver`.
@@ -149,10 +196,29 @@ pub async fn execute_auth_macro(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<AuthMacroOutcome, String> {
-    let mut headers = BTreeMap::new();
-    if !m.login_body.is_empty() {
-        headers.insert("Content-Type".to_string(), "application/json".to_string());
+    execute_auth_macro_with_headers(m, &BTreeMap::new(), policy, store, blobs, bus).await
+}
+
+/// Execute an `AuthMacroRecord` with optional custom request headers (preserving any caller
+/// `Content-Type` header instead of unconditionally overwriting it with `application/json`).
+pub async fn execute_auth_macro_with_headers(
+    m: &AuthMacroRecord,
+    custom_headers: &BTreeMap<String, String>,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<AuthMacroOutcome, String> {
+    if m.inject_header.trim().is_empty() || contains_crlf_or_nul(&m.inject_header) {
+        return Err(
+            "Auth macro inject_header is empty or contains forbidden characters".to_string(),
+        );
     }
+    if contains_crlf_or_nul(&m.inject_prefix) {
+        return Err("Auth macro inject_prefix contains forbidden CR/LF/NUL characters".to_string());
+    }
+
+    let headers = build_macro_request_headers(&m.login_body, custom_headers)?;
     let req = ReplayRequest {
         method: m.login_method.clone(),
         url: m.login_url.clone(),
@@ -169,6 +235,9 @@ pub async fn execute_auth_macro(
         &resp.body_utf8,
     )?;
     let inject_value = format!("{}{}", m.inject_prefix, token);
+    if contains_crlf_or_nul(&inject_value) {
+        return Err("Auth macro injected header value contains forbidden characters".to_string());
+    }
     Ok(AuthMacroOutcome {
         macro_id: m.id.clone(),
         status_code: resp.status_code,
@@ -176,6 +245,173 @@ pub async fn execute_auth_macro(
         inject_header: m.inject_header.clone(),
         inject_value,
     })
+}
+
+fn build_macro_request_headers(
+    login_body: &str,
+    custom_headers: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut headers = BTreeMap::new();
+    for (k, v) in custom_headers {
+        if k.trim().is_empty() || contains_crlf_or_nul(k) || contains_crlf_or_nul(v) {
+            return Err(
+                "Custom auth macro header contains forbidden CR/LF/NUL characters".to_string(),
+            );
+        }
+        headers.insert(k.clone(), v.clone());
+    }
+    let has_content_type = headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("content-type"));
+    if !has_content_type && !login_body.is_empty() {
+        let trimmed = login_body.trim_start();
+        let inferred = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            "application/json"
+        } else if !trimmed.starts_with('<') && trimmed.contains('=') {
+            "application/x-www-form-urlencoded"
+        } else {
+            "application/json"
+        };
+        headers.insert("Content-Type".to_string(), inferred.to_string());
+    }
+    Ok(headers)
+}
+
+fn normalize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if trimmed.is_empty() || contains_ctl_or_crlf(&trimmed) || trimmed.contains(['/', ' ', '\t']) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Validate RFC 6265 §5.3 `Domain=` attribute against response origin host.
+///
+/// Returns the stored domain representation:
+/// - IP address matching origin -> exact IP (host-only, no leading `.`)
+/// - Valid multi-label parent/exact domain -> `.<domain>` (domain-scoped)
+fn validate_cookie_domain_attr(
+    origin_host: &str,
+    origin_is_ip: bool,
+    raw_attr: &str,
+) -> Option<String> {
+    let lowered = raw_attr.trim().to_ascii_lowercase();
+    if lowered.is_empty() || contains_ctl_or_crlf(&lowered) {
+        return None;
+    }
+    // Strip at most one leading dot per RFC 6265 §5.2.3
+    let stripped = lowered.strip_prefix('.').unwrap_or(&lowered);
+    if stripped.is_empty()
+        || stripped.starts_with('.')
+        || stripped.ends_with('.')
+        || stripped.contains("..")
+        || stripped.contains(['/', ' ', '\t', ';'])
+    {
+        return None;
+    }
+
+    let attr_unbracketed = stripped.trim_matches(['[', ']']);
+    if attr_unbracketed.parse::<IpAddr>().is_ok() {
+        return if origin_is_ip && attr_unbracketed == origin_host {
+            Some(origin_host.to_string())
+        } else {
+            None
+        };
+    }
+
+    if origin_is_ip {
+        return None;
+    }
+
+    // Reject single-label domains / TLDs (e.g. `com`, `local`)
+    if !stripped.contains('.') {
+        return None;
+    }
+
+    // RFC 6265 §5.1.3 domain-match: origin must equal attr domain or be a subdomain of it
+    let domain_matches = origin_host == stripped || origin_host.ends_with(&format!(".{stripped}"));
+    if !domain_matches {
+        return None;
+    }
+
+    Some(format!(".{stripped}"))
+}
+
+fn cookie_domain_matches(req_host: &str, req_is_ip: bool, stored_domain: &str) -> bool {
+    let lowered = stored_domain.trim().to_ascii_lowercase();
+    if lowered.is_empty() || contains_ctl_or_crlf(&lowered) {
+        return false;
+    }
+    if let Some(base) = lowered.strip_prefix('.') {
+        // Domain cookie: must be multi-label non-IP and never match IP requests
+        if req_is_ip
+            || base.is_empty()
+            || !base.contains('.')
+            || base.starts_with('.')
+            || base.ends_with('.')
+            || base.parse::<IpAddr>().is_ok()
+        {
+            return false;
+        }
+        req_host == base || req_host.ends_with(&lowered)
+    } else {
+        // Host-only cookie: exact host match only (never sent to subdomains)
+        let clean = lowered.trim_matches(['[', ']']);
+        req_host == clean
+    }
+}
+
+/// RFC 6265 §5.1.4 path-match boundary check.
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || !cookie_path.starts_with('/') {
+        return false;
+    }
+    if req_path == cookie_path {
+        return true;
+    }
+    if !req_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn contains_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn contains_ctl_or_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b > 0x20
+                && b < 0x7f
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+fn is_valid_cookie_value(val: &str) -> bool {
+    val.bytes().all(|b| b >= 0x20 && b != 0x7f && b != b';')
 }
 
 #[cfg(test)]
@@ -203,6 +439,145 @@ mod tests {
             r#"{"data":{"token":"eyJ-fresh"}}"#,
         )?;
         assert_eq!(tok, "eyJ-fresh");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_cross_domain_tld_empty_and_mismatched_ip_cookie_poisoning() {
+        // Cross-domain poisoning rejected
+        assert!(parse_set_cookie("evil.example", "sid=pwn; Domain=victim.example", 1).is_none());
+        assert!(parse_set_cookie("evil-lab.local", "sid=pwn; Domain=lab.local", 1).is_none());
+        // Empty, dot-only, and single-label TLD Domain attributes rejected
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=", 1).is_none());
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=.", 1).is_none());
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=com", 1).is_none());
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=.com", 1).is_none());
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=..example.com", 1).is_none());
+        // Mismatched IP address rejected
+        assert!(parse_set_cookie("127.0.0.1", "sid=pwn; Domain=10.0.0.1", 1).is_none());
+        assert!(parse_set_cookie("api.example.com", "sid=pwn; Domain=127.0.0.1", 1).is_none());
+        assert!(parse_set_cookie("127.0.0.1", "sid=pwn; Domain=example.com", 1).is_none());
+
+        // Valid parent domain cookie accepted and matches subdomains only under that parent
+        let dom_cookie = parse_set_cookie("api.lab.local", "sid=ok; Domain=lab.local", 1);
+        assert!(dom_cookie.is_some());
+        if let Some(c) = dom_cookie {
+            assert_eq!(c.domain, ".lab.local");
+            assert_eq!(
+                build_cookie_header_for_url(std::slice::from_ref(&c), "https://lab.local/"),
+                Some("sid=ok".to_string())
+            );
+            assert_eq!(
+                build_cookie_header_for_url(std::slice::from_ref(&c), "https://admin.lab.local/"),
+                Some("sid=ok".to_string())
+            );
+            assert_eq!(
+                build_cookie_header_for_url(std::slice::from_ref(&c), "https://evil-lab.local/"),
+                None
+            );
+        }
+
+        // Exact IP origin accepted as host-only
+        let ip_cookie = parse_set_cookie("127.0.0.1", "sid=local; Domain=127.0.0.1", 1);
+        assert!(ip_cookie.is_some());
+        if let Some(c) = ip_cookie {
+            assert_eq!(c.domain, "127.0.0.1");
+            assert_eq!(
+                build_cookie_header_for_url(std::slice::from_ref(&c), "http://127.0.0.1/"),
+                Some("sid=local".to_string())
+            );
+            assert_eq!(
+                build_cookie_header_for_url(std::slice::from_ref(&c), "http://127.0.0.2/"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_host_only_cookies_and_rfc6265_path_boundaries() -> Result<(), String> {
+        let c = parse_set_cookie("api.lab.local", "sid=hostonly; Path=/api", 10)
+            .ok_or_else(|| "expected valid host-only cookie".to_string())?;
+        assert_eq!(c.domain, "api.lab.local");
+
+        // Host-only must NOT be sent to subdomains
+        assert_eq!(
+            build_cookie_header_for_url(std::slice::from_ref(&c), "http://sub.api.lab.local/api"),
+            None
+        );
+
+        // RFC 6265 §5.1.4 path boundary checks
+        assert_eq!(
+            build_cookie_header_for_url(std::slice::from_ref(&c), "http://api.lab.local/api"),
+            Some("sid=hostonly".to_string())
+        );
+        assert_eq!(
+            build_cookie_header_for_url(std::slice::from_ref(&c), "http://api.lab.local/api/v2"),
+            Some("sid=hostonly".to_string())
+        );
+        assert_eq!(
+            build_cookie_header_for_url(std::slice::from_ref(&c), "http://api.lab.local/apiv2"),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_crlf_nul_max_age_expiry_and_unknown_extract_kind() {
+        // CRLF & NUL in cookie name/value rejected
+        assert!(parse_set_cookie("api.lab.local", "sid\r\nEvil=1", 1).is_none());
+        assert!(parse_set_cookie("api.lab.local", "sid=abc\r\nX-Injected: 1", 1).is_none());
+        assert!(parse_set_cookie("api.lab.local", "sid=abc\0def", 1).is_none());
+
+        // Max-Age=0 and negative Max-Age expire the cookie immediately
+        assert!(parse_set_cookie("api.lab.local", "sid=gone; Max-Age=0", 1).is_none());
+        assert!(parse_set_cookie("api.lab.local", "sid=gone; Max-Age=-10", 1).is_none());
+        assert!(parse_set_cookie("api.lab.local", "sid=alive; Max-Age=3600", 1).is_some());
+
+        // Unknown extract_kind rejected instead of falling back to json_key
+        let err = extract_macro_token(
+            "xpath",
+            "token",
+            &BTreeMap::new(),
+            r#"{"token":"should-not-fallback"}"#,
+        );
+        assert!(err.is_err());
+
+        // CRLF / NUL in extracted macro token rejected
+        let crlf_tok = extract_macro_token(
+            "json_key",
+            "token",
+            &BTreeMap::new(),
+            r#"{"token":"abc\r\nX-Smuggled: true"}"#,
+        );
+        assert!(crlf_tok.is_err());
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Token".to_string(), "tok\0nul".to_string());
+        assert!(extract_macro_token("header", "X-Token", &hdrs, "").is_err());
+    }
+
+    #[test]
+    fn macro_request_headers_respect_custom_content_type_and_form_bodies() -> Result<(), String> {
+        let mut custom = BTreeMap::new();
+        custom.insert("content-type".to_string(), "text/xml".to_string());
+        let preserved = build_macro_request_headers("{\"a\":1}", &custom)?;
+        assert_eq!(
+            preserved.get("content-type").map(String::as_str),
+            Some("text/xml")
+        );
+        assert!(!preserved.contains_key("Content-Type"));
+
+        let form = build_macro_request_headers("user=alice&pass=secret", &BTreeMap::new())?;
+        assert_eq!(
+            form.get("Content-Type").map(String::as_str),
+            Some("application/x-www-form-urlencoded")
+        );
+
+        let json_hdrs = build_macro_request_headers("{\"user\":\"alice\"}", &BTreeMap::new())?;
+        assert_eq!(
+            json_hdrs.get("Content-Type").map(String::as_str),
+            Some("application/json")
+        );
         Ok(())
     }
 }

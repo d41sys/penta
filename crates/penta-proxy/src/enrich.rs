@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use crate::replay::{ReplayRequest, replay_request};
+use crate::replay::{ReplayError, ReplayRequest, replay_request};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetEnrichmentResult {
@@ -33,6 +33,43 @@ const RECOMMENDED_SECURITY_HEADERS: &[&str] = &[
     "x-frame-options",
 ];
 
+/// Normalize and validate an enrichment target, rejecting non-HTTP(S) schemes cleanly.
+fn normalize_target_url(raw_target: &str) -> Result<(String, Url), String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err("target URL is empty".to_string());
+    }
+
+    let normalized = if let Some((scheme, _)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(format!(
+                "disallowed URL scheme '{scheme}'; only http/https are supported"
+            ));
+        }
+        trimmed.to_string()
+    } else if !trimmed.starts_with('[')
+        && let Some((prefix, rest)) = trimmed.split_once(':')
+        && !prefix.is_empty()
+        && prefix.chars().all(|c| c.is_ascii_alphabetic())
+        && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return Err(format!(
+            "disallowed URL scheme '{prefix}'; only http/https are supported"
+        ));
+    } else {
+        format!("http://{trimmed}")
+    };
+
+    let parsed = Url::parse(&normalized).map_err(|e| format!("invalid target URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "disallowed URL scheme '{}'; only http/https are supported",
+            parsed.scheme()
+        ));
+    }
+    Ok((parsed.as_str().to_string(), parsed))
+}
+
 /// Resolve an authorized host via `PinnedResolver`, probe it passively via `replay_request`,
 /// and persist discovered origin, IP, and security-header metadata into the Asset Graph.
 pub async fn enrich_asset_target(
@@ -41,12 +78,7 @@ pub async fn enrich_asset_target(
     store: &WorkspaceStore,
     bus: Option<&EventBus>,
 ) -> Result<AssetEnrichmentResult, String> {
-    let normalized = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
-        raw_target.trim().to_string()
-    } else {
-        format!("http://{}", raw_target.trim())
-    };
-    let parsed = Url::parse(&normalized).map_err(|e| format!("invalid target URL: {e}"))?;
+    let (normalized, parsed) = normalize_target_url(raw_target)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "target URL missing host".to_string())?
@@ -87,6 +119,9 @@ pub async fn enrich_asset_target(
                 let page_title = extract_html_title(&resp.body_utf8);
                 (Some(resp.status_code), page_title, server, missing)
             }
+            Err(ReplayError::PolicyDenied(reason)) => {
+                return Err(format!("policy denied enrichment probe: {reason}"));
+            }
             Err(_) => (None, None, None, Vec::new()),
         };
 
@@ -102,6 +137,9 @@ pub async fn enrich_asset_target(
                 kind: AssetKind::Origin,
                 label: format!("{}://{host}:{port}", parsed.scheme()),
                 metadata: json!({
+                    "host": host,
+                    "port": port,
+                    "resolved_ips": resolved_ips,
                     "status_code": status_code,
                     "title": title,
                     "server": server_header,
@@ -162,14 +200,26 @@ pub async fn enrich_asset_target(
 
 fn extract_html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title>")? + 7;
-    let end = lower[start..].find("</title>")?;
-    let title = html.get(start..start + end)?.trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.chars().take(120).collect())
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("<title") {
+        let tag_start = search_from + rel;
+        let after_name = tag_start + "<title".len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            search_from = after_name;
+            continue;
+        }
+        let open_end_rel = lower[after_name..].find('>')?;
+        let content_start = after_name + open_end_rel + 1;
+        let close_rel = lower[content_start..].find("</title")?;
+        let title = html.get(content_start..content_start + close_rel)?.trim();
+        return if title.is_empty() {
+            None
+        } else {
+            Some(title.chars().take(120).collect())
+        };
     }
+    None
 }
 
 fn now_ms() -> i64 {
@@ -194,7 +244,7 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = vec![0_u8; 4096];
                 let _ = sock.read(&mut buf).await;
-                let body = "<html><head><title>Penta Target</title></head><body>ok</body></html>";
+                let body = "<html><head><title lang=\"en\" data-rh=\"true\">Penta Target</title></head><body>ok</body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nServer: nginx/1.27\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -207,7 +257,7 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
 
-        let res = enrich_asset_target(&format!("http://{addr}/"), &policy, &store, Some(&bus))
+        let res = enrich_asset_target(&format!("  HTTP://{addr}/  "), &policy, &store, Some(&bus))
             .await
             .map_err(std::io::Error::other)?;
         assert_eq!(res.status_code, Some(200));
@@ -220,6 +270,36 @@ mod tests {
         let graph = store.load_asset_graph()?.export_snapshot();
         assert!(graph.nodes.len() >= 2);
         assert!(graph.edges.iter().any(|e| e.relation == "resolves_to"));
+        let origin = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == AssetKind::Origin)
+            .ok_or("missing origin node")?;
+        assert_eq!(origin.metadata["host"], "127.0.0.1");
+        assert_eq!(origin.metadata["port"], addr.port());
+        assert_eq!(origin.metadata["resolved_ips"], json!(["127.0.0.1"]));
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_schemes_rejects_non_http_and_extracts_attributed_titles() -> Result<(), String> {
+        assert!(normalize_target_url("file:///etc/passwd").is_err());
+        assert!(normalize_target_url("ftp://example.com").is_err());
+        assert!(normalize_target_url("javascript:alert(1)").is_err());
+        assert!(normalize_target_url("   ").is_err());
+
+        let (norm, parsed) = normalize_target_url("  HTTPS://Example.COM/path  ")?;
+        assert_eq!(parsed.scheme(), "https");
+        assert!(norm.starts_with("https://example.com/path"));
+
+        let (bare, bare_url) = normalize_target_url("example.com:8080/health")?;
+        assert_eq!(bare_url.scheme(), "http");
+        assert_eq!(bare, "http://example.com:8080/health");
+
+        assert_eq!(
+            extract_html_title("<titlebar>skip</titlebar><TITLE id=\"t1\">Real Title</TITLE>"),
+            Some("Real Title".to_string())
+        );
         Ok(())
     }
 }
