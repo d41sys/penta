@@ -9,6 +9,7 @@ pub mod fingerprint;
 pub mod graph;
 pub mod har;
 pub mod httpql;
+pub mod js_deobf;
 pub mod notify;
 pub mod static_re;
 pub mod store;
@@ -40,6 +41,11 @@ pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
 pub use httpql::{HttpqlError, filter_traffic_httpql};
+pub use js_deobf::{
+    EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
+    MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
+    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, extract_script_blocks,
+};
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
