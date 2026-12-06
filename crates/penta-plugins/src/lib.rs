@@ -1,6 +1,7 @@
 //! Zero-bloat JIT plugin host: `plugin.yaml`, SHA-256 verification, Tier 0/1/2 runtimes,
 //! dual-direction MCP, and sandboxed Luau (`mlua`) scripting.
 
+pub mod conformance;
 pub mod custom_tool;
 pub mod installer;
 pub mod luau;
@@ -10,6 +11,11 @@ pub mod mcp_http;
 pub mod registry;
 pub mod runner;
 
+pub use conformance::{
+    CollectionConformanceReport, ConformanceIssue, ConformanceSeverity, MAX_BUNDLE_DEPTH,
+    MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_FILES, MAX_COLLECTION_PLUGINS, PluginConformanceReport,
+    verify_plugin_bundle, verify_plugin_collection,
+};
 pub use custom_tool::{
     CustomToolDryRunResult, CustomToolExecResult, CustomToolTemplate,
     DEFAULT_CUSTOM_TOOL_TIMEOUT_MS, MAX_CUSTOM_TOOL_OUTPUT_BYTES, MAX_CUSTOM_TOOL_TIMEOUT_MS,
