@@ -572,3 +572,202 @@ fn collection_detects_duplicate_ids_and_registry_parity_mismatch()
 
     Ok(())
 }
+
+#[test]
+fn rejects_embedded_backslashes_windows_drives_and_nul_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-backslash-nul")?;
+
+    // 1. Embedded backslash in guide (`docs\GUIDE.md`) even when `docs/GUIDE.md` exists on disk.
+    let bs_guide_dir = temp.path().join("bs-guide");
+    fs::create_dir_all(bs_guide_dir.join("docs"))?;
+    fs::write(bs_guide_dir.join("docs/GUIDE.md"), valid_guide())?;
+    fs::write(
+        bs_guide_dir.join("plugin.yaml"),
+        valid_manifest(
+            "bs-guide",
+            "1.0.0",
+            "\"docs\\\\GUIDE.md\"",
+            "      - \"{{target_url}}\"",
+        ),
+    )?;
+    let r_bs_guide = verify_plugin_bundle(&bs_guide_dir);
+    assert!(!r_bs_guide.passed);
+    assert!(has_error_code(&r_bs_guide.issues, "PATH_TRAVERSAL"));
+
+    // 2. Embedded backslash in binary entrypoint (`bin\tool`).
+    let bs_ep_dir = temp.path().join("bs-entrypoint");
+    fs::create_dir_all(&bs_ep_dir)?;
+    let bs_ep_manifest = valid_manifest(
+        "bs-entrypoint",
+        "1.0.0",
+        "GUIDE.md",
+        "      - \"{{target_url}}\"",
+    )
+    .replace("entrypoint: test-tool", "entrypoint: \"bin\\\\tool\"");
+    fs::write(bs_ep_dir.join("plugin.yaml"), bs_ep_manifest)?;
+    fs::write(bs_ep_dir.join("GUIDE.md"), valid_guide())?;
+    let r_bs_ep = verify_plugin_bundle(&bs_ep_dir);
+    assert!(!r_bs_ep.passed);
+    assert!(has_error_code(&r_bs_ep.issues, "PATH_TRAVERSAL"));
+
+    // 3. Windows drive letter (`C:\foo`).
+    let drive_dir = temp.path().join("win-drive");
+    fs::create_dir_all(&drive_dir)?;
+    fs::write(
+        drive_dir.join("plugin.yaml"),
+        valid_manifest(
+            "win-drive",
+            "1.0.0",
+            "\"C:\\\\foo\"",
+            "      - \"{{target_url}}\"",
+        ),
+    )?;
+    fs::write(drive_dir.join("GUIDE.md"), valid_guide())?;
+    let r_drive = verify_plugin_bundle(&drive_dir);
+    assert!(!r_drive.passed);
+    assert!(has_error_code(&r_drive.issues, "PATH_TRAVERSAL"));
+
+    // 4. NUL byte in `runtime.mcp.command` (non-path token).
+    let mcp_nul_dir = temp.path().join("mcp-nul");
+    fs::create_dir_all(&mcp_nul_dir)?;
+    let mcp_nul_manifest = r#"apiVersion: penta/v1
+id: mcp-nul
+name: mcp-nul
+version: 1.0.0
+summary: MCP plugin with NUL byte token.
+license: MIT
+risk: passive
+runtime:
+  tier: 1
+  mcp:
+    transport: stdio
+    command: ["python3\0", "server.py"]
+guide: GUIDE.md
+"#;
+    fs::write(mcp_nul_dir.join("plugin.yaml"), mcp_nul_manifest)?;
+    fs::write(mcp_nul_dir.join("GUIDE.md"), valid_guide())?;
+    let r_mcp_nul = verify_plugin_bundle(&mcp_nul_dir);
+    assert!(!r_mcp_nul.passed);
+    assert!(has_error_code(&r_mcp_nul.issues, "INVALID_COMMAND_TOKEN"));
+
+    // 5. NUL byte in `runtime.container.entrypoint` (non-path token).
+    let container_nul_dir = temp.path().join("container-nul");
+    fs::create_dir_all(&container_nul_dir)?;
+    let container_nul_manifest = r#"apiVersion: penta/v1
+id: container-nul
+name: container-nul
+version: 1.0.0
+summary: Container plugin with NUL byte entrypoint token.
+license: MIT
+risk: passive
+runtime:
+  tier: 2
+  container:
+    image: ghcr.io/penta-plugins/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    entrypoint: ["tool\0"]
+guide: GUIDE.md
+"#;
+    fs::write(
+        container_nul_dir.join("plugin.yaml"),
+        container_nul_manifest,
+    )?;
+    fs::write(container_nul_dir.join("GUIDE.md"), valid_guide())?;
+    let r_container_nul = verify_plugin_bundle(&container_nul_dir);
+    assert!(!r_container_nul.passed);
+    assert!(has_error_code(
+        &r_container_nul.issues,
+        "INVALID_COMMAND_TOKEN"
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn rejects_multi_flag_shell_wrappers() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-multiflag")?;
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "ps-noprofile-enc",
+            "      - \"powershell\"\n      - \"-NoProfile\"\n      - \"-enc\"\n      - \"aGVsbG8=\"",
+        ),
+        (
+            "bash-e-c",
+            "      - \"bash\"\n      - \"-e\"\n      - \"-c\"\n      - \"id\"",
+        ),
+        (
+            "sh-login-c",
+            "      - \"sh\"\n      - \"--login\"\n      - \"-c\"\n      - \"id\"",
+        ),
+        (
+            "cmd-q-c",
+            "      - \"cmd\"\n      - \"/Q\"\n      - \"/C\"\n      - \"whoami\"",
+        ),
+    ];
+
+    for (id, args_yaml) in cases {
+        let dir = temp.path().join(id);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("plugin.yaml"),
+            valid_manifest(id, "1.0.0", "GUIDE.md", args_yaml),
+        )?;
+        fs::write(dir.join("GUIDE.md"), valid_guide())?;
+
+        let report = verify_plugin_bundle(&dir);
+        assert!(
+            !report.passed,
+            "expected multi-flag wrapper case '{id}' to fail"
+        );
+        assert!(
+            has_error_code(&report.issues, "UNSAFE_SHELL_WRAPPER"),
+            "expected UNSAFE_SHELL_WRAPPER for '{id}', got {:?}",
+            report.issues
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_rejects_symlinked_registry_json() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-sym-reg")?;
+    let plugins_dir = temp.path().join("plugins");
+    write_valid_bundle(&plugins_dir.join("alpha"), "alpha", "1.0.0")?;
+
+    let real_reg = temp.path().join("real-registry.json");
+    let reg_json = r#"{
+  "registry_version": "2.0.0",
+  "suites": [],
+  "data_packs": [],
+  "plugins": [
+    {
+      "id": "alpha",
+      "name": "alpha",
+      "version": "1.0.0",
+      "summary": "Test plugin",
+      "suite": "app-web",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["http-probe"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/alpha/plugin.yaml",
+      "ephemeral_supported": true
+    }
+  ]
+}"#;
+    fs::write(&real_reg, reg_json)?;
+
+    let sym_reg = temp.path().join("registry.json");
+    symlink(&real_reg, &sym_reg)?;
+
+    let report = verify_plugin_collection(&plugins_dir, Some(&sym_reg));
+    assert!(!report.passed);
+    assert!(has_error_code(&report.registry_issues, "SYMLINK_FORBIDDEN"));
+
+    Ok(())
+}

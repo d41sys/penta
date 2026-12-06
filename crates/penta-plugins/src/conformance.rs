@@ -5,8 +5,10 @@
 //! optional local assets) and plugin collections paired with `registry.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +86,8 @@ enum RelativePathError {
     NullByte,
     #[error("absolute path is forbidden")]
     Absolute,
+    #[error("backslash path separators ('\\\\') are forbidden")]
+    Backslash,
     #[error("parent-directory traversal ('..') is forbidden")]
     ParentTraversal,
     #[error("path does not resolve to a file inside the bundle")]
@@ -98,6 +102,9 @@ enum BoundedReadError {
     Symlink,
     #[error("non-regular file rejected during read")]
     NotRegularFile,
+    #[cfg(unix)]
+    #[error("file identity changed between metadata inspection and open")]
+    FileChanged,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -950,14 +957,18 @@ fn audit_command_tokens(tokens: &[String], context: &str, issues: &mut Vec<Confo
     let mut flagged_shell = false;
     let mut flagged_pipe = false;
     let mut flagged_subst = false;
+    let mut flagged_nul = false;
 
-    // 1. Check direct argv pairs (e.g. ["bash", "-c", "..."], ["cmd", "/c", "..."]).
+    // 1. Check direct argv sequences (e.g. ["bash", "-e", "-c", "..."], ["cmd", "/Q", "/C", "..."]).
     if detect_shell_wrapper_in_tokens(tokens) {
         flagged_shell = true;
     }
 
     // 2. Check each individual token (handles embedded commands inside a single template string).
     for token in tokens {
+        if !flagged_nul && token.contains('\0') {
+            flagged_nul = true;
+        }
         if !flagged_subst && contains_command_substitution(token) {
             flagged_subst = true;
         }
@@ -965,9 +976,11 @@ fn audit_command_tokens(tokens: &[String], context: &str, issues: &mut Vec<Confo
             flagged_pipe = true;
         }
         if !flagged_shell {
-            let sub_tokens = split_command_like_string(token);
-            if detect_shell_wrapper_in_tokens(&sub_tokens) {
-                flagged_shell = true;
+            for segment in split_command_segments(token) {
+                if detect_shell_wrapper_in_tokens(&segment) {
+                    flagged_shell = true;
+                    break;
+                }
             }
         }
     }
@@ -978,6 +991,13 @@ fn audit_command_tokens(tokens: &[String], context: &str, issues: &mut Vec<Confo
         flagged_pipe = true;
     }
 
+    if flagged_nul {
+        issues.push(ConformanceIssue::error(
+            "INVALID_COMMAND_TOKEN",
+            Some("plugin.yaml".to_string()),
+            format!("NUL byte detected in command token in {context}"),
+        ));
+    }
     if flagged_shell {
         issues.push(ConformanceIssue::error(
             "UNSAFE_SHELL_WRAPPER",
@@ -1004,24 +1024,107 @@ fn audit_command_tokens(tokens: &[String], context: &str, issues: &mut Vec<Confo
 fn detect_shell_wrapper_in_tokens(tokens: &[String]) -> bool {
     for (idx, raw_tok) in tokens.iter().enumerate() {
         let bin = extract_command_basename(raw_tok);
-        let Some(next) = tokens.get(idx + 1) else {
-            continue;
-        };
-        let next_clean = trim_shell_quotes(next);
+        let rest = &tokens[idx + 1..];
 
-        if UNIX_SHELL_BINARIES.contains(&bin.as_str()) && is_unix_shell_exec_flag(&next_clean) {
-            return true;
-        }
-        if WINDOWS_CMD_BINARIES.contains(&bin.as_str())
-            && (next_clean.eq_ignore_ascii_case("/c") || next_clean.eq_ignore_ascii_case("/k"))
-        {
-            return true;
-        }
-        if POWERSHELL_BINARIES.contains(&bin.as_str()) && is_powershell_exec_flag(&next_clean) {
-            return true;
+        if UNIX_SHELL_BINARIES.contains(&bin.as_str()) {
+            let mut skip_next = false;
+            for arg in rest {
+                if is_command_separator(arg) {
+                    break;
+                }
+                let clean = trim_shell_quotes(arg);
+                if clean == "--" {
+                    break;
+                }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if is_unix_shell_exec_flag(&clean) {
+                    return true;
+                }
+                if clean == "-o" || clean == "+o" {
+                    skip_next = true;
+                    continue;
+                }
+                if clean.starts_with('-') || clean.starts_with('+') {
+                    continue;
+                }
+                break;
+            }
+        } else if WINDOWS_CMD_BINARIES.contains(&bin.as_str()) {
+            for arg in rest {
+                if is_command_separator(arg) {
+                    break;
+                }
+                let clean = trim_shell_quotes(arg);
+                if clean.eq_ignore_ascii_case("/c") || clean.eq_ignore_ascii_case("/k") {
+                    return true;
+                }
+                if clean.starts_with('/') {
+                    continue;
+                }
+                break;
+            }
+        } else if POWERSHELL_BINARIES.contains(&bin.as_str()) {
+            let mut skip_next = false;
+            for arg in rest {
+                if is_command_separator(arg) {
+                    break;
+                }
+                let clean = trim_shell_quotes(arg);
+                if clean == "--" {
+                    break;
+                }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if is_powershell_exec_flag(&clean) {
+                    return true;
+                }
+                if is_powershell_value_flag(&clean) {
+                    skip_next = true;
+                    continue;
+                }
+                if clean.starts_with('-') || clean.starts_with('/') {
+                    continue;
+                }
+                break;
+            }
         }
     }
     false
+}
+
+fn is_command_separator(token: &str) -> bool {
+    matches!(token.trim(), ";" | "|" | "||" | "&&" | "&")
+}
+
+fn is_powershell_value_flag(flag: &str) -> bool {
+    let lower = flag.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix('-')
+        .or_else(|| lower.strip_prefix('/'))
+        .unwrap_or("");
+    matches!(
+        stripped,
+        "executionpolicy"
+            | "ep"
+            | "windowstyle"
+            | "w"
+            | "inputformat"
+            | "if"
+            | "outputformat"
+            | "of"
+            | "version"
+            | "v"
+            | "configurationname"
+            | "settingsfile"
+            | "workingdirectory"
+            | "wd"
+            | "custompipename"
+    )
 }
 
 fn is_shell_binary(token: &str) -> bool {
@@ -1066,11 +1169,16 @@ fn is_powershell_exec_flag(flag: &str) -> bool {
     )
 }
 
-fn split_command_like_string(input: &str) -> Vec<String> {
+fn split_command_segments(input: &str) -> Vec<Vec<String>> {
     input
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
-        .map(trim_shell_quotes)
-        .filter(|s| !s.is_empty())
+        .split([';', '|', '&'])
+        .map(|seg| {
+            seg.split_whitespace()
+                .map(trim_shell_quotes)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|seg| !seg.is_empty())
         .collect()
 }
 
@@ -1410,9 +1518,12 @@ fn validate_safe_relative_path(raw: &str) -> Result<String, RelativePathError> {
     {
         return Err(RelativePathError::Absolute);
     }
+    if trimmed.contains('\\') {
+        return Err(RelativePathError::Backslash);
+    }
 
     let mut normalized_parts = Vec::new();
-    for segment in trimmed.split(['/', '\\']) {
+    for segment in trimmed.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
         }
@@ -1572,6 +1683,66 @@ fn read_sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     Ok(paths)
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_ELOOP: i32 = 62;
+
+#[cfg(target_os = "linux")]
+const UNIX_ELOOP: i32 = 40;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_ELOOP: i32 = -1;
+
 fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, BoundedReadError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
@@ -1584,8 +1755,37 @@ fn read_regular_file_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, Bound
         return Err(BoundedReadError::TooLarge { limit });
     }
 
-    let file = File::open(path)?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW_NONBLOCK);
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if UNIX_ELOOP >= 0 && err.raw_os_error() == Some(UNIX_ELOOP) {
+                return Err(BoundedReadError::Symlink);
+            }
+            return Err(BoundedReadError::Io(err));
+        }
+    };
+
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    if (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(BoundedReadError::FileChanged);
+    }
+    if fmeta.len() > limit as u64 {
+        return Err(BoundedReadError::TooLarge { limit });
+    }
+
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
     let mut reader = file.take((limit as u64) + 1);
     reader.read_to_end(&mut buf)?;
     if buf.len() > limit {
