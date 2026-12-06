@@ -14,7 +14,9 @@ use penta_core::archive::{
     ArchiveError, ArchiveManifest, EXPECTED_ARCHIVE_SCHEMA, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
     MAX_SINGLE_FILE_BYTES, export_workspace_archive, verify_workspace_archive,
 };
-use penta_core::notify::{AlertChannel, AlertChannelConfig, AlertChannelKind, is_vault_secret_ref};
+use penta_core::notify::{
+    AlertChannel, AlertChannelConfig, AlertChannelKind, AlertChannelSecretSpec, is_vault_secret_ref,
+};
 use penta_core::workspace::init_workspace;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -357,33 +359,49 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
         "min_severity": "high",
         "enabled": true
     }"#;
-    let legacy: AlertChannel = serde_json::from_str(legacy_json)?;
-    assert_eq!(legacy.webhook_vault_ref, None);
-    assert_eq!(legacy.masked_target(), "https://hooks.slack.com/•••");
+    let legacy_channel: AlertChannel = serde_json::from_str(legacy_json)?;
+    assert_eq!(
+        legacy_channel.masked_target(),
+        "https://hooks.slack.com/•••"
+    );
 
-    // Re-serializing when webhook_vault_ref is None preserves legacy JSON shape
-    let reserialized = serde_json::to_string(&legacy)?;
+    let legacy_spec: AlertChannelSecretSpec = serde_json::from_str(legacy_json)?;
+    assert_eq!(legacy_spec.webhook_vault_ref, None);
+    assert_eq!(legacy_spec.channel, legacy_channel);
+    assert_eq!(legacy_spec.masked_target(), "https://hooks.slack.com/•••");
+
+    // Re-serializing when webhook_vault_ref is None preserves flat legacy JSON shape
+    let reserialized = serde_json::to_string(&legacy_spec)?;
     assert!(!reserialized.contains("webhook_vault_ref"));
+    let roundtrip: AlertChannelConfig = serde_json::from_str(&reserialized)?;
+    assert_eq!(roundtrip, legacy_channel);
 
-    // Debug must NEVER leak raw webhook URL tokens
-    let legacy_dbg = format!("{legacy:?}");
-    assert!(!legacy_dbg.contains("SUPER_SECRET_SLACK_TOKEN"));
-    assert!(!legacy_dbg.contains("T111"));
-    assert!(!legacy_dbg.contains("B222"));
-    assert!(legacy_dbg.contains("https://hooks.slack.com/•••"));
+    // Debug must NEVER leak raw webhook URL tokens on either AlertChannelConfig or AlertChannelSecretSpec
+    for dbg in [format!("{legacy_channel:?}"), format!("{legacy_spec:?}")] {
+        assert!(!dbg.contains("SUPER_SECRET_SLACK_TOKEN"));
+        assert!(!dbg.contains("T111"));
+        assert!(!dbg.contains("B222"));
+        assert!(dbg.contains("https://hooks.slack.com/•••"));
+    }
 
-    // 3. Vault-backed channel via webhook_vault_ref
-    let vault_ch = AlertChannelConfig {
-        id: "ch-vault".to_string(),
-        name: "Vault Telegram".to_string(),
-        kind: AlertChannelKind::Telegram,
-        endpoint_url: "https://api.telegram.org/•••".to_string(),
-        min_severity: "high".to_string(),
-        enabled: true,
+    // 3. Vault-backed channel via AlertChannelSecretSpec::webhook_vault_ref (flat JSON)
+    let vault_spec = AlertChannelSecretSpec {
+        channel: AlertChannelConfig {
+            id: "ch-vault".to_string(),
+            name: "Vault Telegram".to_string(),
+            kind: AlertChannelKind::Telegram,
+            endpoint_url: "https://api.telegram.org/•••".to_string(),
+            min_severity: "high".to_string(),
+            enabled: true,
+        },
         webhook_vault_ref: Some("vault://alerts/telegram-bot".to_string()),
     };
-    assert_eq!(vault_ch.masked_target(), "vault:alerts/telegram-bot");
-    let resolved = vault_ch.resolve_webhook_url_with(|key| -> Result<String, String> {
+    let vault_json = serde_json::to_string(&vault_spec)?;
+    assert!(vault_json.contains(r#""webhook_vault_ref":"vault://alerts/telegram-bot""#));
+    let parsed_vault_spec: AlertChannelSecretSpec = serde_json::from_str(&vault_json)?;
+    assert_eq!(parsed_vault_spec, vault_spec);
+    assert_eq!(vault_spec.masked_target(), "vault:alerts/telegram-bot");
+    let resolved = vault_spec.resolve_webhook_url_with(|key| -> Result<String, String> {
         assert_eq!(key, "alerts/telegram-bot");
         Ok("https://api.telegram.org/bot123456:LIVE_BOT_TOKEN/sendMessage".to_string())
     })?;
@@ -392,7 +410,7 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
         "https://api.telegram.org/bot123456:LIVE_BOT_TOKEN/sendMessage"
     );
 
-    // 4. Inline {{vault:...}} handle in endpoint_url
+    // 4. Inline {{vault:...}} handle in AlertChannelConfig::endpoint_url (and spec fallback)
     let inline_ch = AlertChannelConfig {
         id: "ch-inline".to_string(),
         name: "Inline Discord".to_string(),
@@ -400,7 +418,6 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
         endpoint_url: "{{vault:alerts/discord-hook}}".to_string(),
         min_severity: "medium".to_string(),
         enabled: true,
-        webhook_vault_ref: None,
     };
     assert_eq!(inline_ch.masked_target(), "vault:alerts/discord-hook");
     let resolved_inline = inline_ch.resolve_webhook_url_with(|key| -> Result<String, String> {
@@ -409,6 +426,21 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
     })?;
     assert_eq!(
         resolved_inline,
+        "https://discord.com/api/webhooks/999/REAL_DISCORD_SECRET"
+    );
+
+    let fallback_spec = AlertChannelSecretSpec {
+        channel: inline_ch,
+        webhook_vault_ref: None,
+    };
+    assert_eq!(fallback_spec.masked_target(), "vault:alerts/discord-hook");
+    let resolved_fallback =
+        fallback_spec.resolve_webhook_url_with(|key| -> Result<String, String> {
+            assert_eq!(key, "alerts/discord-hook");
+            Ok("https://discord.com/api/webhooks/999/REAL_DISCORD_SECRET".to_string())
+        })?;
+    assert_eq!(
+        resolved_fallback,
         "https://discord.com/api/webhooks/999/REAL_DISCORD_SECRET"
     );
 
@@ -427,7 +459,6 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
             endpoint_url: bad_url.to_string(),
             min_severity: "high".to_string(),
             enabled: true,
-            webhook_vault_ref: None,
         };
         assert!(
             masked_ch
@@ -437,18 +468,30 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
                 .is_err(),
             "expected rejection for placeholder/empty URL {bad_url:?}"
         );
+        let masked_spec = AlertChannelSecretSpec {
+            channel: masked_ch,
+            webhook_vault_ref: None,
+        };
+        assert!(
+            masked_spec
+                .resolve_webhook_url_with(|_| -> Result<String, String> {
+                    Ok("https://should-not-run.example/hook".to_string())
+                })
+                .is_err(),
+            "expected spec rejection for placeholder/empty URL {bad_url:?}"
+        );
     }
 
     // 6. Reject resolver returning masked or empty URL
     assert!(
-        vault_ch
+        vault_spec
             .resolve_webhook_url_with(|_| -> Result<String, String> {
                 Ok("https://hooks.slack.com/***".to_string())
             })
             .is_err()
     );
     assert!(
-        vault_ch
+        vault_spec
             .resolve_webhook_url_with(|_| -> Result<String, String> { Ok(String::new()) })
             .is_err()
     );

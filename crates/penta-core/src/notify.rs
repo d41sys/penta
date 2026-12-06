@@ -34,8 +34,6 @@ pub struct AlertChannelConfig {
     pub min_severity: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub webhook_vault_ref: Option<String>,
 }
 
 /// Alias for [`AlertChannelConfig`].
@@ -44,10 +42,6 @@ pub type AlertChannel = AlertChannelConfig;
 impl fmt::Debug for AlertChannelConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let masked_endpoint = mask_alert_endpoint_or_vault(&self.endpoint_url);
-        let masked_vault_ref = self
-            .webhook_vault_ref
-            .as_deref()
-            .map(sanitize_vault_ref_for_debug);
         f.debug_struct("AlertChannelConfig")
             .field("id", &self.id)
             .field("name", &self.name)
@@ -55,15 +49,74 @@ impl fmt::Debug for AlertChannelConfig {
             .field("endpoint_url", &masked_endpoint)
             .field("min_severity", &self.min_severity)
             .field("enabled", &self.enabled)
-            .field("webhook_vault_ref", &masked_vault_ref)
             .finish()
     }
 }
 
 impl AlertChannelConfig {
     /// Return a safe, non-secret display target for UI tables and audit logs:
-    /// `vault:<ref>` when backed by a Vault secret handle, or `{scheme}://{host}[:{port}]/•••`
-    /// so webhook tokens in Slack/Discord/Telegram paths and queries are never exposed.
+    /// `vault:<ref>` when `endpoint_url` holds a Vault secret handle, or
+    /// `{scheme}://{host}[:{port}]/•••` so webhook tokens in Slack/Discord/Telegram
+    /// paths and queries are never exposed.
+    #[must_use]
+    pub fn masked_target(&self) -> String {
+        mask_alert_endpoint_or_vault(&self.endpoint_url)
+    }
+
+    /// Resolve the live webhook URL just-in-time at delivery time via `resolver`,
+    /// resolving any `{{vault:...}}` / `vault://...` handle stored in `endpoint_url`,
+    /// and rejecting empty or masked (`***` / `•••`) placeholders.
+    pub fn resolve_webhook_url_with<F, E>(&self, resolver: F) -> Result<String, E>
+    where
+        F: FnOnce(&str) -> Result<String, E>,
+        E: From<String>,
+    {
+        let trimmed = self.endpoint_url.trim();
+        if trimmed.is_empty() {
+            return Err(E::from("Alert webhook URL cannot be empty".to_string()));
+        }
+        if let Some(key) = extract_vault_secret_key(trimmed) {
+            let resolved = resolver(key)?;
+            return validate_resolved_webhook_url(&resolved).map_err(E::from);
+        }
+        if is_masked_webhook_placeholder(trimmed) {
+            return Err(E::from(
+                "Alert webhook URL is a masked placeholder; configure webhook_vault_ref or a live URL"
+                    .to_string(),
+            ));
+        }
+        validate_resolved_webhook_url(trimmed).map_err(E::from)
+    }
+}
+
+/// Backward-compatible wrapper around [`AlertChannelConfig`] adding an optional
+/// Vault secret handle (`webhook_vault_ref`) while keeping flat JSON wire format
+/// and existing `AlertChannelConfig` struct literals 100% untouched.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertChannelSecretSpec {
+    #[serde(flatten)]
+    pub channel: AlertChannelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_vault_ref: Option<String>,
+}
+
+impl fmt::Debug for AlertChannelSecretSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_vault_ref = self
+            .webhook_vault_ref
+            .as_deref()
+            .map(sanitize_vault_ref_for_debug);
+        f.debug_struct("AlertChannelSecretSpec")
+            .field("channel", &self.channel)
+            .field("webhook_vault_ref", &masked_vault_ref)
+            .finish()
+    }
+}
+
+impl AlertChannelSecretSpec {
+    /// Return a safe, non-secret display target for UI tables and audit logs:
+    /// `vault:<ref>` when `webhook_vault_ref` is set, otherwise delegates to
+    /// [`AlertChannelConfig::masked_target`].
     #[must_use]
     pub fn masked_target(&self) -> String {
         if let Some(raw_ref) = self
@@ -77,12 +130,12 @@ impl AlertChannelConfig {
                 None => "vault:•••".to_string(),
             };
         }
-        mask_alert_endpoint_or_vault(&self.endpoint_url)
+        self.channel.masked_target()
     }
 
     /// Resolve the live webhook URL just-in-time at delivery time via `resolver`,
-    /// preferring `webhook_vault_ref`, then any `{{vault:...}}` / `vault://...` handle
-    /// embedded in `endpoint_url`, and rejecting empty or masked (`***` / `•••`) placeholders.
+    /// preferring `webhook_vault_ref` when present and falling back to
+    /// [`AlertChannelConfig::resolve_webhook_url_with`].
     pub fn resolve_webhook_url_with<F, E>(&self, resolver: F) -> Result<String, E>
     where
         F: FnOnce(&str) -> Result<String, E>,
@@ -103,21 +156,7 @@ impl AlertChannelConfig {
             return validate_resolved_webhook_url(&resolved).map_err(E::from);
         }
 
-        let trimmed = self.endpoint_url.trim();
-        if trimmed.is_empty() {
-            return Err(E::from("Alert webhook URL cannot be empty".to_string()));
-        }
-        if let Some(key) = extract_vault_secret_key(trimmed) {
-            let resolved = resolver(key)?;
-            return validate_resolved_webhook_url(&resolved).map_err(E::from);
-        }
-        if is_masked_webhook_placeholder(trimmed) {
-            return Err(E::from(
-                "Alert webhook URL is a masked placeholder; configure webhook_vault_ref or a live URL"
-                    .to_string(),
-            ));
-        }
-        validate_resolved_webhook_url(trimmed).map_err(E::from)
+        self.channel.resolve_webhook_url_with(resolver)
     }
 }
 
@@ -542,7 +581,6 @@ mod tests {
             endpoint_url: "https://hooks.slack.com/services/T000/B000/SECRETTOKEN".to_string(),
             min_severity: "high".to_string(),
             enabled: true,
-            webhook_vault_ref: None,
         };
         let high = sample_alert();
         let low = AlertSnapshot {
