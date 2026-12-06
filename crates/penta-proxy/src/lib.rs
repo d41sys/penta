@@ -27,6 +27,7 @@ pub mod socks5;
 pub mod suite;
 pub mod templates;
 pub mod websocket;
+pub mod ws_workbench;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -159,6 +160,15 @@ pub use templates::{
 pub use websocket::{
     DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES, ParsedWsFrame, WsDecodeError,
     WsFrameDecoder, persist_ws_frame,
+};
+pub use ws_workbench::{
+    DEFAULT_WS_TIMEOUT_MS, MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, MAX_WS_JSON_DEPTH,
+    MAX_WS_JSON_NODES, MAX_WS_LOG_FRAMES, MAX_WS_REPLAY_RESPONSE_FRAMES, MAX_WS_TIMEOUT_MS,
+    MIN_WS_TIMEOUT_MS, WS_COMPRESSION_BOMB_RATIO, WsDirection, WsHandshakeAudit, WsLoggedFrame,
+    WsOpcode, WsPayloadView, WsReplayRequest, WsReplayResponse, WsSecurityCategory,
+    WsSecurityFinding, WsSecuritySeverity, WsWorkbenchError, WsWorkbenchLog, analyze_ws_security,
+    compute_ws_accept_key, encode_ws_client_frame, execute_ws_replay,
+    execute_ws_replay_with_resolver,
 };
 
 #[derive(Debug, Error)]

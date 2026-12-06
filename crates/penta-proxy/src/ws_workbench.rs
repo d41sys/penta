@@ -1,0 +1,2127 @@
+//! WebSocket Workbench: Bounded Bidirectional Frame Log, Passive CSWSH & WebSocket
+//! Security Auditor, and Scope-Gated SSRF-Pinned RFC 6455 Live Repeater (`#159`).
+//!
+//! # Security & Resource Invariants
+//! - Frame log storage is bounded to `1..=MAX_WS_LOG_FRAMES` (`4_096`) via O(1) `VecDeque`
+//!   eviction, and individual frame payloads are capped at [`MAX_WS_FRAME_PAYLOAD_BYTES`]
+//!   (`256 KiB`) with explicit truncation tracking (`CWE-400`).
+//! - Sensitive authentication/cookie headers and query-string credentials are masked in
+//!   [`fmt::Debug`] and NEVER emitted in security finding `evidence` strings.
+//! - Passive JSON inspection uses bounded iterative traversal (`depth <= 16`, `nodes <= 4_096`)
+//!   with zero recursion.
+//! - Live RFC 6455 replay enforces fail-closed [`ScopePolicy::evaluate_url`] with
+//!   [`ActionRisk::Active`] BEFORE any DNS lookup or TCP dial (so `passive_only_lock == true`
+//!   aborts with zero dials), pins dial targets via [`PinnedResolver::resolve_and_pin`],
+//!   caps handshake reads at [`MAX_WS_HANDSHAKE_BYTES`] (`16 KiB`), validates exact RFC 6455
+//!   §4.2.2 `Sec-WebSocket-Accept` SHA-1 digests, sends masked client frames, and enforces
+//!   one shared wall-clock deadline across resolution, connect, TLS, handshake, send, and read.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use hyper::header::{HeaderName, HeaderValue};
+use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use url::Url;
+
+use crate::audit_config::validate_custom_header_name;
+use crate::egress::validate_request_target_path;
+use crate::websocket::{ParsedWsFrame, WsDecodeError, WsFrameDecoder};
+
+/// Hard upper bound on frames retained in a [`WsWorkbenchLog`] ring buffer (`4_096`).
+pub const MAX_WS_LOG_FRAMES: usize = 4_096;
+
+/// Hard upper bound on a single WebSocket frame payload in bytes (`256 KiB`).
+pub const MAX_WS_FRAME_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Hard upper bound on HTTP/1.1 WebSocket upgrade handshake response headers (`16 KiB`).
+pub const MAX_WS_HANDSHAKE_BYTES: usize = 16 * 1024;
+
+/// Hard upper bound on server response frames collected per live replay (`16`).
+pub const MAX_WS_REPLAY_RESPONSE_FRAMES: usize = 16;
+
+/// Default wall-clock timeout in milliseconds for live WebSocket replay (`5 seconds`).
+pub const DEFAULT_WS_TIMEOUT_MS: u64 = 5_000;
+
+/// Minimum clamped wall-clock timeout in milliseconds for live WebSocket replay (`100 ms`).
+pub const MIN_WS_TIMEOUT_MS: u64 = 100;
+
+/// Maximum clamped wall-clock timeout in milliseconds for live WebSocket replay (`30 seconds`).
+pub const MAX_WS_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum JSON nesting depth traversed when scanning server WebSocket frames.
+pub const MAX_WS_JSON_DEPTH: usize = 16;
+
+/// Maximum JSON nodes visited per server WebSocket frame during passive auditing.
+pub const MAX_WS_JSON_NODES: usize = 4_096;
+
+/// Uncompressed-to-compressed byte expansion ratio threshold flagging `permessage-deflate`
+/// compression bomb risk (`CWE-409`).
+pub const WS_COMPRESSION_BOMB_RATIO: usize = 20;
+
+const WS_RFC6455_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const FORBIDDEN_WS_CUSTOM_HEADERS: &[&str] = &[
+    "host",
+    "upgrade",
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-accept",
+    "content-length",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+];
+
+const SENSITIVE_WS_QUERY_PARAMS: &[&str] = &[
+    "token",
+    "jwt",
+    "api_key",
+    "apikey",
+    "access_token",
+    "secret",
+    "session",
+    "session_id",
+    "auth",
+    "password",
+];
+
+const ANTI_CSRF_HEADERS: &[&str] = &[
+    "x-csrf-token",
+    "x-xsrf-token",
+    "csrf-token",
+    "x-csrftoken",
+    "x-anti-csrf",
+];
+
+const ANTI_CSRF_QUERY_PARAMS: &[&str] = &["csrf", "_csrf", "csrf_token", "xsrf_token"];
+
+const SERVER_DEBUG_MARKERS: &[(&str, &str)] = &[
+    ("traceback", "traceback"),
+    ("at java.", "at java."),
+    ("goroutine ", "goroutine "),
+    ("sqlstate[", "SQLSTATE["),
+];
+
+const SENSITIVE_SERVER_JSON_KEYS: &[&str] = &[
+    "passwordhash",
+    "apisecret",
+    "privatekey",
+    "secretkey",
+    "totpsecret",
+    "resettoken",
+];
+
+// ============================================================================
+// 1. Error & Core Types
+// ============================================================================
+
+/// Typed errors returned by WebSocket replay validation, scope/SSRF gating, and RFC 6455 I/O.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WsWorkbenchError {
+    #[error("invalid WebSocket URL '{url}': {reason}")]
+    InvalidUrl { url: String, reason: String },
+    #[error("invalid RFC 9110 header name '{0}'")]
+    InvalidHeaderName(String),
+    #[error("invalid HTTP header value for '{name}': {reason}")]
+    InvalidHeaderValue { name: String, reason: String },
+    #[error("forbidden or WebSocket-managed header '{0}'")]
+    ForbiddenHeader(String),
+    #[error("header or URL contains forbidden control characters (CR/LF/NUL)")]
+    ForbiddenControlChars,
+    #[error("WebSocket payload size {size} exceeds limit {max} bytes")]
+    PayloadTooLarge { size: usize, max: usize },
+    #[error("scope policy denied '{url}': {reason}")]
+    ScopeDenied { url: String, reason: String },
+    #[error("DNS resolver initialization failed: {0}")]
+    ResolverInit(String),
+    #[error("DNS pinning blocked '{host}': {reason}")]
+    DnsPinFailed { host: String, reason: String },
+    #[error("WebSocket transport error for '{url}': {reason}")]
+    Transport { url: String, reason: String },
+    #[error("WebSocket operation timed out for '{url}'")]
+    Timeout { url: String },
+    #[error("WebSocket upgrade response headers exceeded {limit} byte limit")]
+    HandshakeTooLarge { limit: usize },
+    #[error("WebSocket handshake failed with HTTP {status}: {reason}")]
+    HandshakeFailed { status: u16, reason: String },
+    #[error("Sec-WebSocket-Accept mismatch: expected '{expected}', got '{actual}'")]
+    InvalidAcceptKey { expected: String, actual: String },
+    #[error("WebSocket protocol error: {0}")]
+    ProtocolError(String),
+}
+
+/// Direction of a captured or replayed WebSocket frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+/// RFC 6455 WebSocket frame opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsOpcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl WsOpcode {
+    /// Convert a raw 4-bit RFC 6455 opcode byte into [`WsOpcode`].
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0x0 => Some(Self::Continuation),
+            0x1 => Some(Self::Text),
+            0x2 => Some(Self::Binary),
+            0x8 => Some(Self::Close),
+            0x9 => Some(Self::Ping),
+            0xA => Some(Self::Pong),
+            _ => None,
+        }
+    }
+
+    /// Return the wire 4-bit RFC 6455 opcode value.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        match self {
+            Self::Continuation => 0x0,
+            Self::Text => 0x1,
+            Self::Binary => 0x2,
+            Self::Close => 0x8,
+            Self::Ping => 0x9,
+            Self::Pong => 0xA,
+        }
+    }
+
+    /// Return a lowercase display label for the opcode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Continuation => "continuation",
+            Self::Text => "text",
+            Self::Binary => "binary",
+            Self::Close => "close",
+            Self::Ping => "ping",
+            Self::Pong => "pong",
+        }
+    }
+}
+
+/// Lossless decoded preview representation for a WebSocket frame payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum WsPayloadView {
+    Text(String),
+    Json(Value),
+    BinaryHex(String),
+}
+
+// ============================================================================
+// 2. Bounded Bidirectional Frame Log
+// ============================================================================
+
+/// Single bidirectional WebSocket frame stored in [`WsWorkbenchLog`] or returned by replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsLoggedFrame {
+    pub seq: u64,
+    pub connection_id: String,
+    pub timestamp_ms: i64,
+    pub direction: WsDirection,
+    pub opcode: WsOpcode,
+    pub fin: bool,
+    pub masked: bool,
+    pub payload_bytes: Vec<u8>,
+    pub original_len: usize,
+    pub truncated: bool,
+    pub payload_view: WsPayloadView,
+    /// Wire compressed payload size in bytes when `permessage-deflate` was active (`0` if none).
+    #[serde(default)]
+    pub compressed_bytes: usize,
+    /// Uncompressed payload size in bytes (defaults to `original_len`).
+    #[serde(default)]
+    pub uncompressed_bytes: usize,
+}
+
+impl WsLoggedFrame {
+    /// Construct a bounded [`WsLoggedFrame`] from raw payload bytes, enforcing
+    /// [`MAX_WS_FRAME_PAYLOAD_BYTES`] truncation and building a lossless [`WsPayloadView`].
+    #[must_use]
+    pub fn from_raw(
+        seq: u64,
+        connection_id: impl Into<String>,
+        timestamp_ms: i64,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> Self {
+        let original_len = payload.len();
+        let truncated = original_len > MAX_WS_FRAME_PAYLOAD_BYTES;
+        let cap = original_len.min(MAX_WS_FRAME_PAYLOAD_BYTES);
+        let payload_bytes = payload[..cap].to_vec();
+        let payload_view = build_payload_view(opcode, &payload_bytes, truncated);
+        Self {
+            seq,
+            connection_id: connection_id.into(),
+            timestamp_ms,
+            direction,
+            opcode,
+            fin: true,
+            masked: matches!(direction, WsDirection::ClientToServer),
+            payload_bytes,
+            original_len,
+            truncated,
+            payload_view,
+            compressed_bytes: 0,
+            uncompressed_bytes: original_len,
+        }
+    }
+
+    /// Set explicit RFC 6455 `FIN` and `MASK` frame header flags.
+    #[must_use]
+    pub const fn with_flags(mut self, fin: bool, masked: bool) -> Self {
+        self.fin = fin;
+        self.masked = masked;
+        self
+    }
+
+    /// Attach `permessage-deflate` compressed and uncompressed byte counts for
+    /// compression-bomb ratio auditing (`CWE-409`).
+    #[must_use]
+    pub const fn with_compression(
+        mut self,
+        compressed_bytes: usize,
+        uncompressed_bytes: usize,
+    ) -> Self {
+        self.compressed_bytes = compressed_bytes;
+        self.uncompressed_bytes = uncompressed_bytes;
+        self
+    }
+
+    fn enforce_payload_cap(mut self) -> Self {
+        if self.payload_bytes.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
+            self.original_len = self.original_len.max(self.payload_bytes.len());
+            self.payload_bytes.truncate(MAX_WS_FRAME_PAYLOAD_BYTES);
+            self.truncated = true;
+            self.payload_view = build_payload_view(self.opcode, &self.payload_bytes, true);
+        }
+        self
+    }
+
+    fn matches_query(&self, needle_lower: &str) -> bool {
+        if self
+            .connection_id
+            .to_ascii_lowercase()
+            .contains(needle_lower)
+            || self.opcode.as_str().contains(needle_lower)
+        {
+            return true;
+        }
+        match &self.payload_view {
+            WsPayloadView::Text(text) => text.to_ascii_lowercase().contains(needle_lower),
+            WsPayloadView::Json(val) => val.to_string().to_ascii_lowercase().contains(needle_lower),
+            WsPayloadView::BinaryHex(hex_str) => {
+                hex_str.to_ascii_lowercase().contains(needle_lower)
+            }
+        }
+    }
+}
+
+fn build_payload_view(opcode: WsOpcode, payload: &[u8], truncated: bool) -> WsPayloadView {
+    if opcode == WsOpcode::Binary {
+        return WsPayloadView::BinaryHex(hex::encode(payload));
+    }
+    match std::str::from_utf8(payload) {
+        Ok(text) => {
+            if opcode == WsOpcode::Text
+                && !truncated
+                && let Ok(val) = serde_json::from_str::<Value>(text)
+                && (val.is_object() || val.is_array())
+            {
+                return WsPayloadView::Json(val);
+            }
+            WsPayloadView::Text(text.to_string())
+        }
+        Err(err) if truncated && err.error_len().is_none() => {
+            // Only the trailing bytes were cut across a multi-byte UTF-8 boundary.
+            let valid_prefix = &payload[..err.valid_up_to()];
+            match std::str::from_utf8(valid_prefix) {
+                Ok(text) => WsPayloadView::Text(text.to_string()),
+                Err(_) => WsPayloadView::BinaryHex(hex::encode(payload)),
+            }
+        }
+        Err(_) => WsPayloadView::BinaryHex(hex::encode(payload)),
+    }
+}
+
+/// Bounded O(1)-evicting bidirectional WebSocket frame ring buffer.
+#[derive(Debug, Clone)]
+pub struct WsWorkbenchLog {
+    capacity: usize,
+    frames: VecDeque<WsLoggedFrame>,
+    next_seq: u64,
+    evicted_count: u64,
+}
+
+impl Default for WsWorkbenchLog {
+    fn default() -> Self {
+        Self::new(MAX_WS_LOG_FRAMES)
+    }
+}
+
+impl WsWorkbenchLog {
+    /// Create a bounded frame log with capacity clamped to `1..=MAX_WS_LOG_FRAMES`.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let clamped = capacity.clamp(1, MAX_WS_LOG_FRAMES);
+        Self {
+            capacity: clamped,
+            frames: VecDeque::with_capacity(clamped.min(256)),
+            next_seq: 1,
+            evicted_count: 0,
+        }
+    }
+
+    /// Configured maximum number of frames retained (always in `1..=MAX_WS_LOG_FRAMES`).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Current number of frames in the log.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Return `true` if no frames are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Cumulative number of oldest frames evicted to maintain the capacity bound.
+    #[must_use]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Record a raw WebSocket frame with automatic sequence numbering, payload truncation, and
+    /// O(1) ring-buffer eviction.
+    pub fn record_frame(
+        &mut self,
+        connection_id: impl Into<String>,
+        timestamp_ms: i64,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> &WsLoggedFrame {
+        let seq = self.allocate_seq();
+        let frame =
+            WsLoggedFrame::from_raw(seq, connection_id, timestamp_ms, direction, opcode, payload);
+        self.push_internal(frame)
+    }
+
+    /// Record a WebSocket frame alongside `permessage-deflate` compression size metrics.
+    pub fn record_frame_with_compression(
+        &mut self,
+        connection_id: impl Into<String>,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+        compressed_bytes: usize,
+        uncompressed_bytes: usize,
+    ) -> &WsLoggedFrame {
+        let seq = self.allocate_seq();
+        let frame = WsLoggedFrame::from_raw(
+            seq,
+            connection_id,
+            now_epoch_ms(),
+            direction,
+            opcode,
+            payload,
+        )
+        .with_compression(compressed_bytes, uncompressed_bytes);
+        self.push_internal(frame)
+    }
+
+    /// Push a pre-constructed [`WsLoggedFrame`], enforcing payload size limits and O(1) eviction.
+    pub fn push_frame(&mut self, mut frame: WsLoggedFrame) -> &WsLoggedFrame {
+        if frame.seq == 0 {
+            frame.seq = self.allocate_seq();
+        } else {
+            self.next_seq = self.next_seq.max(frame.seq.saturating_add(1));
+        }
+        let bounded = frame.enforce_payload_cap();
+        self.push_internal(bounded)
+    }
+
+    /// Borrow all currently retained frames in FIFO order.
+    #[must_use]
+    pub const fn frames(&self) -> &VecDeque<WsLoggedFrame> {
+        &self.frames
+    }
+
+    /// Return a cloned `Vec` snapshot of retained frames.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<WsLoggedFrame> {
+        self.frames.iter().cloned().collect()
+    }
+
+    /// Clear all stored frames.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    /// Filter frames by optional `connection_id`, `direction`, and case-insensitive `query`
+    /// substring against payload preview, connection ID, or opcode.
+    #[must_use]
+    pub fn filter_frames(
+        &self,
+        connection_id: Option<&str>,
+        direction: Option<WsDirection>,
+        query: Option<&str>,
+    ) -> Vec<&WsLoggedFrame> {
+        let needle_lower = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        self.frames
+            .iter()
+            .filter(|frame| {
+                if let Some(cid) = connection_id
+                    && frame.connection_id != cid
+                {
+                    return false;
+                }
+                if let Some(dir) = direction
+                    && frame.direction != dir
+                {
+                    return false;
+                }
+                if let Some(ref needle) = needle_lower
+                    && !frame.matches_query(needle)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    fn allocate_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn push_internal(&mut self, frame: WsLoggedFrame) -> &WsLoggedFrame {
+        while self.frames.len() >= self.capacity {
+            if self.frames.pop_front().is_some() {
+                self.evicted_count = self.evicted_count.saturating_add(1);
+            }
+        }
+        self.frames.push_back(frame);
+        // `push_back` just inserted an element, so `back()` is guaranteed `Some`.
+        // Avoid `.unwrap()`/`.expect()` per workspace lints by indexing the last valid slot.
+        let last_idx = self.frames.len().saturating_sub(1);
+        &self.frames[last_idx]
+    }
+}
+
+// ============================================================================
+// 3. Passive WebSocket Security Auditor
+// ============================================================================
+
+/// Severity assigned to a [`WsSecurityFinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsSecuritySeverity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// High-level vulnerability category for passive WebSocket security auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsSecurityCategory {
+    CrossSiteWebSocketHijacking,
+    TokenInQueryString,
+    CleartextTransport,
+    CompressionBombRisk,
+    SensitiveDataExposure,
+}
+
+/// Structured security finding produced by [`analyze_ws_security`].
+///
+/// `evidence` strictly redacts sensitive authentication tokens, cookies, and JSON secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsSecurityFinding {
+    pub rule_id: String,
+    pub category: WsSecurityCategory,
+    pub cwe: String,
+    pub severity: WsSecuritySeverity,
+    pub title: String,
+    pub evidence: String,
+    pub remediation: String,
+}
+
+/// Recorded WebSocket HTTP upgrade handshake inspected by [`analyze_ws_security`].
+///
+/// Custom [`fmt::Debug`] redacts sensitive header values (`Authorization`, `Cookie`, `Set-Cookie`,
+/// `X-API-Key`, etc.) and masks query-string credentials in `url`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsHandshakeAudit {
+    pub url: String,
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+    pub response_status: u16,
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for WsHandshakeAudit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let req_headers = redact_headers_for_debug(&self.request_headers);
+        let resp_headers = redact_headers_for_debug(&self.response_headers);
+        f.debug_struct("WsHandshakeAudit")
+            .field("url", &sanitize_url_for_display(&self.url))
+            .field("request_headers", &req_headers)
+            .field("response_status", &self.response_status)
+            .field("response_headers", &resp_headers)
+            .finish()
+    }
+}
+
+/// Passively audit a WebSocket upgrade handshake and captured frames for CSWSH (`CWE-1385`),
+/// query-string token leakage (`CWE-598`), cleartext `ws://` transport (`CWE-319`),
+/// `permessage-deflate` compression bomb risk (`CWE-409`), and server-frame debug/secret
+/// disclosure (`CWE-200` / `CWE-209`).
+#[must_use]
+pub fn analyze_ws_security(
+    handshake: &WsHandshakeAudit,
+    frames: &[WsLoggedFrame],
+) -> Vec<WsSecurityFinding> {
+    let mut findings = Vec::new();
+    let parsed_url = Url::parse(&handshake.url).ok();
+    let bounded_frames = &frames[..frames.len().min(MAX_WS_LOG_FRAMES)];
+
+    check_cswsh(handshake, parsed_url.as_ref(), &mut findings);
+    check_query_tokens(parsed_url.as_ref(), &mut findings);
+    check_cleartext_transport(handshake, parsed_url.as_ref(), &mut findings);
+    check_compression_bomb(handshake, bounded_frames, &mut findings);
+    check_server_frame_leakage(bounded_frames, &mut findings);
+
+    findings
+}
+
+fn check_cswsh(
+    handshake: &WsHandshakeAudit,
+    parsed_url: Option<&Url>,
+    findings: &mut Vec<WsSecurityFinding>,
+) {
+    if handshake.response_status != 101 {
+        return;
+    }
+    let has_cookie =
+        get_header_ci(&handshake.request_headers, "cookie").is_some_and(|v| !v.trim().is_empty());
+    if !has_cookie {
+        return;
+    }
+
+    let wildcard_acao = get_header_ci(&handshake.response_headers, "access-control-allow-origin")
+        .is_some_and(|v| v.trim() == "*");
+
+    let has_anti_csrf_header = ANTI_CSRF_HEADERS.iter().any(|name| {
+        get_header_ci(&handshake.request_headers, name).is_some_and(|v| !v.trim().is_empty())
+    });
+    let has_anti_csrf_query = parsed_url.is_some_and(|u| {
+        u.query_pairs().any(|(k, v)| {
+            !v.trim().is_empty()
+                && ANTI_CSRF_QUERY_PARAMS.contains(&k.trim().to_ascii_lowercase().as_str())
+        })
+    });
+    let has_anti_csrf = has_anti_csrf_header || has_anti_csrf_query;
+
+    let origin_header = get_header_ci(&handshake.request_headers, "origin")
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let mut reasons: Vec<String> = Vec::new();
+    if wildcard_acao {
+        reasons.push("response returned Access-Control-Allow-Origin: *".to_string());
+    }
+    if !has_anti_csrf {
+        match origin_header {
+            None => {
+                reasons.push(
+                    "missing Origin header without explicit anti-CSRF header/token".to_string(),
+                );
+            }
+            Some(origin) if !is_same_ws_origin(origin, parsed_url) => {
+                reasons.push(format!(
+                    "cross-origin Origin '{}' accepted without explicit anti-CSRF header/token",
+                    sanitize_origin_for_evidence(origin)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if !reasons.is_empty() {
+        findings.push(WsSecurityFinding {
+            rule_id: "WS-CSWSH-ORIGIN-BYPASS".to_string(),
+            category: WsSecurityCategory::CrossSiteWebSocketHijacking,
+            cwe: "CWE-1385".to_string(),
+            severity: WsSecuritySeverity::High,
+            title: "Potential Cross-Site WebSocket Hijacking (CSWSH) on cookie-authenticated upgrade"
+                .to_string(),
+            evidence: format!(
+                "HTTP 101 Switching Protocols accepted Cookie-authenticated upgrade: {}",
+                reasons.join("; ")
+            ),
+            remediation: "Strictly validate the Origin header against an exact server-side allowlist on WebSocket handshakes, reject missing/mismatched origins, avoid wildcard Access-Control-Allow-Origin, and require an unpredictable per-session anti-CSRF token or short-lived ticket for cookie-authenticated upgrades.".to_string(),
+        });
+    }
+}
+
+fn check_query_tokens(parsed_url: Option<&Url>, findings: &mut Vec<WsSecurityFinding>) {
+    let Some(url) = parsed_url else {
+        return;
+    };
+    let mut matched_keys = BTreeSet::new();
+    for (k, v) in url.query_pairs() {
+        if v.trim().is_empty() {
+            continue;
+        }
+        let norm = k.trim().to_ascii_lowercase();
+        if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+            matched_keys.insert(k.into_owned());
+        }
+    }
+    if !matched_keys.is_empty() {
+        let keys: Vec<String> = matched_keys.into_iter().collect();
+        findings.push(WsSecurityFinding {
+            rule_id: "WS-TOKEN-IN-QUERY".to_string(),
+            category: WsSecurityCategory::TokenInQueryString,
+            cwe: "CWE-598".to_string(),
+            severity: WsSecuritySeverity::High,
+            title: "Authentication token or secret transmitted in WebSocket URL query string"
+                .to_string(),
+            evidence: format!(
+                "sensitive WebSocket query parameter(s): {} (values redacted)",
+                keys.join(", ")
+            ),
+            remediation: "Avoid passing credentials or session tokens in WebSocket URLs (which leak into proxy logs, server access logs, and browser history). Authenticate via short-lived single-use upgrade tickets, secure HttpOnly cookies with strict Origin checks, or an initial authenticated WebSocket handshake message over wss://.".to_string(),
+        });
+    }
+}
+
+fn check_cleartext_transport(
+    handshake: &WsHandshakeAudit,
+    parsed_url: Option<&Url>,
+    findings: &mut Vec<WsSecurityFinding>,
+) {
+    let Some(url) = parsed_url else {
+        return;
+    };
+    if !url.scheme().eq_ignore_ascii_case("ws") {
+        return;
+    }
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    if is_loopback_host(host) {
+        return;
+    }
+
+    let carries_auth = get_header_ci(&handshake.request_headers, "cookie")
+        .is_some_and(|v| !v.trim().is_empty())
+        || get_header_ci(&handshake.request_headers, "authorization")
+            .is_some_and(|v| !v.trim().is_empty());
+
+    findings.push(WsSecurityFinding {
+        rule_id: "WS-CLEARTEXT-TRANSPORT".to_string(),
+        category: WsSecurityCategory::CleartextTransport,
+        cwe: "CWE-319".to_string(),
+        severity: if carries_auth {
+            WsSecuritySeverity::High
+        } else {
+            WsSecuritySeverity::Medium
+        },
+        title: "Cleartext ws:// WebSocket transport used for non-loopback host".to_string(),
+        evidence: format!(
+            "unencrypted ws:// scheme targeting non-loopback host '{host}' (authenticated_headers={carries_auth})"
+        ),
+        remediation: "Migrate the endpoint to TLS-encrypted wss:// and enforce HSTS so upgrade headers, cookies, and bidirectional frame payloads cannot be intercepted or tampered with in transit.".to_string(),
+    });
+}
+
+fn check_compression_bomb(
+    handshake: &WsHandshakeAudit,
+    frames: &[WsLoggedFrame],
+    findings: &mut Vec<WsSecurityFinding>,
+) {
+    let ext_value =
+        get_header_ci(&handshake.response_headers, "sec-websocket-extensions").or_else(|| {
+            if handshake.response_headers.is_empty() {
+                get_header_ci(&handshake.request_headers, "sec-websocket-extensions")
+            } else {
+                None
+            }
+        });
+
+    if let Some(ext) = ext_value {
+        let lower = ext.to_ascii_lowercase();
+        if lower.contains("permessage-deflate")
+            && !lower.contains("client_max_window_bits")
+            && !lower.contains("server_max_window_bits")
+        {
+            findings.push(WsSecurityFinding {
+                rule_id: "WS-DEFLATE-UNBOUNDED-WINDOW".to_string(),
+                category: WsSecurityCategory::CompressionBombRisk,
+                cwe: "CWE-409".to_string(),
+                severity: WsSecuritySeverity::Medium,
+                title: "permessage-deflate negotiated without max_window_bits memory bounds"
+                    .to_string(),
+                evidence: "Sec-WebSocket-Extensions enables permessage-deflate without client_max_window_bits or server_max_window_bits".to_string(),
+                remediation: "Configure explicit client_max_window_bits and server_max_window_bits (plus strict decompressed message size limits) or disable permessage-deflate on untrusted endpoints.".to_string(),
+            });
+        }
+    }
+
+    let mut anomalous_count = 0usize;
+    let mut max_ratio = 0usize;
+    for frame in frames {
+        if let Some(ratio) = frame.uncompressed_bytes.checked_div(frame.compressed_bytes)
+            && ratio >= WS_COMPRESSION_BOMB_RATIO
+        {
+            anomalous_count = anomalous_count.saturating_add(1);
+            max_ratio = max_ratio.max(ratio);
+        }
+    }
+
+    if anomalous_count > 0 {
+        findings.push(WsSecurityFinding {
+            rule_id: "WS-DEFLATE-EXPANSION-RATIO".to_string(),
+            category: WsSecurityCategory::CompressionBombRisk,
+            cwe: "CWE-409".to_string(),
+            severity: WsSecuritySeverity::High,
+            title: "Suspicious WebSocket permessage-deflate compression expansion ratio detected"
+                .to_string(),
+            evidence: format!(
+                "{anomalous_count} frame(s) exhibited expansion ratio >= {WS_COMPRESSION_BOMB_RATIO}x (peak observed ratio: {max_ratio}x)"
+            ),
+            remediation: "Enforce hard streaming decompression byte caps before inflating WebSocket frames and reject frames exceeding safe expansion ratios.".to_string(),
+        });
+    }
+}
+
+fn check_server_frame_leakage(frames: &[WsLoggedFrame], findings: &mut Vec<WsSecurityFinding>) {
+    let mut matched_debug_markers: BTreeSet<&'static str> = BTreeSet::new();
+    let mut matched_json_keys: BTreeSet<String> = BTreeSet::new();
+
+    for frame in frames {
+        if frame.direction != WsDirection::ServerToClient {
+            continue;
+        }
+        let bounded_bytes =
+            &frame.payload_bytes[..frame.payload_bytes.len().min(MAX_WS_FRAME_PAYLOAD_BYTES)];
+
+        // 1. Check verbose debug/stack-trace markers on text/JSON payloads.
+        let text_owned: Option<String> = match &frame.payload_view {
+            WsPayloadView::Text(t) => Some(t.to_ascii_lowercase()),
+            WsPayloadView::Json(v) => Some(v.to_string().to_ascii_lowercase()),
+            WsPayloadView::BinaryHex(_) => std::str::from_utf8(bounded_bytes)
+                .ok()
+                .map(str::to_ascii_lowercase),
+        };
+        if let Some(ref lower_text) = text_owned {
+            for (needle, label) in SERVER_DEBUG_MARKERS {
+                if lower_text.contains(needle) {
+                    matched_debug_markers.insert(*label);
+                }
+            }
+        }
+
+        // 2. Bounded iterative JSON traversal for sensitive key names.
+        match &frame.payload_view {
+            WsPayloadView::Json(val) => {
+                collect_matching_json_keys_bounded(
+                    val,
+                    SENSITIVE_SERVER_JSON_KEYS,
+                    MAX_WS_JSON_DEPTH,
+                    MAX_WS_JSON_NODES,
+                    &mut matched_json_keys,
+                );
+            }
+            WsPayloadView::Text(text) => {
+                let trimmed = text.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                {
+                    collect_matching_json_keys_bounded(
+                        &val,
+                        SENSITIVE_SERVER_JSON_KEYS,
+                        MAX_WS_JSON_DEPTH,
+                        MAX_WS_JSON_NODES,
+                        &mut matched_json_keys,
+                    );
+                }
+            }
+            WsPayloadView::BinaryHex(_) => {}
+        }
+    }
+
+    if !matched_debug_markers.is_empty() {
+        let markers: Vec<&str> = matched_debug_markers.into_iter().collect();
+        findings.push(WsSecurityFinding {
+            rule_id: "WS-SERVER-DEBUG-LEAKAGE".to_string(),
+            category: WsSecurityCategory::SensitiveDataExposure,
+            cwe: "CWE-209".to_string(),
+            severity: WsSecuritySeverity::Medium,
+            title: "Server WebSocket frames expose internal stack traces or database errors"
+                .to_string(),
+            evidence: format!(
+                "server-to-client frame(s) matched static debug marker(s): {}",
+                markers.join(", ")
+            ),
+            remediation: "Return opaque error codes over WebSocket error frames and write stack traces or SQL diagnostics strictly to server-side logs.".to_string(),
+        });
+    }
+
+    if !matched_json_keys.is_empty() {
+        let keys: Vec<String> = matched_json_keys.into_iter().collect();
+        findings.push(WsSecurityFinding {
+            rule_id: "WS-SERVER-SENSITIVE-JSON-KEYS".to_string(),
+            category: WsSecurityCategory::SensitiveDataExposure,
+            cwe: "CWE-200".to_string(),
+            severity: WsSecuritySeverity::High,
+            title: "Server WebSocket JSON frames expose sensitive credential or secret fields"
+                .to_string(),
+            evidence: format!(
+                "server-to-client JSON frame(s) exposed sensitive key(s): {} (values redacted)",
+                keys.join(", ")
+            ),
+            remediation: "Filter WebSocket outbound serializers through explicit allowlisted DTOs so password hashes, private keys, TOTP secrets, and reset tokens are never broadcast to clients.".to_string(),
+        });
+    }
+}
+
+// ============================================================================
+// 4. Scope-Gated, SSRF-Pinned Live RFC 6455 WebSocket Repeater
+// ============================================================================
+
+const fn default_ws_timeout_ms() -> u64 {
+    DEFAULT_WS_TIMEOUT_MS
+}
+
+const fn default_ws_max_response_frames() -> usize {
+    MAX_WS_REPLAY_RESPONSE_FRAMES
+}
+
+/// Live RFC 6455 WebSocket replay request.
+///
+/// Custom [`fmt::Debug`] redacts sensitive headers, masks query-string tokens in `url`,
+/// and omits raw frame payload contents.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsReplayRequest {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub payload_text: Option<String>,
+    #[serde(default)]
+    pub payload_bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default = "default_ws_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_ws_max_response_frames")]
+    pub max_response_frames: usize,
+}
+
+impl WsReplayRequest {
+    /// Build a text-frame WebSocket replay request with safe bounded defaults.
+    #[must_use]
+    pub fn text(url: impl Into<String>, payload: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            headers: BTreeMap::new(),
+            origin: None,
+            payload_text: Some(payload.into()),
+            payload_bytes: None,
+            is_binary: false,
+            timeout_ms: DEFAULT_WS_TIMEOUT_MS,
+            max_response_frames: MAX_WS_REPLAY_RESPONSE_FRAMES,
+        }
+    }
+
+    /// Build a binary-frame WebSocket replay request with safe bounded defaults.
+    #[must_use]
+    pub fn binary(url: impl Into<String>, payload: Vec<u8>) -> Self {
+        Self {
+            url: url.into(),
+            headers: BTreeMap::new(),
+            origin: None,
+            payload_text: None,
+            payload_bytes: Some(payload),
+            is_binary: true,
+            timeout_ms: DEFAULT_WS_TIMEOUT_MS,
+            max_response_frames: MAX_WS_REPLAY_RESPONSE_FRAMES,
+        }
+    }
+
+    fn resolved_payload_and_opcode(&self) -> (&[u8], WsOpcode) {
+        if self.is_binary {
+            let bytes = self
+                .payload_bytes
+                .as_deref()
+                .or_else(|| self.payload_text.as_deref().map(str::as_bytes))
+                .unwrap_or(&[]);
+            (bytes, WsOpcode::Binary)
+        } else {
+            let bytes = self
+                .payload_text
+                .as_deref()
+                .map(str::as_bytes)
+                .or(self.payload_bytes.as_deref())
+                .unwrap_or(&[]);
+            (bytes, WsOpcode::Text)
+        }
+    }
+}
+
+impl fmt::Debug for WsReplayRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_headers = redact_headers_for_debug(&self.headers);
+        let (payload, opcode) = self.resolved_payload_and_opcode();
+        f.debug_struct("WsReplayRequest")
+            .field("url", &sanitize_url_for_display(&self.url))
+            .field("headers", &masked_headers)
+            .field("origin", &self.origin)
+            .field("opcode", &opcode)
+            .field("payload_len", &payload.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_response_frames", &self.max_response_frames)
+            .finish()
+    }
+}
+
+/// Live RFC 6455 WebSocket replay outcome, captured response frames, and passive audit findings.
+///
+/// Custom [`fmt::Debug`] redacts sensitive handshake response headers (such as `Set-Cookie`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsReplayResponse {
+    pub url: String,
+    pub handshake_status: u16,
+    pub handshake_headers: BTreeMap<String, String>,
+    pub sent_frame: WsLoggedFrame,
+    pub received_frames: Vec<WsLoggedFrame>,
+    pub security_findings: Vec<WsSecurityFinding>,
+    pub elapsed_ms: u64,
+}
+
+impl fmt::Debug for WsReplayResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_headers = redact_headers_for_debug(&self.handshake_headers);
+        f.debug_struct("WsReplayResponse")
+            .field("url", &sanitize_url_for_display(&self.url))
+            .field("handshake_status", &self.handshake_status)
+            .field("handshake_headers", &masked_headers)
+            .field("sent_frame", &self.sent_frame)
+            .field("received_frames_len", &self.received_frames.len())
+            .field("security_findings", &self.security_findings)
+            .field("elapsed_ms", &self.elapsed_ms)
+            .finish()
+    }
+}
+
+/// Execute a scope-gated, SSRF-pinned RFC 6455 WebSocket replay using the system
+/// [`PinnedResolver`].
+pub async fn execute_ws_replay(
+    request: &WsReplayRequest,
+    scope: &ScopePolicy,
+) -> Result<WsReplayResponse, WsWorkbenchError> {
+    let resolver = PinnedResolver::from_system()
+        .map_err(|err| WsWorkbenchError::ResolverInit(err.to_string()))?;
+    execute_ws_replay_with_resolver(request, scope, &resolver).await
+}
+
+/// Variant of [`execute_ws_replay`] accepting an explicit [`PinnedResolver`].
+pub async fn execute_ws_replay_with_resolver(
+    request: &WsReplayRequest,
+    scope: &ScopePolicy,
+    resolver: &PinnedResolver,
+) -> Result<WsReplayResponse, WsWorkbenchError> {
+    let sanitized_url = sanitize_url_for_display(&request.url);
+    if contains_crlf_or_nul(&request.url) {
+        return Err(WsWorkbenchError::ForbiddenControlChars);
+    }
+
+    let parsed = Url::parse(&request.url).map_err(|e| WsWorkbenchError::InvalidUrl {
+        url: sanitized_url.clone(),
+        reason: e.to_string(),
+    })?;
+    let use_tls = match parsed.scheme() {
+        "ws" => false,
+        "wss" => true,
+        other => {
+            return Err(WsWorkbenchError::InvalidUrl {
+                url: sanitized_url,
+                reason: format!("unsupported WebSocket URL scheme '{other}' (expected ws or wss)"),
+            });
+        }
+    };
+
+    let raw_host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| WsWorkbenchError::InvalidUrl {
+            url: sanitized_url.clone(),
+            reason: "URL missing host".to_string(),
+        })?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| WsWorkbenchError::InvalidUrl {
+            url: sanitized_url.clone(),
+            reason: "URL missing port".to_string(),
+        })?;
+
+    // Map ws/wss -> http/https for fail-closed ScopePolicy evaluation BEFORE any DNS or TCP dial.
+    let http_equiv_url = map_ws_url_to_http(&parsed, use_tls)?;
+    match scope.evaluate_url(&http_equiv_url, ActionRisk::Active) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(WsWorkbenchError::ScopeDenied {
+                url: sanitized_url,
+                reason,
+            });
+        }
+    }
+
+    // Validate payload size, origin-form request target path, Origin, and all custom headers
+    // strictly BEFORE any DNS lookup or network dial.
+    let (payload, opcode) = request.resolved_payload_and_opcode();
+    if payload.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
+        return Err(WsWorkbenchError::PayloadTooLarge {
+            size: payload.len(),
+            max: MAX_WS_FRAME_PAYLOAD_BYTES,
+        });
+    }
+
+    let path_and_query = build_origin_form_path(&parsed);
+    validate_request_target_path(&path_and_query).map_err(|reason| {
+        WsWorkbenchError::InvalidUrl {
+            url: sanitized_url.clone(),
+            reason,
+        }
+    })?;
+
+    let validated_origin = match &request.origin {
+        Some(orig) => {
+            validate_header_value("Origin", orig)?;
+            Some(orig.clone())
+        }
+        None => None,
+    };
+    let validated_headers = validate_ws_custom_headers(&request.headers)?;
+
+    let timeout = Duration::from_millis(
+        request
+            .timeout_ms
+            .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
+    );
+    let max_response_frames = request
+        .max_response_frames
+        .clamp(1, MAX_WS_REPLAY_RESPONSE_FRAMES);
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let host_unbracketed = raw_host.trim_matches(['[', ']']).to_string();
+    let pinned_addrs = tokio::time::timeout_at(
+        deadline,
+        resolver.resolve_and_pin(scope, &raw_host, port, ActionRisk::Active),
+    )
+    .await
+    .map_err(|_| WsWorkbenchError::Timeout {
+        url: sanitized_url.clone(),
+    })?
+    .map_err(|err| map_dns_pin_error(&sanitized_url, &raw_host, err))?;
+
+    let pinned_addr: SocketAddr =
+        *pinned_addrs
+            .first()
+            .ok_or_else(|| WsWorkbenchError::DnsPinFailed {
+                host: host_unbracketed.clone(),
+                reason: "resolver returned no pinned socket addresses".to_string(),
+            })?;
+
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(pinned_addr))
+        .await
+        .map_err(|_| WsWorkbenchError::Timeout {
+            url: sanitized_url.clone(),
+        })?
+        .map_err(|err| WsWorkbenchError::Transport {
+            url: sanitized_url.clone(),
+            reason: err.to_string(),
+        })?;
+
+    let default_port = if use_tls { 443 } else { 80 };
+    let host_header = if port == default_port {
+        raw_host
+    } else {
+        format!("{raw_host}:{port}")
+    };
+
+    let session_ctx = WsSessionContext {
+        raw_url: &request.url,
+        sanitized_url: &sanitized_url,
+        host_header: &host_header,
+        path_and_query: &path_and_query,
+        origin: validated_origin.as_deref(),
+        custom_headers: &validated_headers,
+        payload,
+        opcode,
+        max_response_frames,
+        started,
+        deadline,
+    };
+
+    if use_tls {
+        let tls = tokio::time::timeout_at(
+            deadline,
+            crate::connect_upstream_tls(tcp, &host_unbracketed),
+        )
+        .await
+        .map_err(|_| WsWorkbenchError::Timeout {
+            url: sanitized_url.clone(),
+        })?
+        .map_err(|err| WsWorkbenchError::Transport {
+            url: sanitized_url.clone(),
+            reason: format!("TLS handshake failed: {err}"),
+        })?;
+        run_ws_session(tls, &session_ctx).await
+    } else {
+        run_ws_session(tcp, &session_ctx).await
+    }
+}
+
+struct WsSessionContext<'a> {
+    raw_url: &'a str,
+    sanitized_url: &'a str,
+    host_header: &'a str,
+    path_and_query: &'a str,
+    origin: Option<&'a str>,
+    custom_headers: &'a [(String, String)],
+    payload: &'a [u8],
+    opcode: WsOpcode,
+    max_response_frames: usize,
+    started: Instant,
+    deadline: tokio::time::Instant,
+}
+
+async fn run_ws_session<S>(
+    mut stream: S,
+    ctx: &WsSessionContext<'_>,
+) -> Result<WsReplayResponse, WsWorkbenchError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut nonce_bytes = [0_u8; 16];
+    fill_secure_random(&mut nonce_bytes)?;
+    let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
+    let expected_accept = compute_ws_accept_key(&ws_key);
+
+    let mut sent_headers = BTreeMap::new();
+    sent_headers.insert("Host".to_string(), ctx.host_header.to_string());
+    sent_headers.insert("Upgrade".to_string(), "websocket".to_string());
+    sent_headers.insert("Connection".to_string(), "Upgrade".to_string());
+    sent_headers.insert("Sec-WebSocket-Key".to_string(), ws_key.clone());
+    sent_headers.insert("Sec-WebSocket-Version".to_string(), "13".to_string());
+
+    let mut raw_handshake = format!(
+        "GET {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {}\r\n\
+         Sec-WebSocket-Version: 13\r\n",
+        ctx.path_and_query, ctx.host_header, ws_key
+    );
+    if let Some(orig) = ctx.origin {
+        raw_handshake.push_str(&format!("Origin: {orig}\r\n"));
+        sent_headers.insert("Origin".to_string(), orig.to_string());
+    }
+    for (name, value) in ctx.custom_headers {
+        if ctx.origin.is_some() && name.eq_ignore_ascii_case("origin") {
+            continue;
+        }
+        raw_handshake.push_str(&format!("{name}: {value}\r\n"));
+        sent_headers.insert(name.clone(), value.clone());
+    }
+    raw_handshake.push_str("\r\n");
+
+    write_all_with_deadline(
+        &mut stream,
+        raw_handshake.as_bytes(),
+        ctx.deadline,
+        ctx.sanitized_url,
+    )
+    .await?;
+
+    let (handshake_status, handshake_headers, leftover) = read_and_verify_handshake(
+        &mut stream,
+        &expected_accept,
+        ctx.deadline,
+        ctx.sanitized_url,
+    )
+    .await?;
+
+    let mut mask_key = [0_u8; 4];
+    fill_secure_random(&mut mask_key)?;
+    let wire_frame = encode_ws_client_frame(true, ctx.opcode, mask_key, ctx.payload)?;
+    write_all_with_deadline(&mut stream, &wire_frame, ctx.deadline, ctx.sanitized_url).await?;
+
+    let connection_id = format!("ws-replay-{}", now_epoch_ms());
+    let sent_ts = now_epoch_ms();
+    let sent_frame = WsLoggedFrame::from_raw(
+        1,
+        connection_id.clone(),
+        sent_ts,
+        WsDirection::ClientToServer,
+        ctx.opcode,
+        ctx.payload,
+    )
+    .with_flags(true, true);
+
+    let mut decoder =
+        WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
+    let mut received_frames: Vec<WsLoggedFrame> = Vec::new();
+    let mut next_seq = 2_u64;
+    let mut saw_close = false;
+
+    if !leftover.is_empty() {
+        let initial_frames = decoder
+            .push_and_drain(&leftover)
+            .map_err(map_decode_error)?;
+        for frame in initial_frames {
+            if handle_server_frame(
+                &mut stream,
+                frame,
+                &connection_id,
+                &mut next_seq,
+                &mut received_frames,
+                ctx.max_response_frames,
+                ctx.deadline,
+            )
+            .await?
+            {
+                saw_close = true;
+                break;
+            }
+            if received_frames.len() >= ctx.max_response_frames {
+                break;
+            }
+        }
+    }
+
+    let mut read_buf = [0_u8; 4_096];
+    while !saw_close && received_frames.len() < ctx.max_response_frames {
+        match tokio::time::timeout_at(ctx.deadline, stream.read(&mut read_buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                let decoded = decoder
+                    .push_and_drain(&read_buf[..n])
+                    .map_err(map_decode_error)?;
+                for frame in decoded {
+                    if handle_server_frame(
+                        &mut stream,
+                        frame,
+                        &connection_id,
+                        &mut next_seq,
+                        &mut received_frames,
+                        ctx.max_response_frames,
+                        ctx.deadline,
+                    )
+                    .await?
+                    {
+                        saw_close = true;
+                        break;
+                    }
+                    if received_frames.len() >= ctx.max_response_frames {
+                        break;
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if !received_frames.is_empty()
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    )
+                {
+                    break;
+                }
+                return Err(WsWorkbenchError::Transport {
+                    url: ctx.sanitized_url.to_string(),
+                    reason: err.to_string(),
+                });
+            }
+            Err(_) => {
+                if received_frames.is_empty() {
+                    return Err(WsWorkbenchError::Timeout {
+                        url: ctx.sanitized_url.to_string(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    if !saw_close {
+        let _ = send_clean_close(&mut stream, ctx.deadline).await;
+    }
+
+    let audit = WsHandshakeAudit {
+        url: ctx.raw_url.to_string(),
+        request_headers: sent_headers,
+        response_status: handshake_status,
+        response_headers: handshake_headers.clone(),
+    };
+    let security_findings = analyze_ws_security(&audit, &received_frames);
+    let elapsed_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    Ok(WsReplayResponse {
+        url: ctx.sanitized_url.to_string(),
+        handshake_status,
+        handshake_headers,
+        sent_frame,
+        received_frames,
+        security_findings,
+        elapsed_ms,
+    })
+}
+
+async fn handle_server_frame<S>(
+    stream: &mut S,
+    frame: ParsedWsFrame,
+    connection_id: &str,
+    next_seq: &mut u64,
+    received_frames: &mut Vec<WsLoggedFrame>,
+    max_response_frames: usize,
+    deadline: tokio::time::Instant,
+) -> Result<bool, WsWorkbenchError>
+where
+    S: AsyncWrite + Unpin,
+{
+    if frame.masked {
+        return Err(WsWorkbenchError::ProtocolError(
+            "server sent masked WebSocket frame (RFC 6455 §5.1 violation)".to_string(),
+        ));
+    }
+    let opcode = WsOpcode::from_raw(frame.opcode).ok_or_else(|| {
+        WsWorkbenchError::ProtocolError(format!(
+            "unsupported WebSocket frame opcode 0x{:x}",
+            frame.opcode
+        ))
+    })?;
+
+    if received_frames.len() < max_response_frames {
+        let seq = *next_seq;
+        *next_seq = next_seq.saturating_add(1);
+        received_frames.push(
+            WsLoggedFrame::from_raw(
+                seq,
+                connection_id.to_string(),
+                now_epoch_ms(),
+                WsDirection::ServerToClient,
+                opcode,
+                &frame.payload,
+            )
+            .with_flags(frame.fin, frame.masked),
+        );
+    }
+
+    match opcode {
+        WsOpcode::Close => {
+            let _ = send_clean_close(stream, deadline).await;
+            Ok(true)
+        }
+        WsOpcode::Ping => {
+            if frame.payload.len() <= 125 {
+                let mut pong_mask = [0_u8; 4];
+                if fill_secure_random(&mut pong_mask).is_ok()
+                    && let Ok(pong_wire) =
+                        encode_ws_client_frame(true, WsOpcode::Pong, pong_mask, &frame.payload)
+                {
+                    let _ = tokio::time::timeout_at(deadline, stream.write_all(&pong_wire)).await;
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn send_clean_close<S>(stream: &mut S, deadline: tokio::time::Instant) -> Result<(), ()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut mask = [0_u8; 4];
+    fill_secure_random(&mut mask).map_err(|_| ())?;
+    let close_payload = 1000_u16.to_be_bytes();
+    let frame =
+        encode_ws_client_frame(true, WsOpcode::Close, mask, &close_payload).map_err(|_| ())?;
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Ok(());
+    }
+    let close_deadline = deadline.min(now + Duration::from_millis(100));
+    let _ = tokio::time::timeout_at(close_deadline, stream.write_all(&frame)).await;
+    let _ = tokio::time::timeout_at(close_deadline, stream.flush()).await;
+    Ok(())
+}
+
+async fn write_all_with_deadline<S>(
+    stream: &mut S,
+    bytes: &[u8],
+    deadline: tokio::time::Instant,
+    sanitized_url: &str,
+) -> Result<(), WsWorkbenchError>
+where
+    S: AsyncWrite + Unpin,
+{
+    tokio::time::timeout_at(deadline, stream.write_all(bytes))
+        .await
+        .map_err(|_| WsWorkbenchError::Timeout {
+            url: sanitized_url.to_string(),
+        })?
+        .map_err(|err| WsWorkbenchError::Transport {
+            url: sanitized_url.to_string(),
+            reason: err.to_string(),
+        })?;
+    tokio::time::timeout_at(deadline, stream.flush())
+        .await
+        .map_err(|_| WsWorkbenchError::Timeout {
+            url: sanitized_url.to_string(),
+        })?
+        .map_err(|err| WsWorkbenchError::Transport {
+            url: sanitized_url.to_string(),
+            reason: err.to_string(),
+        })
+}
+
+async fn read_and_verify_handshake<S>(
+    stream: &mut S,
+    expected_accept: &str,
+    deadline: tokio::time::Instant,
+    sanitized_url: &str,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), WsWorkbenchError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 1_024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = pos + 4;
+            if end > MAX_WS_HANDSHAKE_BYTES {
+                return Err(WsWorkbenchError::HandshakeTooLarge {
+                    limit: MAX_WS_HANDSHAKE_BYTES,
+                });
+            }
+            break end;
+        }
+        if buf.len() >= MAX_WS_HANDSHAKE_BYTES {
+            return Err(WsWorkbenchError::HandshakeTooLarge {
+                limit: MAX_WS_HANDSHAKE_BYTES,
+            });
+        }
+        let max_read = (MAX_WS_HANDSHAKE_BYTES - buf.len() + 4).min(chunk.len());
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..max_read]))
+            .await
+            .map_err(|_| WsWorkbenchError::Timeout {
+                url: sanitized_url.to_string(),
+            })?
+            .map_err(|err| WsWorkbenchError::Transport {
+                url: sanitized_url.to_string(),
+                reason: err.to_string(),
+            })?;
+        if n == 0 {
+            return Err(WsWorkbenchError::HandshakeFailed {
+                status: 0,
+                reason: "unexpected EOF before WebSocket upgrade headers completed".to_string(),
+            });
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head_str =
+        std::str::from_utf8(&buf[..header_end]).map_err(|_| WsWorkbenchError::HandshakeFailed {
+            status: 0,
+            reason: "WebSocket upgrade response headers are not valid UTF-8".to_string(),
+        })?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut status_parts = status_line.split_whitespace();
+    let http_version = status_parts.next().unwrap_or("");
+    if !http_version.eq_ignore_ascii_case("HTTP/1.1") {
+        return Err(WsWorkbenchError::HandshakeFailed {
+            status: 0,
+            reason: format!("expected HTTP/1.1 status line, got '{status_line}'"),
+        });
+    }
+    let status: u16 = status_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| WsWorkbenchError::HandshakeFailed {
+            status: 0,
+            reason: format!("malformed HTTP status line '{status_line}'"),
+        })?;
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(WsWorkbenchError::HandshakeFailed {
+                status,
+                reason: "malformed header line in WebSocket upgrade response".to_string(),
+            });
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if let Some(existing_key) = headers
+            .keys()
+            .find(|ek| ek.eq_ignore_ascii_case(&key))
+            .cloned()
+        {
+            let sep = if key.eq_ignore_ascii_case("set-cookie") {
+                "\n"
+            } else {
+                ", "
+            };
+            if let Some(existing_val) = headers.get_mut(&existing_key) {
+                existing_val.push_str(sep);
+                existing_val.push_str(&val);
+            }
+        } else {
+            headers.insert(key, val);
+        }
+    }
+
+    if status != 101 {
+        return Err(WsWorkbenchError::HandshakeFailed {
+            status,
+            reason: format!("expected HTTP 101 Switching Protocols, received HTTP {status}"),
+        });
+    }
+
+    let upgrade_ok = get_header_ci(&headers, "upgrade").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+    });
+    if !upgrade_ok {
+        return Err(WsWorkbenchError::HandshakeFailed {
+            status,
+            reason: "missing or invalid 'Upgrade: websocket' response header".to_string(),
+        });
+    }
+
+    let connection_ok = get_header_ci(&headers, "connection").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    if !connection_ok {
+        return Err(WsWorkbenchError::HandshakeFailed {
+            status,
+            reason: "missing or invalid 'Connection: Upgrade' response header".to_string(),
+        });
+    }
+
+    let actual_accept = get_header_ci(&headers, "sec-websocket-accept")
+        .map(str::trim)
+        .unwrap_or("");
+    if actual_accept != expected_accept {
+        return Err(WsWorkbenchError::InvalidAcceptKey {
+            expected: expected_accept.to_string(),
+            actual: actual_accept.to_string(),
+        });
+    }
+
+    let leftover = buf[header_end..].to_vec();
+    Ok((status, headers, leftover))
+}
+
+// ============================================================================
+// 5. RFC 6455 Frame Encoding & FIPS 180-4 SHA-1 Accept Digest
+// ============================================================================
+
+/// Encode an RFC 6455 §5.1 masked client-to-server WebSocket frame.
+///
+/// Enforces [`MAX_WS_FRAME_PAYLOAD_BYTES`] (and the 125-byte control-frame limit) before
+/// allocation.
+pub fn encode_ws_client_frame(
+    fin: bool,
+    opcode: WsOpcode,
+    mask_key: [u8; 4],
+    payload: &[u8],
+) -> Result<Vec<u8>, WsWorkbenchError> {
+    if payload.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
+        return Err(WsWorkbenchError::PayloadTooLarge {
+            size: payload.len(),
+            max: MAX_WS_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    let raw_opcode = opcode.as_raw();
+    if raw_opcode >= 0x8 {
+        if !fin {
+            return Err(WsWorkbenchError::ProtocolError(
+                "RFC 6455 forbids fragmented control frames".to_string(),
+            ));
+        }
+        if payload.len() > 125 {
+            return Err(WsWorkbenchError::PayloadTooLarge {
+                size: payload.len(),
+                max: 125,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(payload.len().saturating_add(14));
+    out.push((if fin { 0x80 } else { 0 }) | (raw_opcode & 0x0F));
+
+    let len = payload.len();
+    if len <= 125 {
+        out.push(0x80 | (len as u8));
+    } else if let Ok(len16) = u16::try_from(len) {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&len16.to_be_bytes());
+    } else {
+        let len64 = u64::try_from(len).map_err(|_| WsWorkbenchError::PayloadTooLarge {
+            size: len,
+            max: MAX_WS_FRAME_PAYLOAD_BYTES,
+        })?;
+        out.push(0x80 | 127);
+        out.extend_from_slice(&len64.to_be_bytes());
+    }
+
+    out.extend_from_slice(&mask_key);
+    for (idx, byte) in payload.iter().enumerate() {
+        out.push(byte ^ mask_key[idx % 4]);
+    }
+    Ok(out)
+}
+
+/// Compute the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value for `client_key` using
+/// `Base64(SHA-1(client_key || "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
+#[must_use]
+pub fn compute_ws_accept_key(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + WS_RFC6455_GUID.len());
+    combined.push_str(client_key.trim());
+    combined.push_str(WS_RFC6455_GUID);
+    let digest = sha1_digest(combined.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+/// Pure-Rust, zero-unsafe FIPS 180-4 SHA-1 digest used exclusively for RFC 6455 §4.2.2
+/// `Sec-WebSocket-Accept` handshake verification (not used for password or general hashing).
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    for (idx, word) in h.iter().enumerate() {
+        let start = idx * 4;
+        out[start..start + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+// ============================================================================
+// Internal Validation, Redaction & Utility Helpers
+// ============================================================================
+
+fn fill_secure_random(dest: &mut [u8]) -> Result<(), WsWorkbenchError> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(dest)
+        .map_err(|_| {
+            WsWorkbenchError::ProtocolError("CSPRNG failed to generate WebSocket entropy".into())
+        })
+}
+
+fn map_ws_url_to_http(parsed: &Url, use_tls: bool) -> Result<String, WsWorkbenchError> {
+    let mut cloned = parsed.clone();
+    let target_scheme = if use_tls { "https" } else { "http" };
+    cloned
+        .set_scheme(target_scheme)
+        .map_err(|()| WsWorkbenchError::InvalidUrl {
+            url: sanitize_url_for_display(parsed.as_str()),
+            reason: format!("failed to map scheme to '{target_scheme}'"),
+        })?;
+    Ok(cloned.into())
+}
+
+fn build_origin_form_path(parsed: &Url) -> String {
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    match parsed.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    }
+}
+
+fn validate_ws_custom_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, WsWorkbenchError> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if contains_crlf_or_nul(name) || contains_crlf_or_nul(value) {
+            return Err(WsWorkbenchError::ForbiddenControlChars);
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        if FORBIDDEN_WS_CUSTOM_HEADERS.contains(&lower.as_str()) {
+            return Err(WsWorkbenchError::ForbiddenHeader(name.clone()));
+        }
+        if validate_custom_header_name(name).is_err()
+            || HeaderName::from_bytes(name.as_bytes()).is_err()
+        {
+            return Err(WsWorkbenchError::InvalidHeaderName(name.clone()));
+        }
+        validate_header_value(name, value)?;
+        out.push((name.clone(), value.clone()));
+    }
+    Ok(out)
+}
+
+fn validate_header_value(name: &str, value: &str) -> Result<(), WsWorkbenchError> {
+    if contains_crlf_or_nul(value) {
+        return Err(WsWorkbenchError::ForbiddenControlChars);
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        || HeaderValue::from_str(value).is_err()
+    {
+        return Err(WsWorkbenchError::InvalidHeaderValue {
+            name: name.to_string(),
+            reason: "contains forbidden HTTP header value characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn contains_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn map_dns_pin_error(sanitized_url: &str, host: &str, err: DnsPinError) -> WsWorkbenchError {
+    match err {
+        DnsPinError::ScopeDenied { reason, .. } => WsWorkbenchError::ScopeDenied {
+            url: sanitized_url.to_string(),
+            reason,
+        },
+        DnsPinError::ForbiddenIp { host, ip } => WsWorkbenchError::DnsPinFailed {
+            host,
+            reason: format!("resolved IP {ip} is forbidden by SSRF/egress policy"),
+        },
+        other => WsWorkbenchError::DnsPinFailed {
+            host: host.to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+fn map_decode_error(err: WsDecodeError) -> WsWorkbenchError {
+    match err {
+        WsDecodeError::FrameTooLarge { len, limit } => WsWorkbenchError::PayloadTooLarge {
+            size: usize::try_from(len).unwrap_or(usize::MAX),
+            max: limit,
+        },
+        WsDecodeError::MessageTooLarge { len, limit } => WsWorkbenchError::PayloadTooLarge {
+            size: len,
+            max: limit,
+        },
+        other => WsWorkbenchError::ProtocolError(other.to_string()),
+    }
+}
+
+fn is_same_ws_origin(origin_header: &str, ws_url: Option<&Url>) -> bool {
+    let Some(target) = ws_url else {
+        return false;
+    };
+    let Ok(origin_url) = Url::parse(origin_header) else {
+        return false;
+    };
+    let scheme_matches = matches!(
+        (origin_url.scheme(), target.scheme()),
+        ("http" | "ws", "ws" | "http") | ("https" | "wss", "wss" | "https")
+    );
+    let host_matches = origin_url
+        .host_str()
+        .zip(target.host_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let port_matches = origin_url.port_or_known_default() == target.port_or_known_default();
+    scheme_matches && host_matches && port_matches
+}
+
+fn is_loopback_host(raw_host: &str) -> bool {
+    let norm = raw_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if norm == "localhost" {
+        return true;
+    }
+    norm.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn normalize_json_key(key: &str) -> String {
+    key.bytes()
+        .filter(|b| *b != b'_' && *b != b'-')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn collect_matching_json_keys_bounded(
+    root: &Value,
+    target_normalized_keys: &[&str],
+    max_depth: usize,
+    max_nodes: usize,
+    matched: &mut BTreeSet<String>,
+) {
+    let mut visited = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+
+    while let Some((node, depth)) = stack.pop() {
+        if visited >= max_nodes {
+            break;
+        }
+        visited += 1;
+
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let norm = normalize_json_key(k);
+                    if target_normalized_keys.contains(&norm.as_str()) {
+                        matched.insert(k.clone());
+                    }
+                    if depth < max_depth && visited.saturating_add(stack.len()) < max_nodes {
+                        stack.push((v, depth + 1));
+                    }
+                }
+            }
+            Value::Array(items) if depth < max_depth => {
+                for item in items {
+                    if visited.saturating_add(stack.len()) >= max_nodes {
+                        break;
+                    }
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn get_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "sec-websocket-key" || lower == "sec-websocket-accept" {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    ) || lower.contains("auth")
+        || lower.contains("cookie")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("key")
+}
+
+fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            if is_sensitive_header_name(k) {
+                (k.as_str(), "[REDACTED]")
+            } else {
+                (k.as_str(), v.as_str())
+            }
+        })
+        .collect()
+}
+
+fn sanitize_url_for_display(raw_url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return "<invalid-url>".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    if parsed.query().is_some() {
+        let redacted_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                let norm = k.to_ascii_lowercase();
+                if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+                    (k.into_owned(), "[REDACTED]".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in redacted_pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn sanitize_origin_for_evidence(origin: &str) -> String {
+    match Url::parse(origin) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("<unknown>");
+            match u.port() {
+                Some(p) => format!("{}://{host}:{p}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            }
+        }
+        Err(_) => "<unparseable-origin>".to_string(),
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_matches_fips_180_4_and_rfc6455_vectors() {
+        assert_eq!(
+            hex::encode(sha1_digest(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            hex::encode(sha1_digest(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex::encode(sha1_digest(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+}
