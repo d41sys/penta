@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,11 +15,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Buf;
 use http_body_util::BodyExt;
+use hyper::Method;
 use hyper::body::Body;
+use hyper::header::{HeaderName, HeaderValue};
 use penta_core::SessionCookieRecord;
 use penta_policy::{
-    AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, EgressPacer, ScopePolicy,
-    StatefulLeaseRegistry, evaluate_asset_intercept_rules, validate_upstream_proxy_url,
+    ActionRisk, AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, EgressPacer,
+    PinnedResolver, ScopePolicy, StatefulLeaseRegistry, evaluate_asset_intercept_rules,
+    validate_upstream_proxy_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -137,7 +140,12 @@ impl SessionJarStore {
     }
 
     /// Insert or replace a cookie record matched by its canonical `id` (`domain:path:name`).
+    /// Cookies containing control characters (`\r`, `\n`, `\0`, etc.) in name, value, domain, or
+    /// path are rejected fail-closed.
     pub fn upsert(&self, cookie: SessionCookieRecord) {
+        if !is_valid_cookie_record(&cookie) {
+            return;
+        }
         let mut guard = self
             .cookies
             .lock()
@@ -170,11 +178,15 @@ impl SessionJarStore {
                 continue;
             }
             for line in value.split('\n') {
+                if has_forbidden_cookie_chars(line) {
+                    continue;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 if let Some(cookie) = parse_set_cookie(&norm_origin, trimmed, now_ms)
+                    && is_valid_cookie_record(&cookie)
                     && domain_matches_origin(&norm_origin, &cookie.domain)
                 {
                     self.upsert(cookie);
@@ -188,11 +200,18 @@ impl SessionJarStore {
     /// Build the scoped `Cookie` header value matching `target_url` from the jar.
     #[must_use]
     pub fn cookie_header_for_url(&self, target_url: &str) -> Option<String> {
+        let parsed = Url::parse(target_url).ok()?;
+        let target_host = normalize_host_only(parsed.host_str()?);
         let guard = self
             .cookies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        build_cookie_header_for_url(&guard, target_url)
+        let eligible: Vec<SessionCookieRecord> = guard
+            .iter()
+            .filter(|c| is_valid_cookie_record(c) && domain_matches_origin(&target_host, &c.domain))
+            .cloned()
+            .collect();
+        build_cookie_header_for_url(&eligible, target_url)
     }
 
     /// Inject scoped cookies matching `target_url` into `req_headers`, preserving any explicit
@@ -228,16 +247,120 @@ impl SessionJarStore {
     }
 }
 
+fn has_forbidden_cookie_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_valid_cookie_record(cookie: &SessionCookieRecord) -> bool {
+    !cookie.name.is_empty()
+        && !cookie.domain.is_empty()
+        && !has_forbidden_cookie_chars(&cookie.name)
+        && !has_forbidden_cookie_chars(&cookie.value)
+        && !has_forbidden_cookie_chars(&cookie.domain)
+        && !has_forbidden_cookie_chars(&cookie.path)
+        && !cookie
+            .name
+            .bytes()
+            .any(|b| matches!(b, b';' | b'=' | b' ' | b'\t'))
+        && !cookie.value.contains(';')
+}
+
+/// Enforce RFC 6265 §5.1.3 domain matching:
+/// - Exact match always succeeds (including IP literals).
+/// - IP-address origins NEVER suffix-match a `Domain` attribute.
+/// - Single-label domains (e.g. `com`, `1`, `local`) NEVER suffix-match a different host.
 fn domain_matches_origin(origin_host: &str, cookie_domain: &str) -> bool {
-    let origin = origin_host.trim().to_ascii_lowercase();
+    let origin = origin_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let domain = cookie_domain
         .trim()
+        .trim_matches(['[', ']'])
         .trim_start_matches('.')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if origin.is_empty() || domain.is_empty() {
+    if origin.is_empty()
+        || domain.is_empty()
+        || has_forbidden_cookie_chars(&origin)
+        || has_forbidden_cookie_chars(&domain)
+    {
         return false;
     }
-    origin == domain || origin.ends_with(&format!(".{domain}"))
+    if origin == domain {
+        return true;
+    }
+    if origin.parse::<IpAddr>().is_ok() || domain.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !domain.contains('.') {
+        return false;
+    }
+    origin.ends_with(&format!(".{domain}"))
+}
+
+/// Validate an HTTP request target path in strict origin-form (must start with `'/'`,
+/// no whitespace or ASCII control characters `\r`, `\n`, `\0`).
+pub fn validate_request_target_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!(
+            "request path must be in origin-form starting with '/': '{path}'"
+        ));
+    }
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("request path contains forbidden whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
+fn validate_hook_headers(
+    headers: &BTreeMap<String, String>,
+    allow_multiline_set_cookie: bool,
+) -> Result<(), String> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || HeaderName::from_bytes(name.as_bytes()).is_err()
+        {
+            return Err(format!("invalid HTTP header name '{name}'"));
+        }
+        if allow_multiline_set_cookie && name.eq_ignore_ascii_case("set-cookie") {
+            for line in value.split('\n') {
+                if line.bytes().any(|b| b == b'\r' || b == 0 || b == 0x7f)
+                    || HeaderValue::from_str(line).is_err()
+                {
+                    return Err(
+                        "invalid Set-Cookie header value (control/CRLF rejected)".to_string()
+                    );
+                }
+            }
+        } else if value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f)
+            || HeaderValue::from_str(value).is_err()
+        {
+            return Err(format!(
+                "invalid HTTP header value for '{name}' (control/CRLF rejected)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hook_request(req: &HookHttpRequest) -> Result<(), String> {
+    if req.method.is_empty()
+        || req.method.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || Method::from_bytes(req.method.as_bytes()).is_err()
+    {
+        return Err(format!("invalid HTTP method '{}'", req.method));
+    }
+    validate_request_target_path(&req.path)?;
+    validate_hook_headers(&req.headers, false)
+}
+
+fn validate_hook_response(resp: &HookHttpResponse) -> Result<(), String> {
+    validate_hook_headers(&resp.headers, true)
 }
 
 fn merge_cookie_headers(existing: &str, jar: &str) -> String {
@@ -297,10 +420,25 @@ impl fmt::Debug for UpstreamProxyEntry {
 }
 
 impl UpstreamProxyEntry {
-    /// Validate `raw_url` via `penta_policy::validate_upstream_proxy_url` and construct an entry.
+    /// Validate `raw_url` via `penta_policy::validate_upstream_proxy_url` and reject statically
+    /// forbidden IP literals (cloud metadata, link-local, unspecified, multicast, broadcast,
+    /// private ranges, and IPv4-mapped / NAT64 / 6to4 equivalents).
     pub fn new(id: impl Into<String>, raw_url: &str, enabled: bool) -> Result<Self, String> {
         let trimmed = raw_url.trim();
         let (scheme, masked_display) = validate_upstream_proxy_url(trimmed)?;
+        let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| "Upstream proxy URL missing host".to_string())?;
+        let unbracketed = raw_host.trim_matches(['[', ']']);
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            let static_guard = ScopePolicy::new(vec![], vec![], true);
+            if !static_guard.is_dial_ip_allowed(ip) {
+                return Err(format!(
+                    "Upstream proxy IP '{ip}' is forbidden by SSRF/egress policy"
+                ));
+            }
+        }
         Ok(Self {
             id: id.into(),
             scheme,
@@ -341,12 +479,13 @@ impl UpstreamProxyEntry {
         self.healthy
     }
 
-    /// Extract `(host, port)` for TCP dialing of the validated upstream proxy.
+    /// Extract `(unbracketed_host, port)` for TCP/DNS resolution of the validated upstream proxy.
     pub fn dial_target(&self) -> Result<(String, u16), String> {
         let parsed = Url::parse(&self.raw_url).map_err(|e| format!("invalid proxy URL: {e}"))?;
         let host = parsed
             .host_str()
             .ok_or_else(|| "upstream proxy missing host".to_string())?
+            .trim_matches(['[', ']'])
             .to_string();
         let port = parsed
             .port()
@@ -728,7 +867,8 @@ impl ProxyPipelineControls {
         }
     }
 
-    /// Apply per-origin identity User-Agent, scoped session cookies, and request hooks.
+    /// Apply per-origin identity User-Agent, scoped session cookies, and request hooks,
+    /// strictly validating hook-mutated method, origin-form path, and headers.
     pub fn prepare_outgoing_request(
         &self,
         target_url: &str,
@@ -741,10 +881,11 @@ impl ProxyPipelineControls {
         if let Some(ref hook) = self.hooks {
             hook.on_request(req)?;
         }
-        Ok(())
+        validate_hook_request(req)
     }
 
-    /// Run response hooks and ingest `Set-Cookie` headers into `session_jar`.
+    /// Run response hooks, validate mutated headers, and ingest `Set-Cookie` headers into
+    /// `session_jar`.
     pub fn process_incoming_response(
         &self,
         origin_host: &str,
@@ -754,10 +895,53 @@ impl ProxyPipelineControls {
         if let Some(ref hook) = self.hooks {
             hook.on_response(resp)?;
         }
+        validate_hook_response(resp)?;
         if let Some(ref jar) = self.session_jar {
             jar.ingest_set_cookie_headers(origin_host, &resp.headers, now_ms);
         }
         Ok(())
+    }
+
+    /// Resolve and pin a selected [`UpstreamProxyEntry`] through `PinnedResolver`, enforcing
+    /// `ScopePolicy` (`allow_loopback_lab`, `deny_hosts`, SSRF/metadata/link-local blocks) and
+    /// `AssetInterceptRule` on both the hostname and every resolved IP address before dialing.
+    pub async fn resolve_and_pin_upstream_proxy(
+        &self,
+        resolver: &PinnedResolver,
+        policy: &ScopePolicy,
+        entry: &UpstreamProxyEntry,
+    ) -> Result<SocketAddr, String> {
+        let (host, port) = entry.dial_target()?;
+        self.check_asset_intercept(&host, None)?;
+
+        let mut allow_hosts = vec![host.clone(), format!("{host}:{port}")];
+        if host.contains(':') {
+            allow_hosts.push(format!("[{host}]:{port}"));
+        }
+        let proxy_policy = ScopePolicy::new(
+            allow_hosts,
+            policy.deny_hosts().to_vec(),
+            policy.allow_loopback_lab(),
+        );
+        let pinned = resolver
+            .resolve_and_pin(&proxy_policy, &host, port, ActionRisk::Passive)
+            .await
+            .map_err(|e| {
+                format!(
+                    "upstream proxy SSRF/DNS policy denied '{}': {e}",
+                    entry.masked_display()
+                )
+            })?;
+
+        for addr in &pinned {
+            self.check_asset_intercept(&host, Some(addr.ip()))?;
+        }
+        pinned.first().copied().ok_or_else(|| {
+            format!(
+                "no pinned address resolved for upstream proxy '{}'",
+                entry.masked_display()
+            )
+        })
     }
 
     /// Select an upstream proxy entry when `upstream_proxies` is configured and non-empty.

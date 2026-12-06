@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
 use penta_policy::{
     AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, AssetMatchKind, EgressPacer,
-    PaceConfig, ScopePolicy, StatefulLeaseRegistry,
+    PaceConfig, PinnedResolver, ScopePolicy, StatefulLeaseRegistry,
 };
 use penta_proxy::{
     HookHttpRequest, HookHttpResponse, ProxyConfig, ProxyPipelineControls, ReplayError,
@@ -864,5 +864,484 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
         !alerts_static
             .iter()
             .any(|a| a.rule_id == "PASSIVE-HDR-REFERRER-POLICY")
+    );
+}
+
+#[derive(Debug)]
+struct MethodEscalationHook {
+    target_method: &'static str,
+}
+
+impl RequestResponseHook for MethodEscalationHook {
+    fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
+        req.method = self.target_method.to_string();
+        Ok(())
+    }
+
+    fn on_response(&self, _resp: &mut HookHttpResponse) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MaliciousPathHook {
+    bad_path: &'static str,
+}
+
+impl RequestResponseHook for MaliciousPathHook {
+    fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
+        req.path = self.bad_path.to_string();
+        Ok(())
+    }
+
+    fn on_response(&self, _resp: &mut HookHttpResponse) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct CrlfHeaderHook {
+    on_req: bool,
+}
+
+impl RequestResponseHook for CrlfHeaderHook {
+    fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
+        if self.on_req {
+            req.headers
+                .insert("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
+        }
+        Ok(())
+    }
+
+    fn on_response(&self, resp: &mut HookHttpResponse) -> Result<(), String> {
+        if !self.on_req {
+            resp.headers
+                .insert("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinning()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Static SSRF/metadata/link-local/unspecified/embedded-IPv6 rejections at construction time
+    for bad_url in [
+        "http://169.254.169.254:80",
+        "http://[::ffff:169.254.169.254]:80",
+        "http://0.0.0.0:8080",
+        "http://[::]:8080",
+        "http://[fe80::1]:8080",
+        "http://[64:ff9b::a9fe:a9fe]:80",
+        "http://[2002:a9fe:a9fe::1]:80",
+        "http://255.255.255.255:80",
+    ] {
+        assert!(
+            UpstreamProxyEntry::new("bad", bad_url, true).is_err(),
+            "UpstreamProxyEntry::new must reject SSRF/forbidden IP '{bad_url}'"
+        );
+    }
+
+    // 2. IPv6 loopback strips brackets cleanly in dial_target()
+    let v6_entry = UpstreamProxyEntry::new("v6-loop", "http://[::1]:8080", true)?;
+    let (v6_host, v6_port) = v6_entry.dial_target()?;
+    assert_eq!(v6_host, "::1");
+    assert_eq!(v6_port, 8080);
+
+    // 3. Dial-time pinning rejects loopback proxy when allow_loopback_lab == false
+    let resolver = PinnedResolver::from_system()?;
+    let locked_policy = ScopePolicy::new(vec!["example.com:80".to_string()], vec![], false);
+    let lab_proxy_entry = UpstreamProxyEntry::new("loop-ip", "http://127.0.0.1:8089", true)?;
+    let localhost_entry = UpstreamProxyEntry::new("loop-host", "http://localhost:8089", true)?;
+    let empty_pipeline = ProxyPipelineControls::default();
+    assert!(
+        empty_pipeline
+            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &lab_proxy_entry)
+            .await
+            .is_err(),
+        "loopback upstream proxy IP must be blocked when allow_loopback_lab == false"
+    );
+    assert!(
+        empty_pipeline
+            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &localhost_entry)
+            .await
+            .is_err(),
+        "localhost upstream proxy must be blocked when allow_loopback_lab == false"
+    );
+    assert!(
+        empty_pipeline
+            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &v6_entry)
+            .await
+            .is_err(),
+        "IPv6 loopback upstream proxy must be blocked when allow_loopback_lab == false"
+    );
+
+    // 4. Live proxy & replay enforce AssetInterceptRule against upstream proxy before dialing
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let upstream_proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_proxy_addr = upstream_proxy_listener.local_addr()?;
+    let srv_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = upstream_proxy_listener.accept().await {
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    let localhost_target = format!("localhost:{}", target_addr.port());
+    let policy = ScopePolicy::new(vec![localhost_target.clone()], vec![], true);
+
+    // Target is `localhost:<port>`, upstream proxy is `127.0.0.1:<proxy_port>`;
+    // AssetInterceptRule blocks `127.0.0.1` via Host rule (only matches the upstream proxy host).
+    let entry = UpstreamProxyEntry::new(
+        "blocked-proxy",
+        &format!("http://{upstream_proxy_addr}"),
+        true,
+    )?;
+    let selector = Arc::new(UpstreamProxySelector::new(vec![entry]));
+    let pipeline = ProxyPipelineControls::default()
+        .with_upstream_proxies(selector)
+        .with_intercept_rules(vec![AssetInterceptRule {
+            id: "blk-proxy-host".to_string(),
+            name: "Block Proxy Host".to_string(),
+            enabled: true,
+            match_kind: AssetMatchKind::Host,
+            pattern: "127.0.0.1".to_string(),
+            action: AssetInterceptAction::Block,
+        }]);
+
+    let dir = unique_temp_dir("ssrf-upstream-proxy");
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+
+    let running = start_proxy_with_pipeline(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            record_bodies: true,
+            max_body_bytes: 1024 * 1024,
+        },
+        policy.clone(),
+        store.clone(),
+        blobs.clone(),
+        bus.clone(),
+        "ssrf-proxy-test",
+        pipeline.clone(),
+    )
+    .await?;
+
+    let raw_req = format!(
+        "GET http://{localhost_target}/check HTTP/1.1\r\nHost: {localhost_target}\r\nConnection: close\r\n\r\n"
+    );
+    let proxy_resp = send_raw_http_via_proxy(running.addr, &raw_req).await?;
+    assert!(proxy_resp.contains("403 Forbidden"));
+
+    let replay_err = replay_with_pipeline(
+        &ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{localhost_target}/check"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        },
+        &policy,
+        &store,
+        Some(&blobs),
+        Some(&bus),
+        &pipeline,
+    )
+    .await;
+    assert!(matches!(replay_err, Err(ReplayError::PolicyDenied(_))));
+
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "blocked upstream proxy must never be dialed"
+    );
+
+    running.shutdown();
+    srv_handle.abort();
+    drop(target_listener);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_authority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&upstream_hits);
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("hook-hardening");
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+
+    // 1. passive_only_lock MUST block GET -> POST / DELETE escalation mutated by on_request hook
+    let passive_policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true)
+        .with_passive_only_lock(true);
+    let escalate_pipeline =
+        ProxyPipelineControls::default().with_hooks(Arc::new(MethodEscalationHook {
+            target_method: "DELETE",
+        }));
+    let running_passive = start_proxy_with_pipeline(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            record_bodies: true,
+            max_body_bytes: 1024 * 1024,
+        },
+        passive_policy.clone(),
+        store.clone(),
+        blobs.clone(),
+        bus.clone(),
+        "passive-hook-test",
+        escalate_pipeline.clone(),
+    )
+    .await?;
+
+    let get_req = format!(
+        "GET http://{upstream_addr}/items/1 HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    );
+    let escalated_resp = send_raw_http_via_proxy(running_passive.addr, &get_req).await?;
+    assert!(
+        escalated_resp.contains("403 Forbidden"),
+        "hook mutating GET -> DELETE must be denied by passive_only_lock; got: {escalated_resp}"
+    );
+    let escalated_replay = replay_with_pipeline(
+        &ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{upstream_addr}/items/1"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        },
+        &passive_policy,
+        &store,
+        Some(&blobs),
+        Some(&bus),
+        &escalate_pipeline,
+    )
+    .await;
+    assert!(matches!(
+        escalated_replay,
+        Err(ReplayError::PolicyDenied(_))
+    ));
+    running_passive.shutdown();
+
+    // 2. Hook mutating req.path to authority confusion (`@evil.example:80/steal`), absolute URI
+    //    (`http://evil.example/pwn`), or CRLF smuggling MUST be rejected before dial
+    let normal_policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+    for bad_path in [
+        "@evil.example:80/steal",
+        "http://evil.example/pwn",
+        "/ok\r\nX-Smuggled: 1",
+        "/bad space",
+    ] {
+        let bad_path_pipeline =
+            ProxyPipelineControls::default().with_hooks(Arc::new(MaliciousPathHook { bad_path }));
+        let running = start_proxy_with_pipeline(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 1024 * 1024,
+            },
+            normal_policy.clone(),
+            store.clone(),
+            blobs.clone(),
+            bus.clone(),
+            "bad-path-test",
+            bad_path_pipeline.clone(),
+        )
+        .await?;
+
+        let proxy_resp = send_raw_http_via_proxy(running.addr, &get_req).await?;
+        assert!(
+            proxy_resp.contains("502 Bad Gateway"),
+            "malicious hook path '{bad_path}' must be rejected; got: {proxy_resp}"
+        );
+        let replay_err = replay_with_pipeline(
+            &ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{upstream_addr}/items/1"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            &normal_policy,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+            &bad_path_pipeline,
+        )
+        .await;
+        assert!(
+            replay_err.is_err(),
+            "replay must reject malicious hook path '{bad_path}'"
+        );
+        running.shutdown();
+    }
+
+    // 3. Hook injecting CRLF in request header MUST be rejected before dial
+    let crlf_req_pipeline =
+        ProxyPipelineControls::default().with_hooks(Arc::new(CrlfHeaderHook { on_req: true }));
+    let running_crlf = start_proxy_with_pipeline(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            record_bodies: true,
+            max_body_bytes: 1024 * 1024,
+        },
+        normal_policy.clone(),
+        store.clone(),
+        blobs.clone(),
+        bus.clone(),
+        "crlf-req-test",
+        crlf_req_pipeline.clone(),
+    )
+    .await?;
+    let crlf_resp = send_raw_http_via_proxy(running_crlf.addr, &get_req).await?;
+    assert!(crlf_resp.contains("502 Bad Gateway"));
+    running_crlf.shutdown();
+
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "upstream server must never be reached by blocked hook escalations or malformed paths/headers"
+    );
+
+    // 4. Hook injecting CRLF in response header MUST also be rejected
+    let crlf_resp_pipeline =
+        ProxyPipelineControls::default().with_hooks(Arc::new(CrlfHeaderHook { on_req: false }));
+    let resp_err = replay_with_pipeline(
+        &ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{upstream_addr}/items/1"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        },
+        &normal_policy,
+        &store,
+        Some(&blobs),
+        Some(&bus),
+        &crlf_resp_pipeline,
+    )
+    .await;
+    assert!(resp_err.is_err());
+
+    srv_handle.abort();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn adversarial_session_jar_enforces_rfc6265_domain_matching_and_rejects_crlf() {
+    let jar = SessionJarStore::new();
+
+    // 1. IP origin setting Domain=1 MUST NOT be ingested or leaked to 10.0.0.1
+    let mut ip_attack = BTreeMap::new();
+    ip_attack.insert(
+        "Set-Cookie".to_string(),
+        "sid=ip-leak; Domain=1; Path=/".to_string(),
+    );
+    assert_eq!(
+        jar.ingest_set_cookie_headers("127.0.0.1:8080", &ip_attack, 1000),
+        0
+    );
+    assert_eq!(jar.cookie_header_for_url("http://10.0.0.1/"), None);
+
+    // 2. Host setting single-label TLD Domain=com MUST NOT be ingested or leaked to victim.com
+    let mut tld_attack = BTreeMap::new();
+    tld_attack.insert(
+        "Set-Cookie".to_string(),
+        "sid=tld-leak; Domain=com; Path=/".to_string(),
+    );
+    assert_eq!(
+        jar.ingest_set_cookie_headers("attacker.com", &tld_attack, 1000),
+        0
+    );
+    assert_eq!(jar.cookie_header_for_url("https://victim.com/"), None);
+
+    // 3. CRLF / NUL in Set-Cookie or direct upsert MUST be rejected
+    let mut crlf_attack = BTreeMap::new();
+    crlf_attack.insert(
+        "Set-Cookie".to_string(),
+        "sid=good\rX-Evil: 1; Path=/\nbad\0name=val; Path=/".to_string(),
+    );
+    assert_eq!(
+        jar.ingest_set_cookie_headers("app.example.com", &crlf_attack, 1000),
+        0
+    );
+    jar.upsert(SessionCookieRecord {
+        id: "forged".to_string(),
+        domain: "app.example.com".to_string(),
+        path: "/".to_string(),
+        name: "sid".to_string(),
+        value: "v\r\nX-Injected: 1".to_string(),
+        secure: false,
+        http_only: false,
+        updated_at_ms: 1000,
+    });
+    assert!(jar.snapshot().is_empty());
+
+    // 4. Even pre-seeded forged single-label/IP cookies cannot match cross-host on lookup
+    let preseeded = SessionJarStore::with_cookies(vec![
+        SessionCookieRecord {
+            id: "1:/:leak".to_string(),
+            domain: "1".to_string(),
+            path: "/".to_string(),
+            name: "leak".to_string(),
+            value: "1".to_string(),
+            secure: false,
+            http_only: false,
+            updated_at_ms: 1000,
+        },
+        SessionCookieRecord {
+            id: "com:/:tld".to_string(),
+            domain: "com".to_string(),
+            path: "/".to_string(),
+            name: "tld".to_string(),
+            value: "1".to_string(),
+            secure: false,
+            http_only: false,
+            updated_at_ms: 1000,
+        },
+    ]);
+    assert_eq!(preseeded.cookie_header_for_url("http://10.0.0.1/"), None);
+    assert_eq!(preseeded.cookie_header_for_url("https://victim.com/"), None);
+
+    // 5. Legitimate multi-label parent domain still works for subdomains only
+    let mut valid_parent = BTreeMap::new();
+    valid_parent.insert(
+        "Set-Cookie".to_string(),
+        "sid=sub-ok; Domain=example.com; Path=/".to_string(),
+    );
+    assert_eq!(
+        jar.ingest_set_cookie_headers("app.example.com", &valid_parent, 1000),
+        1
+    );
+    assert_eq!(
+        jar.cookie_header_for_url("https://api.example.com/v1"),
+        Some("sid=sub-ok".to_string())
+    );
+    assert_eq!(
+        jar.cookie_header_for_url("https://evil-example.com/v1"),
+        None
     );
 }

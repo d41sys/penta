@@ -344,6 +344,9 @@ pub async fn replay_with_options(
         None
     };
 
+    egress::validate_request_target_path(&path_and_query)
+        .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
+
     let started = Instant::now();
     let (tcp, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
         if proxy_entry.scheme() != "http" || scheme == "https" {
@@ -353,8 +356,16 @@ pub async fn replay_with_options(
                 proxy_entry.scheme()
             )));
         }
-        let (proxy_host, proxy_port) = proxy_entry.dial_target().map_err(ReplayError::Transport)?;
-        let tcp = match TcpStream::connect((proxy_host.as_str(), proxy_port)).await {
+        let Some(pipeline) = options.pipeline else {
+            return Err(ReplayError::Transport(
+                "missing pipeline controls for upstream proxy pinning".to_string(),
+            ));
+        };
+        let pinned_proxy_addr = pipeline
+            .resolve_and_pin_upstream_proxy(&resolver, policy, proxy_entry)
+            .await
+            .map_err(ReplayError::PolicyDenied)?;
+        let tcp = match TcpStream::connect(pinned_proxy_addr).await {
             Ok(s) => s,
             Err(e) => {
                 if let Some(pipeline) = options.pipeline

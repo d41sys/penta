@@ -62,6 +62,7 @@ pub use egress::{
     MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls,
     RequestResponseHook, SessionJarStore, SseCaptureResult, UpstreamProxyEntry,
     UpstreamProxySelector, apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded,
+    validate_request_target_path,
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
@@ -538,6 +539,11 @@ async fn forward_http_request(
         }
     }
 
+    // Validate origin-form path after rewrite & interactive intercept before running pipeline controls
+    if let Err(err) = egress::validate_request_target_path(&path_and_query) {
+        return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+
     // 2a. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks
     let scheme_str = if upstream_tls { "https" } else { "http" };
     let mut full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
@@ -562,6 +568,14 @@ async fn forward_http_request(
     req_headers_map = hook_req.headers;
     req_bytes = hook_req.body;
     full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
+
+    // Re-evaluate ScopePolicy (including passive_only_lock) after hook/rewrite/intercept mutations
+    match check_proxy_target(&state.policy, &host_port, &method_str) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return denied_response(&reason);
+        }
+    }
 
     // 2b. Zero-Leak Agent Vault Proxy boundary credential injection (live MITM traffic)
     let vault_injected = if let Some(ref broker) = state.vault_broker {
@@ -612,6 +626,10 @@ async fn forward_http_request(
         );
     }
 
+    if let Err(err) = egress::validate_request_target_path(&wire_path) {
+        return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+
     let upstream_proxy = match state.pipeline.select_upstream_proxy() {
         Ok(selected) => selected,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
@@ -629,11 +647,15 @@ async fn forward_http_request(
                 ),
             );
         }
-        let (proxy_host, proxy_port) = match proxy_entry.dial_target() {
-            Ok(pair) => pair,
-            Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
+        let pinned_proxy_addr = match state
+            .pipeline
+            .resolve_and_pin_upstream_proxy(&state.resolver, &state.policy, proxy_entry)
+            .await
+        {
+            Ok(addr) => addr,
+            Err(err) => return denied_response(&err),
         };
-        let stream = match TcpStream::connect((proxy_host.as_str(), proxy_port)).await {
+        let stream = match TcpStream::connect(pinned_proxy_addr).await {
             Ok(s) => s,
             Err(err) => {
                 if let Some(ref sel) = state.pipeline.upstream_proxies {
