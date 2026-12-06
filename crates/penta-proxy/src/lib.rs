@@ -8,6 +8,7 @@ pub mod ca;
 pub mod codegen;
 pub mod comparer;
 pub mod decoder;
+pub mod egress;
 pub mod encoding;
 pub mod enrich;
 pub mod intercept;
@@ -27,7 +28,7 @@ pub mod websocket;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -56,6 +57,12 @@ pub use decoder::{
     DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding, JwtInspectionResult,
     inspect_jwt, run_decoder_pipeline,
 };
+pub use egress::{
+    DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse, HostLeaseGuard,
+    MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls,
+    RequestResponseHook, SessionJarStore, SseCaptureResult, UpstreamProxyEntry,
+    UpstreamProxySelector, apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded,
+};
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
     decode_chunked_body, decode_http_body, is_likely_binary,
@@ -82,8 +89,9 @@ pub use race::{
     StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
 };
 pub use replay::{
-    ReplayError, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay, replay_request,
-    replay_request_with_vault, replay_traffic_by_id,
+    ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay,
+    replay_request, replay_request_with_vault, replay_traffic_by_id, replay_with_options,
+    replay_with_pipeline,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -174,6 +182,27 @@ pub async fn connect_upstream_tls(
     connector.connect(server_name, tcp).await
 }
 
+/// Optional runtime controls and vault broker attached when launching a local proxy server.
+#[derive(Debug, Default)]
+pub struct ProxyStartOptions {
+    pub vault_broker: Option<AgentVaultBroker>,
+    pub pipeline: ProxyPipelineControls,
+}
+
+impl ProxyStartOptions {
+    #[must_use]
+    pub fn with_vault(mut self, broker: AgentVaultBroker) -> Self {
+        self.vault_broker = Some(broker);
+        self
+    }
+
+    #[must_use]
+    pub fn with_pipeline(mut self, pipeline: ProxyPipelineControls) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+}
+
 #[derive(Debug)]
 struct ProxyState {
     config: ProxyConfig,
@@ -186,6 +215,7 @@ struct ProxyState {
     rewrite: RewriteEngine,
     intercept: InterceptController,
     vault_broker: Option<AgentVaultBroker>,
+    pipeline: ProxyPipelineControls,
 }
 
 /// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
@@ -195,6 +225,7 @@ pub struct RunningProxy {
     pub ca_pem: String,
     pub rewrite: RewriteEngine,
     pub intercept: InterceptController,
+    pub pipeline: ProxyPipelineControls,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -216,7 +247,16 @@ pub async fn start_proxy(
     bus: EventBus,
     workspace_name: &str,
 ) -> Result<RunningProxy, ProxyError> {
-    start_proxy_with_vault(config, policy, store, blobs, bus, workspace_name, None).await
+    start_proxy_with_options(
+        config,
+        policy,
+        store,
+        blobs,
+        bus,
+        workspace_name,
+        ProxyStartOptions::default(),
+    )
+    .await
 }
 
 /// Start the local scoped MITM recording proxy with an optional Zero-Leak `AgentVaultBroker`.
@@ -233,6 +273,56 @@ pub async fn start_proxy_with_vault(
     workspace_name: &str,
     vault_broker: Option<AgentVaultBroker>,
 ) -> Result<RunningProxy, ProxyError> {
+    start_proxy_with_options(
+        config,
+        policy,
+        store,
+        blobs,
+        bus,
+        workspace_name,
+        ProxyStartOptions {
+            vault_broker,
+            pipeline: ProxyPipelineControls::default(),
+        },
+    )
+    .await
+}
+
+/// Start the local scoped MITM recording proxy with live [`ProxyPipelineControls`].
+pub async fn start_proxy_with_pipeline(
+    config: ProxyConfig,
+    policy: ScopePolicy,
+    store: WorkspaceStore,
+    blobs: BlobStore,
+    bus: EventBus,
+    workspace_name: &str,
+    pipeline: ProxyPipelineControls,
+) -> Result<RunningProxy, ProxyError> {
+    start_proxy_with_options(
+        config,
+        policy,
+        store,
+        blobs,
+        bus,
+        workspace_name,
+        ProxyStartOptions {
+            vault_broker: None,
+            pipeline,
+        },
+    )
+    .await
+}
+
+/// Start the local scoped MITM recording proxy with combined [`ProxyStartOptions`].
+pub async fn start_proxy_with_options(
+    config: ProxyConfig,
+    policy: ScopePolicy,
+    store: WorkspaceStore,
+    blobs: BlobStore,
+    bus: EventBus,
+    workspace_name: &str,
+    options: ProxyStartOptions,
+) -> Result<RunningProxy, ProxyError> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let ca = WorkspaceCa::generate(workspace_name)?;
@@ -248,6 +338,7 @@ pub async fn start_proxy_with_vault(
         }
     }
     let intercept = InterceptController::new(bus.clone());
+    let pipeline = options.pipeline;
 
     let state = Arc::new(ProxyState {
         config,
@@ -259,7 +350,8 @@ pub async fn start_proxy_with_vault(
         ca,
         rewrite: rewrite.clone(),
         intercept: intercept.clone(),
-        vault_broker,
+        vault_broker: options.vault_broker,
+        pipeline: pipeline.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -292,6 +384,7 @@ pub async fn start_proxy_with_vault(
         ca_pem,
         rewrite,
         intercept,
+        pipeline,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -314,7 +407,7 @@ async fn forward_http_request(
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
 ) -> Response<Full<Bytes>> {
-    let method_str = req.method().as_str().to_string();
+    let mut method_str = req.method().as_str().to_string();
     let (host, port, mut path_and_query) =
         match extract_target(req.uri(), req.headers(), mitm_host.as_ref()) {
             Ok(target) => target,
@@ -330,6 +423,10 @@ async fn forward_http_request(
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
         }
+    }
+
+    if let Err(reason) = state.pipeline.check_asset_intercept(&host_port, None) {
+        return denied_response(&reason);
     }
 
     let risk = match method_str.as_str() {
@@ -349,6 +446,13 @@ async fn forward_http_request(
         return error_response(StatusCode::BAD_GATEWAY, "no pinned target address");
     };
 
+    if let Err(reason) = state
+        .pipeline
+        .check_asset_intercept(&host_port, Some(target_addr.ip()))
+    {
+        return denied_response(&reason);
+    }
+
     let is_ws_upgrade = req
         .headers()
         .get(hyper::header::UPGRADE)
@@ -367,6 +471,12 @@ async fn forward_http_request(
         )
         .await;
     }
+
+    let _lease_guard = match state.pipeline.acquire_lease(&host_port, "proxy") {
+        Ok(guard) => guard,
+        Err(reason) => return error_response(StatusCode::LOCKED, &reason),
+    };
+    state.pipeline.pace_egress(&host_port).await;
 
     let mut req_headers_map = headers_to_map(req.headers());
     let (parts, body) = req.into_parts();
@@ -428,13 +538,32 @@ async fn forward_http_request(
         }
     }
 
+    // 2a. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks
+    let scheme_str = if upstream_tls { "https" } else { "http" };
+    let mut full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
+    let mut hook_req = HookHttpRequest {
+        method: method_str.clone(),
+        host: host_port.clone(),
+        path: path_and_query.clone(),
+        headers: req_headers_map,
+        body: req_bytes,
+    };
+    if let Err(err) = state
+        .pipeline
+        .prepare_outgoing_request(&full_target_url, &mut hook_req)
+    {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("request hook error: {err}"),
+        );
+    }
+    method_str = hook_req.method;
+    path_and_query = hook_req.path;
+    req_headers_map = hook_req.headers;
+    req_bytes = hook_req.body;
+    full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
+
     // 2b. Zero-Leak Agent Vault Proxy boundary credential injection (live MITM traffic)
-    let full_target_url = format!(
-        "{}://{}{}",
-        if upstream_tls { "https" } else { "http" },
-        host_port,
-        path_and_query
-    );
     let vault_injected = if let Some(ref broker) = state.vault_broker {
         match broker.inject_http_request(
             "mitm-proxy",
@@ -483,17 +612,59 @@ async fn forward_http_request(
         );
     }
 
-    let stream = match TcpStream::connect(target_addr).await {
-        Ok(s) => s,
-        Err(err) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream connect failed: {err}"),
-            );
-        }
+    let upstream_proxy = match state.pipeline.select_upstream_proxy() {
+        Ok(selected) => selected,
+        Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
     };
 
-    let mut upstream_builder = Request::builder().method(parts.method).uri(&wire_path);
+    let started = Instant::now();
+    let (stream, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
+        if proxy_entry.scheme() != "http" || upstream_tls {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "upstream proxy '{}' scheme '{}' is unsupported for this HTTP/1 flow",
+                    proxy_entry.masked_display(),
+                    proxy_entry.scheme()
+                ),
+            );
+        }
+        let (proxy_host, proxy_port) = match proxy_entry.dial_target() {
+            Ok(pair) => pair,
+            Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
+        };
+        let stream = match TcpStream::connect((proxy_host.as_str(), proxy_port)).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref sel) = state.pipeline.upstream_proxies {
+                    sel.mark_healthy(proxy_entry.id(), false);
+                }
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream proxy connect failed: {err}"),
+                );
+            }
+        };
+        (
+            stream,
+            format!("http://{host_port}{wire_path}"),
+            proxy_entry.proxy_authorization_header(),
+        )
+    } else {
+        let stream = match TcpStream::connect(target_addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream connect failed: {err}"),
+                );
+            }
+        };
+        (stream, wire_path.clone(), None)
+    };
+
+    let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
+    let mut upstream_builder = Request::builder().method(wire_method).uri(&wire_uri);
     let mut has_host = false;
     for (name, value) in &wire_headers_map {
         if name.eq_ignore_ascii_case("proxy-connection") {
@@ -506,6 +677,9 @@ async fn forward_http_request(
     }
     if !has_host {
         upstream_builder = upstream_builder.header(hyper::header::HOST, &host_port);
+    }
+    if let Some(auth_val) = proxy_auth_hdr {
+        upstream_builder = upstream_builder.header("Proxy-Authorization", auth_val);
     }
 
     let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(wire_req_bytes))) else {
@@ -575,17 +749,55 @@ async fn forward_http_request(
     let mut status_code = upstream_resp.status().as_u16();
     let mut resp_headers_map = headers_to_map(upstream_resp.headers());
     let (_, resp_body) = upstream_resp.into_parts();
-    let mut resp_bytes = match resp_body.collect().await {
-        Ok(collected) => collected.to_bytes().to_vec(),
-        Err(_) => Vec::new(),
+    let mut resp_bytes = if egress::is_sse_response(&resp_headers_map) {
+        match egress::read_sse_body_bounded(
+            resp_body,
+            state.pipeline.sse_capture_max_bytes,
+            state.pipeline.sse_capture_duration,
+        )
+        .await
+        {
+            Ok(cap) => cap.bytes,
+            Err(_) => Vec::new(),
+        }
+    } else {
+        match resp_body.collect().await {
+            Ok(collected) => collected.to_bytes().to_vec(),
+            Err(_) => Vec::new(),
+        }
     };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    state.pipeline.record_egress_status(&host_port, status_code);
 
-    // 2c. Zero-Leak response echo redaction before rewrite/intercept/storage/client return
+    // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
     if let Some(ref inj) = vault_injected
         && !inj.injected_handles.is_empty()
     {
         redact_response_with_vault(&inj.redactor, &mut resp_headers_map, &mut resp_bytes);
     }
+
+    // 2d. Pipeline response controls: response hooks and Set-Cookie ingestion into SessionJar
+    let ts_ms = now_ms();
+    let mut hook_resp = HookHttpResponse {
+        method: method_str.clone(),
+        host: host_port.clone(),
+        path: path_and_query.clone(),
+        status_code,
+        headers: resp_headers_map,
+        body: resp_bytes,
+    };
+    if let Err(err) = state
+        .pipeline
+        .process_incoming_response(&host, &mut hook_resp, ts_ms)
+    {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("response hook error: {err}"),
+        );
+    }
+    status_code = hook_resp.status_code;
+    resp_headers_map = hook_resp.headers;
+    resp_bytes = hook_resp.body;
 
     // 3. Response-phase compiled rewrite rules
     let resp_trace = state.rewrite.apply_response(
@@ -643,7 +855,6 @@ async fn forward_http_request(
     let resp_bytes_obj = Bytes::from(resp_bytes);
     let req_hash = maybe_store_blob(&state, &req_bytes_obj);
     let resp_hash = maybe_store_blob(&state, &resp_bytes_obj);
-    let ts_ms = now_ms();
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -679,7 +890,7 @@ async fn forward_http_request(
         set_cookie_headers: &[],
         timestamp_ms: ts_ms,
     };
-    if let Ok(traffic_id) = state
+    let recorded_traffic_id = if let Ok(traffic_id) = state
         .store
         .record_traffic_with_fts(&record, &req_text, &resp_text)
     {
@@ -711,6 +922,31 @@ async fn forward_http_request(
                 "status": status_code,
             }),
         );
+        Some(traffic_id)
+    } else {
+        None
+    };
+
+    // 6. Record live exchange into attached SuiteLogger (Proxy) and SiteMapTree
+    if state.pipeline.suite_logger.is_some() || state.pipeline.site_map.is_some() {
+        let exchange = HttpExchange {
+            id: recorded_traffic_id.map(|id| id.to_string()),
+            timestamp_ms: ts_ms,
+            scheme: scheme_str.to_string(),
+            host: host.clone(),
+            port,
+            method: method_str.to_ascii_uppercase(),
+            path: path_and_query.clone(),
+            request_headers: req_headers_map,
+            request_body: req_bytes_obj.to_vec(),
+            status_code: Some(status_code),
+            response_headers: resp_headers_map.clone(),
+            response_body: resp_bytes_obj.to_vec(),
+            duration_ms,
+        };
+        state
+            .pipeline
+            .record_suite_exchange(ToolSource::Proxy, &exchange, &state.policy, None);
     }
 
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
@@ -968,6 +1204,10 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
         }
+    }
+
+    if let Err(reason) = state.pipeline.check_asset_intercept(&host_port, None) {
+        return denied_response(&reason);
     }
 
     let server_cfg = match state.ca.server_config_for_host(&host) {

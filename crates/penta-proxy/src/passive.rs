@@ -174,6 +174,7 @@ pub fn analyze_response_with_context(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let is_html = content_type.contains("text/html");
+    let is_json = content_type.contains("application/json") || content_type.contains("+json");
 
     let push = |out: &mut Vec<PassiveAlertRecord>,
                 rule_id: &str,
@@ -249,6 +250,35 @@ pub fn analyze_response_with_context(
             "Missing Strict-Transport-Security (HSTS) header",
             format!("HTTPS response at {path} omits Strict-Transport-Security."),
         );
+    }
+
+    if is_html || is_json {
+        match lower_headers.get("referrer-policy") {
+            None => {
+                push(
+                    &mut out,
+                    "PASSIVE-HDR-REFERRER-POLICY",
+                    "low",
+                    "Missing Referrer-Policy header",
+                    format!("Response at {path} omits Referrer-Policy."),
+                );
+            }
+            Some(rp) => {
+                let effective = effective_referrer_policy(rp);
+                if effective.is_none() || effective == Some("unsafe-url") {
+                    push(
+                        &mut out,
+                        "PASSIVE-HDR-REFERRER-POLICY",
+                        "low",
+                        "Weak or unsafe Referrer-Policy header",
+                        format!(
+                            "Response at {path} sets unsafe Referrer-Policy: {}",
+                            rp.trim()
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     // 2. Permissive / null / reflected CORS checks
@@ -496,6 +526,27 @@ fn collect_set_cookies<'a>(
         }
     }
     cookies
+}
+
+fn effective_referrer_policy(raw: &str) -> Option<&'static str> {
+    let mut chosen: Option<&'static str> = None;
+    for token in raw.split(',') {
+        let matched = match token.trim().to_ascii_lowercase().as_str() {
+            "no-referrer" => Some("no-referrer"),
+            "no-referrer-when-downgrade" => Some("no-referrer-when-downgrade"),
+            "origin" => Some("origin"),
+            "origin-when-cross-origin" => Some("origin-when-cross-origin"),
+            "same-origin" => Some("same-origin"),
+            "strict-origin" => Some("strict-origin"),
+            "strict-origin-when-cross-origin" => Some("strict-origin-when-cross-origin"),
+            "unsafe-url" => Some("unsafe-url"),
+            _ => None,
+        };
+        if let Some(policy) = matched {
+            chosen = Some(policy);
+        }
+    }
+    chosen
 }
 
 fn inspect_csp(csp: &str) -> (bool, Vec<String>) {
