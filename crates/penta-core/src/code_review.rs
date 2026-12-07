@@ -288,9 +288,11 @@ impl ConfinedRepo {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CodeReviewError> {
         let root_ref = root.as_ref();
         let dir = Dir::open_ambient_dir(root_ref, ambient_authority())?;
-        let root_path = root_ref
-            .canonicalize()
-            .unwrap_or_else(|_| root_ref.to_path_buf());
+        let root_path = normalize_git_cwd_path(
+            &root_ref
+                .canonicalize()
+                .unwrap_or_else(|_| root_ref.to_path_buf()),
+        );
         Ok(Self { dir, root_path })
     }
 
@@ -359,8 +361,8 @@ impl ConfinedRepo {
         Ok(out)
     }
 
-    /// Run `git diff --no-ext-diff --no-color --unified=3 <base>..<head> --` safely against
-    /// this repository and parse the output into a structured [`CodeReviewDiff`].
+    /// Run `git diff --no-ext-diff --no-textconv --no-color --unified=3 <base>..<head> --` safely
+    /// against this repository and parse the output into a structured [`CodeReviewDiff`].
     pub fn git_diff(
         &self,
         base_ref: &str,
@@ -369,14 +371,18 @@ impl ConfinedRepo {
         validate_git_ref(base_ref)?;
         validate_git_ref(head_ref)?;
         let range = format!("{base_ref}..{head_ref}");
+        let git_cwd = normalize_git_cwd_path(&self.root_path);
 
         let mut child = Command::new("git")
             .arg("-c")
             .arg("core.quotepath=false")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
             .arg("-C")
-            .arg(&self.root_path)
+            .arg(&git_cwd)
             .arg("diff")
             .arg("--no-ext-diff")
+            .arg("--no-textconv")
             .arg("--no-color")
             .arg("--unified=3")
             .arg(&range)
@@ -1622,5 +1628,78 @@ fn parse_range_pair(spec: &str, line_no: usize) -> Result<(u32, u32), CodeReview
                 detail: format!("invalid hunk line '{spec}'"),
             })?;
         Ok((start, 1))
+    }
+}
+
+/// Normalize a repository root path before passing it to `git -C`.
+///
+/// On Windows, `Path::canonicalize` produces verbatim paths (`\\?\C:\...` or
+/// `\\?\UNC\server\share\...`) that Git for Windows rejects or misparses in `-C`.
+#[must_use]
+fn normalize_git_cwd_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if rest.is_empty() {
+        return path.to_path_buf();
+    }
+    if let Some((prefix, unc_tail)) = rest.split_at_checked(4)
+        && prefix.eq_ignore_ascii_case(r"UNC\")
+    {
+        if unc_tail.is_empty() {
+            return path.to_path_buf();
+        }
+        return PathBuf::from(format!(r"\\{unc_tail}"));
+    }
+    PathBuf::from(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_git_cwd_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(
+                r"\\?\C:\Users\runneradmin\AppData\Local\Temp\repo"
+            )),
+            PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\?\unc\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"C:\Users\runneradmin\repo")),
+            PathBuf::from(r"C:\Users\runneradmin\repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new("/tmp/penta/repo")),
+            PathBuf::from("/tmp/penta/repo")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\?\")),
+            PathBuf::from(r"\\?\")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\?\UNC\")),
+            PathBuf::from(r"\\?\UNC\")
+        );
+        assert_eq!(
+            normalize_git_cwd_path(Path::new(r"\\?\äöü\repo")),
+            PathBuf::from(r"äöü\repo")
+        );
     }
 }
