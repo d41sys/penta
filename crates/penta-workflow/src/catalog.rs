@@ -1,4 +1,4 @@
-//! 12 Canonical Standards-Grounded Security Workflows (`W01`–`W12`) across Penta's 6 Domain Suites.
+//! 13 Canonical Standards-Grounded Security Workflows (`W01`–`W13`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -173,9 +173,25 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         passive_only_lock: true,
         skills: &["finding-retest-closure"],
     },
+    CanonicalDef {
+        id: "code-review-variant",
+        name: "W13 · Security Code Review, Route Jump & Variant Analysis",
+        suite: SuiteId::AppsecSupplyChain,
+        mode: WorkflowMode::Hybrid,
+        standards: &[
+            "OWASP ASVS v5.0",
+            "OWASP Code Review Guide",
+            "CWE",
+            "NIST SP 800-218 (SSDF v1.1)",
+            "OASIS SARIF 2.1.0",
+        ],
+        summary: "Confined diff & hotspot triage -> white-box route jump <-> black-box traffic correlation -> Opengrep YAML variant sweep -> bounded patch & optional PoC verify -> redacted SARIF.",
+        passive_only_lock: false,
+        skills: &["api-surface-review", "authorization-role-diff"],
+    },
 ];
 
-/// Return all 12 canonical built-in workflows across the 6 Domain Suites.
+/// Return all 13 canonical built-in workflows across the 6 Domain Suites.
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     CANONICAL_DEFS.iter().map(build_spec).collect()
@@ -236,6 +252,16 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
                 max_risk: ActionRisk::Passive,
                 passive_only_lock: true,
                 token_budget: 0,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "code-review-variant" => (
+            build_w13_code_review_variant_nodes(def),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Active,
+                passive_only_lock: false,
+                token_budget: 60_000,
                 wall_clock_timeout_sec: 1800,
             },
         ),
@@ -528,6 +554,85 @@ fn build_w12_ot_purple_nodes() -> Vec<WorkflowNodeSpec> {
     ]
 }
 
+fn build_w13_code_review_variant_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · Confined Repository & Scope Safety Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "stage1_code_review_routes".to_string(),
+                "stage1_protect_scan".to_string(),
+            ],
+            params: node_params(&[("mode", "code_review_variant"), ("confinement", "cap_std")]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_code_review_routes".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · Confined Diff Hotspots & White-Box Route Extraction".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage2_route_jump_variant_sweep".to_string()],
+            params: node_params(&[
+                ("analysis", "code_review_route_jump"),
+                ("tools", "confined_repo,route_extractor"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · Repository Secret & Credential Exposure Scan".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage7_export_redacted".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "stage2_route_jump_variant_sweep".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 2 · White-Box<->Black-Box Route Jump & Opengrep Variant Sweep"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage3_agent_triage".to_string()],
+            params: node_params(&[
+                ("analysis", "opengrep_variant_analysis"),
+                ("tools", "opengrep,local_variant_matcher"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage3_agent_triage".to_string(),
+            kind: WorkflowNodeKind::AgentIntent,
+            title: "Stage 3 · Bounded Variant Triage & Remediation Patch Draft".to_string(),
+            risk: ActionRisk::Passive,
+            skills: def.skills.iter().map(|s| (*s).to_string()).collect(),
+            next: vec!["stage5_verify_poc".to_string()],
+            params: node_params(&[("focus", "variant_triage_and_patch")]),
+        },
+        WorkflowNodeSpec {
+            id: "stage5_verify_poc".to_string(),
+            kind: WorkflowNodeKind::VerifyPoc,
+            title: "Stage 4 · Optional Black-Box PoC Verification via Route Jump".to_string(),
+            risk: ActionRisk::Active,
+            skills: Vec::new(),
+            next: vec!["stage7_export_redacted".to_string()],
+            params: node_params(&[("mode", "route_jump_verify")]),
+        },
+        WorkflowNodeSpec {
+            id: "stage7_export_redacted".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 5 · Redacted Code-Review Findings, Variant Rules & SARIF Export"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[("format", "sarif-2.1.0,opengrep-yaml")]),
+        },
+    ]
+}
+
 fn build_default_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     let probe_risk = ActionRisk::Passive;
     let verify_risk = if def.passive_only_lock {
@@ -618,9 +723,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_twelve_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 13);
         for wf in &all {
             let order = wf.validate()?;
             assert!(!order.is_empty());
@@ -768,6 +873,44 @@ mod tests {
                 .any(|n| n.kind == WorkflowNodeKind::BaselineDiff
                     && n.params.get("matrix").map(String::as_str) == Some("attack_d3fend_sigma"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn w13_code_review_variant_workflow_validates_with_route_jump_and_opengrep_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w13 = find_builtin_workflow("code-review-variant").ok_or("W13 missing")?;
+        let order = w13.validate()?;
+        assert_eq!(w13.suite, SuiteId::AppsecSupplyChain);
+        assert_eq!(w13.mode, WorkflowMode::Hybrid);
+        assert!(!w13.safety.passive_only_lock);
+        assert_eq!(w13.safety.noise_profile, "quiet");
+        assert_eq!(w13.safety.max_risk, ActionRisk::Active);
+        assert!(w13.name.starts_with("W13"));
+
+        let route_pos = order
+            .iter()
+            .position(|id| id == "stage1_code_review_routes")
+            .ok_or("W13 missing stage1_code_review_routes")?;
+        let sweep_pos = order
+            .iter()
+            .position(|id| id == "stage2_route_jump_variant_sweep")
+            .ok_or("W13 missing stage2_route_jump_variant_sweep")?;
+        let export_pos = order
+            .iter()
+            .position(|id| id == "stage7_export_redacted")
+            .ok_or("W13 missing stage7_export_redacted")?;
+        assert!(route_pos < sweep_pos);
+        assert!(sweep_pos < export_pos);
+
+        assert!(w13.nodes.iter().any(|n| {
+            n.kind == WorkflowNodeKind::WhiteBoxCorrelate
+                && n.params.get("analysis").map(String::as_str) == Some("code_review_route_jump")
+        }));
+        assert!(w13.nodes.iter().any(|n| {
+            n.kind == WorkflowNodeKind::BaselineDiff
+                && n.params.get("analysis").map(String::as_str) == Some("opengrep_variant_analysis")
+        }));
         Ok(())
     }
 }
