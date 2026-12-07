@@ -74,7 +74,7 @@ export interface FindingItem {
   title: string;
   severity: "critical" | "high" | "medium" | "low";
   vulnClass: string;
-  status: "candidate" | "verified";
+  status: "candidate" | "verified" | "fixed";
   assetId: string;
   summary: string;
   pocCurl: string;
@@ -758,4 +758,137 @@ export interface StorageGcSummaryItem {
     files_retained: number;
     bytes_retained: number;
   };
+}
+
+export interface SecretScanHit {
+  detector_id: string;
+  title: string;
+  category: string;
+  severity: string;
+  confidence: string;
+  location: string;
+  line: number;
+  masked_preview: string;
+  fingerprint_blake3: string;
+  remediation: string;
+}
+
+export interface RedactExportResult {
+  redacted: string;
+  redacted_count: number;
+}
+
+export type HoneytokenKind =
+  | "generic_canary"
+  | "bearer_token"
+  | "aws_style_key"
+  | "oast_callback_url";
+
+export interface HoneytokenRecord {
+  id: string;
+  label: string;
+  kind: HoneytokenKind;
+  decoy_value: string;
+  placement: string;
+  created_at_ms: number;
+  trigger_count: number;
+}
+
+export interface LivingRemediation {
+  vuln_class: string;
+  standard_refs: string[];
+  remediation: string;
+  verification_step: string;
+}
+
+export interface DomainSuiteMeta {
+  id: string;
+  name: string;
+  summary: string;
+  standards: string[];
+  workflow_ids: string[];
+  default_passive_only: boolean;
+}
+
+export interface DataPackEntry {
+  id: string;
+  name: string;
+  summary: string;
+  layer: number;
+  air_gap_safe: boolean;
+}
+
+export interface RegistryPluginEntry {
+  id: string;
+  name: string;
+  version: string;
+  summary: string;
+  suite: string;
+  tier: number;
+  risk: ActionRisk;
+  capabilities: string[];
+  suggest_tech: string[];
+  manifest_path: string;
+  ephemeral_supported: boolean;
+}
+
+export interface PluginRegistryView {
+  registry_version: string;
+  suites: DomainSuiteMeta[];
+  data_packs: DataPackEntry[];
+  plugins: RegistryPluginEntry[];
+}
+
+export interface WorkflowNodeView {
+  id: string;
+  kind: string;
+  title: string;
+  risk: string;
+}
+
+export interface WorkflowSpecView {
+  id: string;
+  name: string;
+  suite: string;
+  mode: string;
+  standards: string[];
+  summary: string;
+  safety: {
+    noise_profile: string;
+    passive_only_lock: boolean;
+  };
+  nodes: WorkflowNodeView[];
+}
+
+export interface BenchmarkCheckView {
+  id: string;
+  name: string;
+  passed: boolean;
+  detail: string;
+  duration_ms: number;
+}
+
+export interface BenchmarkReportView {
+  total_checks: number;
+  passed_checks: number;
+  failed_checks: number;
+  all_passed: boolean;
+  total_duration_ms: number;
+  checks: BenchmarkCheckView[];
+}
+
+export interface CbomAssetView {
+  algorithm: string;
+  posture: string;
+  fips_target: string;
+  location: string;
+}
+
+export interface CbomReportView {
+  spec_format: string;
+  total_crypto_assets: number;
+  pqc_ready_count: number;
+  quantum_vulnerable_count: number;
+  deprecated_weak_count: number;
+  assets: CbomAssetView[];
 }

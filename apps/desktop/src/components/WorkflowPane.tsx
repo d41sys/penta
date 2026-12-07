@@ -1,69 +1,93 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import type {
+  BenchmarkReportView,
+  CbomReportView,
+  DomainSuiteMeta,
+  PluginRegistryView,
+  WorkflowSpecView,
+} from "../lib/types";
 import { PlayIcon, SendSquareIcon, ShieldCheckIcon } from "./PentaIcons";
-import { RuneBadge } from "./RunePrimitives";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
 
-interface WorkflowSpecView {
-  id: string;
-  name: string;
-  suite: string;
-  mode: string;
-  standards: string[];
-  summary: string;
-  safety: {
-    noise_profile: string;
-    passive_only_lock: boolean;
-  };
-  nodes: Array<{ id: string; kind: string; title: string; risk: string }>;
-}
-
-interface BenchmarkReportView {
-  total_checks: number;
-  passed_checks: number;
-  failed_checks: number;
-  all_passed: boolean;
-  total_duration_ms: number;
-  checks: Array<{
-    id: string;
-    name: string;
-    passed: boolean;
-    detail: string;
-    duration_ms: number;
-  }>;
-}
-
-interface CbomReportView {
-  spec_format: string;
-  total_crypto_assets: number;
-  pqc_ready_count: number;
-  quantum_vulnerable_count: number;
-  deprecated_weak_count: number;
-  assets: Array<{
-    algorithm: string;
-    posture: string;
-    fips_target: string;
-    location: string;
-  }>;
-}
-
-const SUITE_FILTERS = [
-  { id: "all", label: "All 6 Suites" },
-  { id: "app-web", label: "App & Web" },
-  { id: "appsec-supply-chain", label: "AppSec & Supply Chain" },
-  { id: "infra-ad-cloud", label: "Infra, AD & Cloud" },
-  { id: "client-binary", label: "Client & Binary" },
-  { id: "frontier-specialists", label: "Frontier Specialists" },
-  { id: "dfir-purple", label: "DFIR & Purple" },
+const FALLBACK_SUITES: DomainSuiteMeta[] = [
+  {
+    id: "app-web",
+    name: "App & Web",
+    summary: "External recon, web proxy, REST/GraphQL/gRPC APIs, and OAuth/OIDC/BOLA audits.",
+    standards: ["OWASP WSTG v4.2", "OWASP ASVS v5.0"],
+    workflow_ids: [],
+    default_passive_only: false,
+  },
+  {
+    id: "appsec-supply-chain",
+    name: "AppSec & Supply Chain",
+    summary: "White-box SAST, 3-stage secret/PII scanning, SBOM/SCA/OpenVEX, and CI/CD hardening.",
+    standards: ["NIST SP 800-218 (SSDF v1.1)"],
+    workflow_ids: [],
+    default_passive_only: false,
+  },
+  {
+    id: "infra-ad-cloud",
+    name: "Infra, AD & Cloud",
+    summary: "Assume-breach internal network, AD/ADCS attack paths, IAM, and Kubernetes RBAC.",
+    standards: ["MITRE ATT&CK", "NIST SP 800-115"],
+    workflow_ids: [],
+    default_passive_only: false,
+  },
+  {
+    id: "client-binary",
+    name: "Client & Binary",
+    summary: "Mobile (Android/iOS), desktop thick clients, binary RE, and TLS/PQC CBOM auditing.",
+    standards: ["OWASP MASVS v2.1", "NIST FIPS 203/204"],
+    workflow_ids: [],
+    default_passive_only: false,
+  },
+  {
+    id: "frontier-specialists",
+    name: "Frontier Specialists",
+    summary: "AI/LLM/Agent/MCP red teaming, Web3 smart contracts, and hardware/firmware analysis.",
+    standards: ["OWASP LLM Top 10 (2025)", "MITRE ATLAS"],
+    workflow_ids: [],
+    default_passive_only: false,
+  },
+  {
+    id: "dfir-purple",
+    name: "DFIR & Purple",
+    summary: "Passive-locked OT/ICS dissection, forensic timelines, and ATT&CK-to-D3FEND coverage.",
+    standards: ["NIST SP 800-82 Rev. 3", "MITRE D3FEND"],
+    workflow_ids: [],
+    default_passive_only: true,
+  },
 ];
 
+export function buildWorkflowCliCommand(workspaceDir: string, workflowId: string): string {
+  const safeWs = workspaceDir.trim() || "~/.penta/workspace";
+  const escapedWs = safeWs.replace(/'/g, "'\\''");
+  return `penta workflow run --workspace '${escapedWs}' --workflow ${workflowId}`;
+}
+
+type WorkflowTab = "workflows" | "bench" | "cbom";
+
 interface Props {
+  workspaceDir?: string;
+  initialTab?: WorkflowTab;
   onSendToTerminal?: (command: string) => void;
 }
 
-export function WorkflowPane({ onSendToTerminal }: Props) {
-  const [tab, setTab] = useState<"workflows" | "bench" | "cbom">("workflows");
+export function WorkflowPane({
+  workspaceDir = "~/.penta/workspace",
+  initialTab = "workflows",
+  onSendToTerminal,
+}: Props) {
+  const [tab, setTab] = useState<WorkflowTab>(initialTab);
   const [suiteFilter, setSuiteFilter] = useState("all");
+  const [suites, setSuites] = useState<DomainSuiteMeta[]>(FALLBACK_SUITES);
   const [workflows, setWorkflows] = useState<WorkflowSpecView[]>([]);
+  const [workflowsLoading, setWorkflowsLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
   const [bench, setBench] = useState<BenchmarkReportView | null>(null);
   const [benchRunning, setBenchRunning] = useState(false);
 
@@ -71,183 +95,206 @@ export function WorkflowPane({ onSendToTerminal }: Props) {
     "ssl_ecdh_curve X25519MLKEM768;\nlegacy_cert RSA-2048;\nlegacy_hash MD5;\ncipher AES-256-GCM;",
   );
   const [cbomReport, setCbomReport] = useState<CbomReportView | null>(null);
+  const [cbomRunning, setCbomRunning] = useState(false);
 
   useEffect(() => {
-    void invokeNative<WorkflowSpecView[]>("list_canonical_workflows_cmd", {}).then((res) => {
-      if (res) {
-        setWorkflows(res);
+    let active = true;
+    setWorkflowsLoading(true);
+    void (async () => {
+      try {
+        const [wfRes, regRes] = await Promise.all([
+          invokeNative<WorkflowSpecView[]>("list_canonical_workflows_cmd", {}),
+          invokeNative<PluginRegistryView>("list_domain_suites_cmd", {}),
+        ]);
+        if (!active) {
+          return;
+        }
+        if (wfRes) {
+          setWorkflows(wfRes);
+        }
+        if (regRes?.suites && regRes.suites.length > 0) {
+          setSuites(regRes.suites);
+        }
+      } catch (err) {
+        if (active) {
+          setErrorMessage(`Failed to load workflows or domain suites: ${String(err)}`);
+        }
+      } finally {
+        if (active) {
+          setWorkflowsLoading(false);
+        }
       }
-    });
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const filtered =
     suiteFilter === "all" ? workflows : workflows.filter((w) => w.suite === suiteFilter);
 
   const runBench = async () => {
+    setErrorMessage(null);
     setBenchRunning(true);
     try {
       const res = await invokeNative<BenchmarkReportView>("run_regression_benchmark_cmd", {});
-      if (res) {
-        setBench(res);
+      if (res === null) {
+        setErrorMessage("penta-bench execution requires the native Penta desktop runtime.");
+        return;
       }
+      setBench(res);
+    } catch (err) {
+      setErrorMessage(`Benchmark execution failed: ${String(err)}`);
     } finally {
       setBenchRunning(false);
     }
   };
 
   const runCbom = async () => {
-    const res = await invokeNative<CbomReportView>("analyze_cbom_text_cmd", {
-      text: cbomInput,
-      location: "tls-config.conf",
-    });
-    if (res) {
+    setErrorMessage(null);
+    setCbomRunning(true);
+    try {
+      const res = await invokeNative<CbomReportView>("analyze_cbom_text_cmd", {
+        text: cbomInput,
+        location: "tls-config.conf",
+      });
+      if (res === null) {
+        setErrorMessage("PQC CBOM analysis requires the native Penta desktop runtime.");
+        return;
+      }
       setCbomReport(res);
+    } catch (err) {
+      setErrorMessage(`PQC CBOM analysis failed: ${String(err)}`);
+    } finally {
+      setCbomRunning(false);
     }
   };
 
+  const activeSuiteMeta = suites.find((s) => s.id === suiteFilter);
+
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
-        <div className="flex items-center gap-2">
-          <ShieldCheckIcon className="h-4 w-4 text-[var(--accent)]" />
-          <span className="text-xs font-semibold tracking-tight">
-            Workflows &amp; 6 Domain Suites
-          </span>
+    <div className="wb-pane" style={{ flex: 1 }}>
+      <div className="wb-toolbar">
+        <div className="wb-toolbar-group">
+          <ShieldCheckIcon size={15} className="tern-pane-icon" />
+          <span className="wb-page-title">Workflows &amp; 6 Domain Suites</span>
           <RuneBadge variant="neutral">{workflows.length || 12} Canonical</RuneBadge>
         </div>
-        <div className="flex items-center gap-1">
-          {(
-            [
-              ["workflows", "DAG Workflows"],
-              ["bench", "penta-bench"],
-              ["cbom", "PQC CBOM"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`rounded px-2 py-1 text-[11px] font-medium transition ${
-                tab === id
-                  ? "bg-[var(--accent)] text-white"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <SlidingSeg activeKey={tab}>
+          <button
+            type="button"
+            className={`wb-seg-btn ${tab === "workflows" ? "active" : ""}`}
+            onClick={() => setTab("workflows")}
+          >
+            DAG Workflows
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${tab === "bench" ? "active" : ""}`}
+            onClick={() => setTab("bench")}
+          >
+            penta-bench
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${tab === "cbom" ? "active" : ""}`}
+            onClick={() => setTab("cbom")}
+          >
+            PQC CBOM
+          </button>
+        </SlidingSeg>
       </div>
 
-      <div className="flex-1 overflow-auto p-3">
-        {tab === "workflows" && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap gap-1.5">
-              {SUITE_FILTERS.map((sf) => (
-                <button
-                  key={sf.id}
-                  type="button"
-                  onClick={() => setSuiteFilter(sf.id)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
-                    suiteFilter === sf.id
-                      ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {sf.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-2">
-              {filtered.map((wf) => (
-                <div
-                  key={wf.id}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold">{wf.name}</span>
-                        <RuneBadge variant="accent">{wf.suite}</RuneBadge>
-                        <RuneBadge variant="neutral">{wf.mode}</RuneBadge>
-                        {wf.safety.passive_only_lock && (
-                          <RuneBadge variant="warn">PASSIVE-LOCK (NIST 800-82)</RuneBadge>
-                        )}
-                      </div>
-                      <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{wf.summary}</p>
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {wf.standards.map((st) => (
-                          <span
-                            key={st}
-                            className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
-                          >
-                            {st}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    {onSendToTerminal && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onSendToTerminal(
-                            `penta workflow run --workspace ./demo-ws --workflow ${wf.id}`,
-                          )
-                        }
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] hover:border-[var(--accent)]"
-                      >
-                        <SendSquareIcon className="h-3 w-3" />
-                        Run in Shell
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+      <div className="wb-scroll wb-panel-body">
+        {errorMessage && (
+          <RuneCallout
+            tone="danger"
+            title="Workflow operation error"
+            description={errorMessage}
+            onDismiss={() => setErrorMessage(null)}
+          />
         )}
 
-        {tab === "bench" && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="text-xs text-[var(--text-secondary)]">
-                Deterministic guardrail, zero-leak vault, precision, and context-cap regression
-                harness.
-              </div>
+        {tab === "workflows" && (
+          <div className="wb-stack">
+            <fieldset className="wb-chip-bar" aria-label="Filter workflows by domain suite">
               <button
                 type="button"
-                disabled={benchRunning}
-                onClick={() => void runBench()}
-                className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                onClick={() => setSuiteFilter("all")}
+                className={`wb-chip ${suiteFilter === "all" ? "active" : ""}`}
               >
-                <PlayIcon className="h-3.5 w-3.5" />
-                {benchRunning ? "Running..." : "Run penta-bench"}
+                All {suites.length} Suites
               </button>
-            </div>
-            {bench && (
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs">
-                  <RuneBadge variant={bench.all_passed ? "ok" : "danger"}>
-                    {bench.passed_checks}/{bench.total_checks} Passed
-                  </RuneBadge>
-                  <span className="text-[var(--text-muted)]">
-                    Total latency: {bench.total_duration_ms}ms
-                  </span>
-                </div>
-                {bench.checks.map((c) => (
-                  <div
-                    key={c.id}
-                    className="flex items-center justify-between rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 text-xs"
-                  >
-                    <div>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">{c.id}</span>{" "}
-                      <span className="font-semibold">{c.name}</span>
-                      <div className="text-[11px] text-[var(--text-secondary)]">{c.detail}</div>
+              {suites.map((suite) => (
+                <button
+                  key={suite.id}
+                  type="button"
+                  onClick={() => setSuiteFilter(suite.id)}
+                  className={`wb-chip ${suiteFilter === suite.id ? "active" : ""}`}
+                >
+                  {suite.name}
+                </button>
+              ))}
+            </fieldset>
+
+            {activeSuiteMeta && (
+              <RuneCallout
+                tone={activeSuiteMeta.default_passive_only ? "warn" : "info"}
+                title={activeSuiteMeta.name}
+                description={activeSuiteMeta.summary}
+              />
+            )}
+
+            {workflowsLoading ? (
+              <div className="wb-empty">
+                <strong>Loading canonical DAG workflows…</strong>
+                <span>Fetching workflow definitions and suite metadata from Penta runtime.</span>
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="wb-empty">
+                <strong>No workflows available in this view</strong>
+                <span>
+                  {workflows.length === 0
+                    ? "Open Penta.app to inspect and launch all 12 canonical DAG workflows across the 6 domain suites."
+                    : "No canonical workflows match the selected domain suite filter."}
+                </span>
+              </div>
+            ) : (
+              <div className="wb-stack">
+                {filtered.map((wf) => (
+                  <div key={wf.id} className="pro-card wb-card-pad">
+                    <div className="wb-row-between">
+                      <div className="wb-stack" style={{ flex: 1, minWidth: 0 }}>
+                        <div className="wb-row-wrap">
+                          <span className="wb-card-title">{wf.name}</span>
+                          <RuneBadge variant="accent">{wf.suite}</RuneBadge>
+                          <RuneBadge variant="neutral">{wf.mode}</RuneBadge>
+                          {wf.safety.passive_only_lock && (
+                            <RuneBadge variant="warn">PASSIVE-LOCK (NIST 800-82)</RuneBadge>
+                          )}
+                        </div>
+                        <div className="wb-subtext">{wf.summary}</div>
+                        <div className="wb-row-wrap">
+                          {wf.standards.map((st) => (
+                            <RuneBadge key={`${wf.id}-${st}`} variant="subtle">
+                              {st}
+                            </RuneBadge>
+                          ))}
+                        </div>
+                      </div>
+                      {onSendToTerminal && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSendToTerminal(buildWorkflowCliCommand(workspaceDir, wf.id))
+                          }
+                          className="wb-btn wb-btn-xs"
+                        >
+                          <SendSquareIcon size={12} />
+                          Run in Shell
+                        </button>
+                      )}
                     </div>
-                    <RuneBadge variant={c.passed ? "ok" : "danger"}>
-                      {c.passed ? "PASS" : "FAIL"} ({c.duration_ms}ms)
-                    </RuneBadge>
                   </div>
                 ))}
               </div>
@@ -255,31 +302,90 @@ export function WorkflowPane({ onSendToTerminal }: Props) {
           </div>
         )}
 
+        {tab === "bench" && (
+          <div className="wb-stack">
+            <div className="wb-row-between">
+              <div className="wb-subtext">
+                Deterministic guardrail, zero-leak vault, precision, and context-cap regression
+                harness.
+              </div>
+              <button
+                type="button"
+                disabled={benchRunning}
+                onClick={() => void runBench()}
+                className="wb-btn wb-btn-primary"
+              >
+                <PlayIcon size={14} />
+                {benchRunning ? "Running…" : "Run penta-bench"}
+              </button>
+            </div>
+
+            {bench ? (
+              <div className="wb-stack">
+                <div className="wb-row-wrap">
+                  <RuneBadge variant={bench.all_passed ? "ok" : "danger"}>
+                    {bench.passed_checks}/{bench.total_checks} Passed
+                  </RuneBadge>
+                  <span className="wb-muted">Total latency: {bench.total_duration_ms}ms</span>
+                </div>
+                {bench.checks.map((c) => (
+                  <div key={c.id} className="pro-card wb-card-pad">
+                    <div className="wb-row-between">
+                      <div className="wb-stack" style={{ flex: 1, minWidth: 0 }}>
+                        <div className="wb-row-wrap">
+                          <span className="wb-muted mono">{c.id}</span>
+                          <span className="wb-card-title">{c.name}</span>
+                        </div>
+                        <div className="wb-subtext">{c.detail}</div>
+                      </div>
+                      <RuneBadge variant={c.passed ? "ok" : "danger"}>
+                        {c.passed ? "PASS" : "FAIL"} ({c.duration_ms}ms)
+                      </RuneBadge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="wb-empty">
+                <strong>No benchmark run recorded yet</strong>
+                <span>
+                  Click Run penta-bench to verify scope guardrails, zero-leak vault hygiene, and
+                  deterministic regression assertions in-process.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
         {tab === "cbom" && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs text-[var(--text-secondary)]">
+          <div className="wb-stack">
+            <div className="wb-row-between">
+              <span className="wb-subtext">
                 CycloneDX 1.6 Cryptographic Bill of Materials — NIST FIPS 203 (ML-KEM) &amp; FIPS
                 204 (ML-DSA)
               </span>
               <button
                 type="button"
+                disabled={cbomRunning || !cbomInput.trim()}
                 onClick={() => void runCbom()}
-                className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1 text-xs font-medium text-white"
+                className="wb-btn wb-btn-primary"
               >
-                <PlayIcon className="h-3.5 w-3.5" />
-                Analyze PQC CBOM
+                <PlayIcon size={14} />
+                {cbomRunning ? "Analyzing…" : "Analyze PQC CBOM"}
               </button>
             </div>
+
             <textarea
+              aria-label="TLS and cryptographic configuration for CBOM analysis"
               rows={5}
               value={cbomInput}
               onChange={(e) => setCbomInput(e.target.value)}
-              className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-xs"
+              className="wb-textarea mono"
             />
-            {cbomReport && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap gap-2 text-xs">
+
+            {cbomReport ? (
+              <div className="wb-stack">
+                <div className="wb-row-wrap">
                   <RuneBadge variant="ok">PQC-Ready: {cbomReport.pqc_ready_count}</RuneBadge>
                   <RuneBadge variant="warn">
                     Quantum-Vulnerable: {cbomReport.quantum_vulnerable_count}
@@ -289,19 +395,24 @@ export function WorkflowPane({ onSendToTerminal }: Props) {
                   </RuneBadge>
                 </div>
                 {cbomReport.assets.map((a) => (
-                  <div
-                    key={`${a.algorithm}-${a.location}`}
-                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold">{a.algorithm}</span>
+                  <div key={`${a.algorithm}-${a.location}`} className="pro-card wb-card-pad">
+                    <div className="wb-row-between">
+                      <span className="wb-card-title">{a.algorithm}</span>
                       <RuneBadge variant="neutral">{a.posture}</RuneBadge>
                     </div>
-                    <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
-                      {a.fips_target}
+                    <div className="wb-subtext">
+                      {a.fips_target} · <span className="mono">{a.location}</span>
                     </div>
                   </div>
                 ))}
+              </div>
+            ) : (
+              <div className="wb-empty">
+                <strong>No CBOM report generated yet</strong>
+                <span>
+                  Paste TLS, SSH, or cryptographic config snippets and click Analyze PQC CBOM to
+                  classify post-quantum readiness.
+                </span>
               </div>
             )}
           </div>

@@ -1,0 +1,81 @@
+apiVersion: penta/v1
+id: kraftwerk
+name: kraftwerk
+version: 0.1.0
+summary: Offline MLIR-based binary, DEX, JS, and Wasm lifter and deobfuscator for static reverse engineering.
+suite: client-binary
+license: Apache-2.0
+
+capabilities:
+  - binary-lift
+  - deobfuscate
+  - static-binary-re
+
+suggest_when:
+  tech:
+    - elf
+    - pe
+    - macho
+    - dex
+    - wasm
+  asset_types:
+    - binary_artifact
+    - mobile_app
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: kraftwerk-server
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-v0.1.0-darwin-arm64.tar.gz
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000c"
+      linux-amd64:
+        url: https://github.com/pgarba/kraftwerk/releases/download/v0.1.0/kraftwerk-v0.1.0-linux-amd64.tar.gz
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000d"
+
+actions:
+  - name: lift_function
+    description: Lift and deobfuscate a native x86-64/AArch64 ELF, PE, or Mach-O function into simplified MLIR/pseudo-C.
+    risk: passive
+    args_template:
+      - "--tool=lift"
+      - "--address"
+      - "{{function_addr}}"
+      - "{{binary_path}}"
+    params:
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+      function_addr:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: lifted_ir
+
+  - name: analyze_binary
+    description: Passively inspect binary metadata, functions, strings, and imports without executing sample code.
+    risk: passive
+    args_template:
+      - "--tool=info"
+      - "{{binary_path}}"
+    params:
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: binary_analysis
+
+guide: GUIDE.md

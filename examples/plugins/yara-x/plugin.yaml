@@ -3,6 +3,7 @@ id: yara-x
 name: yara-x
 version: 0.12.0
 summary: Pure-Rust high-speed YARA-X malware, firmware, and forensic artifact signature scanner.
+suite: dfir-purple
 license: BSD-3-Clause
 
 capabilities:
@@ -10,6 +11,10 @@ capabilities:
   - dfir-triage
 
 suggest_when:
+  tech:
+    - elf
+    - pe
+    - firmware
   asset_types:
     - binary_artifact
     - detection_rule
@@ -26,10 +31,12 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-aarch64-apple-darwin.tar.gz
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000a"
       linux-amd64:
         url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-x86_64-unknown-linux-gnu.tar.gz
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000b"
 
 actions:
   - name: scan_artifact

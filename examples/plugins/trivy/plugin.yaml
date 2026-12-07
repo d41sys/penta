@@ -3,6 +3,7 @@ id: trivy
 name: trivy
 version: 0.58.1
 summary: Passive container image, Kubernetes IaC, SBOM, and misconfiguration scanner.
+suite: infra-ad-cloud
 license: Apache-2.0
 
 capabilities:
@@ -11,6 +12,10 @@ capabilities:
   - sbom-sca
 
 suggest_when:
+  tech:
+    - docker
+    - kubernetes
+    - terraform
   asset_types:
     - repository
     - cluster_workload
@@ -27,10 +32,12 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/aquasecurity/trivy/releases/download/v0.58.1/trivy_0.58.1_macOS-ARM64.tar.gz
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000008"
       linux-amd64:
         url: https://github.com/aquasecurity/trivy/releases/download/v0.58.1/trivy_0.58.1_Linux-64bit.tar.gz
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000009"
 
 actions:
   - name: scan_iac_fs

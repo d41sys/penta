@@ -639,7 +639,7 @@ export function App() {
               ? f.severity
               : "medium",
           vulnClass: f.vuln_class,
-          status: f.status === "verified" ? "verified" : "candidate",
+          status: f.status === "verified" || f.status === "fixed" ? f.status : "candidate",
           assetId: f.asset_id ?? "unassigned",
           summary: f.summary,
           pocCurl: f.poc_script ?? "",
@@ -1117,7 +1117,9 @@ export function App() {
       case "protect":
         return <ProtectionPane />;
       case "workflows":
-        return <WorkflowPane onSendToTerminal={sendCommandToTerminal} />;
+        return (
+          <WorkflowPane workspaceDir={workspaceDir} onSendToTerminal={sendCommandToTerminal} />
+        );
       case "findings":
         return (
           <FindingsPane
