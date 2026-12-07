@@ -13,6 +13,9 @@
 //! - [`PrivatePkiCa`]: Pure-Rust internal Private Root CA, X.509 issuance, expiry alerts, and CRL.
 //! - [`PamAndLeaseBroker`]: Machine Identities (Universal Auth), TTL Dynamic Leases, and JIT PAM.
 //! - [`map_secret_blast_radius`] & [`build_infisical_sync_plan`]: Blast-radius topology & Infisical sync.
+//! - [`LeaseExpirySweeper`], [`CanaryTripwireCorrelator`], & [`CrossWorkspaceExposureAuditor`]:
+//!   Zero-Trust lease expiry sweeper, constant-time canary tripwire correlator, and symlink-safe
+//!   cross-workspace secret exposure auditor.
 //! - [`ProtectionAuditLog`]: Tamper-evident BLAKE3 hash-chained audit ledger.
 
 pub mod agent_vault;
@@ -23,6 +26,7 @@ pub mod kms;
 pub mod pam;
 pub mod pki;
 pub mod scanner;
+pub mod sweeper;
 pub mod topology;
 pub mod vault;
 
@@ -30,7 +34,10 @@ pub use agent_vault::{
     AgentVaultBroker, AgentVaultError, InjectedHttpRequest, McpBrokerDecision, ResponseRedactor,
     extract_vault_handles,
 };
-pub use audit::{AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries};
+pub use audit::{
+    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
+    verify_audit_entries_with_anchor,
+};
 pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
@@ -42,6 +49,16 @@ pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, Privat
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,
+};
+pub use sweeper::{
+    AlertSeverity, CanaryCallbackSignal, CanaryChannel, CanaryCorrelationReport, CanaryIncident,
+    CanaryTripwireCorrelator, CrossWorkspaceExposureAuditor, ExposureDetector, ExposureFinding,
+    LeaseExpirySweeper, LeaseRecord, LeaseRevocationEvent, LeaseRevocationReason, LeaseStatus,
+    LeaseSweepReport, MAX_AUDIT_DIR_DEPTH, MAX_AUDIT_FILE_BYTES, MAX_AUDIT_FILES,
+    MAX_CANARY_SIGNALS, MAX_SWEEP_LEASES, MIN_SECRET_FINGERPRINT_LEN, RegisteredCanary,
+    SweeperError, VaultSecretFingerprint, WorkspaceExposureReport, audit_workspace_exposures,
+    correlate_canary_callbacks, ct_eq_bytes, fingerprint_canary_token, fingerprint_vault_secret,
+    sweep_leases,
 };
 pub use topology::{
     BlastRadiusNode, InfisicalSyncConfig, InfisicalSyncError, InfisicalSyncOutcome,
