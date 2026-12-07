@@ -233,14 +233,21 @@ async fn proxy_caps_oversized_incoming_request_bodies_with_413()
             wire_chunk.extend(std::iter::repeat_n(b'C', chunk_size));
             wire_chunk.extend_from_slice(b"\r\n");
 
-            // Attempt up to 40 MiB in 256 KiB chunks; proxy must abort once > 32 MiB.
-            let max_chunks = (40 * 1024 * 1024) / chunk_size;
-            for _ in 0..max_chunks {
+            // Send exactly 32 MiB (128 * 256 KiB), then a single 1 KiB overflow chunk and
+            // half-close so hyper reads the overflow chunk cleanly and returns 413 without
+            // leaving megabytes unread in the kernel buffer (which triggers Winsock RST 10053).
+            let exact_cap_chunks = PROXY_BODY_CAP / chunk_size;
+            for _ in 0..exact_cap_chunks {
                 if writer.write_all(&wire_chunk).await.is_err() {
-                    break;
+                    return;
                 }
             }
-            let _ = writer.write_all(b"0\r\n\r\n").await;
+            let overflow_size = 1024;
+            let mut overflow_chunk = format!("{overflow_size:x}\r\n").into_bytes();
+            overflow_chunk.extend(std::iter::repeat_n(b'C', overflow_size));
+            overflow_chunk.extend_from_slice(b"\r\n");
+            let _ = writer.write_all(&overflow_chunk).await;
+            let _ = writer.shutdown().await;
         });
 
         let resp_buf = read_response_allowing_reset(&mut reader).await?;
