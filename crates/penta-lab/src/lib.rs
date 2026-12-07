@@ -7,17 +7,21 @@
 //! 4. `lab-04-xss`   — `/search?q=` unescaped HTML reflection
 
 use std::collections::HashMap;
+use std::ffi::c_int;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::Connection;
+use rusqlite::limits::Limit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -26,6 +30,12 @@ use tokio::sync::oneshot;
 
 /// Loopback bind address enforced for all local practice labs.
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+const MAX_SQLI_QUERY_LEN: usize = 2_048;
+const MAX_SQLI_ROWS: usize = 100;
+const SQLITE_PROGRESS_INTERVAL: c_int = 1_000;
+const SQLITE_PROGRESS_STEP: usize = 1_000;
+const SQLITE_MAX_VM_OPS: usize = 50_000;
 
 #[derive(Debug, Error)]
 pub enum LabError {
@@ -92,13 +102,118 @@ pub fn find_lab(id: &str) -> Option<&'static LabScenario> {
 #[derive(Debug)]
 struct LabState {
     sqli_db: Mutex<Connection>,
+    sqli_vm_ops: Arc<AtomicUsize>,
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
+}
+
+/// Returns `true` iff `host` is a strict loopback HTTP `Host` header value:
+/// `127.0.0.1`, `localhost` (case-insensitive), or `[::1]`, with an optional valid numeric port.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (hostname, port) = match host.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    let host_ok = hostname == "127.0.0.1" || hostname.eq_ignore_ascii_case("localhost");
+    host_ok && port.is_none_or(is_valid_port)
+}
+
+/// Returns `true` iff `origin` is a strict loopback HTTP `Origin` header value:
+/// `http://127.0.0.1`, `http://localhost`, or `http://[::1]`, with an optional valid numeric port.
+#[must_use]
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http") && is_loopback_host(rest)
+}
+
+fn apply_security_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+fn forbidden_response(message: &str) -> Response {
+    let mut resp = (StatusCode::FORBIDDEN, Json(json!({ "error": message }))).into_response();
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+async fn loopback_host_origin_guard(req: Request, next: Next) -> Response {
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host_ok = match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().ok().is_some_and(is_loopback_host),
+        _ => false,
+    };
+    if !host_ok {
+        return forbidden_response("missing or non-loopback Host header rejected");
+    }
+
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        let origin_ok =
+            origins.next().is_none() && origin.to_str().ok().is_some_and(is_loopback_origin);
+        if !origin_ok {
+            return forbidden_response("non-loopback Origin header rejected");
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+fn open_sqli_db() -> Result<(Connection, Arc<AtomicUsize>), LabError> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, description TEXT);
+         INSERT INTO products (id, name, description) VALUES
+            (1, 'apple', 'Crisp orchard apple'),
+            (2, 'orange', 'Fresh naval orange');
+         CREATE TABLE secrets (id INTEGER PRIMARY KEY, key_name TEXT, value TEXT);
+         INSERT INTO secrets (id, key_name, value) VALUES
+            (1, 'lab_flag', 'PENTA{sqli_verified_db}');",
+    )?;
+
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 65_536)?;
+    db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 4_096)?;
+    db.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 64)?;
+    db.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 8)?;
+    db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+
+    let vm_ops = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&vm_ops);
+    db.progress_handler(
+        SQLITE_PROGRESS_INTERVAL,
+        Some(move || {
+            let ops = counter
+                .fetch_add(SQLITE_PROGRESS_STEP, Ordering::Relaxed)
+                .saturating_add(SQLITE_PROGRESS_STEP);
+            ops > SQLITE_MAX_VM_OPS
+        }),
+    );
+
+    Ok((db, vm_ops))
 }
 
 /// Running loopback practice lab server handle.
+/// Automatically shuts down and aborts the background server task on `Drop`.
 #[derive(Debug)]
 pub struct RunningLab {
     pub addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningLab {
@@ -111,24 +226,30 @@ impl RunningLab {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for RunningLab {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
 /// Start the bundled practice lab server strictly on `127.0.0.1:<port>` (pass `0` for ephemeral port).
 pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch(
-        "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, description TEXT);
-         INSERT INTO products (id, name, description) VALUES
-            (1, 'apple', 'Crisp orchard apple'),
-            (2, 'orange', 'Fresh naval orange');
-         CREATE TABLE secrets (id INTEGER PRIMARY KEY, key_name TEXT, value TEXT);
-         INSERT INTO secrets (id, key_name, value) VALUES
-            (1, 'lab_flag', 'PENTA{sqli_verified_db}');",
-    )?;
+    let (db, sqli_vm_ops) = open_sqli_db()?;
 
     let state = Arc::new(LabState {
         sqli_db: Mutex::new(db),
+        sqli_vm_ops,
     });
 
     let app = Router::new()
@@ -139,7 +260,9 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
         .route("/api/auth/token", get(lab_issue_jwt))
         .route("/api/admin/flag", get(lab_admin_flag))
         .route("/search", get(lab_xss_search))
-        .with_state(state);
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn(loopback_host_origin_guard));
 
     let bind_addr = format!("{LOOPBACK_HOST}:{port}");
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -149,7 +272,7 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
@@ -160,6 +283,7 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
     Ok(RunningLab {
         addr,
         shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
     })
 }
 
@@ -222,12 +346,19 @@ async fn lab_sqli_search(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let q = params.get("q").map_or("", String::as_str);
+    if q.len() > MAX_SQLI_QUERY_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "query parameter q exceeds maximum length" })),
+        );
+    }
     // Deliberately vulnerable (Lab 2 SQLi) against isolated in-memory SQLite DB.
     let sql = format!("SELECT name, description FROM products WHERE name LIKE '%{q}%'");
     let conn = state
         .sqli_db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.sqli_vm_ops.store(0, Ordering::Relaxed);
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(err) => {
@@ -251,7 +382,23 @@ async fn lab_sqli_search(
             );
         }
     };
-    let items: Vec<Value> = rows.filter_map(Result::ok).collect();
+    let mut items = Vec::new();
+    for row_res in rows {
+        match row_res {
+            Ok(item) => {
+                items.push(item);
+                if items.len() >= MAX_SQLI_ROWS {
+                    break;
+                }
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": err.to_string() })),
+                );
+            }
+        }
+    }
     (
         StatusCode::OK,
         Json(json!({ "query": q, "results": items })),
@@ -322,15 +469,316 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    async fn raw_get(addr: SocketAddr, path: &str, auth: Option<&str>) -> std::io::Result<String> {
+    async fn raw_request(addr: SocketAddr, request: &str) -> std::io::Result<String> {
         let mut s = TcpStream::connect(addr).await?;
-        let auth_hdr = auth.map_or_else(String::new, |a| format!("Authorization: {a}\r\n"));
-        let req =
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n");
-        s.write_all(req.as_bytes()).await?;
+        s.write_all(request.as_bytes()).await?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await?;
         Ok(String::from_utf8_lossy(&buf).to_string())
+    }
+
+    async fn raw_get(addr: SocketAddr, path: &str, auth: Option<&str>) -> std::io::Result<String> {
+        let auth_hdr = auth.map_or_else(String::new, |a| format!("Authorization: {a}\r\n"));
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n");
+        raw_request(addr, &req).await
+    }
+
+    fn has_header_case_insensitive(response: &str, name: &str, value: &str) -> bool {
+        let head = response.split("\r\n\r\n").next().unwrap_or("");
+        let expected_name = name.to_ascii_lowercase();
+        let expected_value = value.to_ascii_lowercase();
+        head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().to_ascii_lowercase() == expected_name
+                    && v.trim().to_ascii_lowercase() == expected_value
+            })
+        })
+    }
+
+    #[test]
+    fn loopback_host_and_origin_validators_enforce_strict_allowlist() {
+        for valid_host in [
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "localhost",
+            "LOCALHOST",
+            "LocalHost:3000",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            assert!(
+                is_loopback_host(valid_host),
+                "expected valid loopback host: {valid_host}"
+            );
+        }
+
+        for invalid_host in [
+            "",
+            "evil.example",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "127.0.0.2",
+            "0.0.0.0",
+            "::1",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:abc",
+            "[::1]extra",
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:+80",
+            "127.0.0.1:99999",
+            "localhost:80/path",
+            "127.0.0.1@evil.example",
+            " 127.0.0.1",
+        ] {
+            assert!(
+                !is_loopback_host(invalid_host),
+                "expected invalid host to be rejected: {invalid_host}"
+            );
+        }
+
+        for valid_origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://LOCALHOST:3000",
+            "http://[::1]",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                is_loopback_origin(valid_origin),
+                "expected valid loopback origin: {valid_origin}"
+            );
+        }
+
+        for invalid_origin in [
+            "",
+            "null",
+            "https://127.0.0.1",
+            "https://localhost:3000",
+            "http://evil.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1:8080/path",
+            "http://localhost/",
+            "http://localhost:0",
+            "file://localhost",
+        ] {
+            assert!(
+                !is_loopback_origin(invalid_origin),
+                "expected invalid origin to be rejected: {invalid_origin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn host_and_origin_guard_enforces_loopback_and_security_headers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+        let port = addr.port();
+
+        // Missing Host header (HTTP/1.0 bypasses hyper's HTTP/1.1 Host check and hits middleware)
+        let missing_host = raw_request(addr, "GET / HTTP/1.0\r\nConnection: close\r\n\r\n").await?;
+        assert!(missing_host.starts_with("HTTP/1.0 403"));
+        assert!(has_header_case_insensitive(
+            &missing_host,
+            "cache-control",
+            "no-store"
+        ));
+        assert!(has_header_case_insensitive(
+            &missing_host,
+            "x-content-type-options",
+            "nosniff"
+        ));
+
+        // Non-loopback Host header (DNS rebinding attempt)
+        let bad_host = raw_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: rebind.attacker.example\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        assert!(bad_host.starts_with("HTTP/1.1 403"));
+
+        // Non-loopback Origin header
+        let bad_origin = raw_request(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert!(bad_origin.starts_with("HTTP/1.1 403"));
+
+        // Null Origin header
+        let null_origin = raw_request(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: null\r\nConnection: close\r\n\r\n"),
+        )
+        .await?;
+        assert!(null_origin.starts_with("HTTP/1.1 403"));
+
+        // Valid loopback Host + valid loopback Origin succeed with security headers
+        let valid_resp = raw_request(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert!(valid_resp.starts_with("HTTP/1.1 200"));
+        assert!(valid_resp.contains("Penta Local Practice Lab"));
+        assert!(has_header_case_insensitive(
+            &valid_resp,
+            "cache-control",
+            "no-store"
+        ));
+        assert!(has_header_case_insensitive(
+            &valid_resp,
+            "x-content-type-options",
+            "nosniff"
+        ));
+
+        // Valid IPv6 loopback Host header succeeds
+        let ipv6_resp = raw_request(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: [::1]:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await?;
+        assert!(ipv6_resp.starts_with("HTTP/1.1 200"));
+
+        lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_body_over_64kib_returns_413_payload_too_large()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+
+        // Small body succeeds
+        let small_body = r#"{"username":"alice"}"#;
+        let ok_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{small_body}",
+            small_body.len()
+        );
+        let ok_resp = raw_request(addr, &ok_req).await?;
+        assert!(ok_resp.starts_with("HTTP/1.1 200"));
+        assert!(ok_resp.contains("demo-token-alice"));
+
+        // Body over 64 KiB is rejected with 413 Payload Too Large
+        let pad = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
+        let huge_body = format!(r#"{{"username":"{pad}"}}"#);
+        let huge_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge_body}",
+            huge_body.len()
+        );
+        let huge_resp = raw_request(addr, &huge_req).await?;
+        assert!(
+            huge_resp.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got: {}",
+            huge_resp.lines().next().unwrap_or("")
+        );
+        assert!(has_header_case_insensitive(
+            &huge_resp,
+            "cache-control",
+            "no-store"
+        ));
+        assert!(has_header_case_insensitive(
+            &huge_resp,
+            "x-content-type-options",
+            "nosniff"
+        ));
+
+        lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqli_search_enforces_query_length_and_row_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+
+        // q > 2048 bytes returns 400 Bad Request
+        let oversized_q = "a".repeat(MAX_SQLI_QUERY_LEN + 1);
+        let resp_400 =
+            raw_get(addr, &format!("/api/products/search?q={oversized_q}"), None).await?;
+        assert!(resp_400.starts_with("HTTP/1.1 400"));
+
+        // q == 2048 bytes is accepted
+        let boundary_q = "a".repeat(MAX_SQLI_QUERY_LEN);
+        let resp_ok = raw_get(addr, &format!("/api/products/search?q={boundary_q}"), None).await?;
+        assert!(resp_ok.starts_with("HTTP/1.1 200"));
+
+        // Returned rows are capped at MAX_SQLI_ROWS (100)
+        let encoded_many = "nope%27%20UNION%20ALL%20SELECT%20CAST(n%20AS%20TEXT),%27r%27%20FROM%20(WITH%20RECURSIVE%20cnt(n)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20n%2B1%20FROM%20cnt%20WHERE%20n%3C250)%20SELECT%20n%20FROM%20cnt)--";
+        let resp_capped = raw_get(
+            addr,
+            &format!("/api/products/search?q={encoded_many}"),
+            None,
+        )
+        .await?;
+        assert!(resp_capped.starts_with("HTTP/1.1 200"));
+        let body = resp_capped.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let parsed: Value = serde_json::from_str(body)?;
+        let count = parsed
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert_eq!(count, MAX_SQLI_ROWS);
+
+        lab.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_limits_and_progress_handler_interrupt_abusive_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, vm_ops) = open_sqli_db()?;
+
+        // SQLITE_LIMIT_LENGTH (65_536) blocks 1 MB zeroblob allocation
+        vm_ops.store(0, Ordering::Relaxed);
+        let blob_res: rusqlite::Result<i64> =
+            conn.query_row("SELECT length(zeroblob(1000000))", [], |r| r.get(0));
+        assert!(
+            matches!(
+                blob_res,
+                Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::TooBig
+            ),
+            "expected SQLITE_TOOBIG for 1MB zeroblob, got: {blob_res:?}"
+        );
+
+        // progress_handler interrupts runaway recursive CTE once > 50_000 VM ops are reached
+        vm_ops.store(0, Ordering::Relaxed);
+        let cte_res: rusqlite::Result<i64> = conn.query_row(
+            "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 10000000) SELECT count(*) FROM cnt",
+            [],
+            |r| r.get(0),
+        );
+        assert!(
+            matches!(
+                cte_res,
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::OperationInterrupted
+            ),
+            "expected OperationInterrupted from progress_handler, got: {cte_res:?}"
+        );
+
+        // SQLITE_LIMIT_ATTACHED (0) blocks ATTACH DATABASE
+        vm_ops.store(0, Ordering::Relaxed);
+        let attach_res = conn.execute("ATTACH DATABASE ':memory:' AS extra", []);
+        assert!(attach_res.is_err());
+
+        // Resetting vm_ops restores normal query execution
+        vm_ops.store(0, Ordering::Relaxed);
+        let product_count: i64 =
+            conn.query_row("SELECT count(*) FROM products", [], |r| r.get(0))?;
+        assert_eq!(product_count, 2);
+
+        Ok(())
     }
 
     #[test]
@@ -376,6 +824,31 @@ mod tests {
         assert!(r4.contains("<svg/onload=alert(1)>"));
 
         lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_running_lab_aborts_background_server_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+        let resp = raw_get(addr, "/", None).await?;
+        assert!(resp.contains("Penta Local Practice Lab"));
+
+        // Drop without calling .shutdown() -> Drop must abort the server and close the listener
+        drop(lab);
+        let mut closed = false;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if TcpStream::connect(addr).await.is_err() {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "practice lab listener should stop accepting connections after Drop"
+        );
         Ok(())
     }
 }

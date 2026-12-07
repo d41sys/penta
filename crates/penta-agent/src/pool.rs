@@ -14,9 +14,10 @@ use crate::autonomous::{AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnRespons
 use crate::llm::{LlmError, LlmProviderKind, ModelProfile};
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
+const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
 const SOFT_TRIP_THRESHOLD: u32 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmPoolEntry {
     pub id: String,
     pub name: String,
@@ -29,6 +30,62 @@ pub struct LlmPoolEntry {
     pub enabled: bool,
     #[serde(default)]
     pub priority: u32,
+}
+
+impl std::fmt::Debug for LlmPoolEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmPoolEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("enabled", &self.enabled)
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    AuthOrQuota,
+    RateLimited,
+    Transient,
+}
+
+fn classify_llm_error(err: &LlmError) -> FailureClass {
+    match err {
+        LlmError::Http(req_err) => match req_err.status().map(|s| s.as_u16()) {
+            Some(401..=403) => FailureClass::AuthOrQuota,
+            Some(429) => FailureClass::RateLimited,
+            Some(500..=599) => FailureClass::Transient,
+            _ if req_err.is_timeout() || req_err.is_connect() => FailureClass::Transient,
+            _ => classify_error_message(&req_err.to_string()),
+        },
+        LlmError::InvalidResponse(msg) => classify_error_message(msg),
+    }
+}
+
+fn classify_error_message(msg: &str) -> FailureClass {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+    {
+        FailureClass::RateLimited
+    } else if lower.contains("401")
+        || lower.contains("402")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid api key")
+    {
+        FailureClass::AuthOrQuota
+    } else {
+        FailureClass::Transient
+    }
 }
 
 fn default_true() -> bool {
@@ -110,6 +167,34 @@ impl BreakerRegistry {
         }
     }
 
+    /// Record an HTTP 429 rate-limit response using a bounded exponential rate-limit backoff
+    /// ladder (`15s -> 30s -> 60s`) or explicit `retry_after_ms` hint so the pool fails over
+    /// immediately without hammering the rate-limited provider.
+    pub fn record_rate_limit(
+        &self,
+        profile_id: &str,
+        err_msg: &str,
+        retry_after_ms: Option<i64>,
+        now_ms: i64,
+    ) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map.entry(profile_id.to_string()).or_default();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = Some(err_msg.chars().take(240).collect());
+
+        let idx = usize::try_from(rec.trip_count)
+            .unwrap_or(RATE_LIMIT_BACKOFF_MS.len() - 1)
+            .min(RATE_LIMIT_BACKOFF_MS.len() - 1);
+        let backoff = retry_after_ms
+            .map(|ms| ms.clamp(1_000, 300_000))
+            .unwrap_or(RATE_LIMIT_BACKOFF_MS[idx]);
+        rec.trip_count = rec.trip_count.saturating_add(1);
+        rec.open_until_ms = now_ms.saturating_add(backoff);
+    }
+
     pub fn reset(&self, profile_id: &str) {
         let mut map = self
             .records
@@ -175,18 +260,28 @@ impl BreakerRegistry {
     }
 }
 
-/// Ordered multi-provider LLM failover pool with safe-window retry & circuit breakers.
+/// Ordered multi-provider LLM failover pool with safe-window retry, pooled HTTP client,
+/// and circuit breakers.
 #[derive(Debug, Clone)]
 pub struct LlmPool {
     profiles: Vec<LlmPoolEntry>,
     breakers: BreakerRegistry,
+    client: reqwest::Client,
 }
 
 impl LlmPool {
     #[must_use]
     pub fn new(mut profiles: Vec<LlmPoolEntry>, breakers: BreakerRegistry) -> Self {
         profiles.sort_by_key(|p| p.priority);
-        Self { profiles, breakers }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            profiles,
+            breakers,
+            client,
+        }
     }
 
     #[must_use]
@@ -237,7 +332,7 @@ impl LlmBackend for LlmPool {
 
             let mut last_err: Option<LlmError> = None;
             for entry in candidates {
-                let backend = HttpLlmBackend::new(
+                let backend = HttpLlmBackend::with_client(
                     ModelProfile {
                         id: entry.id.clone(),
                         provider: entry.provider,
@@ -245,6 +340,7 @@ impl LlmBackend for LlmPool {
                         model: entry.model.clone(),
                     },
                     entry.api_key.clone(),
+                    self.client.clone(),
                 );
 
                 match backend.complete(messages, tools).await {
@@ -254,12 +350,24 @@ impl LlmBackend for LlmPool {
                     }
                     Err(err) => {
                         let err_str = err.to_string();
-                        let immediate = err_str.contains("401")
-                            || err_str.contains("402")
-                            || err_str.contains("403")
-                            || err_str.to_ascii_lowercase().contains("unauthorized");
-                        self.breakers
-                            .record_failure(&entry.id, &err_str, immediate, now_ms());
+                        match classify_llm_error(&err) {
+                            FailureClass::AuthOrQuota => {
+                                self.breakers
+                                    .record_failure(&entry.id, &err_str, true, now_ms());
+                            }
+                            FailureClass::RateLimited => {
+                                self.breakers.record_rate_limit(
+                                    &entry.id,
+                                    &err_str,
+                                    None,
+                                    now_ms(),
+                                );
+                            }
+                            FailureClass::Transient => {
+                                self.breakers
+                                    .record_failure(&entry.id, &err_str, false, now_ms());
+                            }
+                        }
                         last_err = Some(err);
                     }
                 }
@@ -378,6 +486,107 @@ mod tests {
         assert_eq!(res.content, "Backup model answered!");
         assert!(breakers.is_open_at("primary", now_ms()));
         assert!(!breakers.is_open_at("backup", now_ms()));
+        Ok(())
+    }
+
+    #[test]
+    fn llm_pool_entry_debug_redacts_api_key_and_rate_limit_backoff_works() {
+        let entry = LlmPoolEntry {
+            id: "p1".to_string(),
+            name: "Primary".to_string(),
+            provider: LlmProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com/v1/messages".to_string(),
+            model: "claude-sonnet".to_string(),
+            api_key: Some("sk-ant-secret-9999".to_string()),
+            enabled: true,
+            priority: 1,
+        };
+        let dbg = format!("{entry:?}");
+        assert!(!dbg.contains("sk-ant-secret-9999"));
+        assert!(dbg.contains("<redacted>"));
+
+        let reg = BreakerRegistry::new();
+        reg.record_rate_limit("p1", "429 Too Many Requests", None, 10_000);
+        assert!(reg.is_open_at("p1", 20_000));
+        // 15s initial rate-limit backoff expires by 26s (distinct from 60s auth cooldown)
+        assert!(!reg.is_open_at("p1", 26_000));
+    }
+
+    #[tokio::test]
+    async fn llm_pool_backs_off_and_fails_over_on_http_429()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rate_limited = TcpListener::bind("127.0.0.1:0").await?;
+        let rl_addr = rate_limited.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = rate_limited.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit",
+                    )
+                    .await;
+            }
+        });
+
+        let backup = TcpListener::bind("127.0.0.1:0").await?;
+        let backup_addr = backup.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Secondary handled 429!" } }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let breakers = BreakerRegistry::new();
+        let pool = LlmPool::new(
+            vec![
+                LlmPoolEntry {
+                    id: "rl-primary".to_string(),
+                    name: "Rate Limited Primary".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{rl_addr}/v1/chat/completions"),
+                    model: "gpt-primary".to_string(),
+                    api_key: Some("k1".to_string()),
+                    enabled: true,
+                    priority: 1,
+                },
+                LlmPoolEntry {
+                    id: "healthy-backup".to_string(),
+                    name: "Healthy Backup".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{backup_addr}/v1/chat/completions"),
+                    model: "gpt-backup".to_string(),
+                    api_key: Some("k2".to_string()),
+                    enabled: true,
+                    priority: 2,
+                },
+            ],
+            breakers.clone(),
+        );
+
+        let res = pool
+            .complete(
+                &[AgentMessage::User {
+                    content: "Ping".to_string(),
+                }],
+                &[],
+            )
+            .await?;
+        assert_eq!(res.content, "Secondary handled 429!");
+        let snap = breakers.snapshot(&["rl-primary".to_string()], now_ms());
+        assert!(snap[0].is_open);
+        assert_eq!(snap[0].trip_count, 1);
         Ok(())
     }
 }
