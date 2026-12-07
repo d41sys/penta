@@ -85,6 +85,7 @@ export interface CodeReviewFileRow {
 }
 
 export interface CodeReviewSessionSnapshot {
+  repoPath: string;
   diff: CodeReviewDiff | null;
   hotspots: HotspotScore[];
   fileRecords: CodeReviewFileRecord[];
@@ -577,8 +578,9 @@ export async function loadCodeReviewSession(
   ipc: CodeReviewIpcClient,
   params: { repoPath: string; baseRef?: string | null; headRef?: string | null },
 ): Promise<CodeReviewSessionSnapshot> {
+  const trimmedRepo = params.repoPath.trim();
   const [bundle, fileRecords, annotations] = await Promise.all([
-    ipc.loadDiff(params),
+    ipc.loadDiff({ ...params, repoPath: trimmedRepo }),
     ipc.listFiles({ status: null, limit: 500 }),
     ipc.listAnnotations({ filePath: null, limit: 500 }),
   ]);
@@ -587,6 +589,7 @@ export async function loadCodeReviewSession(
   const rows = buildRankedFileRows(diff, hotspots, fileRecords, annotations);
   const summary = computeCoverageSummary(rows, annotations);
   return {
+    repoPath: trimmedRepo,
     diff,
     hotspots,
     fileRecords,
@@ -662,6 +665,7 @@ export async function removeInlineAnnotation(
 }
 
 export interface CodeReviewDiffReloadTargets {
+  setActiveRepoPath: (repoPath: string) => void;
   setDiff: (diff: CodeReviewDiff | null) => void;
   setHotspots: (hotspots: HotspotScore[]) => void;
   setFileRecords: (records: CodeReviewFileRecord[]) => void;
@@ -675,6 +679,7 @@ export function applyLoadedCodeReviewSession(
   session: CodeReviewSessionSnapshot,
   targets: CodeReviewDiffReloadTargets,
 ): string | null {
+  targets.setActiveRepoPath(session.repoPath);
   targets.setDiff(session.diff);
   targets.setHotspots(session.hotspots);
   targets.setFileRecords(session.fileRecords);
@@ -878,6 +883,7 @@ export function CodeReviewPane({
   onAnnotationDeleted,
 }: CodeReviewPaneProps) {
   const [repoPath, setRepoPath] = useState(initialRepoPath);
+  const [activeRepoPath, setActiveRepoPath] = useState(() => initialRepoPath.trim());
   const [baseRef, setBaseRef] = useState(initialBaseRef);
   const [headRef, setHeadRef] = useState(initialHeadRef);
   const [diff, setDiff] = useState<CodeReviewDiff | null>(initialDiff);
@@ -997,6 +1003,7 @@ export function CodeReviewPane({
         return;
       }
       applyLoadedCodeReviewSession(session, {
+        setActiveRepoPath,
         setDiff,
         setHotspots,
         setFileRecords,
@@ -1056,7 +1063,7 @@ export function CodeReviewPane({
     return startSelectedFileSourceLoad({
       viewMode,
       selectedFilePath: resolvedSelectedPath,
-      repoPath,
+      repoPath: activeRepoPath,
       sourceByFile,
       ipc,
       locale,
@@ -1064,7 +1071,7 @@ export function CodeReviewPane({
       onSourceLoaded: setSourceByFile,
       onError: setErrorMessage,
     });
-  }, [viewMode, resolvedSelectedPath, repoPath, ipc, sourceByFile, locale]);
+  }, [viewMode, resolvedSelectedPath, activeRepoPath, ipc, sourceByFile, locale]);
 
   const handleOpenComposer = (lineNumber: number, suggestedCategory?: HotspotCategory) => {
     setComposerLine((prev) => (prev === lineNumber ? null : lineNumber));

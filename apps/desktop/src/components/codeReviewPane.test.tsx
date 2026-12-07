@@ -883,13 +883,17 @@ describe("CodeReviewPane status filters, IPC mutations, and coverage counts", ()
     await Promise.resolve();
     expect(errorMessage).toBe(tr("en", "codeReview.errorLoadFailed"));
 
-    // (c) Reloading a diff clears cached sources so stale source from a prior repo/ref never renders
+    // (c) Reloading a diff clears cached sources and updates activeRepoPath so stale source from a prior repo/ref never renders
+    let activeRepoPath = "/workspace/repo-a";
     const reloadedSession = await loadCodeReviewSession(ipc, {
       repoPath: "/workspace/repo-b",
       baseRef: "main",
       headRef: "HEAD",
     });
     applyLoadedCodeReviewSession(reloadedSession, {
+      setActiveRepoPath: (nextRepoPath) => {
+        activeRepoPath = nextRepoPath;
+      },
       setDiff: vi.fn(),
       setHotspots: vi.fn(),
       setFileRecords: vi.fn(),
@@ -900,6 +904,7 @@ describe("CodeReviewPane status filters, IPC mutations, and coverage counts", ()
       setComposerLine: vi.fn(),
       setSelectedFilePath: vi.fn(),
     });
+    expect(activeRepoPath).toBe("/workspace/repo-b");
     expect(sourceByFile).toEqual({});
 
     const repoBIpc = createStubIpc({
@@ -912,7 +917,7 @@ describe("CodeReviewPane status filters, IPC mutations, and coverage counts", ()
     startSelectedFileSourceLoad({
       viewMode: "source",
       selectedFilePath: "src/db/query.rs",
-      repoPath: "/workspace/repo-b",
+      repoPath: activeRepoPath,
       sourceByFile,
       ipc: repoBIpc,
       locale: "en",
@@ -923,6 +928,311 @@ describe("CodeReviewPane status filters, IPC mutations, and coverage counts", ()
     await Promise.resolve();
     await Promise.resolve();
     expect(sourceByFile["src/db/query.rs"]).toBe("repo-b fresh src/db/query.rs");
+  });
+
+  it("does not invoke readFileSource while editing draft repoPath in Source mode until Load Diff succeeds", async () => {
+    interface RenderedElementLike {
+      type?: unknown;
+      props?: Record<string, unknown>;
+    }
+    interface EffectRecord {
+      kind: "effect";
+      deps: readonly unknown[] | undefined;
+      cleanup: (() => void) | undefined;
+    }
+
+    const isRenderedElement = (node: unknown): node is RenderedElementLike =>
+      Boolean(node && typeof node === "object" && "type" in node && "props" in node);
+
+    const findElement = (
+      node: unknown,
+      predicate: (el: RenderedElementLike) => boolean,
+    ): RenderedElementLike | null => {
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const match = findElement(child, predicate);
+          if (match) {
+            return match;
+          }
+        }
+        return null;
+      }
+      if (!isRenderedElement(node)) {
+        return null;
+      }
+      if (predicate(node)) {
+        return node;
+      }
+      return findElement(node.props?.children, predicate);
+    };
+
+    const depsChanged = (
+      prev: readonly unknown[] | undefined,
+      next: readonly unknown[] | undefined,
+    ): boolean => {
+      if (!prev || !next || prev.length !== next.length) {
+        return true;
+      }
+      for (let i = 0; i < prev.length; i += 1) {
+        if (!Object.is(prev[i], next[i])) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const slots: unknown[] = [];
+    let cursor = 0;
+    let dirty = false;
+    let pendingEffects: Array<{
+      slot: number;
+      effect: () => (() => void) | undefined;
+      deps: readonly unknown[] | undefined;
+    }> = [];
+
+    vi.resetModules();
+    vi.doMock("react", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("react")>();
+      return {
+        ...actual,
+        useState<T>(initial: T | (() => T)) {
+          const idx = cursor;
+          cursor += 1;
+          if (!(idx in slots)) {
+            slots[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+          }
+          const setState = (next: T | ((prev: T) => T)) => {
+            const prev = slots[idx] as T;
+            const resolved = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+            if (!Object.is(prev, resolved)) {
+              slots[idx] = resolved;
+              dirty = true;
+            }
+          };
+          return [slots[idx] as T, setState] as const;
+        },
+        useRef<T>(initial: T) {
+          const idx = cursor;
+          cursor += 1;
+          if (!(idx in slots)) {
+            slots[idx] = { current: initial };
+          }
+          return slots[idx] as { current: T };
+        },
+        useMemo<T>(factory: () => T, deps: readonly unknown[]) {
+          const idx = cursor;
+          cursor += 1;
+          const prev = slots[idx] as { value: T; deps: readonly unknown[] } | undefined;
+          if (!prev || depsChanged(prev.deps, deps)) {
+            const value = factory();
+            slots[idx] = { value, deps };
+            return value;
+          }
+          return prev.value;
+        },
+        useCallback<T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]) {
+          const idx = cursor;
+          cursor += 1;
+          const prev = slots[idx] as { value: T; deps: readonly unknown[] } | undefined;
+          if (!prev || depsChanged(prev.deps, deps)) {
+            slots[idx] = { value: fn, deps };
+            return fn;
+          }
+          return prev.value;
+        },
+        useEffect(effect: () => (() => void) | undefined, deps?: readonly unknown[]) {
+          const idx = cursor;
+          cursor += 1;
+          pendingEffects.push({ slot: idx, effect, deps });
+        },
+      };
+    });
+
+    try {
+      const { CodeReviewPane: LiveCodeReviewPane } = await import("./CodeReviewPane");
+      const ipc = createStubIpc({
+        readFileSource: vi.fn(async ({ repoPath, filePath }) => ({
+          file_path: filePath,
+          content: `${repoPath}::${filePath}`,
+          line_count: 1,
+        })),
+      });
+
+      const props = {
+        locale: "en" as const,
+        initialRepoPath: "",
+        initialDiff: SAMPLE_DIFF,
+        initialHotspots: SAMPLE_HOTSPOTS,
+        initialFileRecords: SAMPLE_FILE_RECORDS,
+        initialViewMode: "source" as const,
+        ipc,
+      };
+
+      let tree: unknown = null;
+      const renderOnce = () => {
+        cursor = 0;
+        dirty = false;
+        pendingEffects = [];
+        tree = LiveCodeReviewPane(props);
+        for (const item of pendingEffects) {
+          const prev = slots[item.slot] as EffectRecord | undefined;
+          if (!prev || depsChanged(prev.deps, item.deps)) {
+            prev?.cleanup?.();
+            const cleanup = item.effect();
+            slots[item.slot] = {
+              kind: "effect",
+              deps: item.deps,
+              cleanup,
+            } satisfies EffectRecord;
+          }
+        }
+      };
+
+      const settle = async () => {
+        for (let pass = 0; pass < 8; pass += 1) {
+          if (dirty) {
+            renderOnce();
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+          if (!dirty) {
+            break;
+          }
+        }
+      };
+
+      const getRepoInput = () => {
+        const el = findElement(
+          tree,
+          (node) =>
+            node.type === "input" &&
+            node.props?.["aria-label"] === tr("en", "codeReview.repoPathLabel"),
+        );
+        expect(el).not.toBeNull();
+        return el as RenderedElementLike;
+      };
+
+      const getToolbarForm = () => {
+        const el = findElement(
+          tree,
+          (node) =>
+            node.type === "form" &&
+            findElement(
+              node,
+              (child) =>
+                child.type === "input" &&
+                child.props?.["aria-label"] === tr("en", "codeReview.repoPathLabel"),
+            ) !== null,
+        );
+        expect(el).not.toBeNull();
+        return el as RenderedElementLike;
+      };
+
+      const typeRepoPath = async (value: string) => {
+        const onChange = getRepoInput().props?.onChange;
+        expect(typeof onChange).toBe("function");
+        (onChange as (event: { target: { value: string } }) => void)({ target: { value } });
+        await settle();
+      };
+
+      const submitLoadDiff = async () => {
+        const onSubmit = getToolbarForm().props?.onSubmit;
+        expect(typeof onSubmit).toBe("function");
+        const preventDefault = vi.fn();
+        (onSubmit as (event: { preventDefault: () => void }) => void)({ preventDefault });
+        expect(preventDefault).toHaveBeenCalledTimes(1);
+        await settle();
+      };
+
+      // Initial mount in Source mode with empty initialRepoPath does not fetch source
+      renderOnce();
+      await settle();
+      expect(ipc.readFileSource).not.toHaveBeenCalled();
+
+      // Typing draft repoPath keystroke-by-keystroke must NOT trigger readFileSource
+      for (const draft of ["/", "/w", "/workspace", "/workspace/repo-a"]) {
+        await typeRepoPath(draft);
+      }
+      expect(getRepoInput().props?.value).toBe("/workspace/repo-a");
+      expect(ipc.readFileSource).not.toHaveBeenCalled();
+
+      // Submitting Load Diff commits activeRepoPath and loads source once for repo-a
+      await submitLoadDiff();
+      expect(ipc.loadDiff).toHaveBeenCalledTimes(1);
+      expect(ipc.loadDiff).toHaveBeenLastCalledWith({
+        repoPath: "/workspace/repo-a",
+        baseRef: "main",
+        headRef: "HEAD",
+      });
+      expect(ipc.readFileSource).toHaveBeenCalledTimes(1);
+      expect(ipc.readFileSource).toHaveBeenLastCalledWith({
+        repoPath: "/workspace/repo-a",
+        filePath: "src/db/query.rs",
+      });
+
+      // Editing draft repoPath toward repo-b without submitting must NOT call readFileSource
+      for (const draft of ["/workspace/repo-", "/workspace/repo-b", "  /workspace/repo-b  "]) {
+        await typeRepoPath(draft);
+      }
+      expect(ipc.readFileSource).toHaveBeenCalledTimes(1);
+
+      // Switching to another uncached file while draft holds repo-b still reads from activeRepoPath (repo-a)
+      const rbacButton = findElement(
+        tree,
+        (node) => node.type === "button" && node.props?.["data-file-path"] === "src/auth/rbac.rs",
+      );
+      expect(rbacButton).not.toBeNull();
+      const onSelectRbac = rbacButton?.props?.onClick;
+      expect(typeof onSelectRbac).toBe("function");
+      if (typeof onSelectRbac === "function") {
+        onSelectRbac();
+      }
+      await settle();
+      expect(ipc.readFileSource).toHaveBeenCalledTimes(2);
+      expect(ipc.readFileSource).toHaveBeenLastCalledWith({
+        repoPath: "/workspace/repo-a",
+        filePath: "src/auth/rbac.rs",
+      });
+
+      // Failed Load Diff keeps activeRepoPath at repo-a and never reads from the rejected draft path
+      vi.mocked(ipc.loadDiff).mockRejectedValueOnce(new Error("Repository not found"));
+      await typeRepoPath("/workspace/bad-repo");
+      await submitLoadDiff();
+      expect(ipc.readFileSource).toHaveBeenCalledTimes(2);
+
+      // Submitting a valid Load Diff for repo-b updates activeRepoPath, clears cache, and reloads source cleanly
+      await typeRepoPath("  /workspace/repo-b  ");
+      await submitLoadDiff();
+      expect(ipc.loadDiff).toHaveBeenLastCalledWith({
+        repoPath: "/workspace/repo-b",
+        baseRef: "main",
+        headRef: "HEAD",
+      });
+      expect(ipc.readFileSource).toHaveBeenCalledTimes(3);
+      expect(ipc.readFileSource).toHaveBeenLastCalledWith({
+        repoPath: "/workspace/repo-b",
+        filePath: "src/db/query.rs",
+      });
+      const loadedSourceLine = findElement(
+        tree,
+        (node) => node.type === "div" && node.props?.["data-source-line"] === 1,
+      );
+      expect(JSON.stringify(loadedSourceLine)).toContain("/workspace/repo-b::src/db/query.rs");
+    } finally {
+      for (const slot of slots) {
+        if (
+          slot &&
+          typeof slot === "object" &&
+          "kind" in slot &&
+          (slot as EffectRecord).kind === "effect"
+        ) {
+          (slot as EffectRecord).cleanup?.();
+        }
+      }
+      vi.doUnmock("react");
+      vi.resetModules();
+    }
   });
 });
 
