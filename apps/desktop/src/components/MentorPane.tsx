@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { LoaderStyle } from "../lib/appearance";
-import { invokeNative } from "../lib/ipc";
+import type { LoaderStyle, UiLocale } from "../lib/appearance";
+import { t } from "../lib/i18n";
+import { invokeNative, listenNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
 import type {
   AcpProvider,
@@ -19,8 +20,10 @@ import {
   BoltIcon,
   BotIcon,
   CheckIcon,
+  CloseIcon,
   CopyIcon,
   InfoCircleIcon,
+  ShieldWarningIcon,
 } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
@@ -28,6 +31,262 @@ import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
+
+export interface AgentStreamEvent {
+  run_id?: string;
+  kind: "token" | "tool_start" | "tool_end" | "done" | "error";
+  delta?: string;
+  tool_name?: string;
+  summary?: string;
+  error?: string;
+  provider?: string;
+}
+
+export interface AgentStreamToolChip {
+  id: string;
+  toolName: string;
+  status: "running" | "completed";
+  summary?: string;
+}
+
+export interface AgentStreamState {
+  active: boolean;
+  runId: string | null;
+  provider: string | null;
+  draftText: string;
+  tools: AgentStreamToolChip[];
+  error: string | null;
+}
+
+export type AgentStreamSubscriber = (
+  handler: (event: AgentStreamEvent) => void,
+) => Promise<() => void>;
+
+export const MAX_STREAM_DRAFT_CHARS = 128_000;
+export const MAX_STREAM_TOOLS = 64;
+
+export const INITIAL_AGENT_STREAM_STATE: AgentStreamState = {
+  active: false,
+  runId: null,
+  provider: null,
+  draftText: "",
+  tools: [],
+  error: null,
+};
+
+export function defaultSubscribeAgentStream(
+  handler: (event: AgentStreamEvent) => void,
+): Promise<() => void> {
+  return listenNative<AgentStreamEvent>("penta://agent-stream", handler);
+}
+
+function readStringField(obj: object, key: string): string | undefined {
+  if (!Object.hasOwn(obj, key)) {
+    return undefined;
+  }
+  const value: unknown = Reflect.get(obj, key);
+  return typeof value === "string" ? value : undefined;
+}
+
+function appendBoundedDraft(base: string, delta: string): string {
+  const combined = `${base}${delta}`;
+  if (combined.length <= MAX_STREAM_DRAFT_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STREAM_DRAFT_CHARS);
+}
+
+function appendBoundedTool(
+  tools: readonly AgentStreamToolChip[],
+  nextChip: AgentStreamToolChip,
+): AgentStreamToolChip[] {
+  const next = [...tools, nextChip];
+  if (next.length <= MAX_STREAM_TOOLS) {
+    return next;
+  }
+  return next.slice(next.length - MAX_STREAM_TOOLS);
+}
+
+export function reduceAgentStreamEvent(state: AgentStreamState, event: unknown): AgentStreamState {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return state;
+  }
+
+  const kind = readStringField(event, "kind");
+  if (
+    kind !== "token" &&
+    kind !== "tool_start" &&
+    kind !== "tool_end" &&
+    kind !== "done" &&
+    kind !== "error"
+  ) {
+    return state;
+  }
+
+  const runId = readStringField(event, "run_id");
+  const delta = readStringField(event, "delta");
+  const toolNameRaw = readStringField(event, "tool_name");
+  const summary = readStringField(event, "summary");
+  const errorMsg = readStringField(event, "error");
+  const provider = readStringField(event, "provider");
+
+  if (
+    (kind === "done" || kind === "error") &&
+    state.active &&
+    state.runId &&
+    runId &&
+    runId !== state.runId
+  ) {
+    return state;
+  }
+
+  const isNewRun = Boolean(runId && state.runId && runId !== state.runId);
+  const baseDraft = isNewRun ? "" : state.draftText;
+  const baseTools = isNewRun ? [] : state.tools;
+  const nextRunId = runId ?? state.runId;
+  const nextProvider = provider ?? (isNewRun ? null : state.provider);
+
+  switch (kind) {
+    case "token":
+      return {
+        active: true,
+        runId: nextRunId,
+        provider: nextProvider,
+        draftText: appendBoundedDraft(baseDraft, delta ?? ""),
+        tools: baseTools,
+        error: null,
+      };
+    case "tool_start": {
+      const toolName = toolNameRaw?.trim() || "tool";
+      const nextChip: AgentStreamToolChip = {
+        id: `${nextRunId ?? "run"}-${toolName}-${baseTools.length + 1}`,
+        toolName,
+        status: "running",
+        summary,
+      };
+      return {
+        active: true,
+        runId: nextRunId,
+        provider: nextProvider,
+        draftText: baseDraft,
+        tools: appendBoundedTool(baseTools, nextChip),
+        error: null,
+      };
+    }
+    case "tool_end": {
+      const toolName = toolNameRaw?.trim() || "tool";
+      let updatedIndex = -1;
+      for (let i = baseTools.length - 1; i >= 0; i--) {
+        const chip = baseTools[i];
+        if (chip && chip.toolName === toolName && chip.status === "running") {
+          updatedIndex = i;
+          break;
+        }
+      }
+      const nextTools: AgentStreamToolChip[] =
+        updatedIndex >= 0
+          ? baseTools.map((chip, idx) =>
+              idx === updatedIndex
+                ? {
+                    ...chip,
+                    status: "completed",
+                    summary: summary ?? chip.summary,
+                  }
+                : chip,
+            )
+          : appendBoundedTool(baseTools, {
+              id: `${nextRunId ?? "run"}-${toolName}-${baseTools.length + 1}`,
+              toolName,
+              status: "completed",
+              summary,
+            });
+      return {
+        active: true,
+        runId: nextRunId,
+        provider: nextProvider,
+        draftText: baseDraft,
+        tools: nextTools,
+        error: null,
+      };
+    }
+    case "done":
+      return INITIAL_AGENT_STREAM_STATE;
+    case "error":
+      return {
+        active: false,
+        runId: nextRunId,
+        provider: nextProvider,
+        draftText: "",
+        tools: [],
+        error: errorMsg?.trim() || "Agent stream failed.",
+      };
+    default: {
+      const _exhaustive: never = kind;
+      void _exhaustive;
+      return state;
+    }
+  }
+}
+
+export function attachAgentStreamSubscription(
+  subscribe: AgentStreamSubscriber,
+  onEvent: (event: AgentStreamEvent) => void,
+): () => void {
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+
+  const safeHandler = (event: AgentStreamEvent) => {
+    if (!disposed) {
+      onEvent(event);
+    }
+  };
+
+  try {
+    void Promise.resolve(subscribe(safeHandler))
+      .then((fn) => {
+        if (typeof fn !== "function") {
+          return;
+        }
+        if (disposed) {
+          try {
+            fn();
+          } catch {
+            // ignore cleanup errors after unmount
+          }
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((err: unknown) => {
+        if (!disposed) {
+          onEvent({
+            kind: "error",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+  } catch (err: unknown) {
+    if (!disposed) {
+      onEvent({
+        kind: "error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return () => {
+    disposed = true;
+    if (unlisten) {
+      const fn = unlisten;
+      unlisten = null;
+      try {
+        fn();
+      } catch {
+        // ignore cleanup errors during unmount
+      }
+    }
+  };
+}
 
 interface Props {
   mode: OperatingMode;
@@ -42,6 +301,9 @@ interface Props {
   onSendToTerminal: (cmd: string) => void;
   onClearApprovals: () => void;
   onRefreshWorkspace: () => void;
+  locale?: UiLocale;
+  subscribeAgentStream?: AgentStreamSubscriber;
+  initialStreamState?: AgentStreamState;
 }
 
 interface AgentLogEntry {
@@ -126,6 +388,9 @@ export function MentorPane({
   onSendToTerminal,
   onClearApprovals,
   onRefreshWorkspace,
+  locale = "en",
+  subscribeAgentStream = defaultSubscribeAgentStream,
+  initialStreamState = INITIAL_AGENT_STREAM_STATE,
 }: Props) {
   const [subTab, setSubTab] = useState<AgentSubTab>(
     mode === "autonomous" ? "autonomous" : mode === "acp_agent" ? "acp_agent" : "mentor",
@@ -135,12 +400,36 @@ export function MentorPane({
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
+  const [streamState, setStreamState] = useState<AgentStreamState>(initialStreamState);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [btwOpen, setBtwOpen] = useState(false);
   const subBodyRef = useRef<HTMLDivElement | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const toolTracesRef = useRef<AgentToolTrace[]>(toolTraces);
+  const copyTimerRef = useRef<number | null>(null);
+  const nextLogIdRef = useRef(1);
+
+  useEffect(() => {
+    toolTracesRef.current = toolTraces;
+  }, [toolTraces]);
+
+  useEffect(
+    () =>
+      attachAgentStreamSubscription(subscribeAgentStream, (event) => {
+        setStreamState((prev) => reduceAgentStreamEvent(prev, event));
+      }),
+    [subscribeAgentStream],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeTab: AgentSubTab =
     subTab === "approvals"
@@ -172,13 +461,17 @@ export function MentorPane({
     return () => window.clearInterval(timer);
   }, [busy]);
 
-  // Auto-scroll conversation thread when new messages arrive
+  const streamDraftLength = streamState.draftText.length;
+  const streamToolCount = streamState.tools.length;
+  const hasLiveStream = streamState.active || streamDraftLength > 0 || streamToolCount > 0;
+
+  // Auto-scroll conversation thread when new messages or live stream deltas arrive
   useEffect(() => {
     const el = threadScrollRef.current;
-    if (el && (logs.length > 0 || busy)) {
+    if (el && (logs.length > 0 || busy || streamDraftLength > 0 || streamToolCount > 0)) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [logs.length, busy]);
+  }, [logs.length, busy, streamDraftLength, streamToolCount]);
 
   // Auto-resize multi-line composer textarea cleanly up to 160px
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize textarea whenever objective text updates
@@ -208,9 +501,10 @@ export function MentorPane({
       return;
     }
     const startTs = Date.now();
+    const userMsgId = nextLogIdRef.current++;
     setBusy(true);
     setObjective("");
-    setLogs((prev) => [...prev, { id: startTs, role: "user", text: prompt, timestamp: startTs }]);
+    setLogs((prev) => [...prev, { id: userMsgId, role: "user", text: prompt, timestamp: startTs }]);
     try {
       const res = await invokeNative<{
         turns_executed: number;
@@ -224,13 +518,14 @@ export function MentorPane({
         model: llmConfig.model,
         apiKey: llmConfig.apiKey || null,
       });
-      const relatedTools = toolTraces.filter((t) => t.timestamp >= startTs);
-      const doneTs = Date.now() + 1;
+      const relatedTools = toolTracesRef.current.filter((t) => t.timestamp >= startTs);
+      const doneTs = Date.now();
+      const replyId = nextLogIdRef.current++;
       if (res) {
         setLogs((prev) => [
           ...prev,
           {
-            id: doneTs,
+            id: replyId,
             role: "agent",
             timestamp: doneTs,
             text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
@@ -242,7 +537,7 @@ export function MentorPane({
         setLogs((prev) => [
           ...prev,
           {
-            id: doneTs,
+            id: replyId,
             role: "system",
             timestamp: doneTs,
             text: `Autonomous tool loop runs inside Penta.app (${llmConfig.provider} / ${llmConfig.model}).`,
@@ -250,11 +545,12 @@ export function MentorPane({
         ]);
       }
     } catch (err) {
-      const errTs = Date.now() + 1;
+      const errTs = Date.now();
+      const errId = nextLogIdRef.current++;
       setLogs((prev) => [
         ...prev,
         {
-          id: errTs,
+          id: errId,
           role: "system",
           timestamp: errTs,
           text: `Agent error: ${String(err)}`,
@@ -266,11 +562,24 @@ export function MentorPane({
   };
 
   const handleCopyMessage = (entry: AgentLogEntry) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(entry.text);
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
     }
-    setCopiedId(entry.id);
-    window.setTimeout(() => setCopiedId((prev) => (prev === entry.id ? null : prev)), 1500);
+    void navigator.clipboard
+      .writeText(entry.text)
+      .then(() => {
+        setCopiedId(entry.id);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedId((prev) => (prev === entry.id ? null : prev));
+          copyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {
+        setCopiedId((prev) => (prev === entry.id ? null : prev));
+      });
   };
 
   const filteredApprovals = approvalRecords.filter((rec) =>
@@ -278,10 +587,127 @@ export function MentorPane({
   );
 
   const isChatTab = activeTab === "autonomous" || activeTab === "acp_agent";
-  const isChatEmpty = logs.length === 0 && !busy;
+  const isChatEmpty = logs.length === 0 && !busy && !hasLiveStream && !streamState.error;
   const agentDisplayName = activeTab === "acp_agent" ? ACP_LABELS[acpProvider] : "Penta Agent";
   const starterChips =
     activeTab === "acp_agent" ? STARTER_PROMPTS.acp_agent : STARTER_PROMPTS.autonomous;
+
+  const liveStreamSection =
+    hasLiveStream || streamState.error ? (
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: "var(--space-xs)",
+        }}
+      >
+        {hasLiveStream && (
+          <section
+            className="codex-turn codex-turn-agent"
+            role="status"
+            aria-live="polite"
+            aria-label={t(locale, "mentor.stream.streaming")}
+            data-agent-stream="active"
+            style={{
+              padding: "var(--space-sm)",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-subtle)",
+              background: "var(--layer-02)",
+            }}
+          >
+            <div className="codex-agent-head">
+              <span className="codex-agent-id">
+                <PentaSpinner
+                  variant={
+                    spinnerStyle === "neural" || spinnerStyle === "matrix" ? spinnerStyle : "neural"
+                  }
+                  size={14}
+                  label={t(locale, "mentor.stream.streaming")}
+                />
+                <span>{t(locale, "mentor.stream.live")}</span>
+                {streamState.provider && (
+                  <RuneBadge variant="accent" mono>
+                    {streamState.provider}
+                  </RuneBadge>
+                )}
+              </span>
+            </div>
+
+            {streamState.tools.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "var(--space-2xs)",
+                  marginTop: "var(--space-2xs)",
+                }}
+              >
+                {streamState.tools.map((tool) => (
+                  <span key={tool.id} data-tool-chip={tool.toolName} data-tool-status={tool.status}>
+                    <RuneBadge variant={tool.status === "completed" ? "ok" : "info"} mono>
+                      {tool.status === "completed" ? (
+                        <CheckIcon size={11} aria-hidden="true" />
+                      ) : (
+                        <BoltIcon size={11} aria-hidden="true" />
+                      )}{" "}
+                      {tool.toolName} ·{" "}
+                      {tool.status === "completed"
+                        ? t(locale, "mentor.stream.toolCompleted")
+                        : t(locale, "mentor.stream.toolRunning")}
+                      {tool.summary ? ` — ${tool.summary}` : ""}
+                    </RuneBadge>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {streamState.draftText.length > 0 && (
+              <div
+                className="codex-agent-body"
+                data-stream-draft="true"
+                style={{
+                  whiteSpace: "pre-wrap",
+                  marginTop: "var(--space-xs)",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                {streamState.draftText}
+              </div>
+            )}
+          </section>
+        )}
+
+        {streamState.error && (
+          <div className="rune-callout danger" role="alert" data-agent-stream="error">
+            <span className="rune-callout-rule" aria-hidden="true" />
+            <div className="rune-callout-body">
+              <div className="rune-callout-head">
+                <div className="rune-callout-title-row">
+                  <ShieldWarningIcon size={15} className="rune-callout-icon" aria-hidden="true" />
+                  <span className="rune-callout-title">
+                    {t(locale, "mentor.stream.errorTitle")}
+                  </span>
+                  {streamState.provider && (
+                    <RuneBadge variant="danger" mono>
+                      {streamState.provider}
+                    </RuneBadge>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="wb-term-icon-btn"
+                  aria-label={t(locale, "mentor.stream.dismissError")}
+                  onClick={() => setStreamState((prev) => ({ ...prev, error: null }))}
+                >
+                  <CloseIcon size={13} />
+                </button>
+              </div>
+              <div className="rune-callout-desc">{streamState.error}</div>
+            </div>
+          </div>
+        )}
+      </div>
+    ) : null;
 
   const composerCard = (
     <div className="codex-composer">
@@ -333,7 +759,7 @@ export function MentorPane({
             title="Send (Enter)"
             className={`codex-send-btn ${busy ? "busy" : ""}`}
             aria-busy={busy}
-            disabled={!busy && !objective.trim()}
+            disabled={busy || !objective.trim()}
             onClick={() => void handleRunAgent()}
           >
             {busy ? (
@@ -439,6 +865,10 @@ export function MentorPane({
       </div>
 
       <div ref={subBodyRef} className="wb-pane" style={{ flex: 1 }}>
+        {!isChatTab && liveStreamSection && (
+          <div style={{ padding: "var(--space-sm) var(--space-lg) 0" }}>{liveStreamSection}</div>
+        )}
+
         {activeTab === "mentor" &&
           (cards.length === 0 ? (
             <div className="wb-empty">
@@ -622,6 +1052,8 @@ export function MentorPane({
                           </article>
                         );
                       })}
+
+                      {liveStreamSection}
 
                       {busy && (
                         <div className="codex-turn codex-turn-thinking">

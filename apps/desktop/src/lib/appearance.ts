@@ -74,35 +74,40 @@ export function loadAppearance(): AppearanceConfig {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<AppearanceConfig>;
-      const fontSize =
-        typeof parsed.termFontSize === "number"
-          ? Math.max(11, Math.min(18, Math.round(parsed.termFontSize)))
-          : DEFAULT_APPEARANCE.termFontSize;
-      return {
-        theme: parsed.theme === "light" || parsed.theme === "dark" ? parsed.theme : "dark",
-        accent: ACCENT_PRESETS.some((p) => p.id === parsed.accent)
-          ? (parsed.accent as AccentPresetId)
-          : "cyan",
-        layout: parsed.layout === "flush" ? "flush" : "islands",
-        density:
-          parsed.density === "compact" || parsed.density === "comfortable"
-            ? parsed.density
-            : "default",
-        corners: parsed.corners === "sharp" || parsed.corners === "soft" ? parsed.corners : "round",
-        termFontSize: fontSize,
-        cursorStyle:
-          parsed.cursorStyle === "bar" || parsed.cursorStyle === "underline"
-            ? parsed.cursorStyle
-            : "block",
-        cursorBlink: typeof parsed.cursorBlink === "boolean" ? parsed.cursorBlink : true,
-        spinnerStyle: LOADER_STYLES.some((s) => s.value === parsed.spinnerStyle)
-          ? (parsed.spinnerStyle as LoaderStyle)
-          : "orbit",
-        glassBackdrop: typeof parsed.glassBackdrop === "boolean" ? parsed.glassBackdrop : true,
-        privacyBlur: typeof parsed.privacyBlur === "boolean" ? parsed.privacyBlur : false,
-        locale: parsed.locale === "vi" ? "vi" : "en",
-      };
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const cfg = parsed as Partial<AppearanceConfig>;
+          const fontSize =
+            typeof cfg.termFontSize === "number" && Number.isFinite(cfg.termFontSize)
+              ? Math.max(11, Math.min(18, Math.round(cfg.termFontSize)))
+              : DEFAULT_APPEARANCE.termFontSize;
+          return {
+            theme: cfg.theme === "light" || cfg.theme === "dark" ? cfg.theme : "dark",
+            accent: ACCENT_PRESETS.some((p) => p.id === cfg.accent)
+              ? (cfg.accent as AccentPresetId)
+              : "cyan",
+            layout: cfg.layout === "flush" ? "flush" : "islands",
+            density:
+              cfg.density === "compact" || cfg.density === "comfortable" ? cfg.density : "default",
+            corners: cfg.corners === "sharp" || cfg.corners === "soft" ? cfg.corners : "round",
+            termFontSize: fontSize,
+            cursorStyle:
+              cfg.cursorStyle === "bar" || cfg.cursorStyle === "underline"
+                ? cfg.cursorStyle
+                : "block",
+            cursorBlink: typeof cfg.cursorBlink === "boolean" ? cfg.cursorBlink : true,
+            spinnerStyle: LOADER_STYLES.some((s) => s.value === cfg.spinnerStyle)
+              ? (cfg.spinnerStyle as LoaderStyle)
+              : "orbit",
+            glassBackdrop: typeof cfg.glassBackdrop === "boolean" ? cfg.glassBackdrop : true,
+            privacyBlur: typeof cfg.privacyBlur === "boolean" ? cfg.privacyBlur : false,
+            locale: cfg.locale === "vi" ? "vi" : "en",
+          };
+        }
+      } catch {
+        // Fall through to legacy theme migration when stored appearance JSON is invalid
+      }
     }
     const legacyTheme = window.localStorage.getItem("penta-theme");
     if (legacyTheme === "light" || legacyTheme === "dark") {
@@ -143,4 +148,5 @@ export function applyAppearanceToDocument(cfg: AppearanceConfig): void {
   root.dataset.corners = cfg.corners;
   root.dataset.backdrop = cfg.glassBackdrop ? "glass" : "solid";
   root.dataset.privacy = cfg.privacyBlur ? "on" : "off";
+  root.lang = cfg.locale;
 }

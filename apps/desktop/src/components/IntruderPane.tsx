@@ -1,15 +1,96 @@
 import { useEffect, useState } from "react";
+import type { UiLocale } from "../lib/appearance";
+import { type I18nKey, tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import type { IntruderRunItem } from "../lib/types";
 import { PlayIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { SlidingSeg } from "./SlidingSeg";
+
+export type IntruderAttackMode = "sniper" | "battering_ram" | "pitchfork" | "cluster_bomb";
+
+export const INTRUDER_MODES: ReadonlyArray<{
+  value: IntruderAttackMode;
+  labelKey: I18nKey;
+  descKey: I18nKey;
+}> = [
+  {
+    value: "sniper",
+    labelKey: "intruder.mode.sniper",
+    descKey: "intruder.mode.sniper.desc",
+  },
+  {
+    value: "battering_ram",
+    labelKey: "intruder.mode.battering_ram",
+    descKey: "intruder.mode.battering_ram.desc",
+  },
+  {
+    value: "pitchfork",
+    labelKey: "intruder.mode.pitchfork",
+    descKey: "intruder.mode.pitchfork.desc",
+  },
+  {
+    value: "cluster_bomb",
+    labelKey: "intruder.mode.cluster_bomb",
+    descKey: "intruder.mode.cluster_bomb.desc",
+  },
+];
 
 interface Props {
   defaultTargetUrl: string;
   seed?: { method: string; url: string } | null;
   onConsumeSeed?: () => void;
   onRefreshTraffic?: () => void;
+  locale?: UiLocale;
+  initialMode?: IntruderAttackMode;
+}
+
+const DEFAULT_MAX_REQUESTS = 25;
+const MIN_MAX_REQUESTS = 1;
+const MAX_MAX_REQUESTS = 200;
+
+export function clampMaxRequests(raw: number | string): number {
+  if (typeof raw === "string" && raw.trim() === "") {
+    return DEFAULT_MAX_REQUESTS;
+  }
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_MAX_REQUESTS;
+  }
+  const intVal = Math.trunc(num);
+  if (intVal < MIN_MAX_REQUESTS) {
+    return MIN_MAX_REQUESTS;
+  }
+  if (intVal > MAX_MAX_REQUESTS) {
+    return MAX_MAX_REQUESTS;
+  }
+  return intVal;
+}
+
+export function applyIntruderPayload(template: string, payload: string): string {
+  return template.replace(/§[^§]*§/, () => payload);
+}
+
+export function applyIntruderPayloadsForMode(
+  template: string,
+  payloads: readonly string[],
+  mode: IntruderAttackMode,
+  targetMarkerIndex = 0,
+): string {
+  let markerIdx = 0;
+  return template.replace(/§([^§]*)§/g, (_match, baseline: string) => {
+    const cur = markerIdx++;
+    switch (mode) {
+      case "sniper":
+        return cur === targetMarkerIndex ? (payloads[0] ?? baseline) : baseline;
+      case "battering_ram":
+        return payloads[0] ?? baseline;
+      case "pitchfork":
+      case "cluster_bomb":
+        return payloads[cur] ?? payloads[0] ?? baseline;
+    }
+  });
 }
 
 const DEFAULT_PRESETS: Record<string, string[]> = {
@@ -29,11 +110,18 @@ const DEFAULT_PRESETS: Record<string, string[]> = {
   content_types: ["application/json", "application/x-www-form-urlencoded", "text/plain"],
 };
 
-export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshTraffic }: Props) {
+export function IntruderPane({
+  defaultTargetUrl,
+  seed,
+  onConsumeSeed,
+  onRefreshTraffic,
+  locale = "en",
+  initialMode = "sniper",
+}: Props) {
   const [method, setMethod] = useState("GET");
   const [urlTemplate, setUrlTemplate] = useState(`${defaultTargetUrl}/api/invoices/§101§`);
   const [bodyTemplate, setBodyTemplate] = useState("");
-  const [mode, setMode] = useState<"sniper" | "pitchfork">("sniper");
+  const [mode, setMode] = useState<IntruderAttackMode>(initialMode);
   const [presets, setPresets] = useState<Record<string, string[]>>(DEFAULT_PRESETS);
   const [selectedPreset, setSelectedPreset] = useState("numeric_1_20");
   const [payloadText, setPayloadText] = useState("101\n102\n103\n104\n105");
@@ -43,12 +131,22 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
     void (async () => {
-      const loaded = await invokeNative<Record<string, string[]>>("list_intruder_presets_cmd");
-      if (loaded) {
-        setPresets(loaded);
+      try {
+        const loaded = await invokeNative<Record<string, string[]>>("list_intruder_presets_cmd");
+        if (active && loaded) {
+          setPresets(loaded);
+        }
+      } catch (err) {
+        if (active) {
+          setNotice(`Failed to load Intruder presets: ${String(err)}`);
+        }
       }
     })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -68,6 +166,8 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
     }
   };
 
+  const activeModeMeta = INTRUDER_MODES.find((m) => m.value === mode) ?? INTRUDER_MODES[0];
+
   const handleRun = async () => {
     const payloads = payloadText
       .split(/\r?\n/)
@@ -77,6 +177,8 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
       setNotice("Enter at least one payload line.");
       return;
     }
+    const safeMaxRequests = clampMaxRequests(maxRequests);
+    setMaxRequests(safeMaxRequests);
     setRunning(true);
     setNotice(null);
     try {
@@ -88,7 +190,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
           body_template: bodyTemplate,
           mode,
           payload_lists: [payloads],
-          max_requests: maxRequests,
+          max_requests: safeMaxRequests,
         },
       });
       if (res) {
@@ -96,10 +198,10 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
         onRefreshTraffic?.();
       } else {
         // Preview mode simulation for browser QA
-        const rows = payloads.slice(0, maxRequests).map((p, idx) => ({
+        const rows = payloads.slice(0, safeMaxRequests).map((p, idx) => ({
           index: idx + 1,
           payloads: [p],
-          url: urlTemplate.replace(/§[^§]*§/, p),
+          url: applyIntruderPayloadsForMode(urlTemplate, [p], mode),
           status_code: idx === 1 ? 403 : 200,
           response_bytes: idx === 1 ? 64 : 248,
           duration_ms: 14 + idx * 3,
@@ -123,8 +225,17 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
 
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
-      <div className="wb-toolbar">
-        <div className="wb-toolbar-group" style={{ flex: 1 }}>
+      <div
+        className="wb-toolbar"
+        style={{
+          flexWrap: "wrap",
+          height: "auto",
+          minHeight: "var(--toolbar-h)",
+          padding: "6px var(--space-md)",
+          rowGap: 6,
+        }}
+      >
+        <div className="wb-toolbar-group" style={{ flex: 1, flexWrap: "wrap", rowGap: 6 }}>
           <ProSelect
             ariaLabel="Intruder HTTP method"
             value={method}
@@ -137,20 +248,26 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
           <input
             aria-label="Intruder URL template"
             className="wb-input mono"
-            style={{ flex: 1, minWidth: 260 }}
+            style={{ flex: 1, minWidth: 240 }}
             value={urlTemplate}
             onChange={(e) => setUrlTemplate(e.target.value)}
             placeholder="http://127.0.0.1:3000/api/invoices/§101§"
           />
-          <ProSelect
-            ariaLabel="Intruder attack mode"
-            value={mode}
-            options={[
-              { value: "sniper", label: "Sniper" },
-              { value: "pitchfork", label: "Pitchfork" },
-            ]}
-            onChange={(v) => setMode(v as "sniper" | "pitchfork")}
-          />
+          <SlidingSeg activeKey={mode}>
+            {INTRUDER_MODES.map((m) => (
+              <button
+                key={m.value}
+                type="button"
+                data-mode={m.value}
+                aria-pressed={mode === m.value}
+                className={`wb-seg-btn ${mode === m.value ? "active" : ""}`}
+                title={tr(locale, m.descKey)}
+                onClick={() => setMode(m.value)}
+              >
+                {tr(locale, m.labelKey)}
+              </button>
+            ))}
+          </SlidingSeg>
           <button
             type="button"
             className="wb-btn wb-btn-primary"
@@ -158,10 +275,27 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
             onClick={() => void handleRun()}
           >
             <PlayIcon size={13} />
-            {running ? "Running..." : "Run Intruder"}
+            {running ? tr(locale, "intruder.running") : tr(locale, "intruder.run")}
           </button>
         </div>
       </div>
+
+      {activeModeMeta && (
+        <div
+          className="wb-toolbar-group"
+          style={{
+            padding: "4px var(--space-md)",
+            borderBottom: "1px solid var(--border-subtle)",
+            fontSize: "var(--text-xs)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <RuneBadge variant="accent" mono>
+            {mode}
+          </RuneBadge>
+          <span>{tr(locale, activeModeMeta.descKey)}</span>
+        </div>
+      )}
 
       {notice && (
         <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
@@ -181,7 +315,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
           <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
             <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-              Payloads (one per line, replaces §marker§)
+              {tr(locale, "intruder.payloadsHint")}
             </span>
             <ProSelect
               ariaLabel="Payload preset"
@@ -201,7 +335,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
           <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
             <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-              Optional body template (scope &amp; Noise Governor enforced)
+              {tr(locale, "intruder.bodyTemplateHint")}
             </span>
             <input
               aria-label="Max requests cap"
@@ -211,7 +345,7 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
               min={1}
               max={200}
               value={maxRequests}
-              onChange={(e) => setMaxRequests(Number(e.target.value) || 25)}
+              onChange={(e) => setMaxRequests(clampMaxRequests(e.target.value))}
             />
           </div>
           <textarea
@@ -227,11 +361,8 @@ export function IntruderPane({ defaultTargetUrl, seed, onConsumeSeed, onRefreshT
 
       {!result ? (
         <div className="wb-empty">
-          <strong>Scope-gated batch replay ready</strong>
-          <span>
-            Wrap target positions in §markers§ and run authorized Sniper or Pitchfork sweeps paced
-            by the Noise Governor.
-          </span>
+          <strong>{tr(locale, "intruder.emptyTitle")}</strong>
+          <span>{tr(locale, "intruder.emptyDesc")}</span>
         </div>
       ) : (
         <div className="wb-scroll">

@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
+import type { UiLocale } from "../lib/appearance";
+import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
 import type { KnowledgeEntryItem, PlaybookSkillItem, WorkspaceFileItem } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { AddIcon, DisketteIcon, MagnifierIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
-import { RuneBadge } from "./RunePrimitives";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
+
+export type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
 
 interface Props {
   notes: string;
@@ -14,10 +18,12 @@ interface Props {
   onSaveNotes: () => void;
   notesSavedLabel: string;
   onPasteToTerminal: (cmd: string) => void;
+  locale?: UiLocale;
+  initialTab?: NotesTab;
 }
 
-type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
 type KnowledgeFramework = "all" | "CWE" | "WSTG" | "ATT&CK";
+type PlaybookEditorView = "edit" | "split" | "preview";
 
 const FALLBACK_SKILLS: PlaybookSkillItem[] = [
   {
@@ -94,10 +100,19 @@ export function DocsNotesPane({
   onSaveNotes,
   notesSavedLabel,
   onPasteToTerminal,
+  locale = "en",
+  initialTab = "split",
 }: Props) {
-  const [viewMode, setViewMode] = useState<NotesTab>("split");
+  const [viewMode, setViewMode] = useState<NotesTab>(initialTab);
   const [skills, setSkills] = useState<PlaybookSkillItem[]>(FALLBACK_SKILLS);
   const [selectedSkillId, setSelectedSkillId] = useState<string>(FALLBACK_SKILLS[0]?.id ?? "");
+  const [skillDraft, setSkillDraft] = useState<string>(FALLBACK_SKILLS[0]?.markdown ?? "");
+  const [skillEditorView, setSkillEditorView] = useState<PlaybookEditorView>("split");
+  const [skillSaving, setSkillSaving] = useState(false);
+  const [skillNotice, setSkillNotice] = useState<{
+    tone: "ok" | "info" | "danger";
+    text: string;
+  } | null>(null);
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
   const [knowledgeFw, setKnowledgeFw] = useState<KnowledgeFramework>("all");
   const [knowledgeEntries, setKnowledgeEntries] =
@@ -106,10 +121,16 @@ export function DocsNotesPane({
   const [selectedFile, setSelectedFile] = useState<string>("");
   const [fileContent, setFileContent] = useState<string>("");
   const [newFileName, setNewFileName] = useState<string>("");
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const skillsWrapRef = useRef<HTMLDivElement | null>(null);
   const skillSliderRef = useRef<HTMLSpanElement | null>(null);
+  const notesRef = useRef<string>(notes);
+  const knowledgeSeqRef = useRef(0);
+  const fileReadSeqRef = useRef(0);
+
+  notesRef.current = notes;
 
   useDirectionalSlide(
     notesBodyRef,
@@ -120,63 +141,120 @@ export function DocsNotesPane({
   );
 
   useEffect(() => {
-    if (viewMode === "files") {
-      void invokeNative<WorkspaceFileItem[]>("list_workspace_files_cmd").then((res) => {
+    if (viewMode !== "files") {
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const res = await invokeNative<WorkspaceFileItem[]>("list_workspace_files_cmd");
+        if (!active) {
+          return;
+        }
         if (res) {
           setWsFiles(res);
-        } else if (wsFiles.length === 0) {
-          setWsFiles([{ path: "notes.md", is_dir: false, bytes: notes.length }]);
+        } else {
+          setWsFiles((prev) =>
+            prev.length > 0
+              ? prev
+              : [
+                  {
+                    path: "notes.md",
+                    is_dir: false,
+                    bytes: new TextEncoder().encode(notesRef.current).byteLength,
+                  },
+                ],
+          );
         }
-      });
-    }
-  }, [viewMode, notes.length, wsFiles.length]);
+      } catch (err) {
+        if (active) {
+          setErrorNotice(`Failed to list workspace files: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [viewMode]);
 
   useEffect(() => {
-    if (viewMode === "skills") {
-      void invokeNative<PlaybookSkillItem[]>("list_playbook_skills_cmd").then((res) => {
-        if (res && res.length > 0) {
-          setSkills(res);
-          if (!res.some((s) => s.id === selectedSkillId)) {
-            setSelectedSkillId(res[0]?.id ?? "");
-          }
-        }
-      });
+    if (viewMode !== "skills") {
+      return;
     }
-  }, [viewMode, selectedSkillId]);
+    let active = true;
+    void (async () => {
+      try {
+        const res = await invokeNative<PlaybookSkillItem[]>("list_playbook_skills_cmd");
+        if (active && res && res.length > 0) {
+          setSkills(res);
+          setSelectedSkillId((prev) =>
+            res.some((s) => s.id === prev) ? prev : (res[0]?.id ?? ""),
+          );
+        }
+      } catch (err) {
+        if (active) {
+          setErrorNotice(`Failed to load playbooks: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [viewMode]);
 
   useEffect(() => {
     if (viewMode !== "knowledge") {
       return;
     }
-    void invokeNative<KnowledgeEntryItem[]>("search_knowledge_base", {
-      query: knowledgeQuery,
-      framework: knowledgeFw === "all" ? null : knowledgeFw,
-      limit: 30,
-    }).then((res) => {
-      if (res) {
-        setKnowledgeEntries(res);
-      } else {
-        const q = knowledgeQuery.trim().toLowerCase();
-        setKnowledgeEntries(
-          FALLBACK_KNOWLEDGE.filter((e) => {
-            if (knowledgeFw !== "all" && e.framework !== knowledgeFw) {
-              return false;
-            }
-            if (!q) {
-              return true;
-            }
-            return (
-              e.id.toLowerCase().includes(q) ||
-              e.title.toLowerCase().includes(q) ||
-              e.summary.toLowerCase().includes(q)
-            );
-          }),
-        );
+    let active = true;
+    const seq = ++knowledgeSeqRef.current;
+    void (async () => {
+      try {
+        const res = await invokeNative<KnowledgeEntryItem[]>("search_knowledge_base", {
+          query: knowledgeQuery,
+          framework: knowledgeFw === "all" ? null : knowledgeFw,
+          limit: 30,
+        });
+        if (!active || seq !== knowledgeSeqRef.current) {
+          return;
+        }
+        if (res) {
+          setKnowledgeEntries(res);
+        } else {
+          const q = knowledgeQuery.trim().toLowerCase();
+          setKnowledgeEntries(
+            FALLBACK_KNOWLEDGE.filter((e) => {
+              if (knowledgeFw !== "all" && e.framework !== knowledgeFw) {
+                return false;
+              }
+              if (!q) {
+                return true;
+              }
+              return (
+                e.id.toLowerCase().includes(q) ||
+                e.title.toLowerCase().includes(q) ||
+                e.summary.toLowerCase().includes(q)
+              );
+            }),
+          );
+        }
+      } catch (err) {
+        if (active && seq === knowledgeSeqRef.current) {
+          setErrorNotice(`Knowledge search failed: ${String(err)}`);
+        }
       }
-    });
+    })();
+    return () => {
+      active = false;
+    };
   }, [viewMode, knowledgeQuery, knowledgeFw]);
 
   const activeSkill = skills.find((s) => s.id === selectedSkillId) ?? skills[0] ?? null;
+  const activeSkillMarkdown = activeSkill?.markdown ?? "";
+
+  useEffect(() => {
+    setSkillDraft(activeSkillMarkdown);
+  }, [activeSkillMarkdown]);
 
   useFlipIndicator(skillsWrapRef, skillSliderRef, {
     activeKey: viewMode === "skills" && activeSkill ? activeSkill.id : null,
@@ -191,18 +269,54 @@ export function DocsNotesPane({
     }
   };
 
+  const handleSavePlaybook = async () => {
+    if (!activeSkill || skillSaving) {
+      return;
+    }
+    setSkillSaving(true);
+    setSkillNotice(null);
+    try {
+      const saved = await invokeNative<PlaybookSkillItem>("save_playbook_skill_cmd", {
+        id: activeSkill.id,
+        markdown: skillDraft,
+      });
+      if (saved) {
+        setSkills((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
+        setSkillNotice({
+          tone: "ok",
+          text: `Saved playbook "${saved.name}" to workspace SKILL.md.`,
+        });
+      } else {
+        setSkills((prev) =>
+          prev.map((s) => (s.id === activeSkill.id ? { ...s, markdown: skillDraft } : s)),
+        );
+        setSkillNotice({
+          tone: "info",
+          text: `Updated "${activeSkill.name}" locally (desktop runtime persists SKILL.md to workspace).`,
+        });
+      }
+    } catch (err) {
+      setSkillNotice({
+        tone: "danger",
+        text: `Failed to save playbook "${activeSkill.name}": ${String(err)}`,
+      });
+    } finally {
+      setSkillSaving(false);
+    }
+  };
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={viewMode}>
           {(
             [
-              { id: "edit", label: "Edit" },
-              { id: "split", label: "Split" },
-              { id: "preview", label: "Preview" },
-              { id: "files", label: "Files" },
-              { id: "skills", label: "Playbooks" },
-              { id: "knowledge", label: "Knowledge" },
+              { id: "edit", label: tr(locale, "docs.edit") },
+              { id: "split", label: tr(locale, "docs.split") },
+              { id: "preview", label: tr(locale, "docs.preview") },
+              { id: "files", label: tr(locale, "docs.files") },
+              { id: "skills", label: tr(locale, "docs.playbooks") },
+              { id: "knowledge", label: tr(locale, "docs.knowledge") },
             ] as const
           ).map((m) => (
             <button
@@ -258,15 +372,20 @@ export function DocsNotesPane({
                 if (!name) {
                   return;
                 }
-                await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
-                setWsFiles((prev) =>
-                  prev.some((f) => f.path === name)
-                    ? prev
-                    : [...prev, { path: name, is_dir: false, bytes: 0 }],
-                );
-                setSelectedFile(name);
-                setFileContent("");
-                setNewFileName("");
+                setErrorNotice(null);
+                try {
+                  await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
+                  setWsFiles((prev) =>
+                    prev.some((f) => f.path === name)
+                      ? prev
+                      : [...prev, { path: name, is_dir: false, bytes: 0 }],
+                  );
+                  setSelectedFile(name);
+                  setFileContent("");
+                  setNewFileName("");
+                } catch (err) {
+                  setErrorNotice(`Failed to create file "${name}": ${String(err)}`);
+                }
               }}
             >
               <AddIcon size={13} />
@@ -275,7 +394,7 @@ export function DocsNotesPane({
           </div>
         ) : viewMode === "skills" ? (
           <RuneBadge variant="subtle" mono>
-            {skills.length} playbooks
+            {skills.length} {tr(locale, "docs.playbookCount")}
           </RuneBadge>
         ) : (
           <div className="wb-toolbar-group">
@@ -284,11 +403,21 @@ export function DocsNotesPane({
             </span>
             <button type="button" className="wb-btn wb-btn-primary" onClick={onSaveNotes}>
               <DisketteIcon size={14} />
-              Save
+              {tr(locale, "action.save")}
             </button>
           </div>
         )}
       </div>
+
+      {errorNotice && (
+        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+          <RuneCallout
+            tone="danger"
+            description={errorNotice}
+            onDismiss={() => setErrorNotice(null)}
+          />
+        </div>
+      )}
 
       <div ref={notesBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {viewMode === "split" ? (
@@ -340,11 +469,22 @@ export function DocsNotesPane({
                           if (f.is_dir) {
                             return;
                           }
+                          setErrorNotice(null);
                           setSelectedFile(f.path);
-                          const txt = await invokeNative<string>("read_workspace_file_cmd", {
-                            relPath: f.path,
-                          });
-                          setFileContent(txt ?? (f.path === "notes.md" ? notes : ""));
+                          const seq = ++fileReadSeqRef.current;
+                          try {
+                            const txt = await invokeNative<string>("read_workspace_file_cmd", {
+                              relPath: f.path,
+                            });
+                            if (seq !== fileReadSeqRef.current) {
+                              return;
+                            }
+                            setFileContent(txt ?? (f.path === "notes.md" ? notesRef.current : ""));
+                          } catch (err) {
+                            if (seq === fileReadSeqRef.current) {
+                              setErrorNotice(`Failed to read "${f.path}": ${String(err)}`);
+                            }
+                          }
                         }}
                       >
                         <td className="mono">{f.path}</td>
@@ -356,13 +496,18 @@ export function DocsNotesPane({
                               aria-label={`Delete ${f.path}`}
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                await invokeNative("delete_workspace_file_cmd", {
-                                  relPath: f.path,
-                                });
-                                setWsFiles((prev) => prev.filter((x) => x.path !== f.path));
-                                if (selectedFile === f.path) {
-                                  setSelectedFile("");
-                                  setFileContent("");
+                                setErrorNotice(null);
+                                try {
+                                  await invokeNative("delete_workspace_file_cmd", {
+                                    relPath: f.path,
+                                  });
+                                  setWsFiles((prev) => prev.filter((x) => x.path !== f.path));
+                                  if (selectedFile === f.path) {
+                                    setSelectedFile("");
+                                    setFileContent("");
+                                  }
+                                } catch (err) {
+                                  setErrorNotice(`Failed to delete "${f.path}": ${String(err)}`);
                                 }
                               }}
                             >
@@ -394,15 +539,21 @@ export function DocsNotesPane({
                       type="button"
                       className="wb-btn wb-btn-primary wb-btn-xs"
                       onClick={async () => {
-                        await invokeNative("write_workspace_file_cmd", {
-                          relPath: selectedFile,
-                          content: fileContent,
-                        });
-                        setWsFiles((prev) =>
-                          prev.map((x) =>
-                            x.path === selectedFile ? { ...x, bytes: fileContent.length } : x,
-                          ),
-                        );
+                        setErrorNotice(null);
+                        try {
+                          await invokeNative("write_workspace_file_cmd", {
+                            relPath: selectedFile,
+                            content: fileContent,
+                          });
+                          const byteLen = new TextEncoder().encode(fileContent).byteLength;
+                          setWsFiles((prev) =>
+                            prev.map((x) =>
+                              x.path === selectedFile ? { ...x, bytes: byteLen } : x,
+                            ),
+                          );
+                        } catch (err) {
+                          setErrorNotice(`Failed to save "${selectedFile}": ${String(err)}`);
+                        }
                       }}
                     >
                       <DisketteIcon size={12} />
@@ -442,7 +593,11 @@ export function DocsNotesPane({
                       <tr
                         key={skill.id}
                         className={activeSkill?.id === skill.id ? "selected" : ""}
-                        onClick={() => setSelectedSkillId(skill.id)}
+                        onClick={() => {
+                          setSelectedSkillId(skill.id);
+                          setSkillDraft(skill.markdown);
+                          setSkillNotice(null);
+                        }}
                       >
                         <td>
                           <div style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
@@ -463,15 +618,108 @@ export function DocsNotesPane({
                 </table>
               </div>
             </div>
-            <div className="wb-pane">
-              <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
-                <MarkdownView
-                  markdown={
-                    activeSkill?.markdown ?? "# Playbooks\n\nSelect a methodology playbook."
-                  }
-                  onPasteCode={onPasteToTerminal}
-                />
+            <div className="wb-pane" style={{ flex: 1 }}>
+              <div className="wb-pane-header">
+                <div className="wb-toolbar-group">
+                  <span style={{ fontWeight: 600 }}>
+                    {activeSkill?.name ?? tr(locale, "docs.playbooks")}
+                  </span>
+                  <RuneBadge variant="subtle" mono>
+                    SKILL.md
+                  </RuneBadge>
+                </div>
+                <div className="wb-toolbar-group">
+                  <SlidingSeg activeKey={skillEditorView}>
+                    {(
+                      [
+                        { id: "edit", label: tr(locale, "docs.edit") },
+                        { id: "split", label: tr(locale, "docs.split") },
+                        { id: "preview", label: tr(locale, "docs.preview") },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`wb-seg-btn ${skillEditorView === m.id ? "active" : ""}`}
+                        onClick={() => setSkillEditorView(m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </SlidingSeg>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary wb-btn-xs"
+                    disabled={!activeSkill || skillSaving}
+                    onClick={() => void handleSavePlaybook()}
+                  >
+                    <DisketteIcon size={12} />
+                    {skillSaving
+                      ? tr(locale, "docs.savingPlaybook")
+                      : tr(locale, "docs.savePlaybook")}
+                  </button>
+                </div>
               </div>
+
+              {skillNotice && (
+                <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
+                  <RuneCallout
+                    tone={skillNotice.tone}
+                    description={skillNotice.text}
+                    onDismiss={() => setSkillNotice(null)}
+                  />
+                </div>
+              )}
+
+              {skillEditorView === "split" ? (
+                <div className="wb-split-h" style={{ flex: 1 }}>
+                  <div className="wb-pane wb-pane-right-border">
+                    <textarea
+                      aria-label={tr(locale, "docs.playbookEditorLabel")}
+                      className="wb-textarea mono pro-editor-flush"
+                      value={skillDraft}
+                      onChange={(e) => setSkillDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                          e.preventDefault();
+                          void handleSavePlaybook();
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="wb-pane">
+                    <div
+                      className="wb-scroll"
+                      style={{ padding: "var(--space-md) var(--space-lg)" }}
+                    >
+                      <MarkdownView
+                        markdown={skillDraft || "# Playbooks\n\nSelect a methodology playbook."}
+                        onPasteCode={onPasteToTerminal}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : skillEditorView === "edit" ? (
+                <textarea
+                  aria-label={tr(locale, "docs.playbookEditorLabel")}
+                  className="wb-textarea mono pro-editor-flush"
+                  value={skillDraft}
+                  onChange={(e) => setSkillDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                      e.preventDefault();
+                      void handleSavePlaybook();
+                    }
+                  }}
+                />
+              ) : (
+                <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
+                  <MarkdownView
+                    markdown={skillDraft || "# Playbooks\n\nSelect a methodology playbook."}
+                    onPasteCode={onPasteToTerminal}
+                  />
+                </div>
+              )}
             </div>
           </div>
         ) : (

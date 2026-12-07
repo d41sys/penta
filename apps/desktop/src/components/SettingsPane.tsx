@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ACCENT_PRESETS,
   type AppearanceConfig,
@@ -49,6 +49,10 @@ const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
   { value: "underline", label: "Underline" },
 ];
 
+export function isFailedAlertDelivery(delivery: Pick<AlertDeliveryItem, "status">): boolean {
+  return delivery.status.trim().toLowerCase() !== "sent";
+}
+
 interface Props {
   appearance: AppearanceConfig;
   onChangeAppearance: (next: AppearanceConfig) => void;
@@ -61,6 +65,9 @@ interface Props {
   onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => void;
   onStoreVaultRole: (role: string, headerName: string, secretValue: string) => void;
   onChangeLlmConfig: (cfg: LlmConfig) => void;
+  locale?: UiLocale;
+  initialAlertDeliveries?: AlertDeliveryItem[];
+  initialPaceStats?: HostPaceStatsItem[];
 }
 
 export function SettingsPane({
@@ -75,7 +82,11 @@ export function SettingsPane({
   onSaveScope,
   onStoreVaultRole,
   onChangeLlmConfig,
+  locale: localeProp,
+  initialAlertDeliveries = [],
+  initialPaceStats = [],
 }: Props) {
+  const locale = localeProp ?? appearance.locale;
   const [allowText, setAllowText] = useState(scopeHosts.join(", "));
   const [denyText, setDenyText] = useState(denyHosts.join(", "));
   const [loopback, setLoopback] = useState(allowLoopbackLab);
@@ -83,7 +94,15 @@ export function SettingsPane({
   const [vaultRole, setVaultRole] = useState("user_a");
   const [vaultHeader, setVaultHeader] = useState("Authorization");
   const [vaultSecret, setVaultSecret] = useState("");
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{
+    text: string;
+    tone: "ok" | "warn" | "danger" | "info";
+  } | null>(null);
+  const nextIdSeqRef = useRef(1);
+  const showStatus = (text: string, tone: "ok" | "warn" | "danger" | "info" = "ok") => {
+    setStatusNotice({ text, tone });
+  };
+  const nextLocalId = (prefix: string) => `${prefix}-${Date.now()}-${nextIdSeqRef.current++}`;
   const [integrityStatus, setIntegrityStatus] = useState<string | null>(null);
   const [noiseProfile, setNoiseProfile] = useState<NoiseProfileName>("balanced");
   const [noiseSpec, setNoiseSpec] = useState<NoiseProfileSpecItem>({
@@ -116,13 +135,18 @@ export function SettingsPane({
   const [alertKind, setAlertKind] = useState<AlertChannelItem["kind"]>("slack");
   const [alertUrl, setAlertUrl] = useState("");
   const [alertSev, setAlertSev] = useState<AlertChannelItem["min_severity"]>("high");
-  const [alertDeliveries, setAlertDeliveries] = useState<AlertDeliveryItem[]>([]);
+  const [alertDeliveries, setAlertDeliveries] =
+    useState<AlertDeliveryItem[]>(initialAlertDeliveries);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<number | null>(null);
   const [assetRules, setAssetRules] = useState<AssetInterceptRuleItem[]>([]);
   const [assetRuleKind, setAssetRuleKind] =
     useState<AssetInterceptRuleItem["match_kind"]>("domain_suffix");
   const [assetRuleAction, setAssetRuleAction] = useState<AssetInterceptRuleItem["action"]>("ask");
   const [assetRulePattern, setAssetRulePattern] = useState("");
-  const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>([]);
+  const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>(initialPaceStats);
+  const [refreshingPaceStats, setRefreshingPaceStats] = useState(false);
+  const [restoreArchivePath, setRestoreArchivePath] = useState("");
+  const [restoringArchive, setRestoringArchive] = useState(false);
   const [proxyPool, setProxyPool] = useState<ProxyPoolItem[]>([]);
   const [proxyLabel, setProxyLabel] = useState("");
   const [proxyAddr, setProxyAddr] = useState("socks5://127.0.0.1:9050");
@@ -134,67 +158,144 @@ export function SettingsPane({
   const [identityOriginsText, setIdentityOriginsText] = useState("http://127.0.0.1:3000");
 
   useEffect(() => {
-    void invokeNative<NoiseProfileSpecItem>("get_noise_profile").then((spec) => {
-      if (spec) {
-        setNoiseProfile(spec.profile);
-        setNoiseSpec(spec);
+    let active = true;
+    void (async () => {
+      const results = await Promise.allSettled([
+        invokeNative<NoiseProfileSpecItem>("get_noise_profile"),
+        invokeNative<ApprovalRuleItem[]>("list_approval_rules"),
+        invokeNative<LlmPoolProfileItem[]>("list_llm_pool_profiles"),
+        invokeNative<Socks5StatusItem>("get_socks5_status"),
+        invokeNative<AlertChannelItem[]>("list_alert_channels"),
+        invokeNative<AlertDeliveryItem[]>("list_alert_deliveries_cmd", { limit: 20 }),
+        invokeNative<AssetInterceptRuleItem[]>("list_asset_intercept_rules_cmd"),
+        invokeNative<HostPaceStatsItem[]>("get_noise_host_stats"),
+        invokeNative<ProxyPoolItem[]>("list_proxy_pool_cmd"),
+        invokeNative<AssessmentIdentityItem>("get_assessment_identity_cmd"),
+      ]);
+      if (!active) {
+        return;
       }
-    });
-    void invokeNative<ApprovalRuleItem[]>("list_approval_rules").then((rules) => {
-      if (rules) {
-        setApprovalRules(rules);
-      }
-    });
-    void invokeNative<LlmPoolProfileItem[]>("list_llm_pool_profiles").then((profiles) => {
-      if (profiles) {
-        setPoolProfiles(profiles);
-        if (profiles.length > 0) {
-          void invokeNative<BreakerStatusItem[]>("list_llm_breaker_status", {
-            profileIds: profiles.map((p) => p.id),
-          }).then((b) => {
-            if (b) {
-              setBreakers(b);
-            }
-          });
+
+      const failures: string[] = [];
+      const [
+        noiseRes,
+        rulesRes,
+        profilesRes,
+        socksRes,
+        channelsRes,
+        deliveriesRes,
+        assetRulesRes,
+        paceRes,
+        proxyPoolRes,
+        identityRes,
+      ] = results;
+
+      if (noiseRes.status === "fulfilled") {
+        if (noiseRes.value) {
+          setNoiseProfile(noiseRes.value.profile);
+          setNoiseSpec(noiseRes.value);
         }
+      } else {
+        failures.push(`noise profile (${String(noiseRes.reason)})`);
       }
-    });
-    void invokeNative<Socks5StatusItem>("get_socks5_status").then((st) => {
-      if (st) {
-        setSocks5Status(st);
+
+      if (rulesRes.status === "fulfilled") {
+        if (rulesRes.value) {
+          setApprovalRules(rulesRes.value);
+        }
+      } else {
+        failures.push(`approval rules (${String(rulesRes.reason)})`);
       }
-    });
-    void invokeNative<AlertChannelItem[]>("list_alert_channels").then((ch) => {
-      if (ch) {
-        setAlertChannels(ch);
+
+      if (profilesRes.status === "fulfilled") {
+        const profiles = profilesRes.value;
+        if (profiles) {
+          setPoolProfiles(profiles);
+          if (profiles.length > 0) {
+            try {
+              const breakerRows = await invokeNative<BreakerStatusItem[]>(
+                "list_llm_breaker_status",
+                { profileIds: profiles.map((p) => p.id) },
+              );
+              if (active && breakerRows) {
+                setBreakers(breakerRows);
+              }
+            } catch (err) {
+              failures.push(`circuit breakers (${String(err)})`);
+            }
+          }
+        }
+      } else {
+        failures.push(`LLM pool (${String(profilesRes.reason)})`);
       }
-    });
-    void invokeNative<AlertDeliveryItem[]>("list_alert_deliveries_cmd", { limit: 20 }).then((d) => {
-      if (d) {
-        setAlertDeliveries(d);
+
+      if (socksRes.status === "fulfilled") {
+        if (socksRes.value) {
+          setSocks5Status(socksRes.value);
+        }
+      } else {
+        failures.push(`SOCKS5 status (${String(socksRes.reason)})`);
       }
-    });
-    void invokeNative<AssetInterceptRuleItem[]>("list_asset_intercept_rules_cmd").then((r) => {
-      if (r) {
-        setAssetRules(r);
+
+      if (channelsRes.status === "fulfilled") {
+        if (channelsRes.value) {
+          setAlertChannels(channelsRes.value);
+        }
+      } else {
+        failures.push(`alert channels (${String(channelsRes.reason)})`);
       }
-    });
-    void invokeNative<HostPaceStatsItem[]>("get_noise_host_stats").then((s) => {
-      if (s) {
-        setPaceStats(s);
+
+      if (deliveriesRes.status === "fulfilled") {
+        if (deliveriesRes.value) {
+          setAlertDeliveries(deliveriesRes.value);
+        }
+      } else {
+        failures.push(`alert deliveries (${String(deliveriesRes.reason)})`);
       }
-    });
-    void invokeNative<ProxyPoolItem[]>("list_proxy_pool_cmd").then((rows) => {
-      if (rows) {
-        setProxyPool(rows);
+
+      if (assetRulesRes.status === "fulfilled") {
+        if (assetRulesRes.value) {
+          setAssetRules(assetRulesRes.value);
+        }
+      } else {
+        failures.push(`asset rules (${String(assetRulesRes.reason)})`);
       }
-    });
-    void invokeNative<AssessmentIdentityItem>("get_assessment_identity_cmd").then((id) => {
-      if (id) {
-        setIdentity(id);
-        setIdentityOriginsText(id.allowed_origins.join(", "));
+
+      if (paceRes.status === "fulfilled") {
+        if (paceRes.value) {
+          setPaceStats(paceRes.value);
+        }
+      } else {
+        failures.push(`host pace stats (${String(paceRes.reason)})`);
       }
-    });
+
+      if (proxyPoolRes.status === "fulfilled") {
+        if (proxyPoolRes.value) {
+          setProxyPool(proxyPoolRes.value);
+        }
+      } else {
+        failures.push(`proxy pool (${String(proxyPoolRes.reason)})`);
+      }
+
+      if (identityRes.status === "fulfilled") {
+        if (identityRes.value) {
+          setIdentity(identityRes.value);
+          setIdentityOriginsText(identityRes.value.allowed_origins.join(", "));
+        }
+      } else {
+        failures.push(`assessment identity (${String(identityRes.reason)})`);
+      }
+
+      if (active && failures.length > 0) {
+        setStatusNotice({
+          text: `Some settings failed to load: ${failures.join("; ")}`,
+          tone: "warn",
+        });
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleAddPoolProfile = async () => {
@@ -204,7 +305,7 @@ export function SettingsPane({
       return;
     }
     const next: LlmPoolProfileItem = {
-      id: `pool-${Date.now()}`,
+      id: nextLocalId("pool"),
       name: poolName.trim() || model,
       provider: baseUrl.includes("anthropic")
         ? "anthropic"
@@ -218,42 +319,62 @@ export function SettingsPane({
       priority: poolProfiles.length + 1,
     };
     const updated = [...poolProfiles, next];
-    setPoolProfiles(updated);
-    await invokeNative("save_llm_pool_profiles", { profiles: updated });
-    setPoolName("");
-    setStatusMessage(`Added failover profile "${next.name}" (priority #${next.priority}).`);
+    try {
+      await invokeNative("save_llm_pool_profiles", { profiles: updated });
+      setPoolProfiles(updated);
+      setPoolName("");
+      showStatus(`Added failover profile "${next.name}" (priority #${next.priority}).`, "ok");
+    } catch (err) {
+      showStatus(`Failed to save failover profile: ${String(err)}`, "danger");
+    }
   };
 
   const handleRemovePoolProfile = async (id: string) => {
     const updated = poolProfiles.filter((p) => p.id !== id);
-    setPoolProfiles(updated);
-    await invokeNative("save_llm_pool_profiles", { profiles: updated });
+    try {
+      await invokeNative("save_llm_pool_profiles", { profiles: updated });
+      setPoolProfiles(updated);
+      showStatus("Removed failover profile.", "ok");
+    } catch (err) {
+      showStatus(`Failed to remove failover profile: ${String(err)}`, "danger");
+    }
   };
 
   const handleResetBreaker = async (profileId: string) => {
-    await invokeNative("reset_llm_breaker", { profileId });
-    setBreakers((prev) =>
-      prev.map((b) =>
-        b.profile_id === profileId ? { ...b, is_open: false, consecutive_failures: 0 } : b,
-      ),
-    );
-    setStatusMessage(`Reset circuit breaker for ${profileId}.`);
+    try {
+      await invokeNative("reset_llm_breaker", { profileId });
+      setBreakers((prev) =>
+        prev.map((b) =>
+          b.profile_id === profileId ? { ...b, is_open: false, consecutive_failures: 0 } : b,
+        ),
+      );
+      showStatus(`Reset circuit breaker for ${profileId}.`, "ok");
+    } catch (err) {
+      showStatus(`Failed to reset circuit breaker: ${String(err)}`, "danger");
+    }
   };
 
   const handleToggleSocks5 = async () => {
-    if (socks5Status.running) {
-      await invokeNative("stop_socks5_session");
-      setSocks5Status({ running: false, listen_addr: null, connections_total: 0 });
-      setStatusMessage("Loopback SOCKS5 proxy stopped.");
-      return;
+    try {
+      if (socks5Status.running) {
+        await invokeNative("stop_socks5_session");
+        setSocks5Status({ running: false, listen_addr: null, connections_total: 0 });
+        showStatus("Loopback SOCKS5 proxy stopped.", "ok");
+        return;
+      }
+      const res = await invokeNative<Socks5StatusItem>("start_socks5_session", {
+        listenAddr: "127.0.0.1:10808",
+      });
+      setSocks5Status(
+        res ?? { running: true, listen_addr: "127.0.0.1:10808", connections_total: 0 },
+      );
+      showStatus(
+        `Loopback SOCKS5 proxy listening on ${res?.listen_addr ?? "127.0.0.1:10808"}.`,
+        "ok",
+      );
+    } catch (err) {
+      showStatus(`SOCKS5 proxy operation failed: ${String(err)}`, "danger");
     }
-    const res = await invokeNative<Socks5StatusItem>("start_socks5_session", {
-      listenAddr: "127.0.0.1:10808",
-    });
-    setSocks5Status(res ?? { running: true, listen_addr: "127.0.0.1:10808", connections_total: 0 });
-    setStatusMessage(
-      `Loopback SOCKS5 proxy listening on ${res?.listen_addr ?? "127.0.0.1:10808"}.`,
-    );
   };
 
   const handleAddAlertChannel = async () => {
@@ -262,7 +383,7 @@ export function SettingsPane({
       return;
     }
     const next: AlertChannelItem = {
-      id: `al-${Date.now()}`,
+      id: nextLocalId("al"),
       name: alertName.trim() || `${alertKind} alerts`,
       kind: alertKind,
       endpoint_url: endpoint,
@@ -270,42 +391,145 @@ export function SettingsPane({
       enabled: true,
     };
     const updated = [next, ...alertChannels];
-    setAlertChannels(updated);
-    await invokeNative("save_alert_channels", { channels: updated });
-    setAlertName("");
-    setAlertUrl("");
-    setStatusMessage(`Saved outbound alert channel "${next.name}" (>= ${next.min_severity}).`);
+    try {
+      await invokeNative("save_alert_channels", { channels: updated });
+      setAlertChannels(updated);
+      setAlertName("");
+      setAlertUrl("");
+      showStatus(`Saved outbound alert channel "${next.name}" (>= ${next.min_severity}).`, "ok");
+    } catch (err) {
+      showStatus(`Failed to save alert channel: ${String(err)}`, "danger");
+    }
   };
 
   const handleDeleteAlertChannel = async (id: string) => {
     const updated = alertChannels.filter((c) => c.id !== id);
-    setAlertChannels(updated);
-    await invokeNative("save_alert_channels", { channels: updated });
+    try {
+      await invokeNative("save_alert_channels", { channels: updated });
+      setAlertChannels(updated);
+      showStatus("Removed outbound alert channel.", "ok");
+    } catch (err) {
+      showStatus(`Failed to remove alert channel: ${String(err)}`, "danger");
+    }
   };
 
   const handleDispatchTestAlert = async (ch: AlertChannelItem) => {
-    const rec = await invokeNative<AlertDeliveryItem>("dispatch_alert_channel_cmd", {
-      channel: ch,
-      title: "Penta Test Finding Alert",
-      summary: "Verified outbound alert delivery from Settings.",
-    });
-    const entry: AlertDeliveryItem = rec ?? {
-      id: Date.now(),
-      channel_id: ch.id,
-      channel_name: ch.name,
-      timestamp_ms: Date.now(),
-      status: "sent",
-      http_status: 200,
-      latency_ms: 18,
-      error_text: "",
-      payload_json: "{}",
-    };
-    setAlertDeliveries((prev) => [entry, ...prev.slice(0, 19)]);
-    setStatusMessage(
-      entry.status === "sent"
-        ? `Dispatched test alert to "${ch.name}" (HTTP ${entry.http_status ?? 200}).`
-        : `Alert delivery to "${ch.name}" failed: ${entry.error_text}`,
-    );
+    try {
+      const rec = await invokeNative<AlertDeliveryItem>("dispatch_alert_channel_cmd", {
+        channel: ch,
+        title: "Penta Test Finding Alert",
+        summary: "Verified outbound alert delivery from Settings.",
+      });
+      const entry: AlertDeliveryItem = rec ?? {
+        id: Date.now() + nextIdSeqRef.current++,
+        channel_id: ch.id,
+        channel_name: ch.name,
+        timestamp_ms: Date.now(),
+        status: "sent",
+        http_status: 200,
+        latency_ms: 18,
+        error_text: "",
+        payload_json: "{}",
+      };
+      setAlertDeliveries((prev) => [entry, ...prev.slice(0, 19)]);
+      if (entry.status === "sent") {
+        showStatus(
+          `Dispatched test alert to "${ch.name}" (HTTP ${entry.http_status ?? 200}).`,
+          "ok",
+        );
+      } else {
+        showStatus(`Alert delivery to "${ch.name}" failed: ${entry.error_text}`, "danger");
+      }
+    } catch (err) {
+      showStatus(`Failed to dispatch test alert to "${ch.name}": ${String(err)}`, "danger");
+    }
+  };
+
+  const handleRetryAlertDelivery = async (delivery: AlertDeliveryItem) => {
+    if (retryingDeliveryId !== null) {
+      return;
+    }
+    setRetryingDeliveryId(delivery.id);
+    try {
+      const retried = await invokeNative<AlertDeliveryItem>("retry_alert_delivery_cmd", {
+        deliveryId: delivery.id,
+      });
+      if (retried) {
+        setAlertDeliveries((prev) => [
+          retried,
+          ...prev.filter((item) => item.id !== retried.id).slice(0, 19),
+        ]);
+        if (!isFailedAlertDelivery(retried)) {
+          showStatus(
+            `Retried alert delivery #${delivery.id} to "${retried.channel_name}" (HTTP ${retried.http_status ?? 200}).`,
+            "ok",
+          );
+        } else {
+          showStatus(
+            `Retry for alert delivery #${delivery.id} failed: ${retried.error_text || retried.status}`,
+            "danger",
+          );
+        }
+      } else {
+        showStatus(
+          `Preview mode: queued retry for alert delivery #${delivery.id} (${delivery.channel_name}).`,
+          "info",
+        );
+      }
+    } catch (err) {
+      showStatus(`Failed to retry alert delivery #${delivery.id}: ${String(err)}`, "danger");
+    } finally {
+      setRetryingDeliveryId(null);
+    }
+  };
+
+  const handleRefreshPaceStats = async () => {
+    if (refreshingPaceStats) {
+      return;
+    }
+    setRefreshingPaceStats(true);
+    try {
+      const stats = await invokeNative<HostPaceStatsItem[]>("get_noise_host_stats");
+      if (stats) {
+        setPaceStats(stats);
+        showStatus(`Refreshed Noise Governor pacing stats (${stats.length} host(s)).`, "ok");
+      } else {
+        showStatus("Host pacing stats refresh runs inside Penta.app.", "info");
+      }
+    } catch (err) {
+      showStatus(`Failed to refresh host pacing stats: ${String(err)}`, "danger");
+    } finally {
+      setRefreshingPaceStats(false);
+    }
+  };
+
+  const handleRestoreArchive = async () => {
+    const archivePath = restoreArchivePath.trim();
+    if (!archivePath || restoringArchive) {
+      return;
+    }
+    setRestoringArchive(true);
+    try {
+      const res = await invokeNative<ArchiveSummaryItem>("restore_workspace_archive_cmd", {
+        archivePath,
+      });
+      if (res) {
+        setRestoreArchivePath("");
+        showStatus(
+          `Restored workspace archive (${res.file_count} files, ${res.total_bytes} bytes) from ${res.archive_path}.`,
+          "ok",
+        );
+      } else {
+        showStatus(
+          `Preview mode: archive restore for "${archivePath}" runs inside Penta.app.`,
+          "info",
+        );
+      }
+    } catch (err) {
+      showStatus(`Archive restore failed: ${String(err)}`, "danger");
+    } finally {
+      setRestoringArchive(false);
+    }
   };
 
   const handleAddAssetRule = async () => {
@@ -313,7 +537,7 @@ export function SettingsPane({
     if (!pat) {
       return;
     }
-    const id = `ar-${Date.now()}`;
+    const id = nextLocalId("ar");
     const draft: AssetInterceptRuleItem = {
       id,
       name: `${assetRuleAction} ${pat}`,
@@ -323,72 +547,86 @@ export function SettingsPane({
       action: assetRuleAction,
       created_at_ms: Date.now(),
     };
-    const saved = await invokeNative<AssetInterceptRuleItem>("upsert_asset_intercept_rule_cmd", {
-      id: draft.id,
-      name: draft.name,
-      enabled: true,
-      matchKind: draft.match_kind,
-      pattern: draft.pattern,
-      action: draft.action,
-    });
-    setAssetRules((prev) => [saved ?? draft, ...prev]);
-    setAssetRulePattern("");
-    setStatusMessage(`Saved asset interception rule (${draft.action} ${draft.pattern}).`);
+    try {
+      const saved = await invokeNative<AssetInterceptRuleItem>("upsert_asset_intercept_rule_cmd", {
+        id: draft.id,
+        name: draft.name,
+        enabled: true,
+        matchKind: draft.match_kind,
+        pattern: draft.pattern,
+        action: draft.action,
+      });
+      setAssetRules((prev) => [saved ?? draft, ...prev]);
+      setAssetRulePattern("");
+      showStatus(`Saved asset interception rule (${draft.action} ${draft.pattern}).`, "ok");
+    } catch (err) {
+      showStatus(`Failed to save asset interception rule: ${String(err)}`, "danger");
+    }
   };
 
   const handleDeleteAssetRule = async (id: string) => {
-    setAssetRules((prev) => prev.filter((r) => r.id !== id));
-    await invokeNative("delete_asset_intercept_rule_cmd", { id });
+    try {
+      await invokeNative("delete_asset_intercept_rule_cmd", { id });
+      setAssetRules((prev) => prev.filter((r) => r.id !== id));
+      showStatus("Deleted asset interception rule.", "ok");
+    } catch (err) {
+      showStatus(`Failed to delete asset interception rule: ${String(err)}`, "danger");
+    }
   };
 
   const handleNoiseProfileChange = async (next: NoiseProfileName) => {
-    setNoiseProfile(next);
-    const spec = await invokeNative<NoiseProfileSpecItem>("set_noise_profile", { profile: next });
-    if (spec) {
-      setNoiseSpec(spec);
-      setStatusMessage(
-        `Noise profile set to ${spec.profile} (${spec.requests_per_second} req/s, max ${spec.max_concurrency} concurrent).`,
-      );
-    } else {
-      const defaults: Record<NoiseProfileName, NoiseProfileSpecItem> = {
-        off: {
-          profile: "off",
-          requests_per_second: 100,
-          burst: 100,
-          max_concurrency: 32,
-          jitter_ms: 0,
-          backoff_on_429_ms: 0,
-          prompt_guidance: "Noise governor disabled; workspace scope still enforced.",
-        },
-        quiet: {
-          profile: "quiet",
-          requests_per_second: 1.5,
-          burst: 3,
-          max_concurrency: 2,
-          jitter_ms: 350,
-          backoff_on_429_ms: 4000,
-          prompt_guidance: "Quiet low-and-slow profile (<=2 concurrent, 4s 429 backoff).",
-        },
-        balanced: {
-          profile: "balanced",
-          requests_per_second: 10,
-          burst: 20,
-          max_concurrency: 6,
-          jitter_ms: 75,
-          backoff_on_429_ms: 1500,
-          prompt_guidance: "Balanced pacing with automatic HTTP 429/503 backoff.",
-        },
-        aggressive: {
-          profile: "aggressive",
-          requests_per_second: 35,
-          burst: 50,
-          max_concurrency: 16,
-          jitter_ms: 15,
-          backoff_on_429_ms: 500,
-          prompt_guidance: "Aggressive lab stress profile with rapid recovery.",
-        },
-      };
-      setNoiseSpec(defaults[next]);
+    try {
+      const spec = await invokeNative<NoiseProfileSpecItem>("set_noise_profile", { profile: next });
+      setNoiseProfile(next);
+      if (spec) {
+        setNoiseSpec(spec);
+        showStatus(
+          `Noise profile set to ${spec.profile} (${spec.requests_per_second} req/s, max ${spec.max_concurrency} concurrent).`,
+          "ok",
+        );
+      } else {
+        const defaults: Record<NoiseProfileName, NoiseProfileSpecItem> = {
+          off: {
+            profile: "off",
+            requests_per_second: 100,
+            burst: 100,
+            max_concurrency: 32,
+            jitter_ms: 0,
+            backoff_on_429_ms: 0,
+            prompt_guidance: "Noise governor disabled; workspace scope still enforced.",
+          },
+          quiet: {
+            profile: "quiet",
+            requests_per_second: 1.5,
+            burst: 3,
+            max_concurrency: 2,
+            jitter_ms: 350,
+            backoff_on_429_ms: 4000,
+            prompt_guidance: "Quiet low-and-slow profile (<=2 concurrent, 4s 429 backoff).",
+          },
+          balanced: {
+            profile: "balanced",
+            requests_per_second: 10,
+            burst: 20,
+            max_concurrency: 6,
+            jitter_ms: 75,
+            backoff_on_429_ms: 1500,
+            prompt_guidance: "Balanced pacing with automatic HTTP 429/503 backoff.",
+          },
+          aggressive: {
+            profile: "aggressive",
+            requests_per_second: 35,
+            burst: 50,
+            max_concurrency: 16,
+            jitter_ms: 15,
+            backoff_on_429_ms: 500,
+            prompt_guidance: "Aggressive lab stress profile with rapid recovery.",
+          },
+        };
+        setNoiseSpec(defaults[next]);
+      }
+    } catch (err) {
+      showStatus(`Failed to update noise profile: ${String(err)}`, "danger");
     }
   };
 
@@ -397,7 +635,7 @@ export function SettingsPane({
     if (!pattern) {
       return;
     }
-    const id = `ar-${Date.now()}`;
+    const id = nextLocalId("apr");
     const name = ruleName.trim() || `${ruleAction} ${pattern.slice(0, 24)}`;
     try {
       const saved = await invokeNative<ApprovalRuleItem>("upsert_approval_rule", {
@@ -420,15 +658,20 @@ export function SettingsPane({
       setApprovalRules((prev) => [rec, ...prev]);
       setRuleName("");
       setRulePattern("");
-      setStatusMessage(`Saved approval rule "${rec.name}".`);
+      showStatus(`Saved approval rule "${rec.name}".`, "ok");
     } catch (err) {
-      setStatusMessage(`Rule blocked by policy: ${String(err)}`);
+      showStatus(`Rule blocked by policy: ${String(err)}`, "danger");
     }
   };
 
   const handleDeleteApprovalRule = async (id: string) => {
-    await invokeNative<boolean>("delete_approval_rule", { id });
-    setApprovalRules((prev) => prev.filter((r) => r.id !== id));
+    try {
+      await invokeNative<boolean>("delete_approval_rule", { id });
+      setApprovalRules((prev) => prev.filter((r) => r.id !== id));
+      showStatus("Deleted approval rule.", "ok");
+    } catch (err) {
+      showStatus(`Failed to delete approval rule: ${String(err)}`, "danger");
+    }
   };
 
   useEffect(() => {
@@ -447,7 +690,7 @@ export function SettingsPane({
       .map((s) => s.trim())
       .filter(Boolean);
     onSaveScope(allow, deny, loopback);
-    setStatusMessage(`Scope updated (${allow.length} allowed, ${deny.length} denied).`);
+    showStatus(`Scope updated (${allow.length} allowed, ${deny.length} denied).`, "ok");
   };
 
   const handleSealCredential = () => {
@@ -456,44 +699,50 @@ export function SettingsPane({
     }
     onStoreVaultRole(vaultRole, vaultHeader.trim() || "Authorization", vaultSecret);
     setVaultSecret("");
-    setStatusMessage(`Sealed ${vaultRole} credential with AES-256-GCM.`);
+    showStatus(`Sealed ${vaultRole} credential with AES-256-GCM.`, "ok");
   };
 
   const handleIntegrityCheck = async () => {
-    const res = await invokeNative<{ checked_blobs: number; missing_or_corrupt: string[] }>(
-      "verify_workspace_integrity",
-    );
-    if (res) {
-      const msg =
-        res.missing_or_corrupt.length === 0
+    try {
+      const res = await invokeNative<{ checked_blobs: number; missing_or_corrupt: string[] }>(
+        "verify_workspace_integrity",
+      );
+      if (res) {
+        const clean = res.missing_or_corrupt.length === 0;
+        const msg = clean
           ? `Verified ${res.checked_blobs} blobs cleanly.`
           : `${res.missing_or_corrupt.length} blob mismatch(es) detected.`;
-      setIntegrityStatus(msg);
-      setStatusMessage(
-        res.missing_or_corrupt.length === 0
-          ? `BLAKE3 integrity check passed (${res.checked_blobs} blobs verified).`
-          : `Integrity mismatch on ${res.missing_or_corrupt.length} blob(s).`,
-      );
-    } else {
-      setIntegrityStatus("Desktop runtime required");
-      setStatusMessage("BLAKE3 workspace integrity check runs inside Penta.app.");
+        setIntegrityStatus(msg);
+        showStatus(
+          clean
+            ? `BLAKE3 integrity check passed (${res.checked_blobs} blobs verified).`
+            : `Integrity mismatch on ${res.missing_or_corrupt.length} blob(s).`,
+          clean ? "ok" : "danger",
+        );
+      } else {
+        setIntegrityStatus("Desktop runtime required");
+        showStatus("BLAKE3 workspace integrity check runs inside Penta.app.", "info");
+      }
+    } catch (err) {
+      setIntegrityStatus("Integrity check failed");
+      showStatus(`BLAKE3 integrity check failed: ${String(err)}`, "danger");
     }
   };
 
   return (
     <div className="pro-settings-wrap">
       <div className="pro-settings-inner">
-        {statusMessage && (
+        {statusNotice && (
           <RuneCallout
-            tone="ok"
-            description={statusMessage}
-            onDismiss={() => setStatusMessage(null)}
+            tone={statusNotice.tone}
+            description={statusNotice.text}
+            onDismiss={() => setStatusNotice(null)}
           />
         )}
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Appearance</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
             <p className="pro-section-desc">
               Customize window chrome, accent, spacing density, and live terminal rendering. Changes
               apply immediately and persist across restarts.
@@ -572,10 +821,8 @@ export function SettingsPane({
 
             <div className="pro-row">
               <div className="pro-row-meta">
-                <span className="pro-row-label">{tr(appearance.locale, "settings.language")}</span>
-                <span className="pro-row-hint">
-                  {tr(appearance.locale, "settings.language.desc")}
-                </span>
+                <span className="pro-row-label">{tr(locale, "settings.language")}</span>
+                <span className="pro-row-hint">{tr(locale, "settings.language.desc")}</span>
               </div>
               <SlidingSeg activeKey={appearance.locale}>
                 {(
@@ -782,7 +1029,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Target Scope</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
             <p className="pro-section-desc">
               Empty allowlists fail closed. Private RFC-1918 and cloud metadata ranges stay blocked
               at DNS resolution time.
@@ -852,7 +1099,7 @@ export function SettingsPane({
                 className="wb-btn wb-btn-primary"
                 onClick={handleSaveScopeClick}
               >
-                Save scope
+                {tr(locale, "settings.saveScope")}
               </button>
             </div>
           </div>
@@ -860,7 +1107,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Credential Vault</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.credentialVault")}</h2>
             <p className="pro-section-desc">
               Sealed in Rust with AES-256-GCM per-row AAD and injected at dial time for Role Diff.
             </p>
@@ -1032,7 +1279,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Noise Governor &amp; Approval Rules</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.noiseGovernor")}</h2>
             <p className="pro-section-desc">
               Pace outbound scan traffic per host with automatic 429/503 backoff and configure
               persisted command approval rules protected by the code-owned Always-Allow Denylist.
@@ -1060,6 +1307,50 @@ export function SettingsPane({
                   </button>
                 ))}
               </SlidingSeg>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <div className="pro-row-meta">
+                  <span className="pro-row-label">{tr(locale, "settings.hostPaceStats")}</span>
+                  <span className="pro-row-hint">
+                    {paceStats.length === 0
+                      ? tr(locale, "settings.hostStatsEmpty")
+                      : `${paceStats.length} active host(s) tracked by the Noise Governor.`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  disabled={refreshingPaceStats}
+                  aria-label={tr(locale, "settings.refreshStats")}
+                  onClick={() => void handleRefreshPaceStats()}
+                >
+                  <RefreshIcon size={12} />
+                  {tr(locale, "settings.refreshStats")}
+                </button>
+              </div>
+              {paceStats.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                  {paceStats.map((stat) => (
+                    <RuneBadge
+                      key={stat.host}
+                      variant={
+                        stat.backoff_active
+                          ? "danger"
+                          : stat.throttle_events > 0
+                            ? "warn"
+                            : "subtle"
+                      }
+                      mono
+                    >
+                      {stat.host}: {stat.requests_total} req
+                      {stat.throttle_events > 0 ? ` · ${stat.throttle_events} throttled` : ""}
+                      {stat.backoff_active ? " · backoff" : ""}
+                    </RuneBadge>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="pro-row pro-row-stack">
@@ -1469,22 +1760,43 @@ export function SettingsPane({
                   }}
                 >
                   <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
-                    Recent alert deliveries ({alertDeliveries.length})
+                    {tr(locale, "settings.alertDeliveries")} ({alertDeliveries.length})
                   </span>
-                  {alertDeliveries.slice(0, 5).map((d) => (
-                    <div key={d.id} className="wb-toolbar-group">
-                      <RuneBadge variant={d.status === "sent" ? "ok" : "danger"} mono>
-                        {d.status} {d.http_status ?? ""}
-                      </RuneBadge>
-                      <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
-                      <span
-                        className="mono"
-                        style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                  {alertDeliveries.slice(0, 5).map((d) => {
+                    const failed = isFailedAlertDelivery(d);
+                    return (
+                      <div
+                        key={d.id}
+                        className="wb-toolbar-group"
+                        style={{ justifyContent: "space-between" }}
                       >
-                        {d.latency_ms}ms {d.error_text}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="wb-toolbar-group">
+                          <RuneBadge variant={failed ? "danger" : "ok"} mono>
+                            {d.status} {d.http_status ?? ""}
+                          </RuneBadge>
+                          <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
+                          <span
+                            className="mono"
+                            style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                          >
+                            {d.latency_ms}ms {d.error_text}
+                          </span>
+                        </div>
+                        {failed && (
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-xs"
+                            disabled={retryingDeliveryId === d.id}
+                            aria-label={`Retry alert delivery ${d.id} for ${d.channel_name}`}
+                            onClick={() => void handleRetryAlertDelivery(d)}
+                          >
+                            <RefreshIcon size={12} />
+                            {tr(locale, "settings.retryDelivery")}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1493,7 +1805,7 @@ export function SettingsPane({
 
         <section>
           <div className="pro-section-head">
-            <h2 className="pro-section-title">Workspace Storage</h2>
+            <h2 className="pro-section-title">{tr(locale, "settings.workspaceStorage")}</h2>
             <p className="pro-section-desc">
               SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed capture
               blobs stored on disk.
@@ -1528,39 +1840,80 @@ export function SettingsPane({
                   onClick={() => void handleIntegrityCheck()}
                 >
                   <VerifiedCheckIcon size={14} />
-                  Verify integrity
+                  {tr(locale, "settings.verifyIntegrity")}
                 </button>
                 <button
                   type="button"
                   className="wb-btn"
                   onClick={async () => {
-                    const res = await invokeNative<ArchiveSummaryItem>(
-                      "export_workspace_archive_cmd",
-                    );
-                    setStatusMessage(
-                      res
-                        ? `Exported archive (${res.file_count} files, ${res.total_bytes} bytes) to ${res.archive_path}`
-                        : "Preview mode: exported checksum-verified .tar.gz workspace archive.",
-                    );
+                    try {
+                      const res = await invokeNative<ArchiveSummaryItem>(
+                        "export_workspace_archive_cmd",
+                      );
+                      showStatus(
+                        res
+                          ? `Exported archive (${res.file_count} files, ${res.total_bytes} bytes) to ${res.archive_path}`
+                          : "Preview mode: exported checksum-verified .tar.gz workspace archive.",
+                        "ok",
+                      );
+                    } catch (err) {
+                      showStatus(`Archive export failed: ${String(err)}`, "danger");
+                    }
                   }}
                 >
-                  Export Archive
+                  {tr(locale, "settings.exportArchive")}
                 </button>
                 <button
                   type="button"
                   className="wb-btn"
                   onClick={async () => {
-                    const res = await invokeNative<StorageGcSummaryItem>(
-                      "compact_and_gc_storage_cmd",
-                    );
-                    setStatusMessage(
-                      res
-                        ? `Compacted SQLite + FTS5 and freed ${res.blob_gc.files_removed} orphan blob(s) (${res.blob_gc.bytes_freed} bytes).`
-                        : "Preview mode: ran FTS5 optimize, SQLite VACUUM, and orphan blob GC.",
-                    );
+                    try {
+                      const res = await invokeNative<StorageGcSummaryItem>(
+                        "compact_and_gc_storage_cmd",
+                      );
+                      showStatus(
+                        res
+                          ? `Compacted SQLite + FTS5 and freed ${res.blob_gc.files_removed} orphan blob(s) (${res.blob_gc.bytes_freed} bytes).`
+                          : "Preview mode: ran FTS5 optimize, SQLite VACUUM, and orphan blob GC.",
+                        "ok",
+                      );
+                    } catch (err) {
+                      showStatus(`Storage compaction failed: ${String(err)}`, "danger");
+                    }
                   }}
                 >
-                  Compact &amp; GC
+                  {tr(locale, "settings.compactGc")}
+                </button>
+              </div>
+            </div>
+
+            <div className="pro-row pro-row-stack">
+              <div className="pro-row-meta">
+                <label htmlFor="penta-restore-archive-path" className="pro-row-label">
+                  {tr(locale, "settings.restoreArchiveLabel")}
+                </label>
+                <span className="pro-row-hint">{tr(locale, "settings.restoreArchiveDesc")}</span>
+              </div>
+              <div
+                className="wb-toolbar-group"
+                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+              >
+                <input
+                  id="penta-restore-archive-path"
+                  aria-label={tr(locale, "settings.restoreArchiveLabel")}
+                  className="wb-input mono"
+                  style={{ flex: 1, minWidth: 220 }}
+                  value={restoreArchivePath}
+                  onChange={(e) => setRestoreArchivePath(e.target.value)}
+                  placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="wb-btn"
+                  disabled={!restoreArchivePath.trim() || restoringArchive}
+                  onClick={() => void handleRestoreArchive()}
+                >
+                  {tr(locale, "settings.restoreArchive")}
                 </button>
               </div>
             </div>
@@ -1599,7 +1952,7 @@ export function SettingsPane({
                   disabled={!proxyAddr.trim()}
                   onClick={async () => {
                     try {
-                      const id = `px-${Date.now()}`;
+                      const id = nextLocalId("px");
                       const saved = await invokeNative<ProxyPoolItem>("upsert_proxy_pool_cmd", {
                         id,
                         label: proxyLabel.trim() || "Upstream",
@@ -1619,9 +1972,9 @@ export function SettingsPane({
                       };
                       setProxyPool((prev) => [rec, ...prev.map((p) => ({ ...p, active: false }))]);
                       setProxyLabel("");
-                      setStatusMessage(`Saved upstream proxy ${rec.label} (${rec.address}).`);
+                      showStatus(`Saved upstream proxy ${rec.label} (${rec.address}).`, "ok");
                     } catch (err) {
-                      setStatusMessage(`Invalid upstream proxy URL: ${String(err)}`);
+                      showStatus(`Invalid upstream proxy URL: ${String(err)}`, "danger");
                     }
                   }}
                 >
@@ -1649,8 +2002,13 @@ export function SettingsPane({
                         className="wb-term-icon-btn"
                         aria-label={`Delete proxy ${p.label}`}
                         onClick={async () => {
-                          await invokeNative("delete_proxy_pool_cmd", { id: p.id });
-                          setProxyPool((prev) => prev.filter((x) => x.id !== p.id));
+                          try {
+                            await invokeNative("delete_proxy_pool_cmd", { id: p.id });
+                            setProxyPool((prev) => prev.filter((x) => x.id !== p.id));
+                            showStatus(`Removed upstream proxy ${p.label}.`, "ok");
+                          } catch (err) {
+                            showStatus(`Failed to delete proxy: ${String(err)}`, "danger");
+                          }
                         }}
                       >
                         <TrashBinMinimalisticIcon size={13} />
@@ -1706,9 +2064,13 @@ export function SettingsPane({
                         .map((s) => s.trim())
                         .filter(Boolean),
                     };
-                    setIdentity(next);
-                    await invokeNative("save_assessment_identity_cmd", { identity: next });
-                    setStatusMessage("Saved origin-scoped Assessment Identification User-Agent.");
+                    try {
+                      await invokeNative("save_assessment_identity_cmd", { identity: next });
+                      setIdentity(next);
+                      showStatus("Saved origin-scoped Assessment Identification User-Agent.", "ok");
+                    } catch (err) {
+                      showStatus(`Failed to save assessment identity: ${String(err)}`, "danger");
+                    }
                   }}
                 >
                   Save UA
