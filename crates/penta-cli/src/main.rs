@@ -820,6 +820,14 @@ fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    if let Ok(path_meta) = fs::metadata(path)
+        && path_meta.is_dir()
+    {
+        return Err(format!(
+            "refusing to read directory '{}' as a file",
+            path.display()
+        ));
+    }
     let file =
         fs::File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let meta = file
