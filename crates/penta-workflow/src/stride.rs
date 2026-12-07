@@ -1109,6 +1109,19 @@ fn build_atlas_checklist(
     items
 }
 
+fn format_preescaped_markdown_cell(preescaped: &str) -> String {
+    let mut out = String::with_capacity(preescaped.len());
+    for ch in preescaped.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '|' => out.push_str("\\|"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn render_summary_markdown(
     safe_system_name: &str,
     has_ai_components: bool,
@@ -1134,7 +1147,7 @@ fn render_summary_markdown(
             } else {
                 "no"
             },
-            sanitize_mermaid_label(&item.title),
+            format_preescaped_markdown_cell(&item.title),
         ));
     }
 
@@ -1150,7 +1163,7 @@ fn render_summary_markdown(
                 item.technique_name,
                 item.severity.as_str(),
                 sanitize_mermaid_label(&item.component_id),
-                sanitize_mermaid_label(&item.title),
+                format_preescaped_markdown_cell(&item.title),
             ));
         }
     }
@@ -1421,6 +1434,61 @@ mod tests {
         assert!(report.mermaid_dfd.contains("n_end["));
         assert!(report.mermaid_dfd.contains("n_123api["));
         assert!(!report.summary_markdown.contains("<script>"));
+        assert!(report.summary_markdown.contains("&lt;script&gt;"));
+        assert!(!report.summary_markdown.contains("&amp;lt"));
+        assert!(!report.summary_markdown.contains("&amp;amp"));
+        Ok(())
+    }
+
+    #[test]
+    fn summary_markdown_does_not_double_escape_stride_or_atlas_titles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let arch = SystemArchitectureInput {
+            system_name: "R&D <Portal>".to_string(),
+            components: vec![
+                ArchitectureComponent {
+                    id: "api".to_string(),
+                    name: "Auth & Billing <API>".to_string(),
+                    kind: ComponentKind::WebApi,
+                    trust_zone: "dmz".to_string(),
+                    handles_pii: false,
+                    handles_secrets: false,
+                },
+                ArchitectureComponent {
+                    id: "agent".to_string(),
+                    name: "Triage & Search <Agent>".to_string(),
+                    kind: ComponentKind::LlmAgent,
+                    trust_zone: "ai".to_string(),
+                    handles_pii: false,
+                    handles_secrets: false,
+                },
+            ],
+            flows: vec![DataFlow {
+                id: "f1".to_string(),
+                from: "api".to_string(),
+                to: "agent".to_string(),
+                label: "Prompt & Context <xml>".to_string(),
+                crosses_trust_boundary: true,
+                authenticated: true,
+                tls_encrypted: true,
+            }],
+        };
+
+        let report = generate_stride_atlas_threat_model(&arch)?;
+        assert!(
+            report
+                .summary_markdown
+                .contains("Prompt &amp; Context &lt;xml&gt;")
+        );
+        assert!(
+            report
+                .summary_markdown
+                .contains("Triage &amp; Search &lt;Agent&gt;")
+        );
+        assert!(!report.summary_markdown.contains("&amp;amp"));
+        assert!(!report.summary_markdown.contains("&amp;lt"));
+        assert!(!report.summary_markdown.contains("<xml>"));
+        assert!(!report.summary_markdown.contains("<Agent>"));
         Ok(())
     }
 

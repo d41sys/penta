@@ -11,7 +11,7 @@ use penta_core::triage::{
     compute_triage_priority, escape_html, evaluate_sla_staleness, export_triage_queue_csv,
     export_triage_queue_html, export_triage_queue_markdown, parse_bugcrowd_json,
     parse_hackerone_json, parse_intake_json, parse_sarif_json, sanitize_csv_cell,
-    validate_safe_reference_url,
+    sanitize_markdown_cell, validate_safe_reference_url,
 };
 
 #[test]
@@ -529,7 +529,7 @@ fn neutralizes_adversarial_ssrf_xss_and_csv_formula_injection()
     assert!(!md.contains("<script>"));
     assert!(!md.contains("javascript:"));
     assert!(!md.contains("169.254.169.254"));
-    assert!(md.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(md.contains("&lt;script&gt;alert\\(1\\)&lt;/script&gt;"));
 
     let html = export_triage_queue_html(&queue);
     assert!(!html.contains("<script>"));
@@ -541,5 +541,92 @@ fn neutralizes_adversarial_ssrf_xss_and_csv_formula_injection()
         "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
     );
 
+    Ok(())
+}
+
+#[test]
+fn rejects_overflowing_and_malformed_iso8601_timestamps_without_panic() {
+    for bad_ts in [
+        "999999999999-01-01",
+        "99999999999999999-01-01",
+        "0000-01-01",
+        "+2026-01-01",
+        "2026-+1-01",
+        "2026-01-01T+1:00:00Z",
+        "2026-01-01T12:00:00.abcZ",
+    ] {
+        let payload = serde_json::json!({
+            "id": "H1-TS-OVERFLOW",
+            "title": "Timestamp boundary test",
+            "severity_rating": "high",
+            "submitted_at": bad_ts
+        })
+        .to_string();
+        assert!(
+            matches!(
+                parse_hackerone_json(&payload),
+                Err(TriageError::InvalidTimestamp(_))
+            ),
+            "expected InvalidTimestamp for '{bad_ts}'"
+        );
+    }
+}
+
+#[test]
+fn escapes_markdown_links_images_and_backslash_pipe_breakout()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(sanitize_markdown_cell(r"a\|b"), r"a\\\|b");
+    assert_eq!(
+        sanitize_markdown_cell("[Click PoC](javascript:alert(1))"),
+        r"\[Click PoC\]\(javascript:alert\(1\)\)"
+    );
+    assert_eq!(
+        sanitize_markdown_cell("![img](http://169.254.169.254/latest/meta-data/)"),
+        r"!\[img\]\(http://169.254.169.254/latest/meta-data/\)"
+    );
+
+    let payload = serde_json::json!([
+        {
+            "id": r"a\|b",
+            "title": "[Click PoC](javascript:alert(1))",
+            "severity_rating": "high",
+            "submitted_at": 1_770_000_000i64
+        },
+        {
+            "id": "H1-MD-IMG",
+            "title": "![img](http://169.254.169.254/latest/meta-data/)",
+            "severity_rating": "medium",
+            "submitted_at": 1_770_000_000i64
+        }
+    ])
+    .to_string();
+
+    let findings = parse_hackerone_json(&payload)?;
+    let queue = build_triage_queue(findings, 1_770_086_400, &SlaPolicy::default())?;
+    let md = export_triage_queue_markdown(&queue);
+
+    assert!(md.contains(r"a\\\|b"));
+    assert!(md.contains(r"\[Click PoC\]\(javascript:alert\(1\)\)"));
+    assert!(md.contains(r"!\[img\]\(http://169.254.169.254/latest/meta-data/\)"));
+    assert!(!md.contains("[Click PoC](javascript:"));
+    assert!(!md.contains("![img](http://"));
+    Ok(())
+}
+
+#[test]
+fn enforces_epss_score_serde_bounds_and_strict_url_port_digits()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(serde_json::from_str::<EpssScore>("99.0").is_err());
+    assert!(serde_json::from_str::<EpssScore>("-0.1").is_err());
+    assert!(EpssScore::try_from(99.0).is_err());
+    assert!(EpssScore::try_from(f64::NAN).is_err());
+    assert!(EpssScore::try_from(f64::INFINITY).is_err());
+
+    let valid: EpssScore = serde_json::from_str("0.75")?;
+    assert_eq!(valid.value(), 0.75);
+    assert_eq!(serde_json::to_string(&valid)?, "0.75");
+
+    assert!(validate_safe_reference_url("https://app.example.com:+80/path").is_err());
+    assert!(validate_safe_reference_url("https://app.example.com:443/path").is_ok());
     Ok(())
 }

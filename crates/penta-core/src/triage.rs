@@ -161,7 +161,16 @@ impl fmt::Display for PriorityTier {
 
 /// Validated FIRST EPSS probability in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64")]
 pub struct EpssScore(f64);
+
+impl TryFrom<f64> for EpssScore {
+    type Error = TriageError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
 
 impl EpssScore {
     /// Validate and construct an EPSS score in `0.0..=1.0`, rejecting `NaN`, `±Inf`,
@@ -364,7 +373,7 @@ fn needs_csv_formula_prefix(raw: &str) -> bool {
 }
 
 /// Sanitize untrusted text for inclusion in a Markdown table cell (XSS-escaped, single-line,
-/// pipe and backtick escaped).
+/// Markdown link/image/code/table-pipe metacharacters escaped).
 #[must_use]
 pub fn sanitize_markdown_cell(raw: &str) -> String {
     let html_safe = escape_html(raw);
@@ -372,6 +381,11 @@ pub fn sanitize_markdown_cell(raw: &str) -> String {
     for ch in html_safe.chars() {
         match ch {
             '\r' | '\n' | '\t' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
             '|' => out.push_str("\\|"),
             '`' => out.push_str("\\`"),
             c if c.is_control() => {}
@@ -450,6 +464,12 @@ pub fn validate_safe_reference_url(raw: &str) -> Result<String, TriageError> {
         })?;
 
     if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TriageError::UnsafeUrl {
+                url: truncate_chars(trimmed, 64),
+                reason: format!("invalid TCP port '{port_str}'"),
+            });
+        }
         let port: u16 = port_str.parse().map_err(|_| TriageError::UnsafeUrl {
             url: truncate_chars(trimmed, 64),
             reason: format!("invalid TCP port '{port_str}'"),
@@ -1797,6 +1817,10 @@ fn parse_optional_timestamp(val: Option<&Value>) -> Result<Option<i64>, TriageEr
     }
 }
 
+fn is_ascii_digits(s: &str, len_range: std::ops::RangeInclusive<usize>) -> bool {
+    len_range.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Parse UTC ISO-8601 date/time (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[.fff]Z`) into Unix epoch seconds.
 fn parse_iso8601_utc(raw: &str) -> Option<i64> {
     let (date_part, time_part) = match raw.split_once('T').or_else(|| raw.split_once(' ')) {
@@ -1804,10 +1828,20 @@ fn parse_iso8601_utc(raw: &str) -> Option<i64> {
         None => (raw, None),
     };
     let mut d_parts = date_part.split('-');
-    let year: i64 = d_parts.next()?.parse().ok()?;
-    let month: u32 = d_parts.next()?.parse().ok()?;
-    let day: u32 = d_parts.next()?.parse().ok()?;
-    if d_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year_str = d_parts.next()?;
+    let month_str = d_parts.next()?;
+    let day_str = d_parts.next()?;
+    if d_parts.next().is_some()
+        || !is_ascii_digits(year_str, 4..=4)
+        || !is_ascii_digits(month_str, 1..=2)
+        || !is_ascii_digits(day_str, 1..=2)
+    {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     if day > days_in_month(year, month) {
@@ -1819,12 +1853,30 @@ fn parse_iso8601_utc(raw: &str) -> Option<i64> {
             .strip_suffix('Z')
             .or_else(|| tp.strip_suffix('z'))
             .or_else(|| tp.strip_suffix("+00:00"))?;
-        let core = stripped.split('.').next()?;
+        let (core, frac_opt) = match stripped.split_once('.') {
+            Some((c, f)) => (c, Some(f)),
+            None => (stripped, None),
+        };
+        if let Some(frac) = frac_opt
+            && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
         let mut t_parts = core.split(':');
-        let h: u32 = t_parts.next()?.parse().ok()?;
-        let m: u32 = t_parts.next()?.parse().ok()?;
-        let s: u32 = t_parts.next()?.parse().ok()?;
-        if t_parts.next().is_some() || h > 23 || m > 59 || s > 60 {
+        let h_str = t_parts.next()?;
+        let m_str = t_parts.next()?;
+        let s_str = t_parts.next()?;
+        if t_parts.next().is_some()
+            || !is_ascii_digits(h_str, 1..=2)
+            || !is_ascii_digits(m_str, 1..=2)
+            || !is_ascii_digits(s_str, 1..=2)
+        {
+            return None;
+        }
+        let h: u32 = h_str.parse().ok()?;
+        let m: u32 = m_str.parse().ok()?;
+        let s: u32 = s_str.parse().ok()?;
+        if h > 23 || m > 59 || s > 60 {
             return None;
         }
         (h, m, s.min(59))
@@ -1832,13 +1884,11 @@ fn parse_iso8601_utc(raw: &str) -> Option<i64> {
         (0, 0, 0)
     };
 
-    let days = days_from_civil(year, month, day);
-    Some(
-        days * SECONDS_PER_DAY
-            + i64::from(hour) * 3600
-            + i64::from(minute) * 60
-            + i64::from(second),
-    )
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(SECONDS_PER_DAY)?
+        .checked_add(i64::from(hour).checked_mul(3600)?)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -1856,13 +1906,29 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let y = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let m = i64::from(month);
     let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let m_adj = if m > 2 {
+        m.checked_sub(3)?
+    } else {
+        m.checked_add(9)?
+    };
+    let doy = 153_i64
+        .checked_mul(m_adj)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(d)?
+        .checked_sub(1)?;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
