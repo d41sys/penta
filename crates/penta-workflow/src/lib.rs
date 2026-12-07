@@ -7,6 +7,7 @@ pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod spec;
+pub mod variant;
 
 pub use bench::{BenchmarkCheckResult, BenchmarkReport, run_regression_benchmark};
 pub use catalog::{builtin_workflows, find_builtin_workflow};
@@ -32,4 +33,15 @@ pub use engine::{
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,
+};
+pub use variant::{
+    AssetEndpointMatch, HttpMethod, MAX_LINE_SCAN_BYTES, MAX_ROUTE_PATH_LEN, MAX_ROUTES_PER_FILE,
+    MAX_ROUTES_PER_REPO, MAX_RULE_ID_LEN, MAX_RULES_PER_FILE, MAX_SNIPPET_BYTES, MAX_SWEEP_FILES,
+    MAX_VARIANT_MATCHES, MAX_YAML_RULE_BYTES, OpengrepPatternClause, OpengrepRuleFile,
+    OpengrepRuleMetadata, OpengrepRuleSpec, OpengrepVariantRule, RouteCorrelation, RouteFramework,
+    RouteJumpIndex, SourceJumpTarget, SourceRoute, TrafficRouteMatch, VariantError,
+    VariantFindingInput, VariantMatch, VariantSinkKind, VariantSweepReport,
+    build_opengrep_cli_args, correlate_routes_with_blackbox, extract_routes_from_repo,
+    extract_routes_from_source, generate_opengrep_variant_rule, normalize_concrete_path,
+    normalize_route_template, parse_opengrep_rule_yaml, run_local_variant_sweep,
 };
