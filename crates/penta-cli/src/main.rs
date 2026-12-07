@@ -2561,13 +2561,46 @@ fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
     serve_mcp_stream(stdin.lock(), stdout.lock(), &store)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match execute_with_exit(cli).await {
-        Ok(code) => code,
-        Err(msg) => {
-            eprintln!("error: {msg}");
+fn main() -> ExitCode {
+    // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
+    // when parsing the full CLI tree and polling the top-level async dispatch future.
+    const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+    let handle = std::thread::Builder::new()
+        .name("penta-main".to_string())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(|| {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(CLI_STACK_BYTES)
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: failed to initialize async runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            rt.block_on(Box::pin(async {
+                let cli = Cli::parse();
+                match Box::pin(execute_with_exit(cli)).await {
+                    Ok(code) => code,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }))
+        });
+    match handle {
+        Ok(join) => match join.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("error: penta runtime thread panicked");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("error: failed to spawn runtime thread: {err}");
             ExitCode::FAILURE
         }
     }
