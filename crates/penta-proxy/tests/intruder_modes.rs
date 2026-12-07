@@ -1,0 +1,519 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use penta_core::WorkspaceStore;
+use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_proxy::intruder::{
+    IntruderConfig, IntruderMode, MAX_INTRUDER_REQUESTS, auto_mark_url_and_json_markers,
+    expand_intruder_requests, run_intruder_batch, try_expand_intruder_requests,
+};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedRequest {
+    method: String,
+    path_and_query: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+async fn start_recording_server() -> Result<
+    (SocketAddr, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>),
+    Box<dyn std::error::Error>,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rec = Arc::clone(&recorded_bg);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let rec = Arc::clone(&rec);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path_and_query = req
+                            .uri()
+                            .path_and_query()
+                            .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+                        let mut headers = BTreeMap::new();
+                        for (k, v) in req.headers() {
+                            if let Ok(val) = v.to_str() {
+                                headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+                            }
+                        }
+                        let body_bytes = match req.into_body().collect().await {
+                            Ok(collected) => collected.to_bytes(),
+                            Err(_) => Bytes::new(),
+                        };
+                        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                        if let Ok(mut guard) = rec.lock() {
+                            guard.push(RecordedRequest {
+                                method: method.clone(),
+                                path_and_query: path_and_query.clone(),
+                                headers,
+                                body: body.clone(),
+                            });
+                        }
+                        let payload = format!("{method}|{path_and_query}|{body}");
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    Ok((addr, recorded, handle))
+}
+
+fn fast_pacer() -> EgressPacer {
+    EgressPacer::new(PaceConfig {
+        requests_per_second: 1000.0,
+        burst: 1000.0,
+    })
+}
+
+fn snapshot_recorded(recorded: &Arc<Mutex<Vec<RecordedRequest>>>) -> Vec<RecordedRequest> {
+    recorded
+        .lock()
+        .map_or_else(|e| e.into_inner().clone(), |g| g.clone())
+}
+
+#[test]
+fn intruder_mode_serializes_as_snake_case() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(serde_json::to_string(&IntruderMode::Sniper)?, "\"sniper\"");
+    assert_eq!(
+        serde_json::to_string(&IntruderMode::BatteringRam)?,
+        "\"battering_ram\""
+    );
+    assert_eq!(
+        serde_json::to_string(&IntruderMode::Pitchfork)?,
+        "\"pitchfork\""
+    );
+    assert_eq!(
+        serde_json::to_string(&IntruderMode::ClusterBomb)?,
+        "\"cluster_bomb\""
+    );
+
+    assert_eq!(
+        serde_json::from_str::<IntruderMode>("\"battering_ram\"")?,
+        IntruderMode::BatteringRam
+    );
+    assert_eq!(
+        serde_json::from_str::<IntruderMode>("\"cluster_bomb\"")?,
+        IntruderMode::ClusterBomb
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn intruder_four_modes_execute_accurately_against_loopback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+
+    // 1. Sniper: steps list 0 across each marker position in turn, keeping defaults elsewhere
+    let sniper_cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/sniper/§defA§"),
+        headers: BTreeMap::new(),
+        body_template: "b=§defB§".to_string(),
+        mode: IntruderMode::Sniper,
+        payload_lists: vec![vec!["x".to_string(), "y".to_string()]],
+        max_requests: 20,
+    };
+    let sniper_res = run_intruder_batch(&sniper_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(sniper_res.total_sent, 4);
+    assert!(sniper_res.rows.iter().all(|r| r.status_code == Some(200)));
+
+    let sniper_seen: Vec<(String, String)> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| (r.path_and_query, r.body))
+        .collect();
+    assert_eq!(
+        sniper_seen,
+        vec![
+            ("/sniper/x".to_string(), "b=defB".to_string()),
+            ("/sniper/y".to_string(), "b=defB".to_string()),
+            ("/sniper/defA".to_string(), "b=x".to_string()),
+            ("/sniper/defA".to_string(), "b=y".to_string()),
+        ]
+    );
+
+    if let Ok(mut guard) = recorded.lock() {
+        guard.clear();
+    }
+
+    // 2. BatteringRam: puts the same payload into every marker simultaneously
+    let ram_cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/ram/§a§"),
+        headers: BTreeMap::from([("x-token".to_string(), "tok-§b§".to_string())]),
+        body_template: "{\"v\":\"§c§\"}".to_string(),
+        mode: IntruderMode::BatteringRam,
+        payload_lists: vec![vec!["one".to_string(), "two".to_string()]],
+        max_requests: 20,
+    };
+    let ram_res = run_intruder_batch(&ram_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(ram_res.total_sent, 2);
+    let ram_seen = snapshot_recorded(&recorded);
+    assert_eq!(ram_seen.len(), 2);
+    assert_eq!(ram_seen[0].path_and_query, "/ram/one");
+    assert_eq!(
+        ram_seen[0].headers.get("x-token").map(String::as_str),
+        Some("tok-one")
+    );
+    assert_eq!(ram_seen[0].body, "{\"v\":\"one\"}");
+    assert_eq!(ram_seen[1].path_and_query, "/ram/two");
+    assert_eq!(
+        ram_seen[1].headers.get("x-token").map(String::as_str),
+        Some("tok-two")
+    );
+    assert_eq!(ram_seen[1].body, "{\"v\":\"two\"}");
+
+    if let Ok(mut guard) = recorded.lock() {
+        guard.clear();
+    }
+
+    // 3. Pitchfork: zips lists in parallel up to shortest list length
+    let pitch_cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/pitch/§u§"),
+        headers: BTreeMap::new(),
+        body_template: "p=§p§".to_string(),
+        mode: IntruderMode::Pitchfork,
+        payload_lists: vec![
+            vec!["alice".to_string(), "bob".to_string(), "carol".to_string()],
+            vec!["10".to_string(), "20".to_string()],
+        ],
+        max_requests: 20,
+    };
+    let pitch_res = run_intruder_batch(&pitch_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(pitch_res.total_sent, 2);
+    let pitch_seen: Vec<(String, String)> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| (r.path_and_query, r.body))
+        .collect();
+    assert_eq!(
+        pitch_seen,
+        vec![
+            ("/pitch/alice".to_string(), "p=10".to_string()),
+            ("/pitch/bob".to_string(), "p=20".to_string()),
+        ]
+    );
+
+    if let Ok(mut guard) = recorded.lock() {
+        guard.clear();
+    }
+
+    // 4. ClusterBomb: full cartesian product (2 x 3 = 6)
+    let cb_cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/cb/§u§"),
+        headers: BTreeMap::new(),
+        body_template: "id=§id§".to_string(),
+        mode: IntruderMode::ClusterBomb,
+        payload_lists: vec![
+            vec!["u1".to_string(), "u2".to_string()],
+            vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        ],
+        max_requests: 20,
+    };
+    let cb_res = run_intruder_batch(&cb_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(cb_res.total_sent, 6);
+    let cb_seen: Vec<(String, String)> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| (r.path_and_query, r.body))
+        .collect();
+    assert_eq!(
+        cb_seen,
+        vec![
+            ("/cb/u1".to_string(), "id=1".to_string()),
+            ("/cb/u1".to_string(), "id=2".to_string()),
+            ("/cb/u1".to_string(), "id=3".to_string()),
+            ("/cb/u2".to_string(), "id=1".to_string()),
+            ("/cb/u2".to_string(), "id=2".to_string()),
+            ("/cb/u2".to_string(), "id=3".to_string()),
+        ]
+    );
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+
+    // Case 1: exceeds per-config max_requests (4 x 4 = 16 > 10)
+    let small_cap_cfg = IntruderConfig {
+        method: "GET".to_string(),
+        url_template: format!("http://{addr}/cap/§a§/§b§"),
+        headers: BTreeMap::new(),
+        body_template: String::new(),
+        mode: IntruderMode::ClusterBomb,
+        payload_lists: vec![
+            vec!["1".into(), "2".into(), "3".into(), "4".into()],
+            vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        ],
+        max_requests: 10,
+    };
+    assert!(try_expand_intruder_requests(&small_cap_cfg).is_err());
+    assert!(expand_intruder_requests(&small_cap_cfg).is_empty());
+
+    let res = run_intruder_batch(&small_cap_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(res.total_sent, 0);
+    assert_eq!(res.rows.len(), 1);
+    assert!(res.rows[0].error.is_some());
+    assert!(snapshot_recorded(&recorded).is_empty());
+
+    // Case 2: astronomical combinatorial explosion (100^8) fails closed with zero OOM
+    let huge_list: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+    let oom_cfg = IntruderConfig {
+        method: "GET".to_string(),
+        url_template: format!("http://{addr}/§a§/§b§/§c§/§d§/§e§/§f§/§g§/§h§"),
+        headers: BTreeMap::new(),
+        body_template: String::new(),
+        mode: IntruderMode::ClusterBomb,
+        payload_lists: vec![huge_list; 8],
+        max_requests: MAX_INTRUDER_REQUESTS * 10,
+    };
+    let err = try_expand_intruder_requests(&oom_cfg);
+    assert!(err.is_err());
+    let oom_res = run_intruder_batch(&oom_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(oom_res.total_sent, 0);
+    assert!(snapshot_recorded(&recorded).is_empty());
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crlf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+
+    // Markers across method, URL, header value, and body via Pitchfork
+    let cfg = IntruderConfig {
+        method: "§GET§".to_string(),
+        url_template: format!("http://{addr}/api/§v1§"),
+        headers: BTreeMap::from([("X-Role".to_string(), "role-§guest§".to_string())]),
+        body_template: "payload=§init§".to_string(),
+        mode: IntruderMode::Pitchfork,
+        payload_lists: vec![
+            vec!["POST".to_string(), "PUT".to_string()],
+            vec!["items".to_string(), "orders".to_string()],
+            vec!["admin".to_string(), "auditor".to_string()],
+            vec!["alpha".to_string(), "beta".to_string()],
+        ],
+        max_requests: 10,
+    };
+
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(res.total_sent, 2);
+    let seen = snapshot_recorded(&recorded);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path_and_query, "/api/items");
+    assert_eq!(
+        seen[0].headers.get("x-role").map(String::as_str),
+        Some("role-admin")
+    );
+    assert_eq!(seen[0].body, "payload=alpha");
+
+    assert_eq!(seen[1].method, "PUT");
+    assert_eq!(seen[1].path_and_query, "/api/orders");
+    assert_eq!(
+        seen[1].headers.get("x-role").map(String::as_str),
+        Some("role-auditor")
+    );
+    assert_eq!(seen[1].body, "payload=beta");
+
+    if let Ok(mut guard) = recorded.lock() {
+        guard.clear();
+    }
+
+    // CRLF, LF, NUL, and invalid HTTP header/method characters must fail closed with zero traffic
+    for bad_header_payload in [
+        "ok\r\nX-Injected: pwn",
+        "ok\nX-Injected: pwn",
+        "ok\0null",
+        "ok\rCR",
+    ] {
+        let crlf_cfg = IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/api/test"),
+            headers: BTreeMap::from([("X-Test".to_string(), "§safe§".to_string())]),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![vec![bad_header_payload.to_string()]],
+            max_requests: 10,
+        };
+        assert!(
+            try_expand_intruder_requests(&crlf_cfg).is_err(),
+            "expected CRLF/NUL header payload {bad_header_payload:?} to be rejected"
+        );
+        let run = run_intruder_batch(&crlf_cfg, &policy, &pacer, &store, None, None).await;
+        assert_eq!(run.total_sent, 0);
+        assert!(run.rows[0].error.is_some());
+    }
+
+    // Invalid expanded HTTP method must also fail closed
+    let bad_method_cfg = IntruderConfig {
+        method: "§GET§".to_string(),
+        url_template: format!("http://{addr}/api/test"),
+        headers: BTreeMap::new(),
+        body_template: String::new(),
+        mode: IntruderMode::Sniper,
+        payload_lists: vec![vec!["GET\r\nX-Evil: 1".to_string()]],
+        max_requests: 10,
+    };
+    assert!(try_expand_intruder_requests(&bad_method_cfg).is_err());
+    let method_run = run_intruder_batch(&bad_method_cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(method_run.total_sent, 0);
+    assert!(snapshot_recorded(&recorded).is_empty());
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_payload_substitutes_empty_string_instead_of_default_marker_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+
+    // Sniper with empty string payload "" across two markers with non-empty defaults
+    let sniper_empty = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/empty?a=§defaultA§"),
+        headers: BTreeMap::new(),
+        body_template: "b=§defaultB§".to_string(),
+        mode: IntruderMode::Sniper,
+        payload_lists: vec![vec![String::new()]],
+        max_requests: 10,
+    };
+    let expanded = try_expand_intruder_requests(&sniper_empty).map_err(std::io::Error::other)?;
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].url, format!("http://{addr}/empty?a="));
+    assert_eq!(expanded[0].body, "b=defaultB");
+    assert_eq!(expanded[1].url, format!("http://{addr}/empty?a=defaultA"));
+    assert_eq!(expanded[1].body, "b=");
+
+    let run = run_intruder_batch(&sniper_empty, &policy, &pacer, &store, None, None).await;
+    assert_eq!(run.total_sent, 2);
+    let seen: Vec<(String, String)> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| (r.path_and_query, r.body))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("/empty?a=".to_string(), "b=defaultB".to_string()),
+            ("/empty?a=defaultA".to_string(), "b=".to_string()),
+        ]
+    );
+
+    // BatteringRam with empty string clears all markers simultaneously
+    let ram_empty = IntruderConfig {
+        mode: IntruderMode::BatteringRam,
+        ..sniper_empty
+    };
+    let ram_expanded = try_expand_intruder_requests(&ram_empty).map_err(std::io::Error::other)?;
+    assert_eq!(ram_expanded.len(), 1);
+    assert_eq!(ram_expanded[0].url, format!("http://{addr}/empty?a="));
+    assert_eq!(ram_expanded[0].body, "b=");
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_mark_url_and_json_markers_handles_valid_and_malformed_inputs_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+
+    let raw_url = format!("http://{addr}/search?q=hello&page=1#frag");
+    let raw_body =
+        r#"{"user":"alice","limit":10,"active":true,"nested":{"k":"v"},"tags":["a"],"nil":null}"#;
+    let (marked_url, marked_body) = auto_mark_url_and_json_markers(&raw_url, raw_body);
+
+    assert_eq!(
+        marked_url,
+        format!("http://{addr}/search?q=§hello§&page=§1§#frag")
+    );
+    assert!(marked_body.contains("\"user\":\"§alice§\""));
+    assert!(marked_body.contains("\"limit\":§10§"));
+    assert!(marked_body.contains("\"active\":§true§"));
+    assert!(marked_body.contains("\"nested\":{\"k\":\"v\"}"));
+    assert!(marked_body.contains("\"tags\":[\"a\"]"));
+    assert!(marked_body.contains("\"nil\":null"));
+
+    // Malformed JSON and non-query URL must never panic and return safely
+    let (plain_url, bad_json) =
+        auto_mark_url_and_json_markers("http://127.0.0.1:8080/no-query", "{malformed json");
+    assert_eq!(plain_url, "http://127.0.0.1:8080/no-query");
+    assert_eq!(bad_json, "{malformed json");
+
+    // Feed auto-marked templates into live Sniper batch against loopback
+    let cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: marked_url,
+        headers: BTreeMap::new(),
+        body_template: marked_body,
+        mode: IntruderMode::Sniper,
+        payload_lists: vec![vec!["99".to_string()]],
+        max_requests: 20,
+    };
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    // 2 query markers (q, page) + 3 top-level JSON markers (active, limit, user) = 5 requests
+    assert_eq!(res.total_sent, 5);
+    assert!(res.rows.iter().all(|r| r.status_code == Some(200)));
+
+    let seen = snapshot_recorded(&recorded);
+    assert_eq!(seen.len(), 5);
+    assert!(
+        seen.iter()
+            .any(|r| r.path_and_query == "/search?q=99&page=1")
+    );
+    assert!(
+        seen.iter()
+            .any(|r| r.path_and_query == "/search?q=hello&page=99")
+    );
+    assert!(seen.iter().any(|r| r.body.contains("\"user\":\"99\"")));
+    assert!(seen.iter().any(|r| r.body.contains("\"limit\":99")));
+
+    server.abort();
+    Ok(())
+}

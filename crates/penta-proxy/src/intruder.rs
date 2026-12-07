@@ -6,20 +6,36 @@
 
 use std::collections::BTreeMap;
 
+use hyper::header::{HeaderName, HeaderValue};
 use penta_core::{BlobStore, EventBus, WorkspaceStore};
 use penta_policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::Url;
 
 use crate::replay::{ReplayRequest, replay_request};
 
 pub const MAX_INTRUDER_REQUESTS: usize = 200;
 
+const MAX_AUTO_MARK_BYTES: usize = 64 * 1024;
+const MAX_AUTO_MARK_FIELDS: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntruderMode {
     Sniper,
+    BatteringRam,
     Pitchfork,
+    ClusterBomb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandedIntruderRequest {
+    pub payloads: Vec<String>,
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,49 +126,253 @@ pub fn builtin_intruder_presets() -> BTreeMap<String, Vec<String>> {
     map
 }
 
-/// Parse `§default§` markers and generate `(payload_values, rendered_url, rendered_body)` tuples.
+#[derive(Debug, Clone)]
+struct MarkerSpan {
+    start: usize,
+    end: usize,
+    default_val: String,
+    global_idx: usize,
+}
+
+#[derive(Debug)]
+struct CompiledTemplates {
+    method_markers: Vec<MarkerSpan>,
+    url_markers: Vec<MarkerSpan>,
+    header_templates: Vec<(String, Vec<MarkerSpan>, String, Vec<MarkerSpan>)>,
+    body_markers: Vec<MarkerSpan>,
+    total_markers: usize,
+}
+
+impl CompiledTemplates {
+    fn compile(cfg: &IntruderConfig) -> Self {
+        let mut next_idx = 0usize;
+        let method_markers = find_markers(&cfg.method, &mut next_idx);
+        let url_markers = find_markers(&cfg.url_template, &mut next_idx);
+        let mut header_templates = Vec::with_capacity(cfg.headers.len());
+        for (k, v) in &cfg.headers {
+            let k_markers = find_markers(k, &mut next_idx);
+            let v_markers = find_markers(v, &mut next_idx);
+            header_templates.push((k.clone(), k_markers, v.clone(), v_markers));
+        }
+        let body_markers = find_markers(&cfg.body_template, &mut next_idx);
+        Self {
+            method_markers,
+            url_markers,
+            header_templates,
+            body_markers,
+            total_markers: next_idx,
+        }
+    }
+
+    fn render<F>(
+        &self,
+        cfg: &IntruderConfig,
+        payloads: Vec<String>,
+        mut pick: F,
+    ) -> Result<ExpandedIntruderRequest, String>
+    where
+        F: FnMut(usize) -> Option<String>,
+    {
+        let method = render_field(&cfg.method, &self.method_markers, &mut pick);
+        let url = render_field(&cfg.url_template, &self.url_markers, &mut pick);
+        let mut headers = BTreeMap::new();
+        for (k, k_markers, v, v_markers) in &self.header_templates {
+            let rendered_k = render_field(k, k_markers, &mut pick);
+            let rendered_v = render_field(v, v_markers, &mut pick);
+            validate_header_pair(&rendered_k, &rendered_v)?;
+            headers.insert(rendered_k, rendered_v);
+        }
+        let body = render_field(&cfg.body_template, &self.body_markers, &mut pick);
+        validate_method_and_url(&method, &url)?;
+        Ok(ExpandedIntruderRequest {
+            payloads,
+            method,
+            url,
+            headers,
+            body,
+        })
+    }
+}
+
+/// Automatically wrap URL query parameter values and top-level JSON object string/number/bool
+/// values with `§...§` Intruder markers.
+///
+/// Bounded by input size and field count; never panics on malformed JSON or URLs.
 #[must_use]
-pub fn expand_intruder_requests(cfg: &IntruderConfig) -> Vec<(Vec<String>, String, String)> {
-    let combined = format!(
-        "{}\n---PENTA-SPLIT---\n{}",
-        cfg.url_template, cfg.body_template
-    );
-    let markers = find_markers(&combined);
+pub fn auto_mark_url_and_json_markers(url: &str, body: &str) -> (String, String) {
+    let marked_url = auto_mark_url_query(url);
+    let marked_body = auto_mark_json_top_level(body);
+    (marked_url, marked_body)
+}
+
+fn auto_mark_url_query(url: &str) -> String {
+    if url.len() > MAX_AUTO_MARK_BYTES {
+        return url.to_string();
+    }
+    let (before_frag, frag_opt) = match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_frag.split_once('?') else {
+        return url.to_string();
+    };
+    if query.is_empty() {
+        return url.to_string();
+    }
+
+    let mut marked_count = 0usize;
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if marked_count < MAX_AUTO_MARK_FIELDS && !v.contains('§') {
+                parts.push(format!("{k}=§{v}§"));
+                marked_count += 1;
+            } else {
+                parts.push(pair.to_string());
+            }
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+
+    let mut out = format!("{base}?{}", parts.join("&"));
+    if let Some(frag) = frag_opt {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
+fn auto_mark_json_top_level(body: &str) -> String {
+    if body.trim().is_empty() || body.len() > MAX_AUTO_MARK_BYTES {
+        return body.to_string();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) else {
+        return body.to_string();
+    };
+
+    let mut out = String::with_capacity(body.len().saturating_add(map.len() * 4));
+    out.push('{');
+    let mut marked_count = 0usize;
+
+    for (idx, (key, val)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let Ok(encoded_key) = serde_json::to_string(key) else {
+            return body.to_string();
+        };
+        out.push_str(&encoded_key);
+        out.push(':');
+
+        let can_mark = marked_count < MAX_AUTO_MARK_FIELDS;
+        match val {
+            Value::String(s) if can_mark && !s.contains('§') => {
+                let Ok(encoded_str) = serde_json::to_string(s) else {
+                    return body.to_string();
+                };
+                if let Some(inner) = encoded_str
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix('"'))
+                {
+                    out.push_str("\"§");
+                    out.push_str(inner);
+                    out.push_str("§\"");
+                    marked_count += 1;
+                } else {
+                    out.push_str(&encoded_str);
+                }
+            }
+            Value::Number(n) if can_mark => {
+                out.push('§');
+                out.push_str(&n.to_string());
+                out.push('§');
+                marked_count += 1;
+            }
+            Value::Bool(b) if can_mark => {
+                out.push('§');
+                out.push_str(if *b { "true" } else { "false" });
+                out.push('§');
+                marked_count += 1;
+            }
+            other => {
+                let Ok(encoded_other) = serde_json::to_string(other) else {
+                    return body.to_string();
+                };
+                out.push_str(&encoded_other);
+            }
+        }
+    }
+
+    out.push('}');
+    out
+}
+
+/// Expand `§default§` markers across HTTP method, URL, headers, and body using the configured
+/// `IntruderMode` (`Sniper`, `BatteringRam`, `Pitchfork`, `ClusterBomb`).
+///
+/// Fails closed if `ClusterBomb` cartesian product exceeds `max_requests` / `MAX_INTRUDER_REQUESTS`
+/// or if any expanded HTTP method, URL, or header contains forbidden control characters (`\r`, `\n`, `\0`)
+/// or invalid HTTP header syntax.
+pub fn try_expand_intruder_requests(
+    cfg: &IntruderConfig,
+) -> Result<Vec<ExpandedIntruderRequest>, String> {
+    let compiled = CompiledTemplates::compile(cfg);
     let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
 
-    if markers.is_empty() {
-        return vec![(
-            vec!["(no markers)".to_string()],
-            cfg.url_template.clone(),
-            cfg.body_template.clone(),
-        )];
+    if compiled.total_markers == 0 {
+        validate_method_and_url(&cfg.method, &cfg.url_template)?;
+        for (k, v) in &cfg.headers {
+            validate_header_pair(k, v)?;
+        }
+        return Ok(vec![ExpandedIntruderRequest {
+            payloads: vec!["(no markers)".to_string()],
+            method: cfg.method.clone(),
+            url: cfg.url_template.clone(),
+            headers: cfg.headers.clone(),
+            body: cfg.body_template.clone(),
+        }]);
     }
 
     let mut generated = Vec::new();
     match cfg.mode {
         IntruderMode::Sniper => {
-            let list = cfg.payload_lists.first().cloned().unwrap_or_default();
-            for (pos_idx, _) in markers.iter().enumerate() {
-                for payload in &list {
+            let Some(list) = cfg.payload_lists.first() else {
+                return Ok(generated);
+            };
+            for pos_idx in 0..compiled.total_markers {
+                for payload in list {
                     if generated.len() >= cap {
-                        return generated;
+                        return Ok(generated);
                     }
-                    let rendered = render_with_replacements(&combined, &markers, |i, def| {
-                        if i == pos_idx { payload.as_str() } else { def }
-                    });
-                    if let Some((u, b)) = rendered.split_once("\n---PENTA-SPLIT---\n") {
-                        generated.push((vec![payload.clone()], u.to_string(), b.to_string()));
-                    }
+                    let item = compiled.render(cfg, vec![payload.clone()], |i| {
+                        if i == pos_idx {
+                            Some(payload.clone())
+                        } else {
+                            None
+                        }
+                    })?;
+                    generated.push(item);
                 }
             }
         }
+        IntruderMode::BatteringRam => {
+            let Some(list) = cfg.payload_lists.first() else {
+                return Ok(generated);
+            };
+            for payload in list.iter().take(cap) {
+                let item =
+                    compiled.render(cfg, vec![payload.clone()], |_| Some(payload.clone()))?;
+                generated.push(item);
+            }
+        }
         IntruderMode::Pitchfork => {
-            let min_len = (0..markers.len())
+            let min_len = (0..compiled.total_markers)
                 .map(|i| cfg.payload_lists.get(i).map_or(0, Vec::len))
                 .min()
                 .unwrap_or(0);
             for row_idx in 0..min_len.min(cap) {
-                let row_vals: Vec<String> = (0..markers.len())
+                let row_vals: Vec<String> = (0..compiled.total_markers)
                     .map(|i| {
                         cfg.payload_lists
                             .get(i)
@@ -161,19 +381,76 @@ pub fn expand_intruder_requests(cfg: &IntruderConfig) -> Vec<(Vec<String>, Strin
                             .unwrap_or_default()
                     })
                     .collect();
-                let rendered = render_with_replacements(&combined, &markers, |i, _| {
-                    row_vals.get(i).map_or("", String::as_str)
-                });
-                if let Some((u, b)) = rendered.split_once("\n---PENTA-SPLIT---\n") {
-                    generated.push((row_vals, u.to_string(), b.to_string()));
+                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
+                generated.push(item);
+            }
+        }
+        IntruderMode::ClusterBomb => {
+            let mut total: usize = 1;
+            let mut lengths = Vec::with_capacity(compiled.total_markers);
+            for i in 0..compiled.total_markers {
+                let len = cfg.payload_lists.get(i).map_or(0, Vec::len);
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                match total.checked_mul(len) {
+                    Some(next) if next <= cap => {
+                        total = next;
+                        lengths.push(len);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "cluster_bomb combinatorial product exceeds max_requests cap ({cap}; hard limit {MAX_INTRUDER_REQUESTS})"
+                        ));
+                    }
+                }
+            }
+
+            generated.reserve(total);
+            let mut indices = vec![0usize; compiled.total_markers];
+            for _ in 0..total {
+                let row_vals: Vec<String> = (0..compiled.total_markers)
+                    .map(|i| {
+                        cfg.payload_lists
+                            .get(i)
+                            .and_then(|l| l.get(indices[i]))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
+                generated.push(item);
+
+                // Increment odometer from rightmost marker position
+                for pos in (0..compiled.total_markers).rev() {
+                    indices[pos] += 1;
+                    if indices[pos] < lengths[pos] {
+                        break;
+                    }
+                    indices[pos] = 0;
                 }
             }
         }
     }
-    generated
+    Ok(generated)
 }
 
-fn find_markers(text: &str) -> Vec<(usize, usize, String)> {
+/// Parse `§default§` markers and generate `(payload_values, rendered_url, rendered_body)` tuples.
+///
+/// Returns an empty list (fail-closed) when `try_expand_intruder_requests` rejects the batch
+/// (e.g., `ClusterBomb` exceeding the combinatorial cap or forbidden header characters).
+#[must_use]
+pub fn expand_intruder_requests(cfg: &IntruderConfig) -> Vec<(Vec<String>, String, String)> {
+    match try_expand_intruder_requests(cfg) {
+        Ok(items) => items
+            .into_iter()
+            .map(|item| (item.payloads, item.url, item.body))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn find_markers(text: &str, next_idx: &mut usize) -> Vec<MarkerSpan> {
     let mut markers = Vec::new();
     let mut cursor = 0;
     while let Some(start_rel) = text[cursor..].find('§') {
@@ -184,35 +461,95 @@ fn find_markers(text: &str) -> Vec<(usize, usize, String)> {
         };
         let end = after_start + end_rel;
         let default_val = text[after_start..end].to_string();
-        markers.push((start, end + '§'.len_utf8(), default_val));
+        let global_idx = *next_idx;
+        *next_idx += 1;
+        markers.push(MarkerSpan {
+            start,
+            end: end + '§'.len_utf8(),
+            default_val,
+            global_idx,
+        });
         cursor = end + '§'.len_utf8();
     }
     markers
 }
 
-fn render_with_replacements<'a, F>(
-    text: &str,
-    markers: &[(usize, usize, String)],
-    mut pick: F,
-) -> String
+fn render_field<F>(text: &str, markers: &[MarkerSpan], pick: &mut F) -> String
 where
-    F: FnMut(usize, &'a str) -> &'a str,
+    F: FnMut(usize) -> Option<String>,
 {
+    if markers.is_empty() {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for (idx, (start, end, def)) in markers.iter().enumerate() {
-        out.push_str(&text[last..*start]);
-        // Safety: borrow def only for matching lifetime via temporary closure call
-        let replacement = pick(idx, "");
-        if replacement.is_empty() && !def.is_empty() {
-            out.push_str(def);
-        } else {
-            out.push_str(replacement);
+    for span in markers {
+        out.push_str(&text[last..span.start]);
+        match pick(span.global_idx) {
+            Some(replacement) => out.push_str(&replacement),
+            None => out.push_str(&span.default_val),
         }
-        last = *end;
+        last = span.end;
     }
     out.push_str(&text[last..]);
     out
+}
+
+fn is_valid_http_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn validate_method_and_url(method: &str, url: &str) -> Result<(), String> {
+    if method.len() > 32 || !is_valid_http_token(method) {
+        return Err(format!(
+            "invalid expanded HTTP method '{method}' (must be non-empty RFC 9110 token without control chars)"
+        ));
+    }
+    if url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(
+            "invalid expanded URL: contains forbidden control character (CR/LF/NUL)".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_header_pair(name: &str, value: &str) -> Result<(), String> {
+    if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        || !is_valid_http_token(name)
+        || HeaderName::from_bytes(name.as_bytes()).is_err()
+    {
+        return Err(format!(
+            "invalid expanded HTTP header name '{name}': contains forbidden or non-token characters"
+        ));
+    }
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        || HeaderValue::from_str(value).is_err()
+    {
+        return Err(format!(
+            "invalid expanded HTTP header value for '{name}': contains forbidden CR/LF/NUL or invalid header characters"
+        ));
+    }
+    Ok(())
 }
 
 /// Execute an authorized, scope-gated, egress-paced Intruder batch replay run.
@@ -224,7 +561,27 @@ pub async fn run_intruder_batch(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> IntruderRunResult {
-    let items = expand_intruder_requests(cfg);
+    let items = match try_expand_intruder_requests(cfg) {
+        Ok(items) => items,
+        Err(reason) => {
+            return IntruderRunResult {
+                total_sent: 0,
+                baseline_status: None,
+                baseline_bytes: 0,
+                rows: vec![IntruderRow {
+                    index: 1,
+                    payloads: Vec::new(),
+                    url: cfg.url_template.clone(),
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason),
+                }],
+            };
+        }
+    };
     let mut rows = Vec::with_capacity(items.len());
     let mut baseline_status: Option<u16> = None;
     let mut baseline_bytes: usize = 0;
@@ -234,11 +591,11 @@ pub async fn run_intruder_batch(
     match policy.evaluate_action_risk(ActionRisk::Active, "intruder_batch") {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-            for (idx, (payloads, url, _)) in items.into_iter().enumerate() {
+            for (idx, item) in items.into_iter().enumerate() {
                 rows.push(IntruderRow {
                     index: idx + 1,
-                    payloads,
-                    url,
+                    payloads: item.payloads,
+                    url: item.url,
                     status_code: None,
                     response_bytes: 0,
                     duration_ms: 0,
@@ -258,7 +615,14 @@ pub async fn run_intruder_batch(
 
     let mut total_sent = 0usize;
 
-    for (idx, (payloads, url, body)) in items.into_iter().enumerate() {
+    for (idx, item) in items.into_iter().enumerate() {
+        let ExpandedIntruderRequest {
+            payloads,
+            method,
+            url,
+            headers,
+            body,
+        } = item;
         match policy.evaluate_url(&url, ActionRisk::Active) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -285,9 +649,9 @@ pub async fn run_intruder_batch(
         }
         total_sent += 1;
         let req = ReplayRequest {
-            method: cfg.method.clone(),
+            method,
             url: url.clone(),
-            headers: cfg.headers.clone(),
+            headers,
             body: body.into_bytes(),
         };
         match replay_request(&req, policy, store, blobs, bus).await {
