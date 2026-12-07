@@ -3,6 +3,7 @@ id: ffuf
 name: ffuf
 version: 2.1.0
 summary: Fast Go web fuzzer for discovering hidden paths, parameters, and vhosts.
+suite: app-web
 license: MIT
 
 capabilities:

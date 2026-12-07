@@ -1,0 +1,484 @@
+//! Unified canonical finding fingerprint & vulnerability class normalization
+//! shared across Penta's autonomous agent, external scanner ingestion (`nuclei`, etc.),
+//! passive proxy alerts, and multi-format report deduplication.
+
+/// Normalize a vulnerability class or scanner template ID into a canonical token.
+///
+/// Extracts canonical `cwe-<num>` when a CWE identifier is present, maps common
+/// cross-tool vulnerability aliases (e.g. `sqli`/`sql-injection` -> `cwe-89`,
+/// `idor`/`bola` -> `cwe-639`, `xss` -> `cwe-79`, `jwt` -> `cwe-347`), and falls
+/// back to a normalized lowercase hyphenated identifier.
+#[must_use]
+pub fn normalize_vuln_class(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unclassified".to_string();
+    }
+
+    if let Some(cwe) = extract_canonical_cwe(trimmed) {
+        return cwe;
+    }
+
+    let lowered = normalize_separators(trimmed);
+    let tokens: Vec<&str> = lowered.split('-').filter(|t| !t.is_empty()).collect();
+
+    if tokens.contains(&"sqli")
+        || lowered.contains("sql-injection")
+        || lowered.contains("sqlinjection")
+    {
+        return "cwe-89".to_string();
+    }
+    if tokens.contains(&"idor")
+        || tokens.contains(&"bola")
+        || lowered.contains("broken-object-level-authorization")
+        || lowered.contains("object-level-auth")
+    {
+        return "cwe-639".to_string();
+    }
+    if tokens.contains(&"xss") || lowered.contains("cross-site-scripting") {
+        return "cwe-79".to_string();
+    }
+    if tokens.contains(&"jwt") || lowered.contains("json-web-token") {
+        return "cwe-347".to_string();
+    }
+    if tokens.contains(&"ssrf") || lowered.contains("server-side-request-forgery") {
+        return "cwe-918".to_string();
+    }
+    if lowered.starts_with("sec-")
+        || lowered.contains("hardcoded-secret")
+        || lowered.contains("secret-leak")
+        || lowered.contains("leaked-secret")
+        || lowered.contains("api-key-leak")
+        || lowered.contains("exposed-credential")
+    {
+        return "cwe-798".to_string();
+    }
+    if lowered.contains("path-traversal")
+        || lowered.contains("directory-traversal")
+        || lowered.contains("local-file-inclusion")
+        || tokens.contains(&"lfi")
+    {
+        return "cwe-22".to_string();
+    }
+    if lowered.contains("command-injection")
+        || lowered.contains("cmd-injection")
+        || tokens.contains(&"cmdi")
+    {
+        return "cwe-78".to_string();
+    }
+    if tokens.contains(&"xxe") || lowered.contains("xml-external-entity") {
+        return "cwe-611".to_string();
+    }
+    if lowered.contains("open-redirect") || lowered.contains("unvalidated-redirect") {
+        return "cwe-601".to_string();
+    }
+    if tokens.contains(&"csrf") || lowered.contains("cross-site-request-forgery") {
+        return "cwe-352".to_string();
+    }
+    if tokens.contains(&"cors") {
+        return "cwe-942".to_string();
+    }
+    if tokens.contains(&"ssti") || lowered.contains("template-injection") {
+        return "cwe-1336".to_string();
+    }
+    if tokens.contains(&"bfla") || lowered.contains("broken-function-level-authorization") {
+        return "cwe-285".to_string();
+    }
+    if lowered.contains("race-condition")
+        || tokens.contains(&"toctou")
+        || lowered.contains("limit-overrun")
+    {
+        return "cwe-362".to_string();
+    }
+
+    if lowered.is_empty() {
+        "unclassified".to_string()
+    } else {
+        lowered
+    }
+}
+
+/// Compute a stable 64-character hex deduplication fingerprint over
+/// `(normalized_vuln_class, canonical_asset, canonical_path, sorted_query_param_names)`.
+///
+/// Canonicalization strips URL schemes, default ports (`:80`, `:443`), and fragments (`#...`),
+/// percent-decodes safe path characters, collapses duplicate slashes, trims non-root trailing
+/// slashes, normalizes numeric IDs and UUIDs to `{id}`, sorts query parameter names while
+/// dropping values, and normalizes `vuln_class` aliases so Nuclei, passive alerts, and Penta
+/// autonomous findings collapse cleanly under a single root issue.
+#[must_use]
+pub fn compute_finding_fingerprint(vuln_class: &str, asset: &str, path_or_url: &str) -> String {
+    let class_norm = normalize_vuln_class(vuln_class);
+    let (asset_norm, norm_path, sorted_params) = canonicalize_target(asset, path_or_url);
+    let canonical = format!("{class_norm}|{asset_norm}|{norm_path}|{sorted_params}");
+    blake3::hash(canonical.as_bytes()).to_hex().to_string()
+}
+
+fn canonicalize_target(asset: &str, path_or_url: &str) -> (String, String, String) {
+    let raw_asset = strip_asset_prefix(asset.trim());
+    let raw_endpoint = strip_asset_prefix(path_or_url.trim());
+
+    let (asset_host_from_arg, _) = split_url_components(raw_asset);
+    let (endpoint_host, endpoint_path_query) = split_url_components(raw_endpoint);
+
+    let canonical_asset = match asset_host_from_arg.as_deref() {
+        Some(h) if !h.is_empty() && h != "workspace" => h.to_string(),
+        _ => endpoint_host
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "workspace".to_string()),
+    };
+
+    let (norm_path, sorted_params) = normalize_path_and_query(&endpoint_path_query);
+    (canonical_asset, norm_path, sorted_params)
+}
+
+fn strip_asset_prefix(raw: &str) -> &str {
+    for prefix in ["endpoint:ffuf:", "endpoint:", "origin:", "service:"] {
+        if raw.len() >= prefix.len()
+            && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return &raw[prefix.len()..];
+        }
+    }
+    raw
+}
+
+/// Split a host, path, or full URL into `(Option<canonical_host>, path_and_query)`.
+fn split_url_components(raw: &str) -> (Option<String>, String) {
+    let without_frag = raw.split('#').next().unwrap_or(raw).trim();
+    if without_frag.is_empty() {
+        return (None, "/".to_string());
+    }
+
+    if let Some((scheme, rest)) = strip_known_scheme(without_frag) {
+        let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..split_idx];
+        let remainder = &rest[split_idx..];
+        let path_query = if remainder.is_empty() {
+            "/".to_string()
+        } else if remainder.starts_with('?') {
+            format!("/{remainder}")
+        } else {
+            remainder.to_string()
+        };
+        let host = canonicalize_authority(authority, Some(scheme));
+        return (host, path_query);
+    }
+
+    if without_frag.starts_with('/') || without_frag.starts_with('?') {
+        let path_query = if without_frag.starts_with('?') {
+            format!("/{without_frag}")
+        } else {
+            without_frag.to_string()
+        };
+        return (None, path_query);
+    }
+
+    // Bare `host[:port]` or `host[:port]/path?query`
+    let split_idx = without_frag.find(['/', '?']).unwrap_or(without_frag.len());
+    let authority = &without_frag[..split_idx];
+    let remainder = &without_frag[split_idx..];
+    let path_query = if remainder.is_empty() {
+        "/".to_string()
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else {
+        remainder.to_string()
+    };
+    let host = canonicalize_authority(authority, None);
+    (host, path_query)
+}
+
+fn strip_known_scheme(raw: &str) -> Option<(&'static str, &str)> {
+    for (scheme, prefix) in [
+        ("https", "https://"),
+        ("http", "http://"),
+        ("wss", "wss://"),
+        ("ws", "ws://"),
+    ] {
+        if raw.len() >= prefix.len()
+            && raw.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return Some((scheme, &raw[prefix.len()..]));
+        }
+    }
+    None
+}
+
+fn canonicalize_authority(authority: &str, scheme: Option<&str>) -> Option<String> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Drop optional userinfo (`user:pass@host`)
+    let host_port = trimmed.rsplit('@').next().unwrap_or(trimmed);
+    let lower = host_port.to_ascii_lowercase();
+
+    // Handle bracketed IPv6 `[::1]:80`
+    if let Some(rest) = lower.strip_prefix('[')
+        && let Some((ipv6, after)) = rest.split_once(']')
+    {
+        let port = after.strip_prefix(':');
+        let drop_port = should_drop_default_port(port, scheme);
+        return match port {
+            Some(p) if !p.is_empty() && !drop_port => Some(format!("[{ipv6}]:{p}")),
+            _ => Some(format!("[{ipv6}]")),
+        };
+    }
+
+    if let Some((host, port)) = lower.rsplit_once(':') {
+        let clean_host = host.trim_end_matches('.');
+        if clean_host.is_empty() {
+            return None;
+        }
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            if should_drop_default_port(Some(port), scheme) || port.is_empty() {
+                return Some(clean_host.to_string());
+            }
+            return Some(format!("{clean_host}:{port}"));
+        }
+    }
+
+    let clean_host = lower.trim_end_matches('.');
+    if clean_host.is_empty() {
+        None
+    } else {
+        Some(clean_host.to_string())
+    }
+}
+
+fn should_drop_default_port(port: Option<&str>, scheme: Option<&str>) -> bool {
+    matches!(
+        (scheme, port),
+        (Some("http" | "ws"), Some("80"))
+            | (Some("https" | "wss"), Some("443"))
+            | (None, Some("80" | "443"))
+    )
+}
+
+fn normalize_path_and_query(raw: &str) -> (String, String) {
+    let (path_part, query_part) = match raw.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw, ""),
+    };
+
+    let decoded_path = percent_decode_safe(path_part);
+    let norm_segments: Vec<String> = decoded_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let low = seg.to_ascii_lowercase();
+            if low == "{id}" || low == "{uuid}" || is_numeric_or_uuid(&low) {
+                "{id}".to_string()
+            } else {
+                low
+            }
+        })
+        .collect();
+    let norm_path = format!("/{}", norm_segments.join("/"));
+
+    let mut params: Vec<String> = query_part
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let key = pair.split('=').next().unwrap_or(pair);
+            percent_decode_safe(key).trim().to_ascii_lowercase()
+        })
+        .filter(|k| !k.is_empty())
+        .collect();
+    params.sort();
+    params.dedup();
+
+    (norm_path, params.join(","))
+}
+
+fn percent_decode_safe(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if is_safe_decoded_path_byte(decoded) {
+                out.push(char::from(decoded));
+                i += 3;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_safe_decoded_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b' ')
+}
+
+fn is_numeric_or_uuid(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Standard 36-char hyphenated UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+    if seg.len() == 36
+        && seg.bytes().enumerate().all(|(idx, b)| match idx {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return true;
+    }
+    // Compact 32-char UUID or >=16-char hex identifier token
+    seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_canonical_cwe(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok
+            && bytes[i].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'w')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'e')
+            && matches!(bytes[i + 3], b'-' | b'_')
+            && bytes[i + 4].is_ascii_digit()
+        {
+            let start = i + 4;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if after_ok {
+                let digits = input[start..end].trim_start_matches('0');
+                let num = if digits.is_empty() { "0" } else { digits };
+                return Some(format!("cwe-{num}"));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_separators(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = true;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_schemes_default_ports_fragments_slashes_percent_encoding_and_params() {
+        let fp1 = compute_finding_fingerprint(
+            "CWE-639",
+            "https://API.LAB.LOCAL:443",
+            "https://api.lab.local:443/api//%69nvoices/101/?b=2&a=1#details",
+        );
+        let fp2 = compute_finding_fingerprint(
+            "idor",
+            "http://api.lab.local:80",
+            "http://api.lab.local:80/api/invoices/999?a=9&b=0",
+        );
+        let fp3 = compute_finding_fingerprint(
+            "bola-api-check",
+            "api.lab.local",
+            "/api/invoices/550e8400-e29b-41d4-a716-446655440000?a=0&b=99#top",
+        );
+        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1, fp3);
+
+        // Non-default port must remain distinct
+        let fp_port = compute_finding_fingerprint(
+            "CWE-639",
+            "http://api.lab.local:8443",
+            "http://api.lab.local:8443/api/invoices/101?a=1&b=2",
+        );
+        assert_ne!(fp1, fp_port);
+    }
+
+    #[test]
+    fn normalizes_vuln_class_aliases_for_cross_tool_deduplication() {
+        assert_eq!(normalize_vuln_class("CWE-89"), "cwe-89");
+        assert_eq!(normalize_vuln_class("cwe_089"), "cwe-89");
+        assert_eq!(normalize_vuln_class("sql-injection"), "cwe-89");
+        assert_eq!(normalize_vuln_class("generic-sqli-error"), "cwe-89");
+        assert_eq!(normalize_vuln_class("IDOR"), "cwe-639");
+        assert_eq!(normalize_vuln_class("bola"), "cwe-639");
+        assert_eq!(normalize_vuln_class("reflected-xss"), "cwe-79");
+        assert_eq!(normalize_vuln_class("jwt-none-alg"), "cwe-347");
+        assert_eq!(normalize_vuln_class("ssrf-aws-metadata"), "cwe-918");
+        assert_eq!(normalize_vuln_class("cors-misconfig"), "cwe-942");
+
+        // Nuclei SQLi finding vs Penta CWE-89 finding produce identical fingerprint
+        let nuclei_fp = compute_finding_fingerprint(
+            "error-based-sqli",
+            "http://shop.lab.local:80",
+            "http://shop.lab.local/products/42?sort=desc&q=test#results",
+        );
+        let penta_fp = compute_finding_fingerprint(
+            "CWE-89",
+            "shop.lab.local",
+            "https://shop.lab.local:443/products/999/?q=abc&sort=asc",
+        );
+        assert_eq!(nuclei_fp, penta_fp);
+    }
+
+    #[test]
+    fn preserves_root_path_and_extracts_host_from_url_when_asset_is_empty() {
+        let fp1 = compute_finding_fingerprint("xss", "", "https://app.example.com:443/");
+        let fp2 = compute_finding_fingerprint("CWE-79", "app.example.com", "///#frag");
+        assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_titles_assets_and_paths_without_panicking() {
+        // Em-dash (`—`) spans bytes 5..8, straddling `origin:` (7 bytes) and `http://` (7 bytes)
+        let fp_emdash = compute_finding_fingerprint("CWE-639", "", "IDOR — Invoice API");
+        assert_eq!(fp_emdash.len(), 64);
+
+        let fp_emoji = compute_finding_fingerprint("xss", "🔥🔥🔥", "🔥🔥🔥/路径/123?键=值#锚");
+        assert_eq!(fp_emoji.len(), 64);
+
+        // Same title with em-dash deduplicates deterministically
+        assert_eq!(
+            fp_emdash,
+            compute_finding_fingerprint("idor", "", "IDOR — Invoice API")
+        );
+    }
+}

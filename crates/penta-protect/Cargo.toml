@@ -1,0 +1,39 @@
+[package]
+name = "penta-protect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Infisical-class protection plane for Penta: hierarchical AES-256-GCM vault, zero-leak Agent Vault proxy broker with Access Bundles, 3-stage multi-surface secret/PII scanner, honeytokens, and hash-chained audit logging."
+
+[features]
+default = ["os-keychain"]
+os-keychain = ["dep:keyring"]
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+keyring = { workspace = true, optional = true }
+penta-core = { path = "../penta-core" }
+penta-policy = { path = "../penta-policy" }
+rand.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+x509-parser.workspace = true
+
+[lints]
+workspace = true

@@ -1,11 +1,92 @@
 {
-  "registry_version": "1.0.0",
+  "registry_version": "2.0.0",
+  "suites": [
+    {
+      "id": "app-web",
+      "name": "App & Web Suite",
+      "summary": "Unified external recon/delta EASM, web proxy/race/cache testing, REST/GraphQL/gRPC APIs, and OAuth/OIDC/SAML/BOLA identity audits.",
+      "standards": ["OWASP WSTG v4.2", "OWASP ASVS v5.0", "OWASP API Top 10 (2023)", "PTES"],
+      "workflow_ids": ["web-full-audit", "api-protocol-audit", "identity-sso-sspm", "external-recon-easm"],
+      "default_passive_only": false
+    },
+    {
+      "id": "appsec-supply-chain",
+      "name": "AppSec & Supply Chain Suite",
+      "summary": "White-box SAST, 3-stage secret/PII scanning, SBOM/SCA/OpenVEX, malicious package checks, and CI/CD pipeline hardening.",
+      "standards": ["NIST SP 800-218 (SSDF v1.1)", "SLSA", "OWASP CycloneDX", "OASIS SARIF 2.1.0"],
+      "workflow_ids": ["appsec-supply-chain"],
+      "default_passive_only": false
+    },
+    {
+      "id": "infra-ad-cloud",
+      "name": "Infra, AD & Cloud Suite",
+      "summary": "Assume-breach internal network, Active Directory/ADCS attack-path graphs, databases, AWS/Azure/GCP IAM, and Kubernetes RBAC.",
+      "standards": ["MITRE ATT&CK", "NIST SP 800-115", "NIST SP 800-207 (ZTA)"],
+      "workflow_ids": ["network-ad-internal", "cloud-k8s-iac"],
+      "default_passive_only": false
+    },
+    {
+      "id": "client-binary",
+      "name": "Client & Binary Suite",
+      "summary": "Mobile (Android/iOS/Flutter), thick clients (Electron/Tauri), compiled binary RE (Go/Rust/WASM/IL2CPP), and TLS/PQC CBOM auditing.",
+      "standards": ["OWASP MASVS v2.1", "OWASP ASVS v5.0 V6/V17", "NIST FIPS 203/204", "CycloneDX CBOM"],
+      "workflow_ids": ["mobile-app-audit", "binary-desktop-re", "crypto-pqc-audit"],
+      "default_passive_only": false
+    },
+    {
+      "id": "frontier-specialists",
+      "name": "Frontier Specialist Suite",
+      "summary": "Opt-in high-specialization domains: AI/LLM/Agent/MCP red teaming, Web3 smart contracts, and hardware/wireless/firmware analysis.",
+      "standards": ["OWASP LLM Top 10 (2025)", "OWASP Agentic Top 10 (2026)", "MITRE ATLAS"],
+      "workflow_ids": ["ai-web3-frontier"],
+      "default_passive_only": false
+    },
+    {
+      "id": "dfir-purple",
+      "name": "DFIR & Purple Team Suite",
+      "summary": "Passive-locked OT/ICS dissection, forensic artifact timelines, eBPF telemetry, and ATT&CK-to-D3FEND detection coverage validation.",
+      "standards": ["NIST SP 800-82 Rev. 3", "MITRE ATT&CK", "MITRE D3FEND", "NIST CSF 2.0"],
+      "workflow_ids": ["hardware-ot-purple"],
+      "default_passive_only": true
+    }
+  ],
+  "data_packs": [
+    {
+      "id": "data-wordlists",
+      "name": "Curated HTTP & API Wordlists",
+      "summary": "Layer-0 zero-code curated discovery wordlists (SecLists / Assetnote slices).",
+      "layer": 0,
+      "air_gap_safe": true
+    },
+    {
+      "id": "data-payloads",
+      "name": "Diagnostic Payloads & LotL References",
+      "summary": "Layer-0 zero-code diagnostic probe corpora and GTFOBins/LOLBAS references.",
+      "layer": 0,
+      "air_gap_safe": true
+    },
+    {
+      "id": "data-templates",
+      "name": "Declarative YAML / YARA-X / Sigma Signatures",
+      "summary": "Layer-0 zero-code passive/active YAML rules, YARA-X rules, and Sigma detection signatures.",
+      "layer": 0,
+      "air_gap_safe": true
+    },
+    {
+      "id": "data-taxonomies",
+      "name": "Offline Security Standards & SKILL.md Playbooks",
+      "summary": "Layer-0 offline MITRE ATT&CK/ATLAS/D3FEND, CWE, OWASP WSTG/ASVS/MASVS/LLM/ASI playbooks.",
+      "layer": 0,
+      "air_gap_safe": true
+    }
+  ],
   "plugins": [
     {
       "id": "httpx",
       "name": "httpx",
       "version": "1.6.10",
       "summary": "Fast HTTP prober for status codes, titles, TLS info, and tech detection.",
+      "suite": "app-web",
       "tier": 1,
       "risk": "passive",
       "capabilities": ["http-probe", "tech-detect"],
@@ -18,6 +99,7 @@
       "name": "ffuf",
       "version": "2.1.0",
       "summary": "Fast Go web fuzzer for discovering hidden paths, parameters, and vhosts.",
+      "suite": "app-web",
       "tier": 1,
       "risk": "active",
       "capabilities": ["dir-fuzz", "param-fuzz"],
@@ -30,6 +112,7 @@
       "name": "nuclei",
       "version": "3.3.7",
       "summary": "Template-based vulnerability scanner for known CVEs and misconfigurations.",
+      "suite": "app-web",
       "tier": 1,
       "risk": "active",
       "capabilities": ["template-scan", "cve-check"],
@@ -42,6 +125,7 @@
       "name": "jwt-tool",
       "version": "2.3.0",
       "summary": "Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.",
+      "suite": "app-web",
       "tier": 1,
       "risk": "active",
       "capabilities": ["jwt-audit", "auth-test"],
@@ -54,6 +138,7 @@
       "name": "opengrep",
       "version": "1.0.0",
       "summary": "Fast open-source static analysis (SAST) for optional grey-box code auditing.",
+      "suite": "appsec-supply-chain",
       "tier": 1,
       "risk": "passive",
       "capabilities": ["sast-scan", "greybox-audit"],
@@ -66,11 +151,116 @@
       "name": "sqlmap",
       "version": "1.8.12",
       "summary": "Automated SQL injection detection and proof-of-concept extraction tool.",
+      "suite": "app-web",
       "tier": 2,
       "risk": "intrusive",
       "capabilities": ["sqli-test"],
       "suggest_tech": ["sql", "mysql", "postgres", "sqlite"],
       "manifest_path": "examples/plugins/sqlmap/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "nmap",
+      "name": "nmap",
+      "version": "7.95.0",
+      "summary": "Scoped network host discovery and TCP service/version fingerprinting for Infra & AD audits.",
+      "suite": "infra-ad-cloud",
+      "tier": 2,
+      "risk": "active",
+      "capabilities": ["port-scan", "service-fingerprint"],
+      "suggest_tech": ["ssh", "smb", "ldap", "postgres"],
+      "manifest_path": "examples/plugins/nmap/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "trivy",
+      "name": "trivy",
+      "version": "0.58.1",
+      "summary": "Passive container image, Kubernetes IaC, SBOM, and misconfiguration scanner.",
+      "suite": "infra-ad-cloud",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["container-scan", "iac-scan", "sbom-sca"],
+      "suggest_tech": ["docker", "kubernetes", "terraform"],
+      "manifest_path": "examples/plugins/trivy/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "jadx",
+      "name": "jadx",
+      "version": "1.5.1",
+      "summary": "Passive Android APK/DEX decompiler for OWASP MASVS mobile audits and secret sweeps.",
+      "suite": "client-binary",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["mobile-decompile", "static-mobile-audit"],
+      "suggest_tech": ["android", "apk"],
+      "manifest_path": "examples/plugins/jadx/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "promptfoo",
+      "name": "promptfoo",
+      "version": "0.105.0",
+      "summary": "Adversarial LLM, RAG, and MCP red-team evaluation harness (OWASP LLM & Agentic Top 10).",
+      "suite": "frontier-specialists",
+      "tier": 1,
+      "risk": "active",
+      "capabilities": ["llm-redteam", "mcp-audit"],
+      "suggest_tech": ["openai", "anthropic", "mcp", "langchain"],
+      "manifest_path": "examples/plugins/promptfoo/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "yara-x",
+      "name": "yara-x",
+      "version": "0.12.0",
+      "summary": "Pure-Rust high-speed YARA-X malware, firmware, and forensic artifact signature scanner.",
+      "suite": "dfir-purple",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["yara-scan", "dfir-triage"],
+      "suggest_tech": ["elf", "pe", "firmware"],
+      "manifest_path": "examples/plugins/yara-x/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "kraftwerk",
+      "name": "kraftwerk",
+      "version": "0.1.0",
+      "summary": "Offline MLIR-based binary, DEX, JS, and Wasm lifter and deobfuscator for static reverse engineering.",
+      "suite": "client-binary",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["binary-lift", "deobfuscate", "static-binary-re"],
+      "suggest_tech": ["elf", "pe", "macho", "dex", "wasm"],
+      "manifest_path": "examples/plugins/kraftwerk/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "floss",
+      "name": "floss",
+      "version": "3.1.1",
+      "summary": "Mandiant FLARE Obfuscated String Solver for extracting static, stack, tight, and decoded strings offline.",
+      "suite": "dfir-purple",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["string-deobfuscate", "dfir-triage", "malware-strings"],
+      "suggest_tech": ["pe", "elf", "shellcode", "dotnet"],
+      "manifest_path": "examples/plugins/floss/plugin.yaml",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "capa",
+      "name": "capa",
+      "version": "9.1.0",
+      "summary": "Mandiant Capa capability detector mapping PE, ELF, and .NET binaries to MITRE ATT&CK and MBC behaviors.",
+      "suite": "dfir-purple",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["capability-detect", "attack-mapping", "dfir-triage"],
+      "suggest_tech": ["pe", "elf", "dotnet"],
+      "manifest_path": "examples/plugins/capa/plugin.yaml",
       "ephemeral_supported": true
     }
   ]

@@ -1,0 +1,514 @@
+//! Opt-in loopback RFC 1928 SOCKS5 CONNECT proxy routed through `ScopePolicy` and
+//! `PinnedResolver` SSRF protection with Slowloris timeouts and concurrency bounds.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use penta_core::{Actor, EventBus, EventKind};
+use penta_policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::time::timeout;
+
+pub const DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SOCKS5_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SOCKS5_MAX_CONNECTIONS: usize = 128;
+
+/// Hardening limits for the loopback SOCKS5 proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Socks5Config {
+    pub handshake_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for Socks5Config {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
+            connect_timeout: DEFAULT_SOCKS5_CONNECT_TIMEOUT,
+            max_connections: DEFAULT_SOCKS5_MAX_CONNECTIONS,
+        }
+    }
+}
+
+/// Running loopback SOCKS5 proxy handle with live connection counter and clean shutdown.
+#[derive(Debug)]
+pub struct RunningSocks5Proxy {
+    pub listen_addr: SocketAddr,
+    pub connections_total: Arc<AtomicU64>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl RunningSocks5Proxy {
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for RunningSocks5Proxy {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Bind a loopback-only RFC 1928 SOCKS5 CONNECT listener enforcing `ScopePolicy` + `PinnedResolver`.
+pub async fn start_socks5_proxy(
+    listen_addr: &str,
+    scope: Arc<ScopePolicy>,
+    bus: EventBus,
+) -> Result<RunningSocks5Proxy, std::io::Error> {
+    start_socks5_proxy_with_config(listen_addr, scope, bus, Socks5Config::default()).await
+}
+
+/// Bind a loopback-only RFC 1928 SOCKS5 CONNECT listener with explicit timeout and concurrency bounds.
+pub async fn start_socks5_proxy_with_config(
+    listen_addr: &str,
+    scope: Arc<ScopePolicy>,
+    bus: EventBus,
+    config: Socks5Config,
+) -> Result<RunningSocks5Proxy, std::io::Error> {
+    let listener = TcpListener::bind(listen_addr).await?;
+    let bound = listener.local_addr()?;
+    if !bound.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "SOCKS5 listener must bind strictly to a loopback interface",
+        ));
+    }
+
+    let resolver =
+        Arc::new(PinnedResolver::from_system().map_err(|e| std::io::Error::other(e.to_string()))?);
+    let semaphore = Arc::new(Semaphore::new(config.max_connections));
+
+    let (tx, mut rx) = oneshot::channel::<()>();
+    let connections_total = Arc::new(AtomicU64::new(0));
+    let conn_counter = Arc::clone(&connections_total);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _peer)) = accepted else { break };
+                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let policy = Arc::clone(&scope);
+                    let shared_resolver = Arc::clone(&resolver);
+                    let ev_bus = bus.clone();
+                    let counter = Arc::clone(&conn_counter);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = handle_socks5_client(
+                            stream,
+                            policy,
+                            shared_resolver,
+                            ev_bus,
+                            counter,
+                            config,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RunningSocks5Proxy {
+        listen_addr: bound,
+        connections_total,
+        shutdown_tx: Some(tx),
+    })
+}
+
+async fn flush_and_close_reply(client: &mut TcpStream, bytes: &[u8]) {
+    let _ = client.write_all(bytes).await;
+    let _ = client.shutdown().await;
+    // Drain any already-buffered trailing request bytes briefly before dropping the socket
+    // so Windows Winsock sends a clean FIN instead of a TCP RST that wipes the client's reply.
+    let mut drain = [0_u8; 256];
+    let _ = timeout(Duration::from_millis(50), async {
+        while let Ok(n) = client.read(&mut drain).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+async fn send_reply(client: &mut TcpStream, reply_code: u8) {
+    flush_and_close_reply(client, &[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+}
+
+async fn read_socks5_handshake(
+    client: &mut TcpStream,
+) -> Result<Option<(String, u16)>, std::io::Error> {
+    // 1. RFC 1928 §3 Greeting: VER(1) | NMETHODS(1) | METHODS(N)
+    let mut head = [0_u8; 2];
+    client.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Ok(None);
+    }
+    let nmethods = usize::from(head[1]);
+    if nmethods == 0 {
+        flush_and_close_reply(client, &[0x05, 0xFF]).await;
+        return Ok(None);
+    }
+    let mut methods = vec![0_u8; nmethods];
+    client.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        // 0xFF: No acceptable authentication methods
+        flush_and_close_reply(client, &[0x05, 0xFF]).await;
+        return Ok(None);
+    }
+    // Respond: VER=5, METHOD=0x00 (No Authentication Required — loopback only)
+    client.write_all(&[0x05, 0x00]).await?;
+
+    // 2. RFC 1928 §4 Request: VER(1) | CMD(1) | RSV(1) | ATYP(1) | DST.ADDR | DST.PORT(2)
+    let mut req_head = [0_u8; 4];
+    client.read_exact(&mut req_head).await?;
+    if req_head[0] != 0x05 || req_head[2] != 0x00 {
+        // 0x01 General SOCKS server failure (invalid version or non-zero RSV)
+        send_reply(client, 0x01).await;
+        return Ok(None);
+    }
+    if req_head[1] != 0x01 {
+        // 0x07 Command not supported
+        send_reply(client, 0x07).await;
+        return Ok(None);
+    }
+
+    let host = match req_head[3] {
+        0x01 => {
+            let mut b = [0_u8; 4];
+            client.read_exact(&mut b).await?;
+            IpAddr::V4(Ipv4Addr::from(b)).to_string()
+        }
+        0x03 => {
+            let mut len_b = [0_u8; 1];
+            client.read_exact(&mut len_b).await?;
+            let domain_len = usize::from(len_b[0]);
+            if domain_len == 0 {
+                send_reply(client, 0x01).await;
+                return Ok(None);
+            }
+            let mut domain = vec![0_u8; domain_len];
+            client.read_exact(&mut domain).await?;
+            let Ok(domain_str) = String::from_utf8(domain) else {
+                send_reply(client, 0x01).await;
+                return Ok(None);
+            };
+            domain_str
+        }
+        0x04 => {
+            let mut b = [0_u8; 16];
+            client.read_exact(&mut b).await?;
+            let ip = Ipv6Addr::from(b);
+            format!("[{ip}]")
+        }
+        _ => {
+            // 0x08 Address type not supported
+            send_reply(client, 0x08).await;
+            return Ok(None);
+        }
+    };
+
+    let mut port_b = [0_u8; 2];
+    client.read_exact(&mut port_b).await?;
+    let port = u16::from_be_bytes(port_b);
+    if port == 0 {
+        send_reply(client, 0x01).await;
+        return Ok(None);
+    }
+
+    Ok(Some((host, port)))
+}
+
+async fn handle_socks5_client(
+    mut client: TcpStream,
+    policy: Arc<ScopePolicy>,
+    resolver: Arc<PinnedResolver>,
+    bus: EventBus,
+    counter: Arc<AtomicU64>,
+    config: Socks5Config,
+) -> Result<(), std::io::Error> {
+    let target = match timeout(config.handshake_timeout, read_socks5_handshake(&mut client)).await {
+        Ok(Ok(Some(pair))) => pair,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(()),
+    };
+    let (host, port) = target;
+
+    // 3. Enforce ScopePolicy + shared PinnedResolver SSRF guard under connect timeout
+    let pinned = match timeout(
+        config.connect_timeout,
+        resolver.resolve_and_pin(&policy, &host, port, ActionRisk::Active),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) if !addrs.is_empty() => addrs[0],
+        Ok(Ok(_)) | Ok(Err(_)) => {
+            // 0x02 Connection not allowed by ruleset
+            send_reply(&mut client, 0x02).await;
+            bus.publish(
+                Actor::System,
+                EventKind::TrafficExchangeCaptured,
+                format!("SOCKS5 blocked out-of-scope target {host}:{port}"),
+            );
+            return Ok(());
+        }
+        Err(_) => {
+            // 0x04 Host unreachable (DNS resolution timed out)
+            send_reply(&mut client, 0x04).await;
+            return Ok(());
+        }
+    };
+
+    let mut upstream = match timeout(config.connect_timeout, TcpStream::connect(pinned)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => {
+            // 0x05 Connection refused
+            send_reply(&mut client, 0x05).await;
+            return Ok(());
+        }
+        Err(_) => {
+            // 0x06 TTL expired / connect timed out
+            send_reply(&mut client, 0x06).await;
+            return Ok(());
+        }
+    };
+
+    counter.fetch_add(1, Ordering::Relaxed);
+    client
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+        .await?;
+
+    let (to_up, to_client) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    bus.publish(
+        Actor::System,
+        EventKind::TrafficExchangeCaptured,
+        format!("SOCKS5 tunnel {host}:{port} ({to_up}B tx / {to_client}B rx)"),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socks5_relays_scoped_loopback_and_rejects_out_of_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Echo server on loopback
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_addr = echo_listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let scope = Arc::new(ScopePolicy::new(vec![echo_addr.to_string()], vec![], true));
+        let bus = EventBus::new();
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+
+        // 1. Authorized loopback CONNECT succeeds
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut g = [0_u8; 2];
+        c.read_exact(&mut g).await?;
+        assert_eq!(g, [0x05, 0x00]);
+
+        let port_bytes = echo_addr.port().to_be_bytes();
+        c.write_all(&[
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            127,
+            0,
+            0,
+            1,
+            port_bytes[0],
+            port_bytes[1],
+        ])
+        .await?;
+        let mut rep = [0_u8; 10];
+        c.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x00);
+
+        c.write_all(b"ping-socks5").await?;
+        let mut echoed = [0_u8; 11];
+        c.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ping-socks5");
+
+        // 2. Out-of-scope metadata IP is blocked with RFC 1928 0x02
+        let mut c2 = TcpStream::connect(socks.listen_addr).await?;
+        c2.write_all(&[0x05, 0x01, 0x00]).await?;
+        c2.read_exact(&mut g).await?;
+        c2.write_all(&[0x05, 0x01, 0x00, 0x01, 169, 254, 169, 254, 0, 80])
+            .await?;
+        c2.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x02);
+
+        socks.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_enforces_rfc1928_auth_negotiation_and_request_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = Arc::new(ScopePolicy::new(
+            vec!["127.0.0.1:80".to_string()],
+            vec![],
+            true,
+        ));
+        let bus = EventBus::new();
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+
+        // 1. nmethods == 0 -> [0x05, 0xFF]
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x00]).await?;
+        let mut g = [0_u8; 2];
+        c.read_exact(&mut g).await?;
+        assert_eq!(g, [0x05, 0xFF]);
+
+        // 2. Offered methods omit 0x00 (only username/password 0x02) -> [0x05, 0xFF]
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x02]).await?;
+        c.read_exact(&mut g).await?;
+        assert_eq!(g, [0x05, 0xFF]);
+
+        // 3. Non-zero RSV byte rejected with error reply
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x00]).await?;
+        c.read_exact(&mut g).await?;
+        assert_eq!(g, [0x05, 0x00]);
+        c.write_all(&[0x05, 0x01, 0x09, 0x01, 127, 0, 0, 1, 0, 80])
+            .await?;
+        let mut rep = [0_u8; 10];
+        c.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x01);
+
+        // 4. Zero-length domain (ATYP 0x03, len 0) rejected with error reply
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x00]).await?;
+        c.read_exact(&mut g).await?;
+        c.write_all(&[0x05, 0x01, 0x00, 0x03, 0x00, 0, 80]).await?;
+        c.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x01);
+
+        // 5. Port 0 rejected with error reply
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x00]).await?;
+        c.read_exact(&mut g).await?;
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await?;
+        c.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x01);
+
+        socks.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_brackets_ipv6_for_scope_and_ssrf_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(echo_v6) = TcpListener::bind("[::1]:0").await else {
+            return Ok(());
+        };
+        let echo_addr = echo_v6.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_v6.accept().await {
+                let mut buf = [0_u8; 32];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        // ScopePolicy contains bracketed IPv6 literal "[::1]:<port>"
+        let scope = Arc::new(ScopePolicy::new(vec![echo_addr.to_string()], vec![], true));
+        let bus = EventBus::new();
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+
+        // 1. Authorized IPv6 loopback ATYP 0x04 succeeds
+        let mut c = TcpStream::connect(socks.listen_addr).await?;
+        c.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut g = [0_u8; 2];
+        c.read_exact(&mut g).await?;
+        assert_eq!(g, [0x05, 0x00]);
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x04];
+        req.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        req.extend_from_slice(&echo_addr.port().to_be_bytes());
+        c.write_all(&req).await?;
+        let mut rep = [0_u8; 10];
+        c.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x00);
+
+        c.write_all(b"ipv6-ok").await?;
+        let mut echoed = [0_u8; 7];
+        c.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ipv6-ok");
+
+        // 2. Link-local IPv6 fe80::1 blocked by scope/SSRF with 0x02
+        let mut c2 = TcpStream::connect(socks.listen_addr).await?;
+        c2.write_all(&[0x05, 0x01, 0x00]).await?;
+        c2.read_exact(&mut g).await?;
+        let mut blocked_req = vec![0x05, 0x01, 0x00, 0x04];
+        blocked_req.extend_from_slice(&Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets());
+        blocked_req.extend_from_slice(&80_u16.to_be_bytes());
+        c2.write_all(&blocked_req).await?;
+        c2.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0x02);
+
+        socks.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_enforces_handshake_timeout_and_max_connections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = Arc::new(ScopePolicy::new(
+            vec!["127.0.0.1:80".to_string()],
+            vec![],
+            true,
+        ));
+        let bus = EventBus::new();
+        let config = Socks5Config {
+            handshake_timeout: Duration::from_millis(80),
+            connect_timeout: Duration::from_millis(200),
+            max_connections: 1,
+        };
+        let mut socks = start_socks5_proxy_with_config("127.0.0.1:0", scope, bus, config).await?;
+
+        // Slowloris client 1 holds the sole concurrency permit without finishing handshake
+        let mut slow = TcpStream::connect(socks.listen_addr).await?;
+        slow.write_all(&[0x05]).await?;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Client 2 arrives while max_connections == 1 is saturated -> dropped immediately
+        let mut excess = TcpStream::connect(socks.listen_addr).await?;
+        let mut byte = [0_u8; 1];
+        let excess_read = timeout(Duration::from_millis(150), excess.read(&mut byte)).await?;
+        assert!(matches!(excess_read, Ok(0) | Err(_)));
+
+        // Slowloris client 1 is disconnected once handshake_timeout elapses
+        let slow_read = timeout(Duration::from_millis(300), slow.read(&mut byte)).await?;
+        assert!(matches!(slow_read, Ok(0) | Err(_)));
+
+        socks.shutdown();
+        Ok(())
+    }
+}

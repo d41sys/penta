@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { CheckIcon, CodeSquareIcon, CopyIcon } from "./PentaIcons";
 
 interface CodeViewerProps {
@@ -119,7 +119,7 @@ function highlightBashLine(line: string, lineIdx: number): ReactNode {
   if (line.trimStart().startsWith("#")) {
     return <span className="syn-comment">{line}</span>;
   }
-  const regex = /('[^']*'|"[^"]*")|(https?:\/\/\S+)|(\s--?[a-zA-Z0-9_-]+)/g;
+  const regex = /('[^']*'|"(?:\\.|[^"\\])*")|(https?:\/\/\S+)|(\s--?[a-zA-Z0-9_-]+)/g;
   const out: ReactNode[] = [];
   let last = 0;
   let match: RegExpExecArray | null = regex.exec(line);
@@ -244,6 +244,15 @@ export function CodeViewer({
   onPasteToTerminal,
 }: CodeViewerProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const renderedLines = useMemo<ReactNode[]>(() => {
     if (language === "http") {
@@ -260,11 +269,24 @@ export function CodeViewer({
   }, [code, language]);
 
   const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
     }
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {
+        setCopied(false);
+      });
   };
 
   return (

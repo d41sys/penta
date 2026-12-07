@@ -4,6 +4,8 @@ exclude = ["apps/desktop/src-tauri"]
 members = [
     "crates/penta-core",
     "crates/penta-policy",
+    "crates/penta-protect",
+    "crates/penta-workflow",
     "crates/penta-proxy",
     "crates/penta-pty",
     "crates/penta-plugins",
@@ -24,7 +26,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 thiserror = "2"
-tracing = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 blake3 = "1.8"
 petgraph = "0.8"
@@ -34,7 +35,7 @@ cap-std = "3"
 rand = "0.9"
 hex = "0.4"
 sha2 = "0.10"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
 url = "2.5"
 hyper = { version = "1", features = ["full"] }
@@ -42,7 +43,7 @@ hyper-util = { version = "0.1", features = ["full"] }
 http-body-util = "0.1"
 bytes = "1"
 tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 webpki-roots = "0.26"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 axum = "0.8"
@@ -53,8 +54,15 @@ clap = { version = "4", features = ["derive"] }
 regex = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+brotli-decompressor = "5"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+zeroize = "1"
+subtle = "2"
+cvss = { version = "3.0", features = ["v4", "serde"] }
+keyring = "4.2"
+time = "0.3"
+x509-parser = "0.18"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

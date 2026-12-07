@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFlipIndicator } from "../lib/useFlipSlide";
 import { RuneKeybind } from "./RunePrimitives";
 
@@ -29,38 +29,81 @@ interface Props {
   onClose: () => void;
 }
 
+type ContextMenuItemEntry = Extract<ContextMenuEntry, { type: "item" }>;
+
 /**
- * Rune-styled native right-click menu with GPU FLIP gliding hover highlight,
- * viewport clamping, and Escape/click-away dismissal.
+ * Clamp floating menu coordinates so the rendered menu stays inside the viewport.
+ */
+export function clampMenuPosition(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  viewportW: number,
+  viewportH: number,
+  pad = 8,
+): { left: number; top: number } {
+  const maxLeft = Math.max(pad, viewportW - width - pad);
+  const maxTop = Math.max(pad, viewportH - height - pad);
+  return {
+    left: Math.max(pad, Math.min(x, maxLeft)),
+    top: Math.max(pad, Math.min(y, maxTop)),
+  };
+}
+
+/**
+ * Rune-styled native right-click menu with GPU FLIP gliding highlight,
+ * viewport clamping, WAI-ARIA keyboard navigation, and Escape/click-away dismissal.
  */
 export function ContextMenu({ menu, onClose }: Props) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const sliderRef = useRef<HTMLSpanElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const activeIdRef = useRef<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  const enabledItems = useMemo<ContextMenuItemEntry[]>(
+    () =>
+      menu
+        ? menu.entries.filter(
+            (entry): entry is ContextMenuItemEntry => entry.type === "item" && !entry.disabled,
+          )
+        : [],
+    [menu],
+  );
+
+  activeIdRef.current = activeId;
 
   useLayoutEffect(() => {
     if (!menu) {
-      setHoveredId(null);
+      setActiveId(null);
       return;
     }
-    setHoveredId(null);
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      prevFocusRef.current = document.activeElement;
+    }
+    const firstId = enabledItems[0]?.id ?? null;
+    setActiveId(firstId);
     const el = menuRef.current;
-    const width = el?.offsetWidth ?? 232;
-    const height = el?.offsetHeight ?? 240;
-    const pad = 8;
-    const left = Math.max(pad, Math.min(menu.x, window.innerWidth - width - pad));
-    const top = Math.max(pad, Math.min(menu.y, window.innerHeight - height - pad));
-    setPos({ left, top });
-  }, [menu]);
+    const rect = el?.getBoundingClientRect();
+    const width = rect && rect.width > 0 ? rect.width : el?.offsetWidth || 232;
+    const height = rect && rect.height > 0 ? rect.height : el?.offsetHeight || 240;
+    setPos(clampMenuPosition(menu.x, menu.y, width, height, window.innerWidth, window.innerHeight));
+    if (firstId) {
+      itemRefs.current.get(firstId)?.focus();
+    } else {
+      el?.focus();
+    }
+  }, [menu, enabledItems]);
 
-  const hoveredEntry = menu?.entries.find((e) => e.type === "item" && e.id === hoveredId);
-  const isDangerHover = hoveredEntry?.type === "item" && Boolean(hoveredEntry.danger);
+  const activeEntry = menu?.entries.find((e) => e.type === "item" && e.id === activeId);
+  const isDangerHover = activeEntry?.type === "item" && Boolean(activeEntry.danger);
 
   useFlipIndicator(menuRef, sliderRef, {
-    activeKey: menu && hoveredId ? `${menu.x}:${menu.y}:${hoveredId}` : null,
-    getTarget: () => (hoveredId ? (itemRefs.current.get(hoveredId) ?? null) : null),
+    activeKey: menu && activeId ? `${menu.x}:${menu.y}:${activeId}` : null,
+    getTarget: () => (activeId ? (itemRefs.current.get(activeId) ?? null) : null),
     duration: 190,
     fullWidthInset: 4,
   });
@@ -69,15 +112,61 @@ export function ContextMenu({ menu, onClose }: Props) {
     if (!menu) {
       return;
     }
+    const focusEntry = (entry: ContextMenuItemEntry | undefined) => {
+      if (!entry) {
+        return;
+      }
+      setActiveId(entry.id);
+      itemRefs.current.get(entry.id)?.focus();
+    };
+    const closeAndRestoreFocus = () => {
+      onClose();
+      prevFocusRef.current?.focus();
+    };
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (menuRef.current && e.target instanceof Node && !menuRef.current.contains(e.target)) {
         onClose();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        closeAndRestoreFocus();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        closeAndRestoreFocus();
+        return;
+      }
+      if (enabledItems.length === 0) {
+        return;
+      }
+      const currentIdx = enabledItems.findIndex((item) => item.id === activeIdRef.current);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % enabledItems.length;
+        focusEntry(enabledItems[nextIdx]);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const prevIdx =
+          currentIdx === -1
+            ? enabledItems.length - 1
+            : (currentIdx - 1 + enabledItems.length) % enabledItems.length;
+        focusEntry(enabledItems[prevIdx]);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        focusEntry(enabledItems[0]);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        focusEntry(enabledItems[enabledItems.length - 1]);
+      } else if (e.key === "Enter" || e.key === " ") {
+        const target = currentIdx >= 0 ? enabledItems[currentIdx] : undefined;
+        if (target) {
+          e.preventDefault();
+          onClose();
+          target.onSelect();
+        }
       }
     };
     const onBlur = () => onClose();
@@ -89,21 +178,23 @@ export function ContextMenu({ menu, onClose }: Props) {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [menu, onClose]);
+  }, [menu, enabledItems, onClose]);
 
   if (!menu) {
     return null;
   }
 
+  const focusableId = activeId ?? enabledItems[0]?.id ?? null;
+
   return (
     <div
       ref={menuRef}
       role="menu"
+      tabIndex={-1}
       aria-label="Context menu"
       className="tern-ctx-menu"
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
-      onMouseLeave={() => setHoveredId(null)}
     >
       <span
         ref={sliderRef}
@@ -127,13 +218,23 @@ export function ContextMenu({ menu, onClose }: Props) {
             type="button"
             role="menuitem"
             disabled={entry.disabled}
-            className={`tern-ctx-item ${entry.danger ? "danger" : ""} ${hoveredId === entry.id ? "highlighted" : ""}`}
+            aria-disabled={entry.disabled ? true : undefined}
+            tabIndex={entry.disabled ? -1 : entry.id === focusableId ? 0 : -1}
+            className={`tern-ctx-item ${entry.danger ? "danger" : ""} ${activeId === entry.id ? "highlighted" : ""}`}
             onMouseEnter={() => {
               if (!entry.disabled) {
-                setHoveredId(entry.id);
+                setActiveId(entry.id);
+              }
+            }}
+            onFocus={() => {
+              if (!entry.disabled) {
+                setActiveId(entry.id);
               }
             }}
             onClick={() => {
+              if (entry.disabled) {
+                return;
+              }
               onClose();
               entry.onSelect();
             }}

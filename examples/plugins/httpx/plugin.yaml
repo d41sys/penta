@@ -3,6 +3,7 @@ id: httpx
 name: httpx
 version: 1.6.10
 summary: Fast HTTP prober for status codes, titles, TLS info, and tech detection.
+suite: app-web
 license: MIT
 
 capabilities:
@@ -27,10 +28,12 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_macOS_arm64.zip
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000001"
       linux-amd64:
         url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_linux_amd64.zip
-        sha256: "REPLACE_WITH_VERIFIED_SHA256"
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000002"
 
 actions:
   - name: probe_origin

@@ -3,6 +3,7 @@ id: sqlmap
 name: sqlmap
 version: 1.8.12
 summary: Automated SQL injection detection and proof-of-concept extraction tool.
+suite: app-web
 license: GPL-2.0
 
 capabilities:

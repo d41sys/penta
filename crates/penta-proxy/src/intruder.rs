@@ -1,0 +1,788 @@
+//! Scope-gated, egress-paced Parameterized Batch Replay / Intruder engine
+//! (Burp Intruder / Caido Automate parity for authorized testing).
+//!
+//! Enforces `ScopePolicy`, `PinnedResolver`, and `EgressPacer` (with 429/503 backoff) on
+//! every generated request and flags anomalous responses by status or body-length delta.
+
+use std::collections::BTreeMap;
+
+use hyper::header::{HeaderName, HeaderValue};
+use penta_core::{BlobStore, EventBus, WorkspaceStore};
+use penta_policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+
+use crate::replay::{ReplayRequest, replay_request};
+
+pub const MAX_INTRUDER_REQUESTS: usize = 200;
+
+const MAX_AUTO_MARK_BYTES: usize = 64 * 1024;
+const MAX_AUTO_MARK_FIELDS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntruderMode {
+    Sniper,
+    BatteringRam,
+    Pitchfork,
+    ClusterBomb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandedIntruderRequest {
+    pub payloads: Vec<String>,
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntruderConfig {
+    pub method: String,
+    pub url_template: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body_template: String,
+    pub mode: IntruderMode,
+    /// One payload list per marker position (Sniper uses list 0 across each marker in turn).
+    pub payload_lists: Vec<Vec<String>>,
+    #[serde(default = "default_max_requests")]
+    pub max_requests: usize,
+}
+
+fn default_max_requests() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntruderRow {
+    pub index: usize,
+    pub payloads: Vec<String>,
+    pub url: String,
+    pub status_code: Option<u16>,
+    pub response_bytes: usize,
+    pub duration_ms: u64,
+    pub traffic_id: Option<i64>,
+    pub anomaly: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntruderRunResult {
+    pub total_sent: usize,
+    pub baseline_status: Option<u16>,
+    pub baseline_bytes: usize,
+    pub rows: Vec<IntruderRow>,
+}
+
+/// Built-in benign diagnostic payload presets for authorized route/parameter testing.
+#[must_use]
+pub fn builtin_intruder_presets() -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "numeric_1_20".to_string(),
+        (1..=20).map(|n| n.to_string()).collect(),
+    );
+    map.insert(
+        "http_methods".to_string(),
+        vec!["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+    );
+    map.insert(
+        "common_api_paths".to_string(),
+        vec![
+            "health",
+            "status",
+            "metrics",
+            "version",
+            "openapi.json",
+            "swagger.json",
+            "graphql",
+            "robots.txt",
+            "api/v1",
+            "api/v2",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect(),
+    );
+    map.insert(
+        "content_types".to_string(),
+        vec![
+            "application/json",
+            "application/x-www-form-urlencoded",
+            "application/xml",
+            "text/plain",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect(),
+    );
+    map
+}
+
+#[derive(Debug, Clone)]
+struct MarkerSpan {
+    start: usize,
+    end: usize,
+    default_val: String,
+    global_idx: usize,
+}
+
+#[derive(Debug)]
+struct CompiledTemplates {
+    method_markers: Vec<MarkerSpan>,
+    url_markers: Vec<MarkerSpan>,
+    header_templates: Vec<(String, Vec<MarkerSpan>, String, Vec<MarkerSpan>)>,
+    body_markers: Vec<MarkerSpan>,
+    total_markers: usize,
+}
+
+impl CompiledTemplates {
+    fn compile(cfg: &IntruderConfig) -> Self {
+        let mut next_idx = 0usize;
+        let method_markers = find_markers(&cfg.method, &mut next_idx);
+        let url_markers = find_markers(&cfg.url_template, &mut next_idx);
+        let mut header_templates = Vec::with_capacity(cfg.headers.len());
+        for (k, v) in &cfg.headers {
+            let k_markers = find_markers(k, &mut next_idx);
+            let v_markers = find_markers(v, &mut next_idx);
+            header_templates.push((k.clone(), k_markers, v.clone(), v_markers));
+        }
+        let body_markers = find_markers(&cfg.body_template, &mut next_idx);
+        Self {
+            method_markers,
+            url_markers,
+            header_templates,
+            body_markers,
+            total_markers: next_idx,
+        }
+    }
+
+    fn render<F>(
+        &self,
+        cfg: &IntruderConfig,
+        payloads: Vec<String>,
+        mut pick: F,
+    ) -> Result<ExpandedIntruderRequest, String>
+    where
+        F: FnMut(usize) -> Option<String>,
+    {
+        let method = render_field(&cfg.method, &self.method_markers, &mut pick);
+        let url = render_field(&cfg.url_template, &self.url_markers, &mut pick);
+        let mut headers = BTreeMap::new();
+        for (k, k_markers, v, v_markers) in &self.header_templates {
+            let rendered_k = render_field(k, k_markers, &mut pick);
+            let rendered_v = render_field(v, v_markers, &mut pick);
+            validate_header_pair(&rendered_k, &rendered_v)?;
+            headers.insert(rendered_k, rendered_v);
+        }
+        let body = render_field(&cfg.body_template, &self.body_markers, &mut pick);
+        validate_method_and_url(&method, &url)?;
+        Ok(ExpandedIntruderRequest {
+            payloads,
+            method,
+            url,
+            headers,
+            body,
+        })
+    }
+}
+
+/// Automatically wrap URL query parameter values and top-level JSON object string/number/bool
+/// values with `§...§` Intruder markers.
+///
+/// Bounded by input size and field count; never panics on malformed JSON or URLs.
+#[must_use]
+pub fn auto_mark_url_and_json_markers(url: &str, body: &str) -> (String, String) {
+    let marked_url = auto_mark_url_query(url);
+    let marked_body = auto_mark_json_top_level(body);
+    (marked_url, marked_body)
+}
+
+fn auto_mark_url_query(url: &str) -> String {
+    if url.len() > MAX_AUTO_MARK_BYTES {
+        return url.to_string();
+    }
+    let (before_frag, frag_opt) = match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_frag.split_once('?') else {
+        return url.to_string();
+    };
+    if query.is_empty() {
+        return url.to_string();
+    }
+
+    let mut marked_count = 0usize;
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if marked_count < MAX_AUTO_MARK_FIELDS && !v.contains('§') {
+                parts.push(format!("{k}=§{v}§"));
+                marked_count += 1;
+            } else {
+                parts.push(pair.to_string());
+            }
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+
+    let mut out = format!("{base}?{}", parts.join("&"));
+    if let Some(frag) = frag_opt {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
+fn auto_mark_json_top_level(body: &str) -> String {
+    if body.trim().is_empty() || body.len() > MAX_AUTO_MARK_BYTES {
+        return body.to_string();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) else {
+        return body.to_string();
+    };
+
+    let mut out = String::with_capacity(body.len().saturating_add(map.len() * 4));
+    out.push('{');
+    let mut marked_count = 0usize;
+
+    for (idx, (key, val)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let Ok(encoded_key) = serde_json::to_string(key) else {
+            return body.to_string();
+        };
+        out.push_str(&encoded_key);
+        out.push(':');
+
+        let can_mark = marked_count < MAX_AUTO_MARK_FIELDS;
+        match val {
+            Value::String(s) if can_mark && !s.contains('§') => {
+                let Ok(encoded_str) = serde_json::to_string(s) else {
+                    return body.to_string();
+                };
+                if let Some(inner) = encoded_str
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix('"'))
+                {
+                    out.push_str("\"§");
+                    out.push_str(inner);
+                    out.push_str("§\"");
+                    marked_count += 1;
+                } else {
+                    out.push_str(&encoded_str);
+                }
+            }
+            Value::Number(n) if can_mark => {
+                out.push('§');
+                out.push_str(&n.to_string());
+                out.push('§');
+                marked_count += 1;
+            }
+            Value::Bool(b) if can_mark => {
+                out.push('§');
+                out.push_str(if *b { "true" } else { "false" });
+                out.push('§');
+                marked_count += 1;
+            }
+            other => {
+                let Ok(encoded_other) = serde_json::to_string(other) else {
+                    return body.to_string();
+                };
+                out.push_str(&encoded_other);
+            }
+        }
+    }
+
+    out.push('}');
+    out
+}
+
+/// Expand `§default§` markers across HTTP method, URL, headers, and body using the configured
+/// `IntruderMode` (`Sniper`, `BatteringRam`, `Pitchfork`, `ClusterBomb`).
+///
+/// Fails closed if `ClusterBomb` cartesian product exceeds `max_requests` / `MAX_INTRUDER_REQUESTS`
+/// or if any expanded HTTP method, URL, or header contains forbidden control characters (`\r`, `\n`, `\0`)
+/// or invalid HTTP header syntax.
+pub fn try_expand_intruder_requests(
+    cfg: &IntruderConfig,
+) -> Result<Vec<ExpandedIntruderRequest>, String> {
+    let compiled = CompiledTemplates::compile(cfg);
+    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+
+    if compiled.total_markers == 0 {
+        validate_method_and_url(&cfg.method, &cfg.url_template)?;
+        for (k, v) in &cfg.headers {
+            validate_header_pair(k, v)?;
+        }
+        return Ok(vec![ExpandedIntruderRequest {
+            payloads: vec!["(no markers)".to_string()],
+            method: cfg.method.clone(),
+            url: cfg.url_template.clone(),
+            headers: cfg.headers.clone(),
+            body: cfg.body_template.clone(),
+        }]);
+    }
+
+    let mut generated = Vec::new();
+    match cfg.mode {
+        IntruderMode::Sniper => {
+            let Some(list) = cfg.payload_lists.first() else {
+                return Ok(generated);
+            };
+            for pos_idx in 0..compiled.total_markers {
+                for payload in list {
+                    if generated.len() >= cap {
+                        return Ok(generated);
+                    }
+                    let item = compiled.render(cfg, vec![payload.clone()], |i| {
+                        if i == pos_idx {
+                            Some(payload.clone())
+                        } else {
+                            None
+                        }
+                    })?;
+                    generated.push(item);
+                }
+            }
+        }
+        IntruderMode::BatteringRam => {
+            let Some(list) = cfg.payload_lists.first() else {
+                return Ok(generated);
+            };
+            for payload in list.iter().take(cap) {
+                let item =
+                    compiled.render(cfg, vec![payload.clone()], |_| Some(payload.clone()))?;
+                generated.push(item);
+            }
+        }
+        IntruderMode::Pitchfork => {
+            let min_len = (0..compiled.total_markers)
+                .map(|i| cfg.payload_lists.get(i).map_or(0, Vec::len))
+                .min()
+                .unwrap_or(0);
+            for row_idx in 0..min_len.min(cap) {
+                let row_vals: Vec<String> = (0..compiled.total_markers)
+                    .map(|i| {
+                        cfg.payload_lists
+                            .get(i)
+                            .and_then(|l| l.get(row_idx))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
+                generated.push(item);
+            }
+        }
+        IntruderMode::ClusterBomb => {
+            let mut total: usize = 1;
+            let mut lengths = Vec::with_capacity(compiled.total_markers);
+            for i in 0..compiled.total_markers {
+                let len = cfg.payload_lists.get(i).map_or(0, Vec::len);
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                match total.checked_mul(len) {
+                    Some(next) if next <= cap => {
+                        total = next;
+                        lengths.push(len);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "cluster_bomb combinatorial product exceeds max_requests cap ({cap}; hard limit {MAX_INTRUDER_REQUESTS})"
+                        ));
+                    }
+                }
+            }
+
+            generated.reserve(total);
+            let mut indices = vec![0usize; compiled.total_markers];
+            for _ in 0..total {
+                let row_vals: Vec<String> = (0..compiled.total_markers)
+                    .map(|i| {
+                        cfg.payload_lists
+                            .get(i)
+                            .and_then(|l| l.get(indices[i]))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
+                generated.push(item);
+
+                // Increment odometer from rightmost marker position
+                for pos in (0..compiled.total_markers).rev() {
+                    indices[pos] += 1;
+                    if indices[pos] < lengths[pos] {
+                        break;
+                    }
+                    indices[pos] = 0;
+                }
+            }
+        }
+    }
+    Ok(generated)
+}
+
+/// Parse `§default§` markers and generate `(payload_values, rendered_url, rendered_body)` tuples.
+///
+/// Returns an empty list (fail-closed) when `try_expand_intruder_requests` rejects the batch
+/// (e.g., `ClusterBomb` exceeding the combinatorial cap or forbidden header characters).
+#[must_use]
+pub fn expand_intruder_requests(cfg: &IntruderConfig) -> Vec<(Vec<String>, String, String)> {
+    match try_expand_intruder_requests(cfg) {
+        Ok(items) => items
+            .into_iter()
+            .map(|item| (item.payloads, item.url, item.body))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn find_markers(text: &str, next_idx: &mut usize) -> Vec<MarkerSpan> {
+    let mut markers = Vec::new();
+    let mut cursor = 0;
+    while let Some(start_rel) = text[cursor..].find('§') {
+        let start = cursor + start_rel;
+        let after_start = start + '§'.len_utf8();
+        let Some(end_rel) = text[after_start..].find('§') else {
+            break;
+        };
+        let end = after_start + end_rel;
+        let default_val = text[after_start..end].to_string();
+        let global_idx = *next_idx;
+        *next_idx += 1;
+        markers.push(MarkerSpan {
+            start,
+            end: end + '§'.len_utf8(),
+            default_val,
+            global_idx,
+        });
+        cursor = end + '§'.len_utf8();
+    }
+    markers
+}
+
+fn render_field<F>(text: &str, markers: &[MarkerSpan], pick: &mut F) -> String
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    if markers.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for span in markers {
+        out.push_str(&text[last..span.start]);
+        match pick(span.global_idx) {
+            Some(replacement) => out.push_str(&replacement),
+            None => out.push_str(&span.default_val),
+        }
+        last = span.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn is_valid_http_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn validate_method_and_url(method: &str, url: &str) -> Result<(), String> {
+    if method.len() > 32 || !is_valid_http_token(method) {
+        return Err(format!(
+            "invalid expanded HTTP method '{method}' (must be non-empty RFC 9110 token without control chars)"
+        ));
+    }
+    if url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(
+            "invalid expanded URL: contains forbidden control character (CR/LF/NUL)".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_header_pair(name: &str, value: &str) -> Result<(), String> {
+    if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        || !is_valid_http_token(name)
+        || HeaderName::from_bytes(name.as_bytes()).is_err()
+    {
+        return Err(format!(
+            "invalid expanded HTTP header name '{name}': contains forbidden or non-token characters"
+        ));
+    }
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        || HeaderValue::from_str(value).is_err()
+    {
+        return Err(format!(
+            "invalid expanded HTTP header value for '{name}': contains forbidden CR/LF/NUL or invalid header characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Execute an authorized, scope-gated, egress-paced Intruder batch replay run.
+pub async fn run_intruder_batch(
+    cfg: &IntruderConfig,
+    policy: &ScopePolicy,
+    pacer: &EgressPacer,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> IntruderRunResult {
+    let items = match try_expand_intruder_requests(cfg) {
+        Ok(items) => items,
+        Err(reason) => {
+            return IntruderRunResult {
+                total_sent: 0,
+                baseline_status: None,
+                baseline_bytes: 0,
+                rows: vec![IntruderRow {
+                    index: 1,
+                    payloads: Vec::new(),
+                    url: cfg.url_template.clone(),
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason),
+                }],
+            };
+        }
+    };
+    let mut rows = Vec::with_capacity(items.len());
+    let mut baseline_status: Option<u16> = None;
+    let mut baseline_bytes: usize = 0;
+
+    // Parameterized batch fuzzing/enumeration is always at least Active (even for GET),
+    // so fail closed up front when passive_only_lock is enabled.
+    match policy.evaluate_action_risk(ActionRisk::Active, "intruder_batch") {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            for (idx, item) in items.into_iter().enumerate() {
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads: item.payloads,
+                    url: item.url,
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason.clone()),
+                });
+            }
+            return IntruderRunResult {
+                total_sent: 0,
+                baseline_status: None,
+                baseline_bytes: 0,
+                rows,
+            };
+        }
+    }
+
+    let mut total_sent = 0usize;
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let ExpandedIntruderRequest {
+            payloads,
+            method,
+            url,
+            headers,
+            body,
+        } = item;
+        match policy.evaluate_url(&url, ActionRisk::Active) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads,
+                    url,
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(reason),
+                });
+                continue;
+            }
+        }
+        let host = Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_default();
+        if !host.is_empty() {
+            pacer.acquire(&host).await;
+        }
+        total_sent += 1;
+        let req = ReplayRequest {
+            method,
+            url: url.clone(),
+            headers,
+            body: body.into_bytes(),
+        };
+        match replay_request(&req, policy, store, blobs, bus).await {
+            Ok(resp) => {
+                if !host.is_empty() {
+                    pacer.record_status(&host, resp.status_code);
+                }
+                let len = resp.body.len();
+                if baseline_status.is_none() {
+                    baseline_status = Some(resp.status_code);
+                    baseline_bytes = len;
+                }
+                let len_delta = len.abs_diff(baseline_bytes);
+                let threshold = (baseline_bytes / 6).max(32);
+                let anomaly = baseline_status != Some(resp.status_code) || len_delta > threshold;
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads,
+                    url,
+                    status_code: Some(resp.status_code),
+                    response_bytes: len,
+                    duration_ms: resp.duration_ms,
+                    traffic_id: Some(resp.traffic_id),
+                    anomaly,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                rows.push(IntruderRow {
+                    index: idx + 1,
+                    payloads,
+                    url,
+                    status_code: None,
+                    response_bytes: 0,
+                    duration_ms: 0,
+                    traffic_id: None,
+                    anomaly: true,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    IntruderRunResult {
+        total_sent,
+        baseline_status,
+        baseline_bytes,
+        rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_sniper_and_pitchfork_markers() {
+        let sniper = IntruderConfig {
+            method: "GET".to_string(),
+            url_template: "http://127.0.0.1:3000/api/invoices/§101§".to_string(),
+            headers: BTreeMap::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![vec!["101".into(), "102".into(), "103".into()]],
+            max_requests: 10,
+        };
+        let rows = expand_intruder_requests(&sniper);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].1, "http://127.0.0.1:3000/api/invoices/102");
+
+        let pitch = IntruderConfig {
+            method: "POST".to_string(),
+            url_template: "http://127.0.0.1:3000/api/§a§".to_string(),
+            headers: BTreeMap::new(),
+            body_template: "{\"id\":§b§}".to_string(),
+            mode: IntruderMode::Pitchfork,
+            payload_lists: vec![
+                vec!["users".into(), "orders".into()],
+                vec!["1".into(), "2".into()],
+            ],
+            max_requests: 10,
+        };
+        let p_rows = expand_intruder_requests(&pitch);
+        assert_eq!(p_rows.len(), 2);
+        assert_eq!(p_rows[1].1, "http://127.0.0.1:3000/api/orders");
+        assert_eq!(p_rows[1].2, "{\"id\":2}");
+    }
+
+    #[tokio::test]
+    async fn intruder_batch_get_fuzzing_is_denied_up_front_under_passive_only_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let cfg = IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/api/item/§1§"),
+            headers: BTreeMap::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![(1..=10).map(|n| n.to_string()).collect()],
+            max_requests: 10,
+        };
+        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let pacer = EgressPacer::from_profile(penta_policy::NoiseProfile::Balanced);
+        let store = WorkspaceStore::open_in_memory()?;
+
+        let res = run_intruder_batch(&cfg, &locked, &pacer, &store, None, None).await;
+        server.abort();
+
+        assert_eq!(res.total_sent, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(res.rows.len(), 10);
+        assert!(res.rows.iter().all(|r| {
+            r.status_code.is_none()
+                && r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("passive_only_lock"))
+        }));
+        Ok(())
+    }
+}

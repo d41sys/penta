@@ -1,12 +1,16 @@
 //! Portable engagement workspace folder management (`penta.yaml`, `notes.md`, `findings/*.md`).
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+/// Maximum accepted byte size for a workspace `penta.yaml` manifest (1 MiB).
+pub const MAX_WORKSPACE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 use serde::{Deserialize, Serialize};
 
 use crate::events::OperatingMode;
+use crate::export::{ExportRedactor, lookup_living_remediation};
 use crate::store::FindingRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +21,9 @@ pub struct WorkspaceScopeConfig {
     pub deny: Vec<String>,
     #[serde(default)]
     pub allow_loopback_lab: bool,
+    /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock persisted in `penta.yaml`.
+    #[serde(default)]
+    pub passive_only_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +71,17 @@ pub fn init_workspace(
     name: &str,
     scope_hosts: &[String],
 ) -> io::Result<WorkspaceLayout> {
+    init_workspace_with_passive_lock(root, name, scope_hosts, false)
+}
+
+/// Initialize a portable Penta engagement workspace on disk with an explicit NIST SP 800-82
+/// `passive_only_lock` setting persisted into `penta.yaml`.
+pub fn init_workspace_with_passive_lock(
+    root: &Path,
+    name: &str,
+    scope_hosts: &[String],
+    passive_only_lock: bool,
+) -> io::Result<WorkspaceLayout> {
     let layout = WorkspaceLayout::from_root(root);
 
     fs::create_dir_all(&layout.blobs_dir)?;
@@ -82,6 +100,7 @@ pub fn init_workspace(
                 allow: scope_hosts.to_vec(),
                 deny: Vec::new(),
                 allow_loopback_lab,
+                passive_only_lock,
             },
             plugins: Vec::new(),
         };
@@ -100,7 +119,40 @@ pub fn init_workspace(
 }
 
 pub fn load_manifest(layout: &WorkspaceLayout) -> io::Result<WorkspaceManifest> {
-    let raw = fs::read_to_string(&layout.config_file)?;
+    let meta = fs::symlink_metadata(&layout.config_file)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' must not be a symlink",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' must be a regular file",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    let file = fs::File::open(&layout.config_file)?;
+    let mut buf = Vec::new();
+    file.take(MAX_WORKSPACE_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_WORKSPACE_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' exceeds maximum size of {MAX_WORKSPACE_MANIFEST_BYTES} bytes",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    let raw =
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     serde_yaml_ng::from_str(&raw).map_err(io::Error::other)
 }
 
@@ -108,6 +160,28 @@ pub fn export_finding_markdown(
     layout: &WorkspaceLayout,
     finding: &FindingRecord,
 ) -> io::Result<PathBuf> {
+    let (path, content) = render_finding_markdown_file(layout, finding);
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
+/// Export a single finding to `findings/<slug>.md`, passing all rendered text through
+/// the provided [`ExportRedactor`] so secrets and PII never land on disk.
+pub fn export_finding_markdown_redacted<R: ExportRedactor + ?Sized>(
+    layout: &WorkspaceLayout,
+    finding: &FindingRecord,
+    redactor: &R,
+) -> io::Result<(PathBuf, usize)> {
+    let (path, raw_content) = render_finding_markdown_file(layout, finding);
+    let (redacted, count) = redactor.redact(&raw_content);
+    fs::write(&path, redacted)?;
+    Ok((path, count))
+}
+
+fn render_finding_markdown_file(
+    layout: &WorkspaceLayout,
+    finding: &FindingRecord,
+) -> (PathBuf, String) {
     let slug: String = finding
         .id
         .chars()
@@ -125,8 +199,9 @@ pub fn export_finding_markdown(
         .as_deref()
         .map(|s| format!("\n## Replayable Proof-of-Concept\n\n```bash\n{s}\n```\n"))
         .unwrap_or_default();
+    let rem = lookup_living_remediation(&finding.vuln_class);
     let content = format!(
-        "# {} — {}\n\n- **Severity:** {}\n- **Class:** {}\n- **Status:** {}\n- **Asset Anchor:** {}\n- **Traffic Receipt ID:** {}\n\n## Summary\n\n{}\n{}",
+        "# {} — {}\n\n- **Severity:** {}\n- **Class:** {}\n- **Status:** {}\n- **Asset Anchor:** {}\n- **Traffic Receipt ID:** {}\n\n## Summary\n\n{}\n{}\n## Remediation ({})\n\n{}\n\n- **Verification:** {}\n- **Standards:** {}\n",
         finding.id,
         finding.title,
         finding.severity,
@@ -137,8 +212,151 @@ pub fn export_finding_markdown(
             .traffic_id
             .map_or_else(|| "none".to_string(), |id| format!("#{id}")),
         finding.summary,
-        poc_block
+        poc_block,
+        rem.vuln_class,
+        rem.remediation,
+        rem.verification_step,
+        rem.standard_refs.join(", "),
     );
-    fs::write(&path, content)?;
-    Ok(path)
+    (path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::ExportRedactionGate;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn export_finding_markdown_redacted_scrubs_secrets_and_pii_before_writing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-md-{nanos}"));
+        let layout = init_workspace(&dir, "redact-lab", &["127.0.0.1:3000".to_string()])?;
+
+        let vault_secret = "vlt_finding/secret=777";
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let finding = FindingRecord {
+            id: "F-REDACT".to_string(),
+            title: "Leaked Secrets".to_string(),
+            severity: "critical".to_string(),
+            vuln_class: "CWE-798".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("endpoint:/api/debug".to_string()),
+            traffic_id: Some(3),
+            summary: format!("Found secret {vault_secret} and key {aws_key}"),
+            poc_script: Some(format!(
+                "curl -H 'Authorization: Bearer {vault_secret}' http://127.0.0.1/debug"
+            )),
+            created_at_ms: 1000,
+        };
+
+        let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);
+        let (path, count) = export_finding_markdown_redacted(&layout, &finding, &gate)?;
+        assert!(count >= 2);
+        let disk = fs::read_to_string(&path)?;
+        assert!(!disk.contains(vault_secret));
+        assert!(!disk.contains(&aws_key));
+        assert!(disk.contains("Remediation (CWE-798)"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifest_without_passive_only_lock_defaults_to_false()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy_yaml = r#"
+apiVersion: penta/v1
+name: legacy-ws
+mode: guided_learn
+scope:
+  allow:
+    - example.com
+  deny: []
+  allow_loopback_lab: false
+plugins: []
+"#;
+        let manifest: WorkspaceManifest = serde_yaml_ng::from_str(legacy_yaml)?;
+        assert!(!manifest.scope.passive_only_lock);
+        assert_eq!(manifest.scope.allow, vec!["example.com".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn init_workspace_with_passive_lock_persists_flag_in_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-passive-{nanos}"));
+        let layout = init_workspace_with_passive_lock(
+            &dir,
+            "ot-plant",
+            &["127.0.0.1:502".to_string()],
+            true,
+        )?;
+        let raw = fs::read_to_string(&layout.config_file)?;
+        assert!(raw.contains("passive_only_lock: true"));
+        let manifest = load_manifest(&layout)?;
+        assert!(manifest.scope.passive_only_lock);
+        assert!(manifest.scope.allow_loopback_lab);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn load_manifest_rejects_oversized_file() -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-oversized-{nanos}"));
+        let layout = init_workspace(&dir, "oversized-lab", &["127.0.0.1:8080".to_string()])?;
+
+        let oversized = vec![b'#'; usize::try_from(MAX_WORKSPACE_MANIFEST_BYTES)? + 16];
+        fs::write(&layout.config_file, oversized)?;
+        let err = load_manifest(&layout);
+        assert!(
+            matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "expected InvalidData for oversized penta.yaml, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-symlink-{nanos}"));
+        let outside = std::env::temp_dir().join(format!("penta-ws-symlink-out-{nanos}"));
+        fs::create_dir_all(&outside)?;
+        let layout = init_workspace(&dir, "symlink-lab", &["127.0.0.1:8080".to_string()])?;
+
+        let outside_yaml = outside.join("external-penta.yaml");
+        fs::copy(&layout.config_file, &outside_yaml)?;
+        fs::remove_file(&layout.config_file)?;
+        symlink(&outside_yaml, &layout.config_file)?;
+
+        let err = load_manifest(&layout);
+        assert!(
+            matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "expected InvalidData for symlinked penta.yaml, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
 }

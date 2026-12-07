@@ -1,0 +1,77 @@
+apiVersion: penta/v1
+id: floss
+name: floss
+version: 3.1.1
+summary: Mandiant FLARE Obfuscated String Solver for extracting static, stack, tight, and decoded strings offline.
+suite: dfir-purple
+license: Apache-2.0
+
+capabilities:
+  - string-deobfuscate
+  - dfir-triage
+  - malware-strings
+
+suggest_when:
+  tech:
+    - pe
+    - elf
+    - shellcode
+    - dotnet
+  asset_types:
+    - binary_artifact
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: floss
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/mandiant/flare-floss/releases/download/v3.1.1/floss-v3.1.1-macos.zip
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000e"
+      linux-amd64:
+        url: https://github.com/mandiant/flare-floss/releases/download/v3.1.1/floss-v3.1.1-linux.zip
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "000000000000000000000000000000000000000000000000000000000000000f"
+
+actions:
+  - name: extract_strings
+    description: Extract static, stack, tight, and decoded obfuscated strings from a binary in JSON format.
+    risk: passive
+    args_template:
+      - "--json"
+      - "{{artifact_path}}"
+    params:
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: dfir_strings
+
+  - name: extract_obfuscated_only
+    description: Skip static strings and focus emulation exclusively on stack, tight, and decoded strings.
+    risk: passive
+    args_template:
+      - "--json"
+      - "--only"
+      - "stack"
+      - "tight"
+      - "decoded"
+      - "{{artifact_path}}"
+    params:
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: dfir_strings
+
+guide: GUIDE.md

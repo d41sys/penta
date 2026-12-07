@@ -1,0 +1,55 @@
+apiVersion: penta/v1
+id: nmap
+name: nmap
+version: 7.95.0
+summary: Scoped network host discovery and TCP service/version fingerprinting for Infra & AD audits.
+suite: infra-ad-cloud
+license: NPSL-0.95
+
+capabilities:
+  - port-scan
+  - service-fingerprint
+
+suggest_when:
+  tech:
+    - ssh
+    - smb
+    - ldap
+    - postgres
+  asset_types:
+    - host
+    - cidr
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    # Pin verified OCI image digest before enabling remote pull
+    image: ghcr.io/penta-plugins/nmap@sha256:0000000000000000000000000000000000000000000000000000000000000005
+    entrypoint: ["nmap"]
+
+actions:
+  - name: service_scan
+    description: Run a scoped TCP connect service scan outputting XML for Penta AssetGraph ingest.
+    risk: active
+    args_template:
+      - "-sT"
+      - "-sV"
+      - "-Pn"
+      - "-oX"
+      - "-"
+      - "{{target_host}}"
+    params:
+      target_host:
+        type: string
+        required: true
+        scope_checked: true
+    output:
+      format: text
+      ingest_as: nmap_xml
+
+guide: GUIDE.md

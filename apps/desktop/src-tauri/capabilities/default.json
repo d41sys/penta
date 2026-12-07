@@ -1,14 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal capability set for Penta desktop window (native IPC + overlay titlebar dragging)",
+  "description": "Least-privilege capability set for Penta desktop window (event subscription + overlay titlebar dragging/maximize)",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
-    "core:window:allow-toggle-maximize",
-    "core:window:allow-maximize",
-    "core:window:allow-unmaximize",
-    "core:window:allow-is-maximized"
+    "core:window:allow-toggle-maximize"
   ]
 }

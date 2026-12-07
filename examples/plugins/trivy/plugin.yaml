@@ -1,0 +1,62 @@
+apiVersion: penta/v1
+id: trivy
+name: trivy
+version: 0.58.1
+summary: Passive container image, Kubernetes IaC, SBOM, and misconfiguration scanner.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - container-scan
+  - iac-scan
+  - sbom-sca
+
+suggest_when:
+  tech:
+    - docker
+    - kubernetes
+    - terraform
+  asset_types:
+    - repository
+    - cluster_workload
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  binary:
+    entrypoint: trivy
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/aquasecurity/trivy/releases/download/v0.58.1/trivy_0.58.1_macOS-ARM64.tar.gz
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000008"
+      linux-amd64:
+        url: https://github.com/aquasecurity/trivy/releases/download/v0.58.1/trivy_0.58.1_Linux-64bit.tar.gz
+        # Pin verified upstream SHA-256 before enabling remote download
+        sha256: "0000000000000000000000000000000000000000000000000000000000000009"
+
+actions:
+  - name: scan_iac_fs
+    description: Passively scan local Terraform, Kubernetes YAML, and lockfiles in SARIF format.
+    risk: passive
+    args_template:
+      - "fs"
+      - "--scanners"
+      - "vuln,misconfig,secret"
+      - "--format"
+      - "sarif"
+      - "{{repo_path}}"
+    params:
+      repo_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: sarif
+
+guide: GUIDE.md

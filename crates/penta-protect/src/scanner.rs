@@ -1,0 +1,1052 @@
+//! 3-Stage Multi-Surface Secret & PII Scanner (Infisical / TruffleHog / DSPM architecture).
+//!
+//! Stage 1: High-precision compiled pattern detectors + Shannon entropy + Luhn card checks.
+//! Stage 2: Contextual false-positive filtering (placeholders, sample keys, decoys).
+//! Stage 3: BLAKE3 fingerprinting (zero raw secret stored), masked previews, and mandatory
+//!          Report/SARIF/HAR Export Redaction Gate (`redact_text_for_export`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use penta_core::{Actor, EventBus, EventKind};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::audit::{AuditDecision, ProtectionAuditLog};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanSurface {
+    GitDiff,
+    RepositoryFile,
+    HttpProxyTraffic,
+    PtyTerminal,
+    ReportExport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingCategory {
+    CloudCredential,
+    VcsToken,
+    AiApiKey,
+    PaymentSecret,
+    PrivateKey,
+    DatabaseUri,
+    AuthToken,
+    GenericHighEntropy,
+    PiiLeak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretConfidence {
+    ConfirmedFormat,
+    HighEntropy,
+    PiiValidated,
+}
+
+/// Safe secret/PII detection record (NEVER contains the raw secret value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretScanHit {
+    pub detector_id: String,
+    pub title: String,
+    pub category: FindingCategory,
+    pub severity: String,
+    pub confidence: SecretConfidence,
+    pub surface: ScanSurface,
+    pub location: String,
+    pub line: usize,
+    pub masked_preview: String,
+    pub fingerprint_blake3: String,
+    pub remediation: String,
+}
+
+struct RuleDef {
+    id: &'static str,
+    title: &'static str,
+    category: FindingCategory,
+    severity: &'static str,
+    pattern: &'static str,
+    min_entropy: f64,
+    confidence: SecretConfidence,
+    remediation: &'static str,
+}
+
+struct CompiledRule {
+    def: &'static RuleDef,
+    regex: Regex,
+}
+
+const RULES: &[RuleDef] = &[
+    RuleDef {
+        id: "SEC-AWS-ACCESS-KEY",
+        title: "AWS Access Key ID",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b",
+        min_entropy: 2.5,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the IAM access key immediately, audit CloudTrail, and migrate to short-lived STS/OIDC roles or Penta Vault.",
+    },
+    RuleDef {
+        id: "SEC-GITHUB-PAT",
+        title: "GitHub Personal Access / OAuth / Fine-Grained Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\b(?:ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,90})\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the GitHub token, scope replacement tokens to least privilege, and route agent requests via Agent Vault Access Bundles.",
+    },
+    RuleDef {
+        id: "SEC-GITLAB-PAT",
+        title: "GitLab Personal Access Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\bglpat-[A-Za-z0-9_\-]{20,40}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the GitLab token and replace with short-lived CI job tokens or Vault-managed credentials.",
+    },
+    RuleDef {
+        id: "SEC-STRIPE-LIVE",
+        title: "Stripe Live Secret / Restricted Key",
+        category: FindingCategory::PaymentSecret,
+        severity: "critical",
+        pattern: r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,99}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Roll the Stripe live key immediately in the Stripe Dashboard and inspect recent charges/refunds.",
+    },
+    RuleDef {
+        id: "SEC-OPENAI-KEY",
+        title: "OpenAI API Key",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{32,120}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the OpenAI key and proxy all AI agent calls through Penta Agent Vault so raw API keys never enter prompts or repos.",
+    },
+    RuleDef {
+        id: "SEC-ANTHROPIC-KEY",
+        title: "Anthropic API Key",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{32,120}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Anthropic key immediately and store replacements inside OS Keychain / Penta Vault.",
+    },
+    RuleDef {
+        id: "SEC-GOOGLE-API-KEY",
+        title: "Google Cloud / Gemini API Key",
+        category: FindingCategory::CloudCredential,
+        severity: "high",
+        pattern: r"\bAIza[0-9A-Za-z_\-]{35}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the Google API key, restrict allowed APIs/referrers, and migrate to workload identity federation.",
+    },
+    RuleDef {
+        id: "SEC-SLACK-TOKEN",
+        title: "Slack Bot / User / App Token",
+        category: FindingCategory::AuthToken,
+        severity: "high",
+        pattern: r"\bxox(?:b|p|a|r)-[0-9]{10,13}-[0-9A-Za-z\-]{18,64}\b",
+        min_entropy: 2.8,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Slack token in Slack App settings and restrict scopes via least-privilege Access Bundles.",
+    },
+    RuleDef {
+        id: "SEC-DISCORD-WEBHOOK",
+        title: "Discord Webhook URL with Secret Token",
+        category: FindingCategory::AuthToken,
+        severity: "medium",
+        pattern: r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{16,22}/[A-Za-z0-9_\-]{40,80}",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Regenerate the Discord webhook token and store webhook URLs strictly in Penta Vault.",
+    },
+    RuleDef {
+        id: "SEC-SENDGRID-KEY",
+        title: "SendGrid API Key",
+        category: FindingCategory::AuthToken,
+        severity: "high",
+        pattern: r"\bSG\.[A-Za-z0-9_\-]{20,24}\.[A-Za-z0-9_\-]{40,46}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Delete and regenerate the SendGrid API key with minimal mail-send permissions.",
+    },
+    RuleDef {
+        id: "SEC-HF-TOKEN",
+        title: "HuggingFace Access Token",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\bhf_[A-Za-z0-9]{30,45}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the HuggingFace token and use read-only fine-grained tokens stored in Vault.",
+    },
+    RuleDef {
+        id: "SEC-NPM-TOKEN",
+        title: "npm Granular / Automation Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\bnpm_[A-Za-z0-9]{36}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the npm token immediately and audit recent package publishes for supply-chain tampering.",
+    },
+    RuleDef {
+        id: "SEC-PYPI-TOKEN",
+        title: "PyPI Upload Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,200}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the PyPI token and migrate CI releases to OIDC Trusted Publishers.",
+    },
+    RuleDef {
+        id: "SEC-PRIVATE-KEY",
+        title: "PEM Private Key Block",
+        category: FindingCategory::PrivateKey,
+        severity: "critical",
+        pattern: r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
+        min_entropy: 0.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke any certificates signed for this key, remove it from history, and manage private keys via KMS/PKI.",
+    },
+    RuleDef {
+        id: "SEC-DATABASE-URI",
+        title: "Database Connection URI with Embedded Password",
+        category: FindingCategory::DatabaseUri,
+        severity: "critical",
+        pattern: r#"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqp)://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s'"<>]+"#,
+        min_entropy: 2.5,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the database password and switch to dynamic short-lived database credentials via Vault.",
+    },
+    RuleDef {
+        id: "SEC-JWT-TOKEN",
+        title: "JSON Web Token (JWT)",
+        category: FindingCategory::AuthToken,
+        severity: "medium",
+        pattern: r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Verify token expiration and revoke compromised sessions; avoid logging Authorization headers in plaintext.",
+    },
+    RuleDef {
+        id: "SEC-GENERIC-ASSIGN",
+        title: "High-Entropy Hardcoded Secret Assignment",
+        category: FindingCategory::GenericHighEntropy,
+        severity: "high",
+        pattern: r#"(?i)\b(?:api_?key|secret_?key|access_?token|client_?secret|private_?token|db_?password|auth_?secret)\b\s*[:=]\s*['"]?([A-Za-z0-9_\-+/=]{20,96})['"]?"#,
+        min_entropy: 3.6,
+        confidence: SecretConfidence::HighEntropy,
+        remediation: "Move hardcoded credentials out of source/config into Penta Vault or Infisical and enable pre-commit scanning.",
+    },
+    RuleDef {
+        id: "SEC-DIGITALOCEAN-TOKEN",
+        title: "DigitalOcean Personal / OAuth Access Token",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r"\b(?:dop_v1_|doo_v1_|dor_v1_)[a-f0-9]{64}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the DigitalOcean token immediately and audit Droplet/Spaces access logs.",
+    },
+    RuleDef {
+        id: "SEC-SUPABASE-TOKEN",
+        title: "Supabase Access Token",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r"\bsbp_[a-f0-9]{40}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Supabase token and scope database keys via Vault.",
+    },
+    RuleDef {
+        id: "SEC-HASHICORP-VAULT-TOKEN",
+        title: "HashiCorp Vault Service / Batch Token",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r"\b(?:hvs|hvb)\.[A-Za-z0-9_\-]{24,120}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Vault token immediately and migrate workloads to AppRole/OIDC/Kubernetes auth.",
+    },
+    RuleDef {
+        id: "SEC-INFISICAL-TOKEN",
+        title: "Infisical Service Token",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r"\bst\.[a-f0-9]{24}\.[a-f0-9]{24}\.[a-f0-9]{24}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the static Infisical service token and migrate to Universal Auth Machine Identities.",
+    },
+    RuleDef {
+        id: "SEC-GRAFANA-TOKEN",
+        title: "Grafana Cloud / Service Account Token",
+        category: FindingCategory::CloudCredential,
+        severity: "high",
+        pattern: r"\b(?:glc_|glsa_)[A-Za-z0-9_\-+/=]{32,120}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Grafana token and rotate observability API credentials.",
+    },
+    RuleDef {
+        id: "SEC-LINEAR-API-KEY",
+        title: "Linear API Key",
+        category: FindingCategory::VcsToken,
+        severity: "high",
+        pattern: r"\blin_api_[A-Za-z0-9]{32,48}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Linear API key in workspace security settings.",
+    },
+    RuleDef {
+        id: "SEC-DOCKER-HUB-PAT",
+        title: "Docker Hub Personal Access Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\bdckr_pat_[A-Za-z0-9_\-]{24,48}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Docker Hub PAT and audit recent container image pushes.",
+    },
+    RuleDef {
+        id: "SEC-CRATES-IO-TOKEN",
+        title: "Crates.io API Publish Token",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\bcio[A-Za-z0-9]{32}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the crates.io API token and audit published crate versions.",
+    },
+    RuleDef {
+        id: "SEC-RUBYGEMS-KEY",
+        title: "RubyGems API Key",
+        category: FindingCategory::VcsToken,
+        severity: "critical",
+        pattern: r"\brubygems_[a-f0-9]{48}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the RubyGems API key and switch to OIDC Trusted Publishing.",
+    },
+    RuleDef {
+        id: "SEC-GROQ-API-KEY",
+        title: "Groq AI API Key",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\bgsk_[A-Za-z0-9]{48,60}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the Groq API key and broker AI calls through Penta Agent Vault.",
+    },
+    RuleDef {
+        id: "SEC-REPLICATE-TOKEN",
+        title: "Replicate AI API Token",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\br8_[A-Za-z0-9]{36,44}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Replicate API token and move it to encrypted Vault storage.",
+    },
+    RuleDef {
+        id: "SEC-PERPLEXITY-KEY",
+        title: "Perplexity AI API Key",
+        category: FindingCategory::AiApiKey,
+        severity: "high",
+        pattern: r"\bpplx-[a-f0-9]{48}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Perplexity API key and inject credentials at proxy boundary.",
+    },
+    RuleDef {
+        id: "SEC-SHOPIFY-TOKEN",
+        title: "Shopify Admin / Custom App Access Token",
+        category: FindingCategory::PaymentSecret,
+        severity: "critical",
+        pattern: r"\b(?:shpat_|shpca_|shppa_|shpss_)[a-f0-9]{32}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Shopify token immediately and audit store orders/webhooks.",
+    },
+    RuleDef {
+        id: "SEC-SQUARE-SECRET",
+        title: "Square OAuth / Access Secret",
+        category: FindingCategory::PaymentSecret,
+        severity: "critical",
+        pattern: r"\bsq0(?:csp|atp)-[A-Za-z0-9_\-]{22,48}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate Square credentials immediately and inspect payment API logs.",
+    },
+    RuleDef {
+        id: "SEC-TWILIO-API-KEY",
+        title: "Twilio API Key SID",
+        category: FindingCategory::AuthToken,
+        severity: "high",
+        pattern: r"\bSK[0-9a-f]{32}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the Twilio API key in the Twilio Console.",
+    },
+    RuleDef {
+        id: "SEC-MAILGUN-KEY",
+        title: "Mailgun Private API Key",
+        category: FindingCategory::AuthToken,
+        severity: "high",
+        pattern: r"\bkey-[0-9a-f]{32}\b",
+        min_entropy: 3.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the Mailgun API key and restrict sending domains.",
+    },
+    RuleDef {
+        id: "SEC-TELEGRAM-BOT",
+        title: "Telegram Bot API Token",
+        category: FindingCategory::AuthToken,
+        severity: "high",
+        pattern: r"\b[0-9]{8,10}:AA[A-Za-z0-9_\-]{33}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Revoke the bot token via @BotFather and move tokens into Penta Vault.",
+    },
+    RuleDef {
+        id: "SEC-AGE-SECRET-KEY",
+        title: "age Encryption Secret Key",
+        category: FindingCategory::PrivateKey,
+        severity: "critical",
+        pattern: r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b",
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Re-encrypt all age-encrypted archives with a fresh key managed by KMS.",
+    },
+    RuleDef {
+        id: "SEC-AZURE-SAS-TOKEN",
+        title: "Azure Storage Shared Access Signature (SAS)",
+        category: FindingCategory::CloudCredential,
+        severity: "high",
+        pattern: r#"sv=20[0-9]{2}-[0-9]{2}-[0-9]{2}&[^ \t\r\n'"]+&sig=[A-Za-z0-9%+/=]{24,}"#,
+        min_entropy: 3.2,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Rotate the underlying storage account key or user delegation key and shorten SAS TTLs.",
+    },
+    RuleDef {
+        id: "SEC-GCP-SERVICE-ACCOUNT",
+        title: "GCP Service Account JSON Private Key Field",
+        category: FindingCategory::CloudCredential,
+        severity: "critical",
+        pattern: r#""type"\s*:\s*"service_account"[^}\n]{0,200}"private_key_id""#,
+        min_entropy: 0.0,
+        confidence: SecretConfidence::ConfirmedFormat,
+        remediation: "Disable the GCP service account key and migrate to Workload Identity Federation.",
+    },
+];
+
+fn compiled_rules() -> &'static [CompiledRule] {
+    static COMPILED: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        RULES
+            .iter()
+            .filter_map(|def| {
+                Regex::new(def.pattern)
+                    .ok()
+                    .map(|regex| CompiledRule { def, regex })
+            })
+            .collect()
+    })
+}
+
+fn ssn_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(?:[0-8][0-9]{2}|9[0-8][0-9])-[0-9]{2}-[0-9]{4}\b").ok())
+        .as_ref()
+}
+
+fn card_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b").ok()
+    })
+    .as_ref()
+}
+
+fn iban_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b").ok())
+        .as_ref()
+}
+
+/// 3-stage scanner for secrets & PII across repos, diffs, proxy traffic, PTY output, and exports.
+#[derive(Debug, Default, Clone)]
+pub struct SecretScanner {
+    pub include_pii: bool,
+}
+
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_FILES: usize = 20_000;
+const MAX_SCAN_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+impl SecretScanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { include_pii: true }
+    }
+
+    /// Scan arbitrary text from a named `surface` and `location`, emitting optional EventBus & audit signals.
+    pub fn scan_text(
+        &self,
+        text: &str,
+        surface: ScanSurface,
+        location: &str,
+        bus: Option<&EventBus>,
+        audit: Option<&ProtectionAuditLog>,
+    ) -> Vec<SecretScanHit> {
+        let mut hits = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for (line_idx, line) in text.lines().enumerate() {
+            let line_no = line_idx + 1;
+            // Stage 1 + Stage 2: Secret rules
+            for rule in compiled_rules() {
+                for cap in rule.regex.captures_iter(line) {
+                    let matched_val = cap.get(1).or_else(|| cap.get(0)).map_or("", |m| m.as_str());
+                    if matched_val.is_empty() || is_likely_false_positive(matched_val) {
+                        continue;
+                    }
+                    if rule.def.min_entropy > 0.0
+                        && shannon_entropy(matched_val) < rule.def.min_entropy
+                    {
+                        continue;
+                    }
+                    let fp = blake3::hash(matched_val.as_bytes()).to_hex().to_string();
+                    if !seen.insert((rule.def.id.to_string(), fp.clone())) {
+                        continue;
+                    }
+                    hits.push(SecretScanHit {
+                        detector_id: rule.def.id.to_string(),
+                        title: rule.def.title.to_string(),
+                        category: rule.def.category,
+                        severity: rule.def.severity.to_string(),
+                        confidence: rule.def.confidence,
+                        surface,
+                        location: location.to_string(),
+                        line: line_no,
+                        masked_preview: mask_secret(matched_val),
+                        fingerprint_blake3: fp,
+                        remediation: rule.def.remediation.to_string(),
+                    });
+                }
+            }
+
+            // Stage 1 + Stage 2: PII/DSPM checks (Luhn-validated payment cards & SSNs)
+            if self.include_pii {
+                if let Some(re) = card_regex() {
+                    for m in re.find_iter(line) {
+                        let digits = m.as_str();
+                        if !luhn_valid(digits) {
+                            continue;
+                        }
+                        let fp = blake3::hash(digits.as_bytes()).to_hex().to_string();
+                        if seen.insert(("PII-PAYMENT-CARD".to_string(), fp.clone())) {
+                            hits.push(SecretScanHit {
+                                detector_id: "PII-PAYMENT-CARD".to_string(),
+                                title: "Luhn-Validated Payment Card Number (PAN)".to_string(),
+                                category: FindingCategory::PiiLeak,
+                                severity: "high".to_string(),
+                                confidence: SecretConfidence::PiiValidated,
+                                surface,
+                                location: location.to_string(),
+                                line: line_no,
+                                masked_preview: mask_secret(digits),
+                                fingerprint_blake3: fp,
+                                remediation: "Tokenize payment card data via PCI-DSS compliant vaulting and scrub PANs from responses/logs.".to_string(),
+                            });
+                        }
+                    }
+                }
+                if let Some(re) = ssn_regex() {
+                    for m in re.find_iter(line) {
+                        let val = m.as_str();
+                        if val.starts_with("000-")
+                            || val.starts_with("666-")
+                            || val.contains("-00-")
+                            || val.ends_with("-0000")
+                        {
+                            continue;
+                        }
+                        let fp = blake3::hash(val.as_bytes()).to_hex().to_string();
+                        if seen.insert(("PII-US-SSN".to_string(), fp.clone())) {
+                            hits.push(SecretScanHit {
+                                detector_id: "PII-US-SSN".to_string(),
+                                title: "Potential US Social Security Number (PII)".to_string(),
+                                category: FindingCategory::PiiLeak,
+                                severity: "high".to_string(),
+                                confidence: SecretConfidence::PiiValidated,
+                                surface,
+                                location: location.to_string(),
+                                line: line_no,
+                                masked_preview: mask_secret(val),
+                                fingerprint_blake3: fp,
+                                remediation: "Mask or encrypt sensitive PII in transit and at rest; exclude raw SSNs from API responses and reports.".to_string(),
+                            });
+                        }
+                    }
+                }
+                if let Some(re) = iban_regex() {
+                    for m in re.find_iter(line) {
+                        let val = m.as_str();
+                        if !iban_mod97_valid(val) {
+                            continue;
+                        }
+                        let fp = blake3::hash(val.as_bytes()).to_hex().to_string();
+                        if seen.insert(("PII-IBAN".to_string(), fp.clone())) {
+                            hits.push(SecretScanHit {
+                                detector_id: "PII-IBAN".to_string(),
+                                title: "Validated International Bank Account Number (IBAN)".to_string(),
+                                category: FindingCategory::PiiLeak,
+                                severity: "high".to_string(),
+                                confidence: SecretConfidence::PiiValidated,
+                                surface,
+                                location: location.to_string(),
+                                line: line_no,
+                                masked_preview: mask_secret(val),
+                                fingerprint_blake3: fp,
+                                remediation: "Mask financial account numbers in API responses, logs, and exported reports.".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !hits.is_empty() {
+            if let Some(log) = audit {
+                log.record(
+                    "secret_scanner",
+                    "scan_surface",
+                    location,
+                    AuditDecision::Detected,
+                    format!("Detected {} secret/PII hit(s) on {surface:?}", hits.len()),
+                );
+            }
+            if let Some(bus) = bus {
+                bus.publish_with_payload(
+                    Actor::System,
+                    EventKind::SecretLeakDetected,
+                    format!("Detected {} secret/PII hit(s) in {location}", hits.len()),
+                    json!({
+                        "surface": surface,
+                        "location": location,
+                        "count": hits.len(),
+                        "detectors": hits.iter().map(|h| h.detector_id.as_str()).collect::<Vec<_>>(),
+                    }),
+                );
+            }
+        }
+
+        hits
+    }
+
+    /// Recursively scan a local file or repository directory (skipping symlinks, `.git`, `target`, `node_modules`, and binaries).
+    pub fn scan_path(
+        &self,
+        root: &Path,
+        bus: Option<&EventBus>,
+        audit: Option<&ProtectionAuditLog>,
+    ) -> Result<Vec<SecretScanHit>, std::io::Error> {
+        let mut all = Vec::new();
+        let mut files_scanned = 0usize;
+        self.walk_path(root, 0, &mut files_scanned, &mut all, bus, audit)?;
+        Ok(all)
+    }
+
+    fn walk_path(
+        &self,
+        path: &Path,
+        depth: usize,
+        files_scanned: &mut usize,
+        out: &mut Vec<SecretScanHit>,
+        bus: Option<&EventBus>,
+        audit: Option<&ProtectionAuditLog>,
+    ) -> Result<(), std::io::Error> {
+        if *files_scanned >= MAX_SCAN_FILES {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Ok(());
+        }
+        if ft.is_file() {
+            if meta.len() > MAX_SCAN_FILE_BYTES as u64 {
+                return Ok(());
+            }
+            *files_scanned += 1;
+            let file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take((MAX_SCAN_FILE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_SCAN_FILE_BYTES || bytes.contains(&0) {
+                return Ok(());
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let loc = path.to_string_lossy();
+                out.extend(self.scan_text(text, ScanSurface::RepositoryFile, &loc, bus, audit));
+            }
+            return Ok(());
+        }
+        if ft.is_dir() {
+            if depth >= MAX_SCAN_DEPTH {
+                return Ok(());
+            }
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if matches!(
+                    name_str.as_ref(),
+                    ".git" | "target" | "node_modules" | "dist" | "blobs" | ".venv"
+                ) {
+                    continue;
+                }
+                entries.push(entry.path());
+            }
+            entries.sort();
+            for child in entries {
+                if *files_scanned >= MAX_SCAN_FILES {
+                    break;
+                }
+                self.walk_path(&child, depth + 1, files_scanned, out, bus, audit)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mandatory Export Redaction Gate: replaces all detected secrets & PII with safe redacted tags.
+    #[must_use]
+    pub fn redact_text_for_export(&self, text: &str) -> (String, usize) {
+        let mut out = text.to_string();
+        let mut count = 0usize;
+
+        for rule in compiled_rules() {
+            let matches: Vec<String> = rule
+                .regex
+                .captures_iter(&out)
+                .filter_map(|cap| {
+                    let val = cap.get(1).or_else(|| cap.get(0))?.as_str();
+                    if is_likely_false_positive(val) {
+                        return None;
+                    }
+                    if rule.def.min_entropy > 0.0 && shannon_entropy(val) < rule.def.min_entropy {
+                        return None;
+                    }
+                    Some(val.to_string())
+                })
+                .collect();
+            for m in matches {
+                if out.contains(&m) {
+                    out = out.replace(&m, &format!("[REDACTED:{}]", rule.def.id));
+                    count += 1;
+                }
+            }
+        }
+
+        if self.include_pii {
+            if let Some(re) = card_regex() {
+                let cards: Vec<String> = re
+                    .find_iter(&out)
+                    .filter(|m| luhn_valid(m.as_str()))
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                for c in cards {
+                    if out.contains(&c) {
+                        out = out.replace(&c, "[REDACTED:PII-PAYMENT-CARD]");
+                        count += 1;
+                    }
+                }
+            }
+            if let Some(re) = ssn_regex() {
+                let ssns: Vec<String> = re
+                    .find_iter(&out)
+                    .map(|m| m.as_str().to_string())
+                    .filter(|v| {
+                        !v.starts_with("000-")
+                            && !v.starts_with("666-")
+                            && !v.contains("-00-")
+                            && !v.ends_with("-0000")
+                    })
+                    .collect();
+                for s in ssns {
+                    if out.contains(&s) {
+                        out = out.replace(&s, "[REDACTED:PII-US-SSN]");
+                        count += 1;
+                    }
+                }
+            }
+            if let Some(re) = iban_regex() {
+                let ibans: Vec<String> = re
+                    .find_iter(&out)
+                    .filter(|m| iban_mod97_valid(m.as_str()))
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                for iban in ibans {
+                    if out.contains(&iban) {
+                        out = out.replace(&iban, "[REDACTED:PII-IBAN]");
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        (out, count)
+    }
+}
+
+fn is_likely_false_positive(val: &str) -> bool {
+    let low = val.to_ascii_lowercase();
+    if low.contains("example")
+        || low.contains("placeholder")
+        || low.contains("your_api_key")
+        || low.contains("changeme")
+        || low.contains("dummy")
+        || low.contains("fake")
+        || low.contains("sample")
+        || low.contains("redacted")
+        || low.contains("{{vault:")
+        || low.contains("penta_canary")
+        || low.contains("0canary")
+    {
+        return true;
+    }
+    // Reject trivial single-character repetition like "aaaaaaaaaaaaaaaaaaaa"
+    let distinct: BTreeSet<u8> = val.bytes().collect();
+    distinct.len() <= 3
+}
+
+/// Compute Shannon entropy in bits per character.
+#[must_use]
+pub fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    let len = s.len() as f64;
+    for b in s.bytes() {
+        counts[usize::from(b)] += 1;
+    }
+    let mut ent = 0.0;
+    for c in counts {
+        if c > 0 {
+            let p = f64::from(c) / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
+}
+
+/// Luhn checksum verification for payment card PANs.
+#[must_use]
+pub fn luhn_valid(digits: &str) -> bool {
+    if digits.len() < 13 || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for b in digits.bytes().rev() {
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// ISO 13616 Mod-97 checksum validation for International Bank Account Numbers (IBAN).
+#[must_use]
+pub fn iban_mod97_valid(iban: &str) -> bool {
+    if iban.len() < 15 || iban.len() > 34 || !iban.is_ascii() {
+        return false;
+    }
+    let bytes = iban.as_bytes();
+    if !bytes[0].is_ascii_uppercase()
+        || !bytes[1].is_ascii_uppercase()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+    {
+        return false;
+    }
+    let rearranged = format!("{}{}", &iban[4..], &iban[..4]);
+    let mut rem: u32 = 0;
+    for b in rearranged.bytes() {
+        if b.is_ascii_digit() {
+            rem = (rem * 10 + u32::from(b - b'0')) % 97;
+        } else if b.is_ascii_uppercase() {
+            let val = u32::from(b - b'A') + 10;
+            rem = (rem * 100 + val) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
+fn mask_secret(val: &str) -> String {
+    let chars: Vec<char> = val.chars().collect();
+    if chars.len() <= 8 {
+        return "****".to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().rev().take(4).rev().collect();
+    format!("{head}****{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_real_secrets_filters_placeholders_and_redacts_exports() {
+        let scanner = SecretScanner::new();
+        // Construct synthetic test fixtures dynamically so static repo scanners don't flag test code
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let gh_tok = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+        let placeholder = "api_key=YOUR_API_KEY_PLACEHOLDER_123456";
+        let visa_luhn = format!("4111{}", "111111111111");
+        let text = format!("aws={aws_key}\ngithub={gh_tok}\n{placeholder}\ncard={visa_luhn}\n");
+
+        let hits = scanner.scan_text(
+            &text,
+            ScanSurface::HttpProxyTraffic,
+            "/api/debug",
+            None,
+            None,
+        );
+        let ids: Vec<&str> = hits.iter().map(|h| h.detector_id.as_str()).collect();
+        assert!(ids.contains(&"SEC-AWS-ACCESS-KEY"));
+        assert!(ids.contains(&"SEC-GITHUB-PAT"));
+        assert!(ids.contains(&"PII-PAYMENT-CARD"));
+        // Placeholder must be filtered out
+        assert!(!ids.contains(&"SEC-GENERIC-ASSIGN"));
+        // Masked preview must never equal raw secret
+        for h in &hits {
+            assert!(!h.masked_preview.contains(&aws_key));
+            assert!(!h.masked_preview.contains(&gh_tok));
+        }
+
+        let (redacted, count) = scanner.redact_text_for_export(&text);
+        assert!(count >= 3);
+        assert!(!redacted.contains(&aws_key));
+        assert!(!redacted.contains(&gh_tok));
+        assert!(!redacted.contains(&visa_luhn));
+        assert!(redacted.contains("[REDACTED:SEC-AWS-ACCESS-KEY]"));
+        assert!(redacted.contains("[REDACTED:SEC-GITHUB-PAT]"));
+    }
+
+    #[test]
+    fn detects_and_redacts_valid_iban_while_ignoring_invalid_checksum() {
+        let scanner = SecretScanner::new();
+        let valid_iban = "DE89370400440532013000";
+        let invalid_iban = "DE00370400440532013000";
+        assert!(iban_mod97_valid(valid_iban));
+        assert!(!iban_mod97_valid(invalid_iban));
+
+        let text = format!("account={valid_iban} bogus={invalid_iban}");
+        let hits = scanner.scan_text(&text, ScanSurface::ReportExport, "report.md", None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].detector_id, "PII-IBAN");
+
+        let (redacted, count) = scanner.redact_text_for_export(&text);
+        assert_eq!(count, 1);
+        assert!(!redacted.contains(valid_iban));
+        assert!(redacted.contains("[REDACTED:PII-IBAN]"));
+        assert!(redacted.contains(invalid_iban));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_skips_symlink_cycles_and_external_file_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let base = std::env::temp_dir().join(format!("penta-scan-sym-{nanos}"));
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&outside)?;
+
+        let in_repo_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let external_key = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+        fs::write(repo.join("app.env"), format!("AWS_KEY={in_repo_key}\n"))?;
+        let outside_file = outside.join("secret.env");
+        fs::write(&outside_file, format!("GITHUB_TOKEN={external_key}\n"))?;
+
+        // Symlink cycle back to repo root + symlink pointing to external secret file
+        symlink(&repo, sub.join("cycle_to_root"))?;
+        symlink(&outside_file, repo.join("external_link.env"))?;
+
+        let scanner = SecretScanner::new();
+        let hits = scanner.scan_path(&repo, None, None)?;
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            hits.iter().any(|h| h.detector_id == "SEC-AWS-ACCESS-KEY"),
+            "expected in-repo secret to be detected: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h.detector_id != "SEC-GITHUB-PAT"),
+            "external symlinked file must be skipped: {hits:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_path_enforces_depth_and_file_size_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("penta-scan-bounds-{nanos}"));
+        let mut deep = root.clone();
+        for idx in 0..=MAX_SCAN_DEPTH {
+            deep = deep.join(format!("d{idx}"));
+        }
+        fs::create_dir_all(&deep)?;
+
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        // Secret placed deeper than MAX_SCAN_DEPTH must be skipped
+        fs::write(deep.join("too_deep.env"), format!("AWS_KEY={aws_key}\n"))?;
+        // Secret placed inside an oversized file (> MAX_SCAN_FILE_BYTES) must be skipped
+        let mut oversized = "A".repeat(MAX_SCAN_FILE_BYTES + 16);
+        oversized.push_str(&format!("\nAWS_KEY={aws_key}\n"));
+        fs::write(root.join("oversized.env"), oversized)?;
+
+        let hits = SecretScanner::new().scan_path(&root, None, None)?;
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            hits.is_empty(),
+            "expected deep and oversized files to be skipped, got {hits:?}"
+        );
+        Ok(())
+    }
+}

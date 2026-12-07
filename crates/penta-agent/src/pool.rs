@@ -1,0 +1,1634 @@
+//! Multi-provider LLM failover pool with persisted circuit-breaker health state,
+//! live SSE token streaming (OpenAI & Anthropic), and safe-window failover telemetry
+//! inspired by ARTEX (`llmpool/pool.go`, `llmpool/health.go`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use penta_core::WorkspaceStore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::autonomous::{
+    AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, TokenUsage, ToolCall, ToolSchema,
+    build_provider_payload, parse_provider_response,
+};
+use crate::llm::{LlmError, LlmProviderKind, ModelProfile, build_llm_http_client};
+
+const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
+const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
+const SOFT_TRIP_THRESHOLD: u32 = 3;
+
+/// Hard upper bound on total bytes read from a single streaming LLM response (8 MiB).
+pub const MAX_SSE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound on total HTTP chunks read from a single streaming LLM response.
+pub const MAX_SSE_CHUNKS: usize = 16_384;
+/// Hard upper bound on a single buffered SSE line before newline (512 KiB).
+pub const MAX_SSE_LINE_BYTES: usize = 512 * 1024;
+
+/// Callback invoked incrementally as streaming tokens arrive from an LLM provider.
+pub type StreamCallback = Arc<dyn Fn(AgentStreamChunk) + Send + Sync>;
+
+/// Incremental token delta emitted during live SSE streaming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStreamChunk {
+    pub delta_text: String,
+    pub provider: String,
+    pub model: String,
+    pub done: bool,
+}
+
+/// Exact per-turn execution and failover telemetry recorded by `LlmPool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolTurnTelemetry {
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub failover_from: Option<String>,
+    pub attempt_count: usize,
+    pub status: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmPoolEntry {
+    pub id: String,
+    pub name: String,
+    pub provider: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: u32,
+}
+
+impl std::fmt::Debug for LlmPoolEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmPoolEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("enabled", &self.enabled)
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    AuthOrQuota,
+    RateLimited,
+    Transient,
+}
+
+fn classify_llm_error(err: &LlmError) -> FailureClass {
+    match err {
+        LlmError::Http(req_err) => match req_err.status().map(|s| s.as_u16()) {
+            Some(401..=403) => FailureClass::AuthOrQuota,
+            Some(429) => FailureClass::RateLimited,
+            Some(500..=599) => FailureClass::Transient,
+            _ if req_err.is_timeout() || req_err.is_connect() => FailureClass::Transient,
+            _ => classify_error_message(&req_err.to_string()),
+        },
+        LlmError::InvalidResponse(msg) => classify_error_message(msg),
+        LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
+    }
+}
+
+fn classify_error_message(msg: &str) -> FailureClass {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+    {
+        FailureClass::RateLimited
+    } else if lower.contains("401")
+        || lower.contains("402")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid api key")
+    {
+        FailureClass::AuthOrQuota
+    } else {
+        FailureClass::Transient
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerStatus {
+    pub profile_id: String,
+    pub consecutive_failures: u32,
+    pub trip_count: u32,
+    pub open_until_ms: i64,
+    pub is_open: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BreakerRecord {
+    consecutive_failures: u32,
+    trip_count: u32,
+    open_until_ms: i64,
+    last_error: Option<String>,
+}
+
+/// Thread-safe circuit-breaker registry with `1m -> 5m -> 30m` cooldown ladder.
+#[derive(Debug, Clone, Default)]
+pub struct BreakerRegistry {
+    records: Arc<Mutex<HashMap<String, BreakerRecord>>>,
+}
+
+impl BreakerRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_open_at(&self, profile_id: &str, now_ms: i64) -> bool {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(profile_id)
+            .is_some_and(|r| r.open_until_ms > now_ms)
+    }
+
+    pub fn record_success(&self, profile_id: &str) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(profile_id);
+    }
+
+    /// Record a backend error. Auth/quota errors trip immediately; transient errors soft-trip
+    /// after `SOFT_TRIP_THRESHOLD` consecutive failures.
+    pub fn record_failure(
+        &self,
+        profile_id: &str,
+        err_msg: &str,
+        immediate_trip: bool,
+        now_ms: i64,
+    ) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map.entry(profile_id.to_string()).or_default();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = Some(err_msg.chars().take(240).collect());
+
+        if immediate_trip || rec.consecutive_failures >= SOFT_TRIP_THRESHOLD {
+            let idx = usize::try_from(rec.trip_count)
+                .unwrap_or(COOLDOWN_LADDER_MS.len() - 1)
+                .min(COOLDOWN_LADDER_MS.len() - 1);
+            let cooldown = COOLDOWN_LADDER_MS[idx];
+            rec.trip_count = rec.trip_count.saturating_add(1);
+            rec.open_until_ms = now_ms.saturating_add(cooldown);
+        }
+    }
+
+    /// Record an HTTP 429 rate-limit response using a bounded exponential rate-limit backoff
+    /// ladder (`15s -> 30s -> 60s`) or explicit `retry_after_ms` hint so the pool fails over
+    /// immediately without hammering the rate-limited provider.
+    pub fn record_rate_limit(
+        &self,
+        profile_id: &str,
+        err_msg: &str,
+        retry_after_ms: Option<i64>,
+        now_ms: i64,
+    ) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map.entry(profile_id.to_string()).or_default();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = Some(err_msg.chars().take(240).collect());
+
+        let idx = usize::try_from(rec.trip_count)
+            .unwrap_or(RATE_LIMIT_BACKOFF_MS.len() - 1)
+            .min(RATE_LIMIT_BACKOFF_MS.len() - 1);
+        let backoff = retry_after_ms
+            .map(|ms| ms.clamp(1_000, 300_000))
+            .unwrap_or(RATE_LIMIT_BACKOFF_MS[idx]);
+        rec.trip_count = rec.trip_count.saturating_add(1);
+        rec.open_until_ms = now_ms.saturating_add(backoff);
+    }
+
+    pub fn reset(&self, profile_id: &str) {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(profile_id);
+    }
+
+    /// Persist circuit breaker state into SQLite `workspace_kv` so cooldowns survive restarts.
+    pub fn save_to_store(&self, store: &WorkspaceStore) {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(json_str) = serde_json::to_string(&*map) {
+            let _ = store.set_kv("llm_breakers_json", &json_str, now_ms());
+        }
+    }
+
+    /// Restore persisted circuit breaker states from SQLite `workspace_kv`.
+    pub fn load_from_store(&self, store: &WorkspaceStore) {
+        if let Ok(Some(raw)) = store.get_kv("llm_breakers_json")
+            && let Ok(parsed) = serde_json::from_str::<HashMap<String, BreakerRecord>>(&raw)
+        {
+            let mut map = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *map = parsed;
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self, profile_ids: &[String], now_ms: i64) -> Vec<BreakerStatus> {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        profile_ids
+            .iter()
+            .map(|id| {
+                if let Some(rec) = map.get(id) {
+                    BreakerStatus {
+                        profile_id: id.clone(),
+                        consecutive_failures: rec.consecutive_failures,
+                        trip_count: rec.trip_count,
+                        open_until_ms: rec.open_until_ms,
+                        is_open: rec.open_until_ms > now_ms,
+                        last_error: rec.last_error.clone(),
+                    }
+                } else {
+                    BreakerStatus {
+                        profile_id: id.clone(),
+                        consecutive_failures: 0,
+                        trip_count: 0,
+                        open_until_ms: 0,
+                        is_open: false,
+                        last_error: None,
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments_raw: String,
+    initial_input: Option<Value>,
+}
+
+/// Strictly bounded Server-Sent Events (SSE) parser supporting OpenAI Chat Completions
+/// and Anthropic Messages streaming frames.
+#[derive(Debug)]
+pub struct SseStreamParser {
+    provider_kind: LlmProviderKind,
+    provider_label: String,
+    model_label: String,
+    max_total_bytes: usize,
+    max_chunks: usize,
+    max_line_bytes: usize,
+    total_bytes: usize,
+    chunk_count: usize,
+    line_buf: Vec<u8>,
+    last_event_type: Option<String>,
+    content: String,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    usage: TokenUsage,
+    saw_done: bool,
+    emitted_any: bool,
+}
+
+impl SseStreamParser {
+    #[must_use]
+    pub fn new(
+        provider_kind: LlmProviderKind,
+        provider_label: impl Into<String>,
+        model_label: impl Into<String>,
+    ) -> Self {
+        Self::with_limits(
+            provider_kind,
+            provider_label,
+            model_label,
+            MAX_SSE_TOTAL_BYTES,
+            MAX_SSE_CHUNKS,
+            MAX_SSE_LINE_BYTES,
+        )
+    }
+
+    #[must_use]
+    pub fn with_limits(
+        provider_kind: LlmProviderKind,
+        provider_label: impl Into<String>,
+        model_label: impl Into<String>,
+        max_total_bytes: usize,
+        max_chunks: usize,
+        max_line_bytes: usize,
+    ) -> Self {
+        Self {
+            provider_kind,
+            provider_label: provider_label.into(),
+            model_label: model_label.into(),
+            max_total_bytes: max_total_bytes.max(1),
+            max_chunks: max_chunks.max(1),
+            max_line_bytes: max_line_bytes.max(64),
+            total_bytes: 0,
+            chunk_count: 0,
+            line_buf: Vec::new(),
+            last_event_type: None,
+            content: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: TokenUsage::default(),
+            saw_done: false,
+            emitted_any: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn emitted_any(&self) -> bool {
+        self.emitted_any
+    }
+
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[must_use]
+    pub const fn chunk_count(&self) -> usize {
+        self.chunk_count
+    }
+
+    /// Feed a raw byte chunk from `reqwest::Response::chunk().await` and emit any parsed token deltas.
+    pub fn feed_bytes(
+        &mut self,
+        bytes: &[u8],
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) -> Result<(), LlmError> {
+        self.chunk_count = self.chunk_count.saturating_add(1);
+        if self.chunk_count > self.max_chunks {
+            return Err(LlmError::InvalidResponse(format!(
+                "SSE stream exceeded maximum chunk count ({})",
+                self.max_chunks
+            )));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if self.total_bytes > self.max_total_bytes {
+            return Err(LlmError::InvalidResponse(format!(
+                "SSE stream exceeded maximum byte limit ({})",
+                self.max_total_bytes
+            )));
+        }
+
+        let mut start = 0_usize;
+        while let Some(rel_pos) = bytes[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel_pos;
+            let piece = &bytes[start..end];
+            if self.line_buf.len().saturating_add(piece.len()) > self.max_line_bytes {
+                return Err(LlmError::InvalidResponse(format!(
+                    "SSE line exceeded maximum length ({})",
+                    self.max_line_bytes
+                )));
+            }
+            self.line_buf.extend_from_slice(piece);
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+            self.line_buf.clear();
+            self.process_line(&line, on_chunk)?;
+            start = end + 1;
+        }
+
+        let remainder = &bytes[start..];
+        if !remainder.is_empty() {
+            if self.line_buf.len().saturating_add(remainder.len()) > self.max_line_bytes {
+                return Err(LlmError::InvalidResponse(format!(
+                    "SSE line exceeded maximum length ({})",
+                    self.max_line_bytes
+                )));
+            }
+            self.line_buf.extend_from_slice(remainder);
+        }
+
+        Ok(())
+    }
+
+    /// Finalize the stream at EOF, rejecting truncated streams that ended without completion.
+    pub fn finish(
+        mut self,
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        if !self.line_buf.is_empty() {
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let trailing = String::from_utf8_lossy(&self.line_buf).into_owned();
+            self.line_buf.clear();
+            self.process_line(&trailing, on_chunk)?;
+        }
+
+        if !self.saw_done {
+            return Err(LlmError::InvalidResponse(
+                "SSE stream terminated before completion marker".to_string(),
+            ));
+        }
+
+        if let Some(cb) = on_chunk {
+            cb(AgentStreamChunk {
+                delta_text: String::new(),
+                provider: self.provider_label.clone(),
+                model: self.model_label.clone(),
+                done: true,
+            });
+        }
+
+        let tool_calls = self
+            .tool_calls
+            .into_values()
+            .filter(|tc| !tc.name.is_empty())
+            .map(|tc| {
+                let arguments = if !tc.arguments_raw.trim().is_empty() {
+                    serde_json::from_str(&tc.arguments_raw).unwrap_or_else(|_| json!({}))
+                } else {
+                    tc.initial_input.unwrap_or_else(|| json!({}))
+                };
+                ToolCall {
+                    id: if tc.id.is_empty() {
+                        "tc".to_string()
+                    } else {
+                        tc.id
+                    },
+                    name: tc.name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        Ok(LlmTurnResponse {
+            content: self.content,
+            tool_calls,
+            usage: self.usage,
+        })
+    }
+
+    fn process_line(
+        &mut self,
+        line: &str,
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) -> Result<(), LlmError> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            self.last_event_type = None;
+            return Ok(());
+        }
+        if trimmed.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(event_name) = trimmed.strip_prefix("event:") {
+            let name = event_name.trim();
+            if !name.is_empty() {
+                self.last_event_type = Some(name.to_string());
+                if self.provider_kind == LlmProviderKind::Anthropic && name == "message_stop" {
+                    self.saw_done = true;
+                }
+            }
+            return Ok(());
+        }
+        let Some(raw_data) = trimmed.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let payload = raw_data.trim();
+        if payload.is_empty() {
+            return Ok(());
+        }
+
+        match self.provider_kind {
+            LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
+                self.process_openai_payload(payload, on_chunk)
+            }
+            LlmProviderKind::Anthropic => self.process_anthropic_payload(payload, on_chunk),
+        }
+    }
+
+    fn emit_delta(
+        &mut self,
+        delta: &str,
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        self.content.push_str(delta);
+        self.emitted_any = true;
+        if let Some(cb) = on_chunk {
+            cb(AgentStreamChunk {
+                delta_text: delta.to_string(),
+                provider: self.provider_label.clone(),
+                model: self.model_label.clone(),
+                done: false,
+            });
+        }
+    }
+
+    fn process_openai_payload(
+        &mut self,
+        payload: &str,
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) -> Result<(), LlmError> {
+        if payload == "[DONE]" {
+            self.saw_done = true;
+            return Ok(());
+        }
+        let val: Value = serde_json::from_str(payload).map_err(|e| {
+            LlmError::InvalidResponse(format!("malformed OpenAI SSE JSON frame: {e}"))
+        })?;
+
+        if let Some(usage) = val.get("usage") {
+            if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.usage.prompt_tokens = pt;
+            }
+            if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.usage.completion_tokens = ct;
+            }
+        }
+
+        if let Some(choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if choice.get("finish_reason").is_some_and(|fr| !fr.is_null()) {
+                self.saw_done = true;
+            }
+            if let Some(delta) = choice.get("delta") {
+                if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                    self.emit_delta(text, on_chunk);
+                }
+                if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tc_arr {
+                        let idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0);
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(Value::as_str)
+                            && !id.is_empty()
+                        {
+                            entry.id = id.to_string();
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(Value::as_str)
+                                && !name.is_empty()
+                            {
+                                entry.name.push_str(name);
+                            }
+                            if let Some(args_piece) = func.get("arguments").and_then(Value::as_str)
+                            {
+                                entry.arguments_raw.push_str(args_piece);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_anthropic_payload(
+        &mut self,
+        payload: &str,
+        on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+    ) -> Result<(), LlmError> {
+        let val: Value = serde_json::from_str(payload).map_err(|e| {
+            LlmError::InvalidResponse(format!("malformed Anthropic SSE JSON frame: {e}"))
+        })?;
+        let event_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(self.last_event_type.as_deref())
+            .unwrap_or("");
+
+        match event_type {
+            "message_start" => {
+                if let Some(in_tok) = val
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.prompt_tokens = in_tok;
+                }
+            }
+            "content_block_start" => {
+                let idx = val
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                if let Some(block) = val.get("content_block") {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            let entry = self.tool_calls.entry(idx).or_default();
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                entry.id = id.to_string();
+                            }
+                            if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                entry.name = name.to_string();
+                            }
+                            if let Some(input) = block.get("input") {
+                                entry.initial_input = Some(input.clone());
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                self.emit_delta(text, on_chunk);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = val
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                if let Some(delta) = val.get("delta") {
+                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        self.emit_delta(text, on_chunk);
+                    } else if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        entry.arguments_raw.push_str(part);
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(out_tok) = val
+                    .get("usage")
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.completion_tokens = out_tok;
+                }
+                if val
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .is_some_and(|sr| !sr.is_null())
+                {
+                    self.saw_done = true;
+                }
+            }
+            "message_stop" => {
+                self.saw_done = true;
+            }
+            "error" => {
+                let msg = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Anthropic SSE error event");
+                return Err(LlmError::InvalidResponse(msg.to_string()));
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StreamAttemptError {
+    pub error: LlmError,
+    pub emitted_any: bool,
+}
+
+/// Execute a single HTTP streaming completion against a provider profile, bounded by
+/// `MAX_SSE_TOTAL_BYTES` and `MAX_SSE_CHUNKS`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_http_completion(
+    client: &reqwest::Client,
+    profile: &ModelProfile,
+    provider_label: &str,
+    api_key: Option<&str>,
+    max_tokens: u32,
+    messages: &[AgentMessage],
+    tools: &[ToolSchema],
+    on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
+) -> Result<LlmTurnResponse, StreamAttemptError> {
+    let body = build_provider_payload(
+        profile.provider,
+        &profile.model,
+        max_tokens,
+        messages,
+        tools,
+        true,
+    );
+
+    let mut req = client
+        .post(&profile.base_url)
+        .header("accept", "text/event-stream, application/json")
+        .json(&body);
+
+    let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    match profile.provider {
+        LlmProviderKind::Anthropic => {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(key) = clean_key {
+                req = req.header("x-api-key", key);
+            }
+        }
+        LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
+            if let Some(key) = clean_key {
+                req = req.bearer_auth(key);
+            }
+        }
+    }
+
+    let resp = req.send().await.map_err(|e| StreamAttemptError {
+        error: LlmError::Http(e),
+        emitted_any: false,
+    })?;
+    if resp.status().is_redirection() {
+        return Err(StreamAttemptError {
+            error: LlmError::InvalidResponse(format!(
+                "LLM provider redirect refused (HTTP {})",
+                resp.status()
+            )),
+            emitted_any: false,
+        });
+    }
+    let mut resp = resp.error_for_status().map_err(|e| StreamAttemptError {
+        error: LlmError::Http(e),
+        emitted_any: false,
+    })?;
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        let mut parser = SseStreamParser::new(profile.provider, provider_label, &profile.model);
+        loop {
+            match resp.chunk().await {
+                Ok(Some(bytes)) => {
+                    if let Err(err) = parser.feed_bytes(&bytes, on_chunk) {
+                        return Err(StreamAttemptError {
+                            error: err,
+                            emitted_any: parser.emitted_any(),
+                        });
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    return Err(StreamAttemptError {
+                        error: LlmError::Http(err),
+                        emitted_any: parser.emitted_any(),
+                    });
+                }
+            }
+        }
+        let emitted = parser.emitted_any();
+        parser.finish(on_chunk).map_err(|err| StreamAttemptError {
+            error: err,
+            emitted_any: emitted,
+        })
+    } else {
+        // Non-SSE JSON response fallback (still strictly bounded).
+        let mut raw = Vec::new();
+        let mut chunks = 0_usize;
+        while let Some(bytes) = resp.chunk().await.map_err(|e| StreamAttemptError {
+            error: LlmError::Http(e),
+            emitted_any: false,
+        })? {
+            chunks = chunks.saturating_add(1);
+            if chunks > MAX_SSE_CHUNKS
+                || raw.len().saturating_add(bytes.len()) > MAX_SSE_TOTAL_BYTES
+            {
+                return Err(StreamAttemptError {
+                    error: LlmError::InvalidResponse(
+                        "LLM JSON response exceeded maximum byte/chunk limit".to_string(),
+                    ),
+                    emitted_any: false,
+                });
+            }
+            raw.extend_from_slice(&bytes);
+        }
+        let val: Value = serde_json::from_slice(&raw).map_err(|e| StreamAttemptError {
+            error: LlmError::InvalidResponse(format!("invalid LLM JSON response: {e}")),
+            emitted_any: false,
+        })?;
+        let turn =
+            parse_provider_response(&val, profile.provider).map_err(|err| StreamAttemptError {
+                error: err,
+                emitted_any: false,
+            })?;
+        if let Some(cb) = on_chunk {
+            if !turn.content.is_empty() {
+                cb(AgentStreamChunk {
+                    delta_text: turn.content.clone(),
+                    provider: provider_label.to_string(),
+                    model: profile.model.clone(),
+                    done: false,
+                });
+            }
+            cb(AgentStreamChunk {
+                delta_text: String::new(),
+                provider: provider_label.to_string(),
+                model: profile.model.clone(),
+                done: true,
+            });
+        }
+        Ok(turn)
+    }
+}
+
+/// Ordered multi-provider LLM failover pool with safe-window retry, pooled HTTP client,
+/// live streaming, circuit breakers, and per-turn telemetry.
+#[derive(Debug, Clone)]
+pub struct LlmPool {
+    profiles: Vec<LlmPoolEntry>,
+    breakers: BreakerRegistry,
+    client: Result<reqwest::Client, String>,
+    last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
+}
+
+impl LlmPool {
+    #[must_use]
+    pub fn new(mut profiles: Vec<LlmPoolEntry>, breakers: BreakerRegistry) -> Self {
+        profiles.sort_by_key(|p| p.priority);
+        let client = build_llm_http_client(Duration::from_secs(60)).map_err(|e| e.to_string());
+        Self {
+            profiles,
+            breakers,
+            client,
+            last_telemetry: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
+        self.client.as_ref().map_err(|err| {
+            LlmError::InvalidResponse(format!(
+                "failed to initialize configured LLM HTTP client: {err}"
+            ))
+        })
+    }
+
+    #[must_use]
+    pub fn breakers(&self) -> &BreakerRegistry {
+        &self.breakers
+    }
+
+    /// Return the exact provider/model/latency/failover telemetry recorded on the last turn.
+    #[must_use]
+    pub fn last_telemetry(&self) -> Option<PoolTurnTelemetry> {
+        self.last_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_telemetry(&self, telemetry: PoolTurnTelemetry) {
+        let mut guard = self
+            .last_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(telemetry);
+    }
+
+    fn enabled_candidates(&self, now_ms: i64) -> Vec<LlmPoolEntry> {
+        let mut healthy = Vec::new();
+        let mut tripped = Vec::new();
+        for p in self.profiles.iter().filter(|p| p.enabled) {
+            if self.breakers.is_open_at(&p.id, now_ms) {
+                tripped.push(p.clone());
+            } else {
+                healthy.push(p.clone());
+            }
+        }
+        // Try healthy profiles first; fall back to tripped only if all enabled profiles are tripped
+        if healthy.is_empty() { tripped } else { healthy }
+    }
+
+    /// Complete a non-streaming turn with safe-window failover and exact per-turn telemetry.
+    pub async fn complete_with_telemetry(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSchema],
+    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        let started = Instant::now();
+        let client = match self.configured_client() {
+            Ok(client) => client,
+            Err(err) => {
+                self.record_telemetry(PoolTurnTelemetry {
+                    provider: "unconfigured".to_string(),
+                    model: "unconfigured".to_string(),
+                    latency_ms: elapsed_ms(started),
+                    failover_from: None,
+                    attempt_count: 0,
+                    status: "failed".to_string(),
+                });
+                return Err(err);
+            }
+        };
+        let candidates = self.enabled_candidates(now_ms());
+        if candidates.is_empty() {
+            let err =
+                LlmError::InvalidResponse("no enabled LLM profiles configured in pool".to_string());
+            self.record_telemetry(PoolTurnTelemetry {
+                provider: "unconfigured".to_string(),
+                model: "unconfigured".to_string(),
+                latency_ms: elapsed_ms(started),
+                failover_from: None,
+                attempt_count: 0,
+                status: "failed".to_string(),
+            });
+            return Err(err);
+        }
+
+        let mut last_err: Option<LlmError> = None;
+        let mut first_failed_provider: Option<String> = None;
+        let mut attempts = 0_usize;
+        let mut last_provider = String::new();
+        let mut last_model = String::new();
+
+        for entry in candidates {
+            attempts = attempts.saturating_add(1);
+            let provider_name = entry_provider_label(&entry);
+            last_provider = provider_name.clone();
+            last_model = entry.model.clone();
+
+            let backend = HttpLlmBackend::with_client(
+                ModelProfile {
+                    id: entry.id.clone(),
+                    provider: entry.provider,
+                    base_url: entry.base_url.clone(),
+                    model: entry.model.clone(),
+                },
+                entry.api_key.clone(),
+                client.clone(),
+            );
+
+            match backend.complete(messages, tools).await {
+                Ok(resp) => {
+                    self.breakers.record_success(&entry.id);
+                    let telemetry = PoolTurnTelemetry {
+                        provider: provider_name,
+                        model: entry.model,
+                        latency_ms: elapsed_ms(started),
+                        failover_from: first_failed_provider,
+                        attempt_count: attempts,
+                        status: "ok".to_string(),
+                    };
+                    self.record_telemetry(telemetry.clone());
+                    return Ok((resp, telemetry));
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    match classify_llm_error(&err) {
+                        FailureClass::AuthOrQuota => {
+                            self.breakers
+                                .record_failure(&entry.id, &err_str, true, now_ms());
+                        }
+                        FailureClass::RateLimited => {
+                            self.breakers
+                                .record_rate_limit(&entry.id, &err_str, None, now_ms());
+                        }
+                        FailureClass::Transient => {
+                            let immediate = is_immediate_trip_error(&err);
+                            self.breakers
+                                .record_failure(&entry.id, &err_str, immediate, now_ms());
+                        }
+                    }
+
+                    if !is_retryable_failover_error(&err) {
+                        let telemetry = PoolTurnTelemetry {
+                            provider: provider_name,
+                            model: entry.model,
+                            latency_ms: elapsed_ms(started),
+                            failover_from: first_failed_provider,
+                            attempt_count: attempts,
+                            status: "failed".to_string(),
+                        };
+                        self.record_telemetry(telemetry);
+                        return Err(err);
+                    }
+
+                    if first_failed_provider.is_none() {
+                        first_failed_provider = Some(provider_name);
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        self.record_telemetry(PoolTurnTelemetry {
+            provider: last_provider,
+            model: last_model,
+            latency_ms: elapsed_ms(started),
+            failover_from: first_failed_provider,
+            attempt_count: attempts,
+            status: "failed".to_string(),
+        });
+        Err(last_err
+            .unwrap_or_else(|| LlmError::InvalidResponse("all LLM profiles failed".to_string())))
+    }
+
+    /// Complete a streaming turn with live SSE token deltas, safe-window failover
+    /// (never failing over after the first token chunk is emitted), and exact telemetry.
+    pub async fn complete_streaming(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSchema],
+        on_chunk: Option<StreamCallback>,
+    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        let started = Instant::now();
+        let client = match self.configured_client() {
+            Ok(client) => client,
+            Err(err) => {
+                self.record_telemetry(PoolTurnTelemetry {
+                    provider: "unconfigured".to_string(),
+                    model: "unconfigured".to_string(),
+                    latency_ms: elapsed_ms(started),
+                    failover_from: None,
+                    attempt_count: 0,
+                    status: "failed".to_string(),
+                });
+                return Err(err);
+            }
+        };
+        let candidates = self.enabled_candidates(now_ms());
+        if candidates.is_empty() {
+            let err =
+                LlmError::InvalidResponse("no enabled LLM profiles configured in pool".to_string());
+            self.record_telemetry(PoolTurnTelemetry {
+                provider: "unconfigured".to_string(),
+                model: "unconfigured".to_string(),
+                latency_ms: elapsed_ms(started),
+                failover_from: None,
+                attempt_count: 0,
+                status: "failed".to_string(),
+            });
+            return Err(err);
+        }
+
+        let mut last_err: Option<LlmError> = None;
+        let mut first_failed_provider: Option<String> = None;
+        let mut attempts = 0_usize;
+        let mut last_provider = String::new();
+        let mut last_model = String::new();
+
+        for entry in candidates {
+            attempts = attempts.saturating_add(1);
+            let provider_name = entry_provider_label(&entry);
+            last_provider = provider_name.clone();
+            last_model = entry.model.clone();
+
+            let profile = ModelProfile {
+                id: entry.id.clone(),
+                provider: entry.provider,
+                base_url: entry.base_url.clone(),
+                model: entry.model.clone(),
+            };
+
+            match stream_http_completion(
+                client,
+                &profile,
+                &provider_name,
+                entry.api_key.as_deref(),
+                2048,
+                messages,
+                tools,
+                on_chunk.as_deref(),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    self.breakers.record_success(&entry.id);
+                    let telemetry = PoolTurnTelemetry {
+                        provider: provider_name,
+                        model: entry.model,
+                        latency_ms: elapsed_ms(started),
+                        failover_from: first_failed_provider,
+                        attempt_count: attempts,
+                        status: "ok".to_string(),
+                    };
+                    self.record_telemetry(telemetry.clone());
+                    return Ok((resp, telemetry));
+                }
+                Err(StreamAttemptError { error, emitted_any }) => {
+                    let err_str = error.to_string();
+                    let immediate = is_immediate_trip_error(&error);
+                    self.breakers
+                        .record_failure(&entry.id, &err_str, immediate, now_ms());
+
+                    if emitted_any {
+                        // Safe window closed: at least one token chunk was already emitted.
+                        // Never silently replay on another provider.
+                        self.record_telemetry(PoolTurnTelemetry {
+                            provider: provider_name,
+                            model: entry.model,
+                            latency_ms: elapsed_ms(started),
+                            failover_from: first_failed_provider,
+                            attempt_count: attempts,
+                            status: "aborted_mid_stream".to_string(),
+                        });
+                        return Err(error);
+                    }
+
+                    if !is_retryable_failover_error(&error) {
+                        self.record_telemetry(PoolTurnTelemetry {
+                            provider: provider_name,
+                            model: entry.model,
+                            latency_ms: elapsed_ms(started),
+                            failover_from: first_failed_provider,
+                            attempt_count: attempts,
+                            status: "failed".to_string(),
+                        });
+                        return Err(error);
+                    }
+
+                    if first_failed_provider.is_none() {
+                        first_failed_provider = Some(provider_name);
+                    }
+                    last_err = Some(error);
+                }
+            }
+        }
+
+        self.record_telemetry(PoolTurnTelemetry {
+            provider: last_provider,
+            model: last_model,
+            latency_ms: elapsed_ms(started),
+            failover_from: first_failed_provider,
+            attempt_count: attempts,
+            status: "failed".to_string(),
+        });
+        Err(last_err
+            .unwrap_or_else(|| LlmError::InvalidResponse("all LLM profiles failed".to_string())))
+    }
+}
+
+impl LlmBackend for LlmPool {
+    fn provider_label(&self) -> String {
+        if let Some(tel) = self.last_telemetry() {
+            return tel.provider;
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.enabled)
+            .map_or_else(|| "unconfigured".to_string(), entry_provider_label)
+    }
+
+    fn model_label(&self) -> String {
+        if let Some(tel) = self.last_telemetry() {
+            return tel.model;
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.enabled)
+            .map_or_else(|| "unconfigured".to_string(), |p| p.model.clone())
+    }
+
+    fn complete<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolSchema],
+    ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (resp, _telemetry) = self.complete_with_telemetry(messages, tools).await?;
+            Ok(resp)
+        })
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolSchema],
+        on_chunk: Option<StreamCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (resp, _telemetry) = self.complete_streaming(messages, tools, on_chunk).await?;
+            Ok(resp)
+        })
+    }
+
+    fn last_turn_telemetry(&self) -> Option<PoolTurnTelemetry> {
+        self.last_telemetry()
+    }
+}
+
+fn entry_provider_label(entry: &LlmPoolEntry) -> String {
+    let trimmed = entry.id.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{:?}", entry.provider).to_ascii_lowercase()
+    }
+}
+
+fn is_immediate_trip_error(err: &LlmError) -> bool {
+    if let LlmError::Http(http_err) = err
+        && let Some(status) = http_err.status()
+    {
+        return matches!(status.as_u16(), 401..=403);
+    }
+    let err_str = err.to_string();
+    err_str.contains("401")
+        || err_str.contains("402")
+        || err_str.contains("403")
+        || err_str.to_ascii_lowercase().contains("unauthorized")
+}
+
+fn is_retryable_failover_error(err: &LlmError) -> bool {
+    match err {
+        LlmError::Http(http_err) => match http_err.status() {
+            Some(status) => {
+                matches!(status.as_u16(), 401..=403 | 408 | 429) || status.is_server_error()
+            }
+            // Transport / DNS / connection reset / timeout error before first token.
+            None => true,
+        },
+        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) => false,
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn circuit_breaker_applies_cooldown_ladder_and_resets() {
+        let reg = BreakerRegistry::new();
+        assert!(!reg.is_open_at("p1", 1_000));
+
+        // 2 transient failures do not trip yet
+        reg.record_failure("p1", "timeout", false, 1_000);
+        reg.record_failure("p1", "timeout", false, 2_000);
+        assert!(!reg.is_open_at("p1", 2_500));
+
+        // 3rd transient failure trips for 60s
+        reg.record_failure("p1", "502 bad gateway", false, 3_000);
+        assert!(reg.is_open_at("p1", 30_000));
+        assert!(!reg.is_open_at("p1", 70_000));
+
+        // Auth error trips immediately
+        reg.record_failure("p2", "401 unauthorized", true, 5_000);
+        assert!(reg.is_open_at("p2", 10_000));
+        reg.reset("p2");
+        assert!(!reg.is_open_at("p2", 10_000));
+    }
+
+    #[test]
+    fn sse_parser_handles_openai_and_anthropic_and_enforces_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut openai = SseStreamParser::new(LlmProviderKind::OpenAiCompatible, "oa", "gpt-4");
+        let collected = Arc::new(Mutex::new(Vec::<AgentStreamChunk>::new()));
+        let col_clone = Arc::clone(&collected);
+        let cb = move |chunk: AgentStreamChunk| {
+            if let Ok(mut guard) = col_clone.lock() {
+                guard.push(chunk);
+            }
+        };
+        openai.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            Some(&cb),
+        )?;
+        openai.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo!\"}}]}\n\ndata: [DONE]\n\n",
+            Some(&cb),
+        )?;
+        let resp = openai.finish(Some(&cb))?;
+        assert_eq!(resp.content, "Hello!");
+        let chunks = collected.lock().map_err(|_| "lock poisoned")?.clone();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].delta_text, "Hel");
+        assert!(!chunks[0].done);
+        assert_eq!(chunks[1].delta_text, "lo!");
+        assert!(!chunks[1].done);
+        assert!(chunks[2].done);
+
+        // Anthropic format
+        let mut anthropic = SseStreamParser::new(LlmProviderKind::Anthropic, "ant", "claude-3");
+        anthropic.feed_bytes(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi \"}}\n\n",
+            None,
+        )?;
+        anthropic.feed_bytes(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"there\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            None,
+        )?;
+        let a_resp = anthropic.finish(None)?;
+        assert_eq!(a_resp.content, "Hi there");
+
+        // Bounds enforcement
+        let mut tiny = SseStreamParser::with_limits(
+            LlmProviderKind::OpenAiCompatible,
+            "oa",
+            "gpt-4",
+            16,
+            2,
+            64,
+        );
+        assert!(tiny.feed_bytes(b"01234567890123456789", None).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_pool_fails_over_from_401_primary_to_healthy_secondary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = TcpListener::bind("127.0.0.1:0").await?;
+        let primary_addr = primary.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\ninvalid key!",
+                    )
+                    .await;
+            }
+        });
+
+        let backup = TcpListener::bind("127.0.0.1:0").await?;
+        let backup_addr = backup.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Backup model answered!" } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let breakers = BreakerRegistry::new();
+        let pool = LlmPool::new(
+            vec![
+                LlmPoolEntry {
+                    id: "primary".to_string(),
+                    name: "Primary".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{primary_addr}/v1/chat/completions"),
+                    model: "gpt-primary".to_string(),
+                    api_key: Some("bad-key".to_string()),
+                    enabled: true,
+                    priority: 1,
+                },
+                LlmPoolEntry {
+                    id: "backup".to_string(),
+                    name: "Backup".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{backup_addr}/v1/chat/completions"),
+                    model: "gpt-backup".to_string(),
+                    api_key: Some("ok-key".to_string()),
+                    enabled: true,
+                    priority: 2,
+                },
+            ],
+            breakers.clone(),
+        );
+
+        let messages = vec![AgentMessage::User {
+            content: "Hello".to_string(),
+        }];
+        let res = pool.complete(&messages, &[]).await?;
+        assert_eq!(res.content, "Backup model answered!");
+        assert!(breakers.is_open_at("primary", now_ms()));
+        assert!(!breakers.is_open_at("backup", now_ms()));
+        assert_eq!(pool.provider_label(), "backup");
+        assert_ne!(pool.provider_label(), "llm_pool");
+        let tel = pool.last_telemetry();
+        assert!(tel.is_some());
+        if let Some(t) = tel {
+            assert_eq!(t.provider, "backup");
+            assert_eq!(t.model, "gpt-backup");
+            assert_eq!(t.failover_from.as_deref(), Some("primary"));
+            assert_eq!(t.attempt_count, 2);
+            assert_eq!(t.status, "ok");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn llm_pool_entry_debug_redacts_api_key_and_rate_limit_backoff_works() {
+        let entry = LlmPoolEntry {
+            id: "p1".to_string(),
+            name: "Primary".to_string(),
+            provider: LlmProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com/v1/messages".to_string(),
+            model: "claude-sonnet".to_string(),
+            api_key: Some("sk-ant-secret-9999".to_string()),
+            enabled: true,
+            priority: 1,
+        };
+        let dbg = format!("{entry:?}");
+        assert!(!dbg.contains("sk-ant-secret-9999"));
+        assert!(dbg.contains("<redacted>"));
+
+        let reg = BreakerRegistry::new();
+        reg.record_rate_limit("p1", "429 Too Many Requests", None, 10_000);
+        assert!(reg.is_open_at("p1", 20_000));
+        // 15s initial rate-limit backoff expires by 26s (distinct from 60s auth cooldown)
+        assert!(!reg.is_open_at("p1", 26_000));
+    }
+
+    #[tokio::test]
+    async fn llm_pool_backs_off_and_fails_over_on_http_429()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rate_limited = TcpListener::bind("127.0.0.1:0").await?;
+        let rl_addr = rate_limited.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = rate_limited.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit",
+                    )
+                    .await;
+            }
+        });
+
+        let backup = TcpListener::bind("127.0.0.1:0").await?;
+        let backup_addr = backup.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Secondary handled 429!" } }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let breakers = BreakerRegistry::new();
+        let pool = LlmPool::new(
+            vec![
+                LlmPoolEntry {
+                    id: "rl-primary".to_string(),
+                    name: "Rate Limited Primary".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{rl_addr}/v1/chat/completions"),
+                    model: "gpt-primary".to_string(),
+                    api_key: Some("k1".to_string()),
+                    enabled: true,
+                    priority: 1,
+                },
+                LlmPoolEntry {
+                    id: "healthy-backup".to_string(),
+                    name: "Healthy Backup".to_string(),
+                    provider: LlmProviderKind::OpenAiCompatible,
+                    base_url: format!("http://{backup_addr}/v1/chat/completions"),
+                    model: "gpt-backup".to_string(),
+                    api_key: Some("k2".to_string()),
+                    enabled: true,
+                    priority: 2,
+                },
+            ],
+            breakers.clone(),
+        );
+
+        let res = pool
+            .complete(
+                &[AgentMessage::User {
+                    content: "Ping".to_string(),
+                }],
+                &[],
+            )
+            .await?;
+        assert_eq!(res.content, "Secondary handled 429!");
+        let snap = breakers.snapshot(&["rl-primary".to_string()], now_ms());
+        assert!(snap[0].is_open);
+        assert_eq!(snap[0].trip_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_pool_streaming_refuses_redirects_without_leaking_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let redirect_addr = redirect_listener.local_addr()?;
+        let redirect_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = LlmPool::new(
+            vec![LlmPoolEntry {
+                id: "redir-primary".to_string(),
+                name: "Redirect Primary".to_string(),
+                provider: LlmProviderKind::OpenAiCompatible,
+                base_url: format!("http://{redirect_addr}/v1/chat/completions"),
+                model: "gpt-primary".to_string(),
+                api_key: Some("sk-pool-secret".to_string()),
+                enabled: true,
+                priority: 1,
+            }],
+            BreakerRegistry::new(),
+        );
+
+        let err = pool
+            .complete_streaming(
+                &[AgentMessage::User {
+                    content: "Stream ping".to_string(),
+                }],
+                &[],
+                None,
+            )
+            .await;
+        redirect_srv.await?;
+        target_srv.abort();
+
+        assert!(
+            matches!(err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("redirect")),
+            "expected streaming redirect refusal, got {err:?}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+}

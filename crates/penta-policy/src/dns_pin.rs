@@ -1,5 +1,6 @@
 //! Dial-time DNS resolution & IP pinning via `hickory-resolver` to block DNS rebinding & SSRF.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
 use hickory_resolver::TokioResolver;
@@ -8,10 +9,19 @@ use url::Url;
 
 use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
+/// Hard upper bound on HTTP redirect hops enforced by `validate_redirect_hop`.
+pub const MAX_REDIRECT_HOPS: usize = 10;
+
 #[derive(Debug, Error)]
 pub enum DnsPinError {
     #[error("scope denied target '{host}': {reason}")]
     ScopeDenied { host: String, reason: String },
+    #[error("redirect URL '{url}' uses disallowed scheme '{scheme}' (only http/https permitted)")]
+    DisallowedScheme { url: String, scheme: String },
+    #[error("redirect hop count {hops} exceeds maximum allowed {max_hops}")]
+    RedirectLimitExceeded { hops: usize, max_hops: usize },
+    #[error("redirect loop detected for '{url}'")]
+    RedirectLoop { url: String },
     #[error("DNS resolution failed for '{host}': {message}")]
     ResolveFailed { host: String, message: String },
     #[error("resolved IP {ip} for '{host}' is forbidden by SSRF/egress policy")]
@@ -46,7 +56,7 @@ impl PinnedResolver {
         port: u16,
         risk: ActionRisk,
     ) -> Result<Vec<SocketAddr>, DnsPinError> {
-        let host_port = format!("{host}:{port}");
+        let host_port = format_host_port(host, port);
         if let PolicyDecision::Deny { reason } = policy.evaluate_host(&host_port, risk) {
             return Err(DnsPinError::ScopeDenied {
                 host: host_port,
@@ -54,7 +64,8 @@ impl PinnedResolver {
             });
         }
 
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        let bare_host = host.trim_matches(['[', ']']);
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
             if !policy.is_dial_ip_allowed(ip) {
                 return Err(DnsPinError::ForbiddenIp {
                     host: host.to_string(),
@@ -66,7 +77,7 @@ impl PinnedResolver {
 
         let lookup =
             self.resolver
-                .lookup_ip(host)
+                .lookup_ip(bare_host)
                 .await
                 .map_err(|e| DnsPinError::ResolveFailed {
                     host: host.to_string(),
@@ -92,16 +103,14 @@ impl PinnedResolver {
     }
 
     /// Re-validate an HTTP redirect destination URL at hop time.
+    /// Strictly requires `http` or `https` scheme before scope + dial-time IP validation.
     pub async fn validate_redirect(
         &self,
         policy: &ScopePolicy,
         location_url: &str,
         risk: ActionRisk,
     ) -> Result<Vec<SocketAddr>, DnsPinError> {
-        let parsed = Url::parse(location_url).map_err(|e| DnsPinError::ScopeDenied {
-            host: location_url.to_string(),
-            reason: format!("invalid redirect URL: {e}"),
-        })?;
+        let parsed = parse_http_redirect_url(location_url)?;
         let host = parsed.host_str().ok_or_else(|| DnsPinError::ScopeDenied {
             host: location_url.to_string(),
             reason: "redirect URL missing host".to_string(),
@@ -113,5 +122,138 @@ impl PinnedResolver {
                 reason: "redirect URL missing known port".to_string(),
             })?;
         self.resolve_and_pin(policy, host, port, risk).await
+    }
+
+    /// Validate an HTTP redirect hop with explicit hop-count cap (`MAX_REDIRECT_HOPS`) and loop detection.
+    pub async fn validate_redirect_hop(
+        &self,
+        next_url: &str,
+        policy: &ScopePolicy,
+        risk: ActionRisk,
+        hop_count: usize,
+        max_hops: usize,
+        visited: &mut HashSet<String>,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        let effective_max = max_hops.min(MAX_REDIRECT_HOPS);
+        if effective_max == 0 || hop_count > effective_max {
+            return Err(DnsPinError::RedirectLimitExceeded {
+                hops: hop_count,
+                max_hops: effective_max,
+            });
+        }
+        let mut parsed = parse_http_redirect_url(next_url)?;
+        parsed.set_fragment(None);
+        let canonical = parsed.to_string();
+        if !visited.insert(canonical) {
+            return Err(DnsPinError::RedirectLoop {
+                url: next_url.to_string(),
+            });
+        }
+        self.validate_redirect(policy, next_url, risk).await
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_http_redirect_url(location_url: &str) -> Result<Url, DnsPinError> {
+    let parsed = Url::parse(location_url).map_err(|e| DnsPinError::ScopeDenied {
+        host: location_url.to_string(),
+        reason: format!("invalid redirect URL: {e}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DnsPinError::DisallowedScheme {
+            url: location_url.to_string(),
+            scheme: parsed.scheme().to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_host_port_brackets_bare_ipv6_literals() {
+        assert_eq!(format_host_port("::1", 8080), "[::1]:8080");
+        assert_eq!(format_host_port("[::1]", 8080), "[::1]:8080");
+        assert_eq!(format_host_port("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_host_port("example.com", 443), "example.com:443");
+    }
+
+    #[tokio::test]
+    async fn validate_redirect_hop_blocks_loops_excess_hops_and_bad_schemes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resolver = PinnedResolver::from_system()?;
+        let policy = ScopePolicy::new(
+            vec!["127.0.0.1".to_string(), "::1".to_string()],
+            vec![],
+            true,
+        );
+
+        // Bare IPv6 literal resolution works cleanly when bracketed
+        let v6_addrs = resolver
+            .resolve_and_pin(&policy, "::1", 8080, ActionRisk::Passive)
+            .await?;
+        assert_eq!(v6_addrs.len(), 1);
+
+        // Scheme allowlist enforced
+        assert!(matches!(
+            resolver
+                .validate_redirect(&policy, "gopher://127.0.0.1:70/_", ActionRisk::Passive)
+                .await,
+            Err(DnsPinError::DisallowedScheme { .. })
+        ));
+
+        // Loop detection
+        let mut visited = HashSet::new();
+        assert!(
+            resolver
+                .validate_redirect_hop(
+                    "http://127.0.0.1:8080/step1",
+                    &policy,
+                    ActionRisk::Passive,
+                    1,
+                    5,
+                    &mut visited
+                )
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            resolver
+                .validate_redirect_hop(
+                    "http://127.0.0.1:8080/step1#frag",
+                    &policy,
+                    ActionRisk::Passive,
+                    2,
+                    5,
+                    &mut visited
+                )
+                .await,
+            Err(DnsPinError::RedirectLoop { .. })
+        ));
+
+        // Hop cap enforced even if caller requests > MAX_REDIRECT_HOPS
+        assert!(matches!(
+            resolver
+                .validate_redirect_hop(
+                    "http://127.0.0.1:8080/step11",
+                    &policy,
+                    ActionRisk::Passive,
+                    MAX_REDIRECT_HOPS + 1,
+                    99,
+                    &mut visited
+                )
+                .await,
+            Err(DnsPinError::RedirectLimitExceeded { .. })
+        ));
+        Ok(())
     }
 }

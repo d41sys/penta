@@ -1,12 +1,21 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LoaderStyle } from "../lib/appearance";
+import type { LoaderStyle, UiLocale } from "../lib/appearance";
+import { type I18nKey, tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import type {
+  AuthMacroItem,
+  LuauHookItem,
+  OastCallbackItem,
+  OastStatusItem,
   PendingInterceptItem,
   ReplayResponseItem,
   RewriteRuleItem,
   RoleDiffResponseItem,
+  SessionCookieItem,
+  SnippetLang,
+  SseEventItem,
+  TrafficAnnotationItem,
   TrafficExchangeItem,
   WsFrameItem,
 } from "../lib/types";
@@ -44,6 +53,9 @@ interface Props {
   repeaterSeed: { method: string; url: string } | null;
   onConsumeRepeaterSeed: () => void;
   onOpenInRepeater: (method: string, url: string) => void;
+  onSendToDecoder?: (text: string) => void;
+  onSendToComparer?: (left: string) => void;
+  onSendToIntruder?: (method: string, url: string) => void;
   onToggleIntercept: (enabled: boolean) => void;
   onResolveIntercept: (
     id: number,
@@ -55,10 +67,434 @@ interface Props {
   onUpsertRewriteRule: (rule: RewriteRuleItem) => void;
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
+  locale?: UiLocale;
+}
+
+export type AnnotationColor = "accent" | "danger" | "warn" | "ok" | "info";
+
+export const ANNOTATION_COLORS: ReadonlyArray<{ value: AnnotationColor; labelKey: I18nKey }> = [
+  { value: "accent", labelKey: "traffic.color.accent" },
+  { value: "danger", labelKey: "traffic.color.danger" },
+  { value: "warn", labelKey: "traffic.color.warn" },
+  { value: "ok", labelKey: "traffic.color.ok" },
+  { value: "info", labelKey: "traffic.color.info" },
+];
+
+export const CODE_SNIPPET_OPTIONS: ReadonlyArray<{
+  value: SnippetLang;
+  label: string;
+  alias: "curl" | "python" | "javascript" | "go" | "httpie";
+}> = [
+  { value: "curl", label: "cURL", alias: "curl" },
+  { value: "python_requests", label: "Python", alias: "python" },
+  { value: "js_fetch", label: "JavaScript", alias: "javascript" },
+  { value: "go_net_http", label: "Go", alias: "go" },
+  { value: "httpie", label: "HTTPie", alias: "httpie" },
+];
+
+export function normalizeAnnotationColor(raw: string | undefined): AnnotationColor {
+  switch (raw) {
+    case "danger":
+    case "warn":
+    case "ok":
+    case "info":
+    case "accent":
+      return raw;
+    default:
+      return "accent";
+  }
+}
+
+export function buildRepeaterRawRequest(
+  method: string,
+  url: string,
+  authHeader: string,
+  body: string,
+): string {
+  const safeMethod = method.trim().toUpperCase() || "GET";
+  const lines = [`${safeMethod} ${url} HTTP/1.1`];
+  if (authHeader.trim()) {
+    lines.push(`Authorization: ${authHeader.trim()}`);
+  }
+  lines.push("");
+  if (body) {
+    lines.push(body);
+  }
+  return lines.join("\n");
+}
+
+export function buildRepeaterSnippetFallback(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  lang: SnippetLang,
+): string {
+  const rawMethod = method.trim().toUpperCase();
+  const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
+  const cleanUrl = url.replace(/[\r\n]+/g, "").trim();
+  const safeHeaders = Object.entries(headers)
+    .filter(([k]) => {
+      const lower = k.toLowerCase();
+      return lower !== "host" && lower !== "content-length" && !lower.startsWith(":");
+    })
+    .map(([k, v]) => {
+      const lower = k.toLowerCase();
+      const redacted =
+        lower === "authorization" || lower === "cookie" || lower === "x-api-key"
+          ? "<REDACTED>"
+          : v.replace(/[\r\n]+/g, " ");
+      return [k.replace(/[\r\n]+/g, "").trim(), redacted] as const;
+    })
+    .filter(([k]) => k.length > 0);
+
+  switch (lang) {
+    case "curl": {
+      const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(cleanUrl)}`];
+      for (const [k, v] of safeHeaders) {
+        parts.push(`  -H ${shellSingleQuote(`${k}: ${v}`)}`);
+      }
+      if (body.trim()) {
+        parts.push(`  --data ${shellSingleQuote(body)}`);
+      }
+      return parts.join(" \\\n");
+    }
+    case "python_requests": {
+      const hdrObj = Object.fromEntries(safeHeaders);
+      const lines = [
+        "import requests",
+        `resp = requests.request(${JSON.stringify(safeMethod)}, ${JSON.stringify(cleanUrl)},`,
+        `    headers=${JSON.stringify(hdrObj)},`,
+      ];
+      if (body.trim()) {
+        lines.push(`    data=${JSON.stringify(body)},`);
+      }
+      lines.push(")", "print(resp.status_code, resp.text)");
+      return lines.join("\n");
+    }
+    case "js_fetch": {
+      const hdrObj = Object.fromEntries(safeHeaders);
+      const opts: Record<string, unknown> = { method: safeMethod, headers: hdrObj };
+      if (body.trim()) {
+        opts.body = body;
+      }
+      return `const resp = await fetch(${JSON.stringify(cleanUrl)}, ${JSON.stringify(opts, null, 2)});\nconsole.log(resp.status, await resp.text());`;
+    }
+    case "go_net_http": {
+      const bodyExpr = body.trim() ? `strings.NewReader(${JSON.stringify(body)})` : "nil";
+      const headerLines = safeHeaders
+        .map(([k, v]) => `req.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
+        .join("\n");
+      return [
+        `req, _ := http.NewRequest(${JSON.stringify(safeMethod)}, ${JSON.stringify(cleanUrl)}, ${bodyExpr})`,
+        ...(headerLines ? [headerLines] : []),
+        "resp, err := http.DefaultClient.Do(req)",
+      ].join("\n");
+    }
+    case "httpie": {
+      const parts = [`http ${shellSingleQuote(safeMethod)} ${shellSingleQuote(cleanUrl)}`];
+      for (const [k, v] of safeHeaders) {
+        parts.push(`  ${shellSingleQuote(`${k}:${v}`)}`);
+      }
+      return parts.join(" \\\n");
+    }
+  }
+}
+
+export const MAX_HEX_DUMP_BYTES = 16_384;
+export const MAX_ROLE_DIFF_DEPTH = 12;
+export const MAX_ROLE_DIFF_NODES = 2_048;
+
+export interface HexDumpLine {
+  offset: string;
+  hex: string;
+  ascii: string;
+}
+
+export interface HexDumpResult {
+  lines: HexDumpLine[];
+  totalBytes: number;
+  displayedBytes: number;
+  truncated: boolean;
+}
+
+export function formatHexDump(input: string, maxBytes: number = MAX_HEX_DUMP_BYTES): HexDumpResult {
+  const bytes = new TextEncoder().encode(input);
+  const clampedMax = Number.isFinite(maxBytes)
+    ? Math.min(MAX_HEX_DUMP_BYTES, Math.max(1, Math.floor(maxBytes)))
+    : MAX_HEX_DUMP_BYTES;
+  const totalBytes = bytes.length;
+  const displayedBytes = Math.min(totalBytes, clampedMax);
+  const truncated = totalBytes > displayedBytes;
+  const lines: HexDumpLine[] = [];
+
+  for (let rowOffset = 0; rowOffset < displayedBytes; rowOffset += 16) {
+    const leftHex: string[] = [];
+    const rightHex: string[] = [];
+    let ascii = "";
+
+    for (let i = 0; i < 16; i += 1) {
+      const idx = rowOffset + i;
+      if (idx < displayedBytes) {
+        const byte = bytes[idx] ?? 0;
+        const hexByte = byte.toString(16).padStart(2, "0");
+        if (i < 8) {
+          leftHex.push(hexByte);
+        } else {
+          rightHex.push(hexByte);
+        }
+        ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+      } else if (i < 8) {
+        leftHex.push("  ");
+      } else {
+        rightHex.push("  ");
+      }
+    }
+
+    lines.push({
+      offset: rowOffset.toString(16).padStart(8, "0"),
+      hex: `${leftHex.join(" ")}  ${rightHex.join(" ")}`,
+      ascii,
+    });
+  }
+
+  return { lines, totalBytes, displayedBytes, truncated };
+}
+
+export function resolveHistoryFilterShortcut(
+  event: { key: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean },
+  hasFilterQuery: boolean,
+): "focus_filter" | "clear_filter" | "none" {
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+    return "focus_filter";
+  }
+  if (event.key === "Escape" && hasFilterQuery) {
+    return "clear_filter";
+  }
+  return "none";
+}
+
+export interface JsonRoleFieldChange {
+  path: string;
+  roleAValue: string | null;
+  roleBValue: string | null;
+}
+
+export interface JsonRoleFieldDiffResult {
+  valid: boolean;
+  onlyInRoleA: JsonRoleFieldChange[];
+  onlyInRoleB: JsonRoleFieldChange[];
+  changedFields: JsonRoleFieldChange[];
+  truncated: boolean;
+}
+
+const MAX_ROLE_DIFF_VALUE_PREVIEW = 80;
+const SIMPLE_JSON_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const SENSITIVE_KEY_RE =
+  /password|secret|token|api[_-]?key|private[_-]?key|cookie|authorization|jwt/i;
+const SENSITIVE_SSN_RE = /(?:^|[^a-zA-Z])(?:ssn|Ssn|SSN)(?:$|[^a-z])|[a-z](?:Ssn|SSN)(?:$|[^a-z])/;
+
+function isSensitiveRoleDiffKey(key: string): boolean {
+  return SENSITIVE_KEY_RE.test(key) || SENSITIVE_SSN_RE.test(key);
+}
+
+function formatJsonChildPath(parentPath: string, key: string): string {
+  if (SIMPLE_JSON_KEY_RE.test(key)) {
+    return `${parentPath}.${key}`;
+  }
+  return `${parentPath}[${JSON.stringify(key)}]`;
+}
+
+function formatRoleDiffValuePreview(value: unknown, sensitive: boolean): string {
+  if (sensitive) {
+    return "[REDACTED]";
+  }
+  const raw =
+    typeof value === "string"
+      ? value
+      : value === null
+        ? "null"
+        : typeof value === "object"
+          ? JSON.stringify(value)
+          : String(value);
+  if (raw.length <= MAX_ROLE_DIFF_VALUE_PREVIEW) {
+    return raw;
+  }
+  return `${raw.slice(0, MAX_ROLE_DIFF_VALUE_PREVIEW - 1)}…`;
+}
+
+interface FlattenedJsonLeaf {
+  comparable: string;
+  preview: string;
+}
+
+function flattenJsonLeavesIterative(root: unknown): {
+  leaves: Map<string, FlattenedJsonLeaf>;
+  truncated: boolean;
+} {
+  const leaves = new Map<string, FlattenedJsonLeaf>();
+  const stack: Array<{ path: string; value: unknown; depth: number; sensitive: boolean }> = [
+    { path: "$", value: root, depth: 0, sensitive: false },
+  ];
+  let scheduled = 1;
+  let truncated = false;
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) {
+      break;
+    }
+
+    if (frame.value !== null && typeof frame.value === "object") {
+      if (Array.isArray(frame.value)) {
+        if (frame.value.length === 0) {
+          leaves.set(frame.path, {
+            comparable: "[]",
+            preview: frame.sensitive ? "[REDACTED]" : "[]",
+          });
+          continue;
+        }
+        if (frame.depth >= MAX_ROLE_DIFF_DEPTH) {
+          truncated = true;
+          leaves.set(frame.path, {
+            comparable: "[max-depth]",
+            preview: frame.sensitive ? "[REDACTED]" : "[max depth]",
+          });
+          continue;
+        }
+        const allowed = Math.max(0, MAX_ROLE_DIFF_NODES - scheduled);
+        const take = Math.min(frame.value.length, allowed);
+        if (take < frame.value.length) {
+          truncated = true;
+        }
+        scheduled += take;
+        for (let i = take - 1; i >= 0; i -= 1) {
+          stack.push({
+            path: `${frame.path}[${i}]`,
+            value: frame.value[i],
+            depth: frame.depth + 1,
+            sensitive: frame.sensitive,
+          });
+        }
+      } else {
+        const entries = Object.entries(frame.value);
+        if (entries.length === 0) {
+          leaves.set(frame.path, {
+            comparable: "{}",
+            preview: frame.sensitive ? "[REDACTED]" : "{}",
+          });
+          continue;
+        }
+        if (frame.depth >= MAX_ROLE_DIFF_DEPTH) {
+          truncated = true;
+          leaves.set(frame.path, {
+            comparable: "[max-depth]",
+            preview: frame.sensitive ? "[REDACTED]" : "[max depth]",
+          });
+          continue;
+        }
+        const allowed = Math.max(0, MAX_ROLE_DIFF_NODES - scheduled);
+        const take = Math.min(entries.length, allowed);
+        if (take < entries.length) {
+          truncated = true;
+        }
+        scheduled += take;
+        for (let i = take - 1; i >= 0; i -= 1) {
+          const entry = entries[i];
+          if (!entry) {
+            continue;
+          }
+          const [key, childVal] = entry;
+          stack.push({
+            path: formatJsonChildPath(frame.path, key),
+            value: childVal,
+            depth: frame.depth + 1,
+            sensitive: frame.sensitive || isSensitiveRoleDiffKey(key),
+          });
+        }
+      }
+    } else {
+      leaves.set(frame.path, {
+        comparable: JSON.stringify(frame.value) ?? String(frame.value),
+        preview: formatRoleDiffValuePreview(frame.value, frame.sensitive),
+      });
+    }
+  }
+
+  return { leaves, truncated };
+}
+
+export function computeJsonRoleFieldDiff(
+  roleABody: string,
+  roleBBody: string,
+): JsonRoleFieldDiffResult {
+  const empty: JsonRoleFieldDiffResult = {
+    valid: false,
+    onlyInRoleA: [],
+    onlyInRoleB: [],
+    changedFields: [],
+    truncated: false,
+  };
+
+  const trimmedA = roleABody.trim();
+  const trimmedB = roleBBody.trim();
+  if (!trimmedA || !trimmedB) {
+    return empty;
+  }
+
+  let parsedA: unknown;
+  let parsedB: unknown;
+  try {
+    parsedA = JSON.parse(trimmedA);
+    parsedB = JSON.parse(trimmedB);
+  } catch {
+    return empty;
+  }
+
+  const flatA = flattenJsonLeavesIterative(parsedA);
+  const flatB = flattenJsonLeavesIterative(parsedB);
+
+  const onlyInRoleA: JsonRoleFieldChange[] = [];
+  const onlyInRoleB: JsonRoleFieldChange[] = [];
+  const changedFields: JsonRoleFieldChange[] = [];
+
+  for (const [path, leafA] of flatA.leaves.entries()) {
+    const leafB = flatB.leaves.get(path);
+    if (!leafB) {
+      onlyInRoleA.push({ path, roleAValue: leafA.preview, roleBValue: null });
+    } else if (leafA.comparable !== leafB.comparable) {
+      changedFields.push({ path, roleAValue: leafA.preview, roleBValue: leafB.preview });
+    }
+  }
+
+  for (const [path, leafB] of flatB.leaves.entries()) {
+    if (!flatA.leaves.has(path)) {
+      onlyInRoleB.push({ path, roleAValue: null, roleBValue: leafB.preview });
+    }
+  }
+
+  return {
+    valid: true,
+    onlyInRoleA,
+    onlyInRoleB,
+    changedFields,
+    truncated: flatA.truncated || flatB.truncated,
+  };
+}
+
+function extractJsonBodyCandidate(raw: string | undefined): string {
+  if (!raw) {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return trimmed;
+  }
+  return parseRawHttp(raw).body;
 }
 
 type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
-type InspectorMode = "pretty" | "headers" | "raw";
+type InspectorMode = "pretty" | "headers" | "raw" | "hex";
 type RepeaterResMode = InspectorMode | "diff";
 
 interface RepeaterTabItem {
@@ -112,31 +548,72 @@ function statusClass(code: number): string {
   return "";
 }
 
-function buildCurlCommand(item: TrafficExchangeItem): string {
+const HTTP_METHOD_RE = /^[A-Z][A-Z0-9-]{0,15}$/;
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function buildExchangeUrl(
+  item: TrafficExchangeItem,
+  headers?: readonly [string, string][],
+  startLine?: string,
+): string {
+  const cleanHost = item.host.replace(/[\r\n]+/g, "").trim();
+  const cleanPath = item.path.replace(/[\r\n]+/g, "");
+  if (/^https?:\/\//i.test(cleanPath)) {
+    return cleanPath;
+  }
+  const normalizedPath =
+    cleanPath === "" || cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
+  if (/^https?:\/\//i.test(cleanHost)) {
+    return `${cleanHost.replace(/\/+$/, "")}${normalizedPath}`;
+  }
+  const hasHttpsHeader =
+    headers?.some(
+      ([k, v]) =>
+        (k.toLowerCase() === "x-forwarded-proto" || k.toLowerCase() === ":scheme") &&
+        v.trim().toLowerCase() === "https",
+    ) ?? false;
+  const hasHttpsStartLine = startLine ? /\bhttps:\/\//i.test(startLine) : false;
+  const isHttps = cleanHost.endsWith(":443") || hasHttpsHeader || hasHttpsStartLine;
+  return `${isHttps ? "https" : "http"}://${cleanHost}${normalizedPath}`;
+}
+
+export function buildCurlCommand(item: TrafficExchangeItem): string {
   const parsed = parseRawHttp(item.requestRaw);
-  const parts = [`curl -i -X ${item.method} 'http://${item.host}${item.path}'`];
+  const rawMethod = item.method.trim().toUpperCase();
+  const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
+  const url = buildExchangeUrl(item, parsed.headers, parsed.startLine);
+  const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(url)}`];
   for (const [k, v] of parsed.headers) {
-    if (k.toLowerCase() === "host" || k.toLowerCase() === "content-length") {
+    const lower = k.toLowerCase();
+    if (lower === "host" || lower === "content-length" || lower.startsWith(":")) {
       continue;
     }
-    const safeVal = v.replace(/'/g, "'\\''");
-    parts.push(`  -H '${k}: ${safeVal}'`);
+    const cleanKey = k.replace(/[\r\n]+/g, "").trim();
+    if (!cleanKey) {
+      continue;
+    }
+    const cleanVal = v.replace(/[\r\n]+/g, " ");
+    parts.push(`  -H ${shellSingleQuote(`${cleanKey}: ${cleanVal}`)}`);
   }
   if (parsed.body.trim()) {
-    const safeBody = parsed.body.replace(/'/g, "'\\''");
-    parts.push(`  --data '${safeBody}'`);
+    parts.push(`  --data ${shellSingleQuote(parsed.body)}`);
   }
   return parts.join(" \\\n");
 }
 
-function HttpMessageView({
+export function HttpMessageView({
   raw,
   mode,
   emptyText,
+  locale = "en",
 }: {
   raw: string | null | undefined;
   mode: InspectorMode;
   emptyText: string;
+  locale?: UiLocale;
 }) {
   if (!raw) {
     return (
@@ -145,8 +622,56 @@ function HttpMessageView({
       </div>
     );
   }
+  if (mode === "hex") {
+    const dump = formatHexDump(raw, MAX_HEX_DUMP_BYTES);
+    return (
+      <section
+        aria-label={tr(locale, "traffic.hexAriaLabel")}
+        className="wb-scroll"
+        style={{ padding: "var(--space-sm) var(--space-md)" }}
+      >
+        {dump.truncated && (
+          <div
+            role="status"
+            style={{
+              marginBottom: "var(--space-xs)",
+              padding: "6px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-subtle)",
+              background: "var(--surface-2)",
+              fontSize: "var(--text-xs)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            {tr(locale, "traffic.hexTruncated")} ({dump.displayedBytes} / {dump.totalBytes}{" "}
+            {tr(locale, "traffic.hexBytes")})
+          </div>
+        )}
+        <pre
+          className="mono"
+          style={{
+            margin: 0,
+            fontSize: "var(--text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre",
+            overflowX: "auto",
+          }}
+        >
+          <code>
+            {dump.lines.map((line) => `${line.offset}  ${line.hex}  |${line.ascii}|`).join("\n")}
+          </code>
+        </pre>
+      </section>
+    );
+  }
   if (mode === "headers") {
     const parsed = parseRawHttp(raw);
+    const seenHeaderCounts = new Map<string, number>();
+    const keyedHeaders = parsed.headers.map(([k, v]) => {
+      const count = (seenHeaderCounts.get(k) ?? 0) + 1;
+      seenHeaderCounts.set(k, count);
+      return { key: `${k}#${count}`, name: k, value: v };
+    });
     return (
       <div className="wb-scroll">
         <table className="wb-table">
@@ -163,12 +688,11 @@ function HttpMessageView({
                 <td className="mono">{parsed.startLine}</td>
               </tr>
             )}
-            {parsed.headers.map(([k, v], i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: HTTP headers may repeat the same key
-              <tr key={`${k}-${i}`}>
-                <td className="mono syn-key">{k}</td>
+            {keyedHeaders.map((h) => (
+              <tr key={h.key}>
+                <td className="mono syn-key">{h.name}</td>
                 <td className="mono" style={{ wordBreak: "break-all" }}>
-                  {v}
+                  {h.value}
                 </td>
               </tr>
             ))}
@@ -187,6 +711,116 @@ function HttpMessageView({
   return <CodeViewer code={raw} language={mode === "pretty" ? "http" : "plain"} flush />;
 }
 
+const MAX_ROLE_DIFF_BADGES_PER_GROUP = 24;
+
+export function JsonRoleDiffSummary({
+  diff,
+  roleALabel,
+  roleBLabel,
+  locale = "en",
+}: {
+  diff: JsonRoleFieldDiffResult;
+  roleALabel: string;
+  roleBLabel: string;
+  locale?: UiLocale;
+}) {
+  if (!diff.valid) {
+    return null;
+  }
+
+  const totalDeltas = diff.onlyInRoleA.length + diff.onlyInRoleB.length + diff.changedFields.length;
+
+  return (
+    <section
+      aria-label={tr(locale, "traffic.jsonRoleDiff.title")}
+      style={{
+        padding: "var(--space-sm) var(--space-md)",
+        borderBottom: "1px solid var(--border-subtle)",
+        background: "var(--surface-1)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-xs)",
+      }}
+    >
+      <div
+        className="wb-toolbar-group"
+        style={{ justifyContent: "space-between", flexWrap: "wrap", rowGap: 4 }}
+      >
+        <strong style={{ fontSize: "var(--text-xs)" }}>
+          {tr(locale, "traffic.jsonRoleDiff.title")}
+        </strong>
+        <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: 6 }}>
+          <RuneBadge variant={diff.onlyInRoleA.length > 0 ? "danger" : "subtle"} mono>
+            {tr(locale, "traffic.jsonRoleDiff.onlyRoleA")} ({roleALabel}): {diff.onlyInRoleA.length}
+          </RuneBadge>
+          <RuneBadge variant={diff.onlyInRoleB.length > 0 ? "info" : "subtle"} mono>
+            {tr(locale, "traffic.jsonRoleDiff.onlyRoleB")} ({roleBLabel}): {diff.onlyInRoleB.length}
+          </RuneBadge>
+          <RuneBadge variant={diff.changedFields.length > 0 ? "warn" : "subtle"} mono>
+            {tr(locale, "traffic.jsonRoleDiff.changed")}: {diff.changedFields.length}
+          </RuneBadge>
+          {diff.truncated && (
+            <RuneBadge variant="warn" mono>
+              {tr(locale, "traffic.jsonRoleDiff.truncated")}
+            </RuneBadge>
+          )}
+        </div>
+      </div>
+
+      {totalDeltas === 0 ? (
+        <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+          {tr(locale, "traffic.jsonRoleDiff.identical")}
+        </span>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          {diff.onlyInRoleA.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              {diff.onlyInRoleA.slice(0, MAX_ROLE_DIFF_BADGES_PER_GROUP).map((field) => (
+                <RuneBadge key={`a-${field.path}`} variant="danger" mono>
+                  +{field.path}: {field.roleAValue ?? ""}
+                </RuneBadge>
+              ))}
+              {diff.onlyInRoleA.length > MAX_ROLE_DIFF_BADGES_PER_GROUP && (
+                <RuneBadge variant="subtle" mono>
+                  +{diff.onlyInRoleA.length - MAX_ROLE_DIFF_BADGES_PER_GROUP}
+                </RuneBadge>
+              )}
+            </div>
+          )}
+          {diff.onlyInRoleB.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              {diff.onlyInRoleB.slice(0, MAX_ROLE_DIFF_BADGES_PER_GROUP).map((field) => (
+                <RuneBadge key={`b-${field.path}`} variant="info" mono>
+                  -{field.path}: {field.roleBValue ?? ""}
+                </RuneBadge>
+              ))}
+              {diff.onlyInRoleB.length > MAX_ROLE_DIFF_BADGES_PER_GROUP && (
+                <RuneBadge variant="subtle" mono>
+                  +{diff.onlyInRoleB.length - MAX_ROLE_DIFF_BADGES_PER_GROUP}
+                </RuneBadge>
+              )}
+            </div>
+          )}
+          {diff.changedFields.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              {diff.changedFields.slice(0, MAX_ROLE_DIFF_BADGES_PER_GROUP).map((field) => (
+                <RuneBadge key={`c-${field.path}`} variant="warn" mono>
+                  ~{field.path}: {field.roleBValue ?? ""} → {field.roleAValue ?? ""}
+                </RuneBadge>
+              ))}
+              {diff.changedFields.length > MAX_ROLE_DIFF_BADGES_PER_GROUP && (
+                <RuneBadge variant="subtle" mono>
+                  +{diff.changedFields.length - MAX_ROLE_DIFF_BADGES_PER_GROUP}
+                </RuneBadge>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function TrafficPane({
   section,
   exchanges,
@@ -199,13 +833,57 @@ export function TrafficPane({
   repeaterSeed,
   onConsumeRepeaterSeed,
   onOpenInRepeater,
+  onSendToDecoder,
+  onSendToComparer,
+  onSendToIntruder,
   onToggleIntercept,
   onResolveIntercept,
   onUpsertRewriteRule,
   onDeleteRewriteRule,
   onRefreshTraffic,
+  locale = "en",
 }: Props) {
-  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws">("queue");
+  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
+    "queue",
+  );
+  const [oastStatus, setOastStatus] = useState<OastStatusItem>({
+    running: false,
+    listen_addr: null,
+    sample_url: null,
+    hits_total: 0,
+  });
+  const [oastHits, setOastHits] = useState<OastCallbackItem[]>([]);
+  const [searchMode, setSearchMode] = useState<"fts" | "httpql">("fts");
+  const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
+  const [repSnippetLang, setRepSnippetLang] = useState<SnippetLang>("curl");
+  const [annotations, setAnnotations] = useState<Record<number, TrafficAnnotationItem>>({});
+  const [annColor, setAnnColor] = useState<AnnotationColor>("accent");
+  const [annTagsText, setAnnTagsText] = useState("");
+  const [annNoteText, setAnnNoteText] = useState("");
+  const [purgeHost, setPurgeHost] = useState("");
+  const [sessionCookies, setSessionCookies] = useState<SessionCookieItem[]>([]);
+  const [authMacros, setAuthMacros] = useState<AuthMacroItem[]>([]);
+  const [cookieDomain, setCookieDomain] = useState("127.0.0.1");
+  const [cookieName, setCookieName] = useState("session");
+  const [cookieVal, setCookieVal] = useState("");
+  const [macroName, setMacroName] = useState("Refresh JWT");
+  const [macroUrl, setMacroUrl] = useState(`${defaultTargetUrl}/api/login`);
+  const [macroExtract, setMacroExtract] = useState("token");
+  const [luauScript, setLuauScript] = useState(
+    `function on_request(req)\n  req.headers = req.headers or {}\n  req.headers["X-Penta-Hook"] = "active"\n  req.headers["X-Penta-Sig"] = penta.hmac_sha256("lab-key", req.body or "")\n  return req\nend`,
+  );
+  const [luauHookName, setLuauHookName] = useState("Sign requests (HMAC)");
+  const [savedLuauHooks, setSavedLuauHooks] = useState<LuauHookItem[]>([]);
+  const [sseEvents, setSseEvents] = useState<SseEventItem[]>([]);
+  const [luauSamplePayload, setLuauSamplePayload] = useState(
+    JSON.stringify(
+      { method: "GET", path: "/api/invoices/101", headers: { Accept: "application/json" } },
+      null,
+      2,
+    ),
+  );
+  const [luauOutput, setLuauOutput] = useState<string>("");
+  const [luauBusy, setLuauBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusChip, setStatusChip] = useState<StatusChip>("all");
   const [hideStatic, setHideStatic] = useState(false);
@@ -215,7 +893,23 @@ export function TrafficPane({
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
   const [copiedCurl, setCopiedCurl] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; tone: "info" | "warn" | "danger" } | null>(
+    null,
+  );
+  const copyCurlTimerRef = useRef<number | null>(null);
+  const searchSeqRef = useRef(0);
+
+  const showNotice = (text: string, tone: "info" | "warn" | "danger" = "info") => {
+    setNotice({ text, tone });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyCurlTimerRef.current !== null) {
+        window.clearTimeout(copyCurlTimerRef.current);
+      }
+    };
+  }, []);
 
   const [editBodies, setEditBodies] = useState<Record<number, string>>({});
   const [editPaths, setEditPaths] = useState<Record<number, string>>({});
@@ -235,7 +929,7 @@ export function TrafficPane({
   ]);
   const [activeRepTabId, setActiveRepTabId] = useState("rep-1");
   const nextRepTabRef = useRef(2);
-  const [repEditTab, setRepEditTab] = useState<"headers" | "body">("headers");
+  const [repEditTab, setRepEditTab] = useState<"headers" | "body" | "session">("headers");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
   const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
   const repBusy = repAction !== null;
@@ -274,16 +968,14 @@ export function TrafficPane({
   };
 
   const handleCloseRepTab = (tabId: string) => {
-    setRepTabs((prev) => {
-      if (prev.length <= 1) {
-        return prev;
-      }
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeRepTabId === tabId && next[0]) {
-        setActiveRepTabId(next[0].id);
-      }
-      return next;
-    });
+    if (repTabs.length <= 1) {
+      return;
+    }
+    const next = repTabs.filter((t) => t.id !== tabId);
+    setRepTabs(next);
+    if (activeRepTabId === tabId && next[0]) {
+      setActiveRepTabId(next[0].id);
+    }
   };
 
   const [ruleName, setRuleName] = useState("Add audit header");
@@ -357,6 +1049,7 @@ export function TrafficPane({
   }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic]);
 
   const parentRef = useRef<HTMLDivElement | null>(null);
+  const historyFilterInputRef = useRef<HTMLInputElement | null>(null);
   const historyInnerRef = useRef<HTMLDivElement | null>(null);
   const historyRowSliderRef = useRef<HTMLSpanElement | null>(null);
   const historyRowHoverRef = useRef<HTMLSpanElement | null>(null);
@@ -374,6 +1067,20 @@ export function TrafficPane({
   });
 
   const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
+  const selectedExchangeId = selected?.id ?? null;
+
+  useEffect(() => {
+    if (selectedExchangeId === null) {
+      setAnnColor("accent");
+      setAnnTagsText("");
+      setAnnNoteText("");
+      return;
+    }
+    const existing = annotations[selectedExchangeId];
+    setAnnColor(normalizeAnnotationColor(existing?.color));
+    setAnnTagsText(existing ? existing.tags.join(", ") : "");
+    setAnnNoteText(existing?.note ?? "");
+  }, [selectedExchangeId, annotations]);
 
   useFlipIndicator(historyInnerRef, historyRowSliderRef, {
     activeKey:
@@ -401,7 +1108,107 @@ export function TrafficPane({
     duration: 250,
   });
 
-  useDirectionalSlide(interceptBodyRef, interceptTab, ["queue", "rewrite", "ws"], 30, 250);
+  useDirectionalSlide(
+    interceptBodyRef,
+    interceptTab,
+    ["queue", "rewrite", "ws", "luau", "oast"],
+    30,
+    250,
+  );
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        if (section === "history") {
+          const rows = await invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd");
+          if (active && rows) {
+            const map: Record<number, TrafficAnnotationItem> = {};
+            for (const r of rows) {
+              map[r.traffic_id] = r;
+            }
+            setAnnotations(map);
+          }
+          return;
+        }
+        if (section === "repeater" && repEditTab === "session") {
+          const [cookiesRes, macrosRes] = await Promise.allSettled([
+            invokeNative<SessionCookieItem[]>("list_session_cookies_cmd"),
+            invokeNative<AuthMacroItem[]>("list_auth_macros_cmd"),
+          ]);
+          if (!active) {
+            return;
+          }
+          const errs: string[] = [];
+          if (cookiesRes.status === "fulfilled") {
+            if (cookiesRes.value) {
+              setSessionCookies(cookiesRes.value);
+            }
+          } else {
+            errs.push(`cookies (${String(cookiesRes.reason)})`);
+          }
+          if (macrosRes.status === "fulfilled") {
+            if (macrosRes.value) {
+              setAuthMacros(macrosRes.value);
+            }
+          } else {
+            errs.push(`macros (${String(macrosRes.reason)})`);
+          }
+          if (errs.length > 0) {
+            setNotice({ text: `Failed to load session data: ${errs.join("; ")}`, tone: "warn" });
+          }
+          return;
+        }
+        if (section !== "intercept") {
+          return;
+        }
+        if (interceptTab === "luau") {
+          const res = await invokeNative<LuauHookItem[]>("list_luau_hooks_cmd");
+          if (active && res) {
+            setSavedLuauHooks(res);
+          }
+        } else if (interceptTab === "ws") {
+          const res = await invokeNative<SseEventItem[]>("list_sse_events_cmd", { limit: 80 });
+          if (active && res) {
+            setSseEvents(res);
+          }
+        } else if (interceptTab === "oast") {
+          const [statusRes, hitsRes] = await Promise.allSettled([
+            invokeNative<OastStatusItem>("get_oast_status_cmd"),
+            invokeNative<OastCallbackItem[]>("list_oast_callbacks_cmd", { limit: 60 }),
+          ]);
+          if (!active) {
+            return;
+          }
+          const errs: string[] = [];
+          if (statusRes.status === "fulfilled") {
+            if (statusRes.value) {
+              setOastStatus(statusRes.value);
+            }
+          } else {
+            errs.push(`OAST status (${String(statusRes.reason)})`);
+          }
+          if (hitsRes.status === "fulfilled") {
+            if (hitsRes.value) {
+              setOastHits(hitsRes.value);
+            }
+          } else {
+            errs.push(`OAST callbacks (${String(hitsRes.reason)})`);
+          }
+          if (errs.length > 0) {
+            setNotice({ text: `Failed to load OAST state: ${errs.join("; ")}`, tone: "warn" });
+          }
+        }
+      } catch (err) {
+        if (active) {
+          setNotice({ text: `Traffic panel load error: ${String(err)}`, tone: "danger" });
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [section, interceptTab, repEditTab]);
   useDirectionalSlide(
     repBodyRef,
     activeRepTabId,
@@ -409,21 +1216,40 @@ export function TrafficPane({
     28,
     240,
   );
-  useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body"], 22, 210);
+  useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body", "session"], 22, 210);
 
   useEffect(() => {
-    if (section !== "history" || filtered.length === 0) {
+    if (section !== "history") {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
+      const isEditableTarget =
+        target !== null &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable);
+
+      const filterShortcut = resolveHistoryFilterShortcut(e, searchQuery.length > 0);
+      if (filterShortcut === "focus_filter") {
+        e.preventDefault();
+        historyFilterInputRef.current?.focus();
+        historyFilterInputRef.current?.select();
+        return;
+      }
+      if (
+        filterShortcut === "clear_filter" &&
+        (!isEditableTarget || target === historyFilterInputRef.current)
       ) {
+        e.preventDefault();
+        searchSeqRef.current += 1;
+        setSearchQuery("");
+        setFtsIds(null);
+        return;
+      }
+
+      if (isEditableTarget || filtered.length === 0) {
         return;
       }
       const idx = filtered.findIndex((item) => item.id === selected?.id);
@@ -441,27 +1267,42 @@ export function TrafficPane({
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r" && selected) {
         e.preventDefault();
-        onOpenInRepeater(selected.method, `http://${selected.host}${selected.path}`);
+        const parsed = parseRawHttp(selected.requestRaw);
+        onOpenInRepeater(
+          selected.method,
+          buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+        );
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [section, filtered, selected, onOpenInRepeater]);
+  }, [section, filtered, selected, onOpenInRepeater, searchQuery]);
 
   const handleFtsSearch = async (query: string) => {
     setSearchQuery(query);
+    const seq = ++searchSeqRef.current;
     if (!query.trim()) {
       setFtsIds(null);
       return;
     }
-    const hits = await invokeNative<Array<{ record: { id: number } }>>("search_traffic_fts", {
-      query,
-      limit: 250,
-    });
-    if (hits) {
-      setFtsIds(new Set(hits.map((h) => h.record.id)));
-    } else {
-      setFtsIds(null);
+    try {
+      const hits = await invokeNative<Array<{ record: { id: number } }>>("search_traffic_fts", {
+        query,
+        limit: 250,
+      });
+      if (seq !== searchSeqRef.current) {
+        return;
+      }
+      if (hits) {
+        setFtsIds(new Set(hits.map((h) => h.record.id)));
+      } else {
+        setFtsIds(null);
+      }
+    } catch (err) {
+      if (seq === searchSeqRef.current) {
+        setFtsIds(null);
+        showNotice(`FTS traffic search failed: ${String(err)}`, "warn");
+      }
     }
   };
 
@@ -469,9 +1310,21 @@ export function TrafficPane({
     if (!selected || typeof navigator === "undefined" || !navigator.clipboard) {
       return;
     }
-    void navigator.clipboard.writeText(buildCurlCommand(selected));
-    setCopiedCurl(true);
-    window.setTimeout(() => setCopiedCurl(false), 1500);
+    void navigator.clipboard
+      .writeText(buildCurlCommand(selected))
+      .then(() => {
+        setCopiedCurl(true);
+        if (copyCurlTimerRef.current !== null) {
+          window.clearTimeout(copyCurlTimerRef.current);
+        }
+        copyCurlTimerRef.current = window.setTimeout(() => {
+          setCopiedCurl(false);
+          copyCurlTimerRef.current = null;
+        }, 1500);
+      })
+      .catch((err) => {
+        showNotice(`Clipboard copy failed: ${String(err)}`, "warn");
+      });
   };
 
   const handleSendRepeater = async () => {
@@ -552,17 +1405,18 @@ export function TrafficPane({
         detected_tech: string[];
       }>("run_tier0_probe", { url: repUrl });
       if (res) {
-        setNotice(
+        showNotice(
           `Probe ${res.url}: HTTP ${res.status_code}${res.title ? ` (${res.title})` : ""}${
             res.detected_tech.length > 0 ? `, tech: ${res.detected_tech.join(", ")}` : ""
           }`,
+          "info",
         );
         onRefreshTraffic();
       } else {
-        setNotice("Tier-0 HTTP probe runs inside Penta.app.");
+        showNotice("Tier-0 HTTP probe runs inside Penta.app.", "info");
       }
     } catch (err) {
-      setNotice(`Probe blocked: ${String(err)}`);
+      showNotice(`Probe blocked: ${String(err)}`, "danger");
     } finally {
       setRepAction(null);
     }
@@ -588,24 +1442,125 @@ export function TrafficPane({
         setRepResMode("diff");
         onRefreshTraffic();
       } else {
-        setNotice("Role Diff requires sealed Vault credentials inside Penta.app.");
+        showNotice("Role Diff requires sealed Vault credentials inside Penta.app.", "info");
       }
     } catch (err) {
-      setNotice(`Role Diff failed: ${String(err)}`);
+      showNotice(`Role Diff failed: ${String(err)}`, "danger");
     } finally {
       setRepAction(null);
     }
   };
 
   const handleExportHar = async () => {
-    const har = await invokeNative<string>("export_traffic_har_json", { limit: 500 });
-    if (har) {
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        void navigator.clipboard.writeText(har);
+    try {
+      const har = await invokeNative<string>("export_traffic_har_json", { limit: 500 });
+      if (har) {
+        if (typeof navigator !== "undefined" && navigator.clipboard) {
+          try {
+            await navigator.clipboard.writeText(har);
+          } catch (clipErr) {
+            showNotice(`HAR generated, but clipboard write failed: ${String(clipErr)}`, "warn");
+            return;
+          }
+        }
+        showNotice(
+          `Copied HAR 1.2 (${new TextEncoder().encode(har).byteLength} bytes) to clipboard.`,
+          "info",
+        );
+      } else {
+        showNotice("HAR 1.2 export runs inside Penta.app.", "info");
       }
-      setNotice(`Copied HAR 1.2 (${har.length} bytes) to clipboard.`);
-    } else {
-      setNotice("HAR 1.2 export runs inside Penta.app.");
+    } catch (err) {
+      showNotice(`HAR export failed: ${String(err)}`, "danger");
+    }
+  };
+
+  const handleSaveAnnotation = async (overrides?: {
+    bookmarked?: boolean;
+    color?: AnnotationColor;
+  }) => {
+    if (!selected) {
+      return;
+    }
+    const cur = annotations[selected.id];
+    const nextColor = overrides?.color ?? annColor;
+    const nextBookmarked = overrides?.bookmarked ?? cur?.bookmarked ?? false;
+    const next: TrafficAnnotationItem = {
+      traffic_id: selected.id,
+      color: nextColor,
+      bookmarked: nextBookmarked,
+      tags: annTagsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      note: annNoteText.trim(),
+      updated_at_ms: Date.now(),
+    };
+    try {
+      const saved = await invokeNative<TrafficAnnotationItem>("upsert_traffic_annotation_cmd", {
+        trafficId: next.traffic_id,
+        color: next.color,
+        bookmarked: next.bookmarked,
+        tags: next.tags,
+        note: next.note,
+      });
+      setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
+      if (overrides?.bookmarked !== undefined) {
+        showNotice(
+          next.bookmarked
+            ? `Bookmarked exchange #${selected.id} (${next.color}).`
+            : `Removed bookmark on #${selected.id}.`,
+          "info",
+        );
+      } else {
+        showNotice(`Saved ${next.color} annotation on exchange #${selected.id}.`, "info");
+      }
+    } catch (err) {
+      showNotice(`Failed to save annotation: ${String(err)}`, "danger");
+    }
+  };
+
+  const handleCopyRepeaterCode = async () => {
+    const headers: Record<string, string> = {};
+    if (repAuthHeader.trim()) {
+      headers.Authorization = repAuthHeader.trim();
+    }
+    try {
+      const code = await invokeNative<string>("generate_request_snippet_cmd", {
+        method: repMethod,
+        url: repUrl,
+        headers,
+        bodyUtf8: repBody,
+        lang: repSnippetLang,
+        redactAuth: true,
+      });
+      const text =
+        code ?? buildRepeaterSnippetFallback(repMethod, repUrl, headers, repBody, repSnippetLang);
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+      }
+      const langMeta = CODE_SNIPPET_OPTIONS.find((o) => o.value === repSnippetLang);
+      showNotice(
+        `Copied ${langMeta?.label ?? repSnippetLang} snippet from Repeater (auth headers redacted).`,
+        "info",
+      );
+    } catch (err) {
+      showNotice(`Failed to copy ${repSnippetLang} snippet: ${String(err)}`, "danger");
+    }
+  };
+
+  const handlePurgeByHost = async () => {
+    const host = purgeHost.trim();
+    if (!host) {
+      return;
+    }
+    try {
+      const deleted = await invokeNative<number>("purge_traffic_cmd", { host });
+      showNotice(`Purged ${deleted ?? 0} traffic exchange(s) for host "${host}".`, "info");
+      setPurgeHost("");
+      onRefreshTraffic();
+    } catch (err) {
+      showNotice(`Failed to purge traffic for "${host}": ${String(err)}`, "danger");
     }
   };
 
@@ -631,7 +1586,7 @@ export function TrafficPane({
       matcher: { path_regex: rulePathRegex.trim() || undefined },
       actions: [action],
     });
-    setNotice(`Saved rewrite rule "${ruleName.trim()}".`);
+    showNotice(`Saved rewrite rule "${ruleName.trim()}".`, "info");
   };
 
   if (section === "history") {
@@ -645,18 +1600,88 @@ export function TrafficPane({
 
     return (
       <div className="wb-pane" style={{ flex: 1 }}>
-        <div className="wb-toolbar">
-          <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 220 }}>
-            <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-            <input
-              aria-label="Search traffic FTS5"
-              value={searchQuery}
-              onChange={(e) => void handleFtsSearch(e.target.value)}
-              placeholder="Filter traffic (FTS5 URL, headers, body)…"
-              className="wb-input mono"
-              style={{ flex: 1, maxWidth: 320 }}
-            />
-            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
+        <div
+          className="wb-toolbar"
+          style={{
+            flexWrap: "wrap",
+            height: "auto",
+            minHeight: "var(--toolbar-h)",
+            padding: "6px var(--space-md)",
+            rowGap: 6,
+          }}
+        >
+          <div
+            className="wb-toolbar-group"
+            style={{ width: "100%", justifyContent: "space-between", flexWrap: "wrap", rowGap: 6 }}
+          >
+            <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 260 }}>
+              <SlidingSeg activeKey={searchMode}>
+                <button
+                  type="button"
+                  className={`wb-seg-btn ${searchMode === "fts" ? "active" : ""}`}
+                  onClick={() => setSearchMode("fts")}
+                >
+                  FTS
+                </button>
+                <button
+                  type="button"
+                  className={`wb-seg-btn ${searchMode === "httpql" ? "active" : ""}`}
+                  onClick={() => setSearchMode("httpql")}
+                >
+                  HTTPQL
+                </button>
+              </SlidingSeg>
+              <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+              <input
+                ref={historyFilterInputRef}
+                aria-label="Search traffic FTS5 or HTTPQL"
+                title={tr(locale, "traffic.filterShortcutHint")}
+                value={searchQuery}
+                onChange={(e) => {
+                  const q = e.target.value;
+                  if (searchMode === "httpql") {
+                    setSearchQuery(q);
+                    const seq = ++searchSeqRef.current;
+                    if (!q.trim()) {
+                      setFtsIds(null);
+                    } else {
+                      void invokeNative<number[]>("search_traffic_httpql_cmd", {
+                        query: q,
+                        limit: 500,
+                      })
+                        .then((ids) => {
+                          if (seq === searchSeqRef.current && ids) {
+                            setFtsIds(new Set(ids));
+                          }
+                        })
+                        .catch(() => {
+                          // Keep typing until HTTPQL expression completes
+                        });
+                    }
+                  } else {
+                    void handleFtsSearch(q);
+                  }
+                }}
+                placeholder={
+                  searchMode === "httpql"
+                    ? "req.method=POST AND resp.code>=400"
+                    : "Filter traffic (FTS5 URL, headers, body)…"
+                }
+                className="wb-input mono"
+                style={{ flex: 1, maxWidth: 360 }}
+              />
+              <span
+                className="mono"
+                style={{
+                  fontSize: "var(--text-2xs)",
+                  color: "var(--ink-muted)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {tr(locale, "traffic.filterShortcutHint")}
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)", flexShrink: 0 }}>
               <SlidingChips activeKey={statusChip}>
                 {chips.map((c) => (
                   <button
@@ -675,14 +1700,71 @@ export function TrafficPane({
                 title="Hide static asset requests (png, svg, css, js, fonts)"
                 onClick={() => setHideStatic((v) => !v)}
               >
-                Hide static
+                {tr(locale, "traffic.hideStatic")}
               </button>
             </div>
           </div>
-          <div className="wb-toolbar-group">
-            <button type="button" className="wb-btn" disabled={!selected} onClick={handleCopyCurl}>
+          <div className="wb-toolbar-group" style={{ width: "100%", flexWrap: "wrap", rowGap: 6 }}>
+            <ProSelect
+              ariaLabel="Code snippet language"
+              value={snippetLang}
+              options={CODE_SNIPPET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+              onChange={(v) => setSnippetLang(v as SnippetLang)}
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={async () => {
+                if (!selected) {
+                  return;
+                }
+                if (snippetLang === "curl") {
+                  handleCopyCurl();
+                  return;
+                }
+                try {
+                  const parsed = parseRawHttp(selected.requestRaw);
+                  const hdrs: Record<string, string> = {};
+                  for (const [k, v] of parsed.headers) {
+                    hdrs[k] = v;
+                  }
+                  const code = await invokeNative<string>("generate_request_snippet_cmd", {
+                    method: selected.method,
+                    url: buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                    headers: hdrs,
+                    bodyUtf8: parsed.body,
+                    lang: snippetLang,
+                    redactAuth: true,
+                  });
+                  const text = code ?? buildCurlCommand(selected);
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    await navigator.clipboard.writeText(text);
+                  }
+                  showNotice(`Copied ${snippetLang} snippet (auth headers redacted).`, "info");
+                } catch (err) {
+                  showNotice(`Failed to copy ${snippetLang} snippet: ${String(err)}`, "danger");
+                }
+              }}
+            >
               {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
-              {copiedCurl ? "Copied" : "cURL"}
+              {tr(locale, "traffic.copyCode")}
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={() => {
+                if (!selected) {
+                  return;
+                }
+                const cur = annotations[selected.id];
+                void handleSaveAnnotation({ bookmarked: !cur?.bookmarked });
+              }}
+            >
+              {selected && annotations[selected.id]?.bookmarked
+                ? tr(locale, "traffic.bookmarked")
+                : tr(locale, "traffic.bookmark")}
             </button>
             <button
               type="button"
@@ -690,13 +1772,63 @@ export function TrafficPane({
               disabled={!selected}
               onClick={() => {
                 if (selected) {
-                  onOpenInRepeater(selected.method, `http://${selected.host}${selected.path}`);
+                  const parsed = parseRawHttp(selected.requestRaw);
+                  onOpenInRepeater(
+                    selected.method,
+                    buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                  );
                 }
               }}
             >
               <ArrowRightUpIcon size={14} />
-              Repeater
+              {tr(locale, "traffic.sendToRepeater")}
             </button>
+            {onSendToIntruder && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    const parsed = parseRawHttp(selected.requestRaw);
+                    onSendToIntruder(
+                      selected.method,
+                      buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+                    );
+                  }
+                }}
+              >
+                {tr(locale, "traffic.sendToIntruder")}
+              </button>
+            )}
+            {onSendToDecoder && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    onSendToDecoder(selected.responseRaw || selected.requestRaw);
+                  }
+                }}
+              >
+                Decoder
+              </button>
+            )}
+            {onSendToComparer && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={!selected}
+                onClick={() => {
+                  if (selected) {
+                    onSendToComparer(selected.responseRaw || selected.requestRaw);
+                  }
+                }}
+              >
+                Comparer
+              </button>
+            )}
             <button
               type="button"
               className="wb-btn"
@@ -706,18 +1838,56 @@ export function TrafficPane({
               <DownloadMinimalisticIcon size={14} />
               HAR
             </button>
+            <input
+              aria-label={tr(locale, "traffic.purgeHostPlaceholder")}
+              className="wb-input mono"
+              style={{ width: 170 }}
+              value={purgeHost}
+              onChange={(e) => setPurgeHost(e.target.value)}
+              placeholder={selected?.host ?? tr(locale, "traffic.purgeHostPlaceholder")}
+            />
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={exchanges.length === 0 || !purgeHost.trim()}
+              onClick={() => void handlePurgeByHost()}
+            >
+              <TrashBinMinimalisticIcon size={13} />
+              {tr(locale, "traffic.purgeHost")}
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={exchanges.length === 0}
+              onClick={async () => {
+                try {
+                  const deleted = await invokeNative<number>("purge_traffic_cmd", { host: null });
+                  showNotice(`Purged ${deleted ?? exchanges.length} traffic exchange(s).`, "info");
+                  onRefreshTraffic();
+                } catch (err) {
+                  showNotice(`Failed to purge traffic: ${String(err)}`, "danger");
+                }
+              }}
+            >
+              <TrashBinMinimalisticIcon size={13} />
+              {tr(locale, "traffic.purgeAll")}
+            </button>
           </div>
         </div>
 
         {notice && (
           <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+            <RuneCallout
+              tone={notice.tone}
+              description={notice.text}
+              onDismiss={() => setNotice(null)}
+            />
           </div>
         )}
 
         {exchanges.length === 0 ? (
           <div className="wb-empty">
-            <strong>No HTTP traffic captured yet</strong>
+            <strong>{tr(locale, "traffic.emptyHistory")}</strong>
             <span>
               Click the Proxy toggle in the top bar, send requests via Repeater, or route curl
               through <code className="penta-inline-code">HTTP_PROXY=http://127.0.0.1:8788</code>.
@@ -793,9 +1963,56 @@ export function TrafficPane({
 
             <div className="wb-split-h">
               <div className="wb-pane wb-pane-right-border">
+                {selected && (
+                  <div
+                    className="wb-toolbar-group"
+                    style={{
+                      padding: "4px var(--space-sm)",
+                      borderBottom: "1px solid var(--border-subtle)",
+                      flexWrap: "wrap",
+                      gap: "var(--space-xs)",
+                    }}
+                  >
+                    <ProSelect
+                      ariaLabel={tr(locale, "traffic.colorTag")}
+                      value={annColor}
+                      options={ANNOTATION_COLORS.map((c) => ({
+                        value: c.value,
+                        label: tr(locale, c.labelKey),
+                      }))}
+                      onChange={(nextColor) => {
+                        setAnnColor(nextColor);
+                        void handleSaveAnnotation({ color: nextColor });
+                      }}
+                    />
+                    <input
+                      aria-label="Exchange tags"
+                      className="wb-input mono"
+                      style={{ width: 150 }}
+                      value={annTagsText}
+                      onChange={(e) => setAnnTagsText(e.target.value)}
+                      placeholder="tags: authz, idor"
+                    />
+                    <input
+                      aria-label="Exchange annotation note"
+                      className="wb-input"
+                      style={{ flex: 1, minWidth: 140 }}
+                      value={annNoteText}
+                      onChange={(e) => setAnnNoteText(e.target.value)}
+                      placeholder="Operator note on this exchange..."
+                    />
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={() => void handleSaveAnnotation()}
+                    >
+                      {tr(locale, "traffic.saveAnnotation")}
+                    </button>
+                  </div>
+                )}
                 <div className="wb-pane-header">
                   <div className="wb-toolbar-group">
-                    <span>Request</span>
+                    <span>{tr(locale, "traffic.request")}</span>
                     {selected && (
                       <span
                         className="mono"
@@ -806,14 +2023,14 @@ export function TrafficPane({
                     )}
                   </div>
                   <SlidingSeg activeKey={reqMode}>
-                    {(["pretty", "headers", "raw"] as const).map((m) => (
+                    {(["pretty", "headers", "raw", "hex"] as const).map((m) => (
                       <button
                         key={m}
                         type="button"
                         className={`wb-seg-btn ${reqMode === m ? "active" : ""}`}
                         onClick={() => setReqMode(m)}
                       >
-                        {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                        {tr(locale, `traffic.mode.${m}`)}
                       </button>
                     ))}
                   </SlidingSeg>
@@ -822,13 +2039,14 @@ export function TrafficPane({
                   raw={selected?.requestRaw}
                   mode={reqMode}
                   emptyText="Select an exchange to inspect its request."
+                  locale={locale}
                 />
               </div>
 
               <div className="wb-pane">
                 <div className="wb-pane-header">
                   <div className="wb-toolbar-group">
-                    <span>Response</span>
+                    <span>{tr(locale, "traffic.response")}</span>
                     {selected && (
                       <RuneBadge
                         variant={
@@ -847,14 +2065,14 @@ export function TrafficPane({
                     )}
                   </div>
                   <SlidingSeg activeKey={resMode}>
-                    {(["pretty", "headers", "raw"] as const).map((m) => (
+                    {(["pretty", "headers", "raw", "hex"] as const).map((m) => (
                       <button
                         key={m}
                         type="button"
                         className={`wb-seg-btn ${resMode === m ? "active" : ""}`}
                         onClick={() => setResMode(m)}
                       >
-                        {m === "pretty" ? "Pretty" : m === "headers" ? "Headers" : "Raw"}
+                        {tr(locale, `traffic.mode.${m}`)}
                       </button>
                     ))}
                   </SlidingSeg>
@@ -863,6 +2081,7 @@ export function TrafficPane({
                   raw={selected?.responseRaw}
                   mode={resMode}
                   emptyText="Select an exchange to inspect its response."
+                  locale={locale}
                 />
               </div>
             </div>
@@ -898,6 +2117,20 @@ export function TrafficPane({
             >
               WebSockets ({wsFrames.length})
             </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${interceptTab === "luau" ? "active" : ""}`}
+              onClick={() => setInterceptTab("luau")}
+            >
+              Luau Hooks
+            </button>
+            <button
+              type="button"
+              className={`wb-seg-btn ${interceptTab === "oast" ? "active" : ""}`}
+              onClick={() => setInterceptTab("oast")}
+            >
+              Loopback OAST ({oastHits.length})
+            </button>
           </SlidingSeg>
 
           <div className="wb-toolbar-group">
@@ -919,7 +2152,11 @@ export function TrafficPane({
 
         {notice && (
           <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+            <RuneCallout
+              tone={notice.tone}
+              description={notice.text}
+              onDismiss={() => setNotice(null)}
+            />
           </div>
         )}
 
@@ -1131,33 +2368,357 @@ export function TrafficPane({
           )}
 
           {interceptTab === "ws" &&
-            (wsFrames.length === 0 ? (
+            (wsFrames.length === 0 && sseEvents.length === 0 ? (
               <div className="wb-empty">
-                <strong>No WebSocket frames captured</strong>
-                <span>Proxied WebSocket upgrades decode RFC 6455 frames here automatically.</span>
+                <strong>No WebSocket or SSE frames captured</strong>
+                <span>
+                  Proxied WebSocket upgrades (RFC 6455) and text/event-stream responses decode here
+                  automatically.
+                </span>
               </div>
             ) : (
               <div className="wb-scroll">
+                {wsFrames.length > 0 && (
+                  <table className="wb-table">
+                    <thead>
+                      <tr>
+                        <th>Direction</th>
+                        <th>Opcode</th>
+                        <th>WebSocket Payload</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wsFrames.map((f) => (
+                        <tr key={f.id}>
+                          <td>{f.direction}</td>
+                          <td className="mono">{f.opcode}</td>
+                          <td className="mono">{f.payload_preview}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                {sseEvents.length > 0 && (
+                  <table className="wb-table" style={{ marginTop: "var(--space-sm)" }}>
+                    <thead>
+                      <tr>
+                        <th>SSE Event</th>
+                        <th>ID</th>
+                        <th>Data</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sseEvents.map((ev) => (
+                        <tr key={ev.id}>
+                          <td className="mono">{ev.event_type}</td>
+                          <td className="mono">{ev.event_id}</td>
+                          <td className="mono">{ev.data_preview}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            ))}
+
+          {interceptTab === "luau" && (
+            <div
+              className="wb-scroll"
+              style={{
+                padding: "var(--space-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div
+                className="wb-toolbar-group"
+                style={{ justifyContent: "space-between", width: "100%" }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: "var(--text-sm)" }}>
+                    Sandboxed Luau HTTP rewrite hook
+                  </strong>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Executes on_request(req) inside a memory-capped, instruction-limited Luau VM.
+                  </span>
+                </div>
+                <div className="wb-toolbar-group">
+                  <input
+                    aria-label="Luau hook name"
+                    className="wb-input"
+                    style={{ width: 170 }}
+                    value={luauHookName}
+                    onChange={(e) => setLuauHookName(e.target.value)}
+                    placeholder="Hook name"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    onClick={async () => {
+                      const id = `luau-${Date.now()}`;
+                      const draft: LuauHookItem = {
+                        id,
+                        name: luauHookName.trim() || "Custom Hook",
+                        phase: "request",
+                        enabled: true,
+                        version: 1,
+                        script: luauScript,
+                        updated_at_ms: Date.now(),
+                      };
+                      try {
+                        const saved = await invokeNative<LuauHookItem>("upsert_luau_hook_cmd", {
+                          id: draft.id,
+                          name: draft.name,
+                          phase: draft.phase,
+                          enabled: draft.enabled,
+                          script: draft.script,
+                        });
+                        setSavedLuauHooks((prev) => [saved ?? draft, ...prev]);
+                        showNotice(`Saved live Luau hook "${draft.name}".`, "info");
+                      } catch (err) {
+                        showNotice(`Failed to save Luau hook: ${String(err)}`, "danger");
+                      }
+                    }}
+                  >
+                    <AddIcon size={13} />
+                    Save Hook
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary"
+                    disabled={luauBusy}
+                    onClick={async () => {
+                      setLuauBusy(true);
+                      try {
+                        const parsed = JSON.parse(luauSamplePayload) as Record<string, unknown>;
+                        const res = await invokeNative<Record<string, unknown>>(
+                          "test_luau_http_hook",
+                          {
+                            script: luauScript,
+                            fnName: "on_request",
+                            payload: parsed,
+                          },
+                        );
+                        if (res) {
+                          setLuauOutput(JSON.stringify(res, null, 2));
+                        } else {
+                          const headers =
+                            typeof parsed.headers === "object" && parsed.headers !== null
+                              ? { ...(parsed.headers as Record<string, unknown>) }
+                              : {};
+                          headers["X-Penta-Hook"] = "active";
+                          setLuauOutput(JSON.stringify({ ...parsed, headers }, null, 2));
+                        }
+                      } catch (err) {
+                        setLuauOutput(`Hook error: ${String(err)}`);
+                      } finally {
+                        setLuauBusy(false);
+                      }
+                    }}
+                  >
+                    <PlayIcon size={13} />
+                    {luauBusy ? "Running..." : "Test Hook"}
+                  </button>
+                </div>
+              </div>
+
+              {savedLuauHooks.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                  {savedLuauHooks.map((hk) => (
+                    <div
+                      key={hk.id}
+                      className="pro-card"
+                      style={{
+                        padding: "4px 8px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <RuneBadge variant={hk.enabled ? "ok" : "subtle"} mono>
+                        v{hk.version}
+                      </RuneBadge>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        onClick={() => {
+                          setLuauHookName(hk.name);
+                          setLuauScript(hk.script);
+                        }}
+                      >
+                        {hk.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        aria-label={`Delete Luau hook ${hk.name}`}
+                        onClick={async () => {
+                          try {
+                            await invokeNative("delete_luau_hook_cmd", { id: hk.id });
+                            setSavedLuauHooks((prev) => prev.filter((x) => x.id !== hk.id));
+                          } catch (err) {
+                            showNotice(`Failed to delete Luau hook: ${String(err)}`, "danger");
+                          }
+                        }}
+                      >
+                        <TrashBinMinimalisticIcon size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: "var(--space-sm)",
+                }}
+              >
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Luau script (on_request)
+                  </span>
+                  <textarea
+                    aria-label="Luau rewrite hook script"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauScript}
+                    onChange={(e) => setLuauScript(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Sample JSON request payload
+                  </span>
+                  <textarea
+                    aria-label="Sample JSON request payload"
+                    className="wb-textarea mono"
+                    rows={10}
+                    value={luauSamplePayload}
+                    onChange={(e) => setLuauSamplePayload(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              {luauOutput && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    Hook output
+                  </span>
+                  <CodeViewer code={luauOutput} language="json" showLineNumbers={false} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {interceptTab === "oast" && (
+            <div
+              className="wb-scroll"
+              style={{
+                padding: "var(--space-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: "var(--text-sm)" }}>
+                    Loopback OAST Callback Catcher (127.0.0.1 only)
+                  </strong>
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                    {oastStatus.running
+                      ? `Listening at ${oastStatus.listen_addr ?? "127.0.0.1:8799"} — probe URL: ${oastStatus.sample_url ?? ""}`
+                      : "Start a local loopback HTTP listener to confirm authorized lab webhook or SSRF callbacks."}
+                  </span>
+                </div>
+                <div className="wb-toolbar-group">
+                  {oastStatus.sample_url && (
+                    <button
+                      type="button"
+                      className="wb-btn"
+                      onClick={() => {
+                        const url = oastStatus.sample_url ?? "";
+                        if (typeof navigator !== "undefined" && navigator.clipboard) {
+                          void navigator.clipboard
+                            .writeText(url)
+                            .then(() => showNotice(`Copied callback URL ${url}`, "info"))
+                            .catch((err) =>
+                              showNotice(`Clipboard copy failed: ${String(err)}`, "warn"),
+                            );
+                        }
+                      }}
+                    >
+                      <CopyIcon size={13} />
+                      Copy URL
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`wb-btn ${oastStatus.running ? "wb-btn-danger" : "wb-btn-primary"}`}
+                    onClick={async () => {
+                      try {
+                        if (oastStatus.running) {
+                          await invokeNative("stop_oast_catcher_cmd");
+                          setOastStatus({
+                            running: false,
+                            listen_addr: null,
+                            sample_url: null,
+                            hits_total: 0,
+                          });
+                        } else {
+                          const res = await invokeNative<OastStatusItem>("start_oast_catcher_cmd", {
+                            bindAddr: "127.0.0.1:8799",
+                          });
+                          setOastStatus(
+                            res ?? {
+                              running: true,
+                              listen_addr: "127.0.0.1:8799",
+                              sample_url: "http://127.0.0.1:8799/cb/probe-1001",
+                              hits_total: 0,
+                            },
+                          );
+                        }
+                      } catch (err) {
+                        showNotice(`OAST operation failed: ${String(err)}`, "danger");
+                      }
+                    }}
+                  >
+                    {oastStatus.running ? "Stop OAST" : "Start :8799"}
+                  </button>
+                </div>
+              </div>
+              {oastHits.length === 0 ? (
+                <div className="wb-empty">
+                  <strong>No loopback callbacks received yet</strong>
+                  <span>Requests sent to /cb/&lt;token&gt; are logged here automatically.</span>
+                </div>
+              ) : (
                 <table className="wb-table">
                   <thead>
                     <tr>
-                      <th>Direction</th>
-                      <th>Opcode</th>
-                      <th>Payload</th>
+                      <th>Token</th>
+                      <th>Method</th>
+                      <th>Path</th>
+                      <th>Source</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {wsFrames.map((f) => (
-                      <tr key={f.id}>
-                        <td>{f.direction}</td>
-                        <td className="mono">{f.opcode}</td>
-                        <td className="mono">{f.payload_preview}</td>
+                    {oastHits.map((h) => (
+                      <tr key={h.id}>
+                        <td className="mono">{h.token}</td>
+                        <td className="mono">{h.method}</td>
+                        <td className="mono">{h.path}</td>
+                        <td className="mono">{h.remote_addr}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-              </div>
-            ))}
+              )}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1228,7 +2789,17 @@ export function TrafficPane({
         </button>
       </div>
 
-      <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
+      <div
+        className="wb-toolbar"
+        style={{
+          gap: "var(--space-xs)",
+          flexWrap: "wrap",
+          height: "auto",
+          minHeight: "var(--toolbar-h)",
+          padding: "6px var(--space-md)",
+          rowGap: 6,
+        }}
+      >
         <div className="pro-request-bar">
           <ProSelect
             ariaLabel="Replay HTTP method"
@@ -1258,7 +2829,7 @@ export function TrafficPane({
           />
         </div>
 
-        <div className="wb-toolbar-group">
+        <div className="wb-toolbar-group" style={{ flexWrap: "wrap", rowGap: 6 }}>
           <button
             type="button"
             className={`wb-btn wb-btn-primary wb-btn-fixed ${repAction === "send" ? "busy" : ""}`}
@@ -1272,7 +2843,7 @@ export function TrafficPane({
             ) : (
               <PlayIcon size={13} />
             )}
-            <span>Send</span>
+            <span>{tr(locale, "action.send")}</span>
           </button>
           <button
             type="button"
@@ -1287,7 +2858,7 @@ export function TrafficPane({
             ) : (
               <Radar2Icon size={14} />
             )}
-            <span>Probe</span>
+            <span>{tr(locale, "traffic.probe")}</span>
           </button>
           <button
             type="button"
@@ -1302,14 +2873,54 @@ export function TrafficPane({
             ) : (
               <GitDiffIcon size={14} />
             )}
-            <span>Role Diff</span>
+            <span>{tr(locale, "traffic.roleDiff")}</span>
           </button>
+          <ProSelect
+            ariaLabel="Repeater code language"
+            value={repSnippetLang}
+            options={CODE_SNIPPET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={(v) => setRepSnippetLang(v as SnippetLang)}
+          />
+          <button type="button" className="wb-btn" onClick={() => void handleCopyRepeaterCode()}>
+            <CopyIcon size={13} />
+            <span>{tr(locale, "traffic.copyAsCode")}</span>
+          </button>
+          {onSendToDecoder && (
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={() =>
+                onSendToDecoder(
+                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
+                )
+              }
+            >
+              <span>{tr(locale, "traffic.sendToDecoder")}</span>
+            </button>
+          )}
+          {onSendToComparer && (
+            <button
+              type="button"
+              className="wb-btn"
+              onClick={() =>
+                onSendToComparer(
+                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
+                )
+              }
+            >
+              <span>{tr(locale, "traffic.sendToComparer")}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {notice && (
         <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
+          <RuneCallout
+            tone={notice.tone}
+            description={notice.text}
+            onDismiss={() => setNotice(null)}
+          />
         </div>
       )}
 
@@ -1351,11 +2962,208 @@ export function TrafficPane({
               >
                 Body{repBody.trim() ? " •" : ""}
               </button>
+              <button
+                type="button"
+                className={`wb-seg-btn ${repEditTab === "session" ? "active" : ""}`}
+                onClick={() => setRepEditTab("session")}
+              >
+                Session &amp; Macros
+              </button>
             </SlidingSeg>
           </div>
 
           <div ref={repEditBodyRef} className="wb-pane" style={{ flex: 1 }}>
-            {repEditTab === "headers" ? (
+            {repEditTab === "session" ? (
+              <div
+                className="wb-scroll"
+                style={{
+                  padding: "var(--space-md)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-sm)",
+                }}
+              >
+                <strong style={{ fontSize: "var(--text-xs)" }}>
+                  Session Cookie Jar ({sessionCookies.length})
+                </strong>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 6 }}>
+                  <input
+                    aria-label="Cookie domain"
+                    className="wb-input mono"
+                    value={cookieDomain}
+                    onChange={(e) => setCookieDomain(e.target.value)}
+                    placeholder="127.0.0.1"
+                  />
+                  <input
+                    aria-label="Cookie name"
+                    className="wb-input mono"
+                    value={cookieName}
+                    onChange={(e) => setCookieName(e.target.value)}
+                    placeholder="session"
+                  />
+                  <input
+                    aria-label="Cookie value"
+                    className="wb-input mono"
+                    value={cookieVal}
+                    onChange={(e) => setCookieVal(e.target.value)}
+                    placeholder="cookie value"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    onClick={async () => {
+                      if (!cookieName.trim()) {
+                        return;
+                      }
+                      try {
+                        const saved = await invokeNative<SessionCookieItem>(
+                          "upsert_session_cookie_cmd",
+                          {
+                            domain: cookieDomain,
+                            path: "/",
+                            name: cookieName,
+                            value: cookieVal,
+                            secure: false,
+                            httpOnly: true,
+                          },
+                        );
+                        const rec: SessionCookieItem = saved ?? {
+                          id: `${cookieDomain}:/:${cookieName}`,
+                          domain: cookieDomain,
+                          path: "/",
+                          name: cookieName,
+                          value: cookieVal,
+                          secure: false,
+                          http_only: true,
+                          updated_at_ms: Date.now(),
+                        };
+                        setSessionCookies((prev) => [rec, ...prev.filter((c) => c.id !== rec.id)]);
+                        setCookieVal("");
+                      } catch (err) {
+                        showNotice(`Failed to save session cookie: ${String(err)}`, "danger");
+                      }
+                    }}
+                  >
+                    <AddIcon size={12} />
+                    Add
+                  </button>
+                </div>
+                {sessionCookies.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {sessionCookies.map((c) => (
+                      <RuneBadge key={c.id} variant="subtle" mono>
+                        {c.domain} {c.name}={c.value.slice(0, 14)}
+                      </RuneBadge>
+                    ))}
+                  </div>
+                )}
+
+                <strong style={{ fontSize: "var(--text-xs)", marginTop: 4 }}>
+                  Auth Refresh Macros ({authMacros.length})
+                </strong>
+                <div
+                  style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr 100px auto", gap: 6 }}
+                >
+                  <input
+                    aria-label="Auth macro name"
+                    className="wb-input"
+                    value={macroName}
+                    onChange={(e) => setMacroName(e.target.value)}
+                    placeholder="Macro name"
+                  />
+                  <input
+                    aria-label="Auth macro login URL"
+                    className="wb-input mono"
+                    value={macroUrl}
+                    onChange={(e) => setMacroUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:3000/api/login"
+                  />
+                  <input
+                    aria-label="JSON key to extract"
+                    className="wb-input mono"
+                    value={macroExtract}
+                    onChange={(e) => setMacroExtract(e.target.value)}
+                    placeholder="token"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-primary"
+                    onClick={async () => {
+                      const id = `macro-${Date.now()}`;
+                      try {
+                        const saved = await invokeNative<AuthMacroItem>("upsert_auth_macro_cmd", {
+                          id,
+                          name: macroName,
+                          loginMethod: "POST",
+                          loginUrl: macroUrl,
+                          loginBody: "{}",
+                          extractKind: "json_key",
+                          extractPattern: macroExtract,
+                          injectHeader: "Authorization",
+                          injectPrefix: "Bearer ",
+                          enabled: true,
+                        });
+                        const rec: AuthMacroItem = saved ?? {
+                          id,
+                          name: macroName,
+                          login_method: "POST",
+                          login_url: macroUrl,
+                          login_body: "{}",
+                          extract_kind: "json_key",
+                          extract_pattern: macroExtract,
+                          inject_header: "Authorization",
+                          inject_prefix: "Bearer ",
+                          enabled: true,
+                          updated_at_ms: Date.now(),
+                        };
+                        setAuthMacros((prev) => [rec, ...prev]);
+                      } catch (err) {
+                        showNotice(`Failed to save auth macro: ${String(err)}`, "danger");
+                      }
+                    }}
+                  >
+                    Save
+                  </button>
+                </div>
+                {authMacros.map((m) => (
+                  <div
+                    key={m.id}
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between" }}
+                  >
+                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      {m.name} ({m.login_url})
+                    </span>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={async () => {
+                        try {
+                          const out = await invokeNative<{ inject_value: string }>(
+                            "run_auth_macro_cmd",
+                            { id: m.id },
+                          );
+                          if (out) {
+                            updateActiveRep({ authHeader: out.inject_value });
+                            showNotice("Macro refreshed Authorization header.", "info");
+                          } else {
+                            updateActiveRep({ authHeader: "Bearer preview-refreshed-token" });
+                            showNotice(
+                              "Preview mode: macro populated Authorization header.",
+                              "info",
+                            );
+                          }
+                        } catch (err) {
+                          showNotice(`Auth macro failed: ${String(err)}`, "danger");
+                        }
+                      }}
+                    >
+                      Run Macro
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : repEditTab === "headers" ? (
               <div
                 style={{
                   padding: "var(--space-md)",
@@ -1443,8 +3251,8 @@ export function TrafficPane({
             </div>
             <SlidingSeg activeKey={repResMode} style={{ flexShrink: 0 }}>
               {(roleDiffResult
-                ? (["pretty", "headers", "raw", "diff"] as const)
-                : (["pretty", "headers", "raw"] as const)
+                ? (["pretty", "headers", "raw", "hex", "diff"] as const)
+                : (["pretty", "headers", "raw", "hex"] as const)
               ).map((m) => (
                 <button
                   key={m}
@@ -1452,47 +3260,54 @@ export function TrafficPane({
                   className={`wb-seg-btn ${repResMode === m ? "active" : ""}`}
                   onClick={() => setRepResMode(m)}
                 >
-                  {m === "pretty"
-                    ? "Pretty"
-                    : m === "headers"
-                      ? "Headers"
-                      : m === "raw"
-                        ? "Raw"
-                        : "Diff"}
+                  {m === "diff" ? "Diff" : tr(locale, `traffic.mode.${m}`)}
                 </button>
               ))}
             </SlidingSeg>
           </div>
 
           {repResMode === "diff" && roleDiffResult ? (
-            <div className="pro-diff-grid">
-              <div className="pro-diff-col">
-                <div className="pro-diff-col-head">
-                  <span>{roleDiffResult.baseline_role}</span>
-                  <span className="mono">HTTP {roleDiffResult.baseline_status}</span>
-                </div>
-                {diffRows.map((row) => (
-                  <div
-                    key={`base-${row.lineNo}`}
-                    className={`pro-diff-line ${row.changed ? "changed" : ""}`}
-                  >
-                    {row.left || " "}
+            <div className="wb-pane" style={{ flex: 1, minHeight: 0 }}>
+              {baselineExchange && testExchange && (
+                <JsonRoleDiffSummary
+                  diff={computeJsonRoleFieldDiff(
+                    extractJsonBodyCandidate(testExchange.responseRaw),
+                    extractJsonBodyCandidate(baselineExchange.responseRaw),
+                  )}
+                  roleALabel={roleDiffResult.test_role}
+                  roleBLabel={roleDiffResult.baseline_role}
+                  locale={locale}
+                />
+              )}
+              <div className="pro-diff-grid" style={{ flex: 1, minHeight: 0 }}>
+                <div className="pro-diff-col">
+                  <div className="pro-diff-col-head">
+                    <span>{roleDiffResult.baseline_role}</span>
+                    <span className="mono">HTTP {roleDiffResult.baseline_status}</span>
                   </div>
-                ))}
-              </div>
-              <div className="pro-diff-col">
-                <div className="pro-diff-col-head">
-                  <span>{roleDiffResult.test_role}</span>
-                  <span className="mono">HTTP {roleDiffResult.test_status}</span>
+                  {diffRows.map((row) => (
+                    <div
+                      key={`base-${row.lineNo}`}
+                      className={`pro-diff-line ${row.changed ? "changed" : ""}`}
+                    >
+                      {row.left || " "}
+                    </div>
+                  ))}
                 </div>
-                {diffRows.map((row) => (
-                  <div
-                    key={`test-${row.lineNo}`}
-                    className={`pro-diff-line ${row.changed ? "changed" : ""}`}
-                  >
-                    {row.right || " "}
+                <div className="pro-diff-col">
+                  <div className="pro-diff-col-head">
+                    <span>{roleDiffResult.test_role}</span>
+                    <span className="mono">HTTP {roleDiffResult.test_status}</span>
                   </div>
-                ))}
+                  {diffRows.map((row) => (
+                    <div
+                      key={`test-${row.lineNo}`}
+                      className={`pro-diff-line ${row.changed ? "changed" : ""}`}
+                    >
+                      {row.right || " "}
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           ) : (
@@ -1500,6 +3315,7 @@ export function TrafficPane({
               raw={repResponse || null}
               mode={repResMode === "diff" ? "pretty" : repResMode}
               emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+              locale={locale}
             />
           )}
         </div>

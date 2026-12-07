@@ -3,6 +3,7 @@ id: jwt-tool
 name: jwt-tool
 version: 2.3.0
 summary: Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.
+suite: app-web
 license: GPL-3.0
 
 capabilities:

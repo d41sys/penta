@@ -18,8 +18,10 @@ penta-core = { path = "../../../crates/penta-core" }
 penta-lab = { path = "../../../crates/penta-lab" }
 penta-plugins = { path = "../../../crates/penta-plugins" }
 penta-policy = { path = "../../../crates/penta-policy" }
+penta-protect = { path = "../../../crates/penta-protect" }
 penta-proxy = { path = "../../../crates/penta-proxy" }
 penta-pty = { path = "../../../crates/penta-pty" }
+penta-workflow = { path = "../../../crates/penta-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }

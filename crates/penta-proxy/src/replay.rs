@@ -4,14 +4,15 @@
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
 use std::collections::BTreeMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use penta_protect::AgentVaultBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -19,6 +20,11 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use crate::connect_upstream_tls;
+use crate::egress::{
+    self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
+    ProxyPipelineControls,
+};
+use crate::suite::{HttpExchange, ToolSource};
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -70,6 +76,30 @@ pub struct RoleDiffResult {
     pub test_traffic_id: i64,
 }
 
+/// Optional execution context for [`replay_with_options`].
+#[derive(Debug, Clone)]
+pub struct ReplayOptions<'a> {
+    pub blobs: Option<&'a BlobStore>,
+    pub bus: Option<&'a EventBus>,
+    pub vault_broker: Option<&'a AgentVaultBroker>,
+    pub actor_label: &'a str,
+    pub pipeline: Option<&'a ProxyPipelineControls>,
+    pub tool_source: ToolSource,
+}
+
+impl Default for ReplayOptions<'_> {
+    fn default() -> Self {
+        Self {
+            blobs: None,
+            bus: None,
+            vault_broker: None,
+            actor_label: "operator",
+            pipeline: None,
+            tool_source: ToolSource::Repeater,
+        }
+    }
+}
+
 /// Execute an editable HTTP/HTTPS request strictly gated by `ScopePolicy` + dial-time `PinnedResolver`,
 /// persisting the exchange into `store`, `blobs`, FTS5, and `EventBus`.
 pub async fn replay_request(
@@ -79,34 +109,204 @@ pub async fn replay_request(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<ReplayResponse, ReplayError> {
-    let parsed = Url::parse(&req.url)
+    replay_request_with_vault(req, policy, store, blobs, bus, None, "operator").await
+}
+
+/// Execute an HTTP/HTTPS replay with live [`ProxyPipelineControls`] (Asset Intercept, Egress Pacer,
+/// Leases, Identity UA, Session Jar, Hooks, bounded SSE streaming, SuiteLogger, and SiteMapTree).
+pub async fn replay_with_pipeline(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    pipeline: &ProxyPipelineControls,
+) -> Result<ReplayResponse, ReplayError> {
+    replay_with_options(
+        req,
+        policy,
+        store,
+        ReplayOptions {
+            blobs,
+            bus,
+            vault_broker: None,
+            actor_label: "operator",
+            pipeline: Some(pipeline),
+            tool_source: ToolSource::Repeater,
+        },
+    )
+    .await
+}
+
+/// Execute an HTTP/HTTPS replay with optional Zero-Leak `AgentVaultBroker` boundary credential
+/// injection and automatic response/ledger redaction.
+///
+/// Any `{{vault:<key>}}` handles in headers, URL, or body are validated against `ScopePolicy`
+/// AND the secret's `AccessBundle` strictly at the network boundary. Raw injected credentials
+/// are NEVER persisted into SQLite FTS5, BLAKE3 blobs, or returned in `ReplayResponse`.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_request_with_vault(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    vault_broker: Option<&AgentVaultBroker>,
+    actor_label: &str,
+) -> Result<ReplayResponse, ReplayError> {
+    replay_with_options(
+        req,
+        policy,
+        store,
+        ReplayOptions {
+            blobs,
+            bus,
+            vault_broker,
+            actor_label,
+            pipeline: None,
+            tool_source: ToolSource::Repeater,
+        },
+    )
+    .await
+}
+
+/// Execute an HTTP/HTTPS replay with combined vault broker and [`ProxyPipelineControls`] options.
+pub async fn replay_with_options(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+) -> Result<ReplayResponse, ReplayError> {
+    let orig_parsed = Url::parse(&req.url)
         .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
+    let orig_scheme = orig_parsed.scheme().to_string();
+    if orig_scheme != "http" && orig_scheme != "https" {
         return Err(ReplayError::InvalidUrl(
             req.url.clone(),
+            format!("unsupported scheme '{orig_scheme}'"),
+        ));
+    }
+    let orig_host = orig_parsed
+        .host_str()
+        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing host".to_string()))?
+        .to_string();
+    let orig_port = orig_parsed
+        .port_or_known_default()
+        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing port".to_string()))?;
+    let orig_host_port = format!("{orig_host}:{orig_port}");
+    let orig_path_and_query = match orig_parsed.query() {
+        Some(q) => format!("{}?{q}", orig_parsed.path()),
+        None => orig_parsed.path().to_string(),
+    };
+
+    if options.vault_broker.is_none() {
+        let initial_risk = match req.method.to_ascii_uppercase().as_str() {
+            "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
+            _ => ActionRisk::Active,
+        };
+        match policy.evaluate_host(&orig_host_port, initial_risk) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                return Err(ReplayError::PolicyDenied(reason));
+            }
+        }
+    }
+
+    if let Some(pipeline) = options.pipeline {
+        pipeline
+            .check_asset_intercept(&orig_host_port, None)
+            .map_err(ReplayError::PolicyDenied)?;
+    }
+
+    let mut working_method = req.method.clone();
+    let mut working_path_and_query = orig_path_and_query.clone();
+    let mut working_headers = req.headers.clone();
+    let mut working_body = req.body.clone();
+    let mut working_url = req.url.clone();
+
+    if let Some(pipeline) = options.pipeline {
+        let mut hook_req = HookHttpRequest {
+            method: working_method,
+            host: orig_host_port.clone(),
+            path: working_path_and_query,
+            headers: working_headers,
+            body: working_body,
+        };
+        pipeline
+            .prepare_outgoing_request(&working_url, &mut hook_req)
+            .map_err(|e| ReplayError::Transport(format!("request hook error: {e}")))?;
+        working_method = hook_req.method;
+        working_path_and_query = hook_req.path;
+        working_headers = hook_req.headers;
+        working_body = hook_req.body;
+        if working_path_and_query != orig_path_and_query {
+            working_url = format!("{orig_scheme}://{orig_host_port}{working_path_and_query}");
+        }
+    }
+
+    let injected = match options.vault_broker {
+        Some(broker) => Some(
+            broker
+                .inject_http_request(
+                    options.actor_label,
+                    &working_method,
+                    &working_url,
+                    &working_headers,
+                    &working_body,
+                    policy,
+                    options.bus,
+                )
+                .map_err(|e| ReplayError::PolicyDenied(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let wire_url = injected
+        .as_ref()
+        .map_or(working_url.as_str(), |i| i.url.as_str());
+    let wire_headers = injected.as_ref().map_or(&working_headers, |i| &i.headers);
+    let wire_body = injected
+        .as_ref()
+        .map_or(working_body.as_slice(), |i| i.body.as_slice());
+
+    let parsed = Url::parse(wire_url)
+        .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e.to_string()))?;
+    let scheme = parsed.scheme().to_string();
+    if scheme != "http" && scheme != "https" {
+        return Err(ReplayError::InvalidUrl(
+            working_url.clone(),
             format!("unsupported scheme '{scheme}'"),
         ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing host".to_string()))?
+        .ok_or_else(|| ReplayError::InvalidUrl(working_url.clone(), "missing host".to_string()))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing port".to_string()))?;
+        .ok_or_else(|| ReplayError::InvalidUrl(working_url.clone(), "missing port".to_string()))?;
     let host_port = format!("{host}:{port}");
     let path_and_query = match parsed.query() {
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
+    let stored_path_and_query = Url::parse(&working_url).ok().map_or_else(
+        || path_and_query.clone(),
+        |u| match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_string(),
+        },
+    );
 
-    let risk = match req.method.to_ascii_uppercase().as_str() {
+    let risk = match working_method.to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    if let PolicyDecision::Deny { reason } = policy.evaluate_host(&host_port, risk) {
-        return Err(ReplayError::PolicyDenied(reason));
+    match policy.evaluate_host(&host_port, risk) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(ReplayError::PolicyDenied(reason));
+        }
     }
 
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
@@ -118,16 +318,102 @@ pub async fn replay_request(
         .first()
         .ok_or_else(|| ReplayError::Dns("no pinned IP address".to_string()))?;
 
+    if let Some(pipeline) = options.pipeline {
+        pipeline
+            .check_asset_intercept(&host_port, Some(target_addr.ip()))
+            .map_err(ReplayError::PolicyDenied)?;
+    }
+
+    let _lease_guard = if let Some(pipeline) = options.pipeline {
+        pipeline
+            .acquire_lease(&host_port, options.actor_label)
+            .map_err(ReplayError::PolicyDenied)?
+    } else {
+        None
+    };
+
+    if let Some(pipeline) = options.pipeline {
+        pipeline.pace_egress(&host_port).await;
+    }
+
+    let upstream_proxy = if let Some(pipeline) = options.pipeline {
+        pipeline
+            .select_upstream_proxy()
+            .map_err(ReplayError::Transport)?
+    } else {
+        None
+    };
+
+    egress::validate_request_target_path(&path_and_query)
+        .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
+
+    const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
     let started = Instant::now();
-    let tcp = TcpStream::connect(target_addr)
+    let (tcp, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
+        if proxy_entry.scheme() != "http" || scheme == "https" {
+            return Err(ReplayError::Transport(format!(
+                "upstream proxy '{}' scheme '{}' is unsupported for this HTTP/1 flow",
+                proxy_entry.masked_display(),
+                proxy_entry.scheme()
+            )));
+        }
+        let Some(pipeline) = options.pipeline else {
+            return Err(ReplayError::Transport(
+                "missing pipeline controls for upstream proxy pinning".to_string(),
+            ));
+        };
+        let pinned_proxy_addr = pipeline
+            .resolve_and_pin_upstream_proxy(&resolver, policy, proxy_entry)
+            .await
+            .map_err(ReplayError::PolicyDenied)?;
+        let tcp = match tokio::time::timeout(
+            REPLAY_CONNECT_TIMEOUT,
+            TcpStream::connect(pinned_proxy_addr),
+        )
         .await
-        .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                if let Some(pipeline) = options.pipeline
+                    && let Some(ref sel) = pipeline.upstream_proxies
+                {
+                    sel.mark_healthy(proxy_entry.id(), false);
+                }
+                return Err(ReplayError::Transport(format!(
+                    "upstream proxy connect failed: {e}"
+                )));
+            }
+            Err(_) => {
+                if let Some(pipeline) = options.pipeline
+                    && let Some(ref sel) = pipeline.upstream_proxies
+                {
+                    sel.mark_healthy(proxy_entry.id(), false);
+                }
+                return Err(ReplayError::Transport(
+                    "upstream proxy connect timed out".to_string(),
+                ));
+            }
+        };
+        (
+            tcp,
+            format!("http://{host_port}{path_and_query}"),
+            proxy_entry.proxy_authorization_header(),
+        )
+    } else {
+        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+            .await
+            .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
+            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
+        (tcp, path_and_query.clone(), None)
+    };
 
     let mut builder = Request::builder()
-        .method(req.method.as_str())
-        .uri(&path_and_query);
+        .method(working_method.as_str())
+        .uri(&wire_uri);
     let mut has_host = false;
-    for (k, v) in &req.headers {
+    for (k, v) in wire_headers {
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
         }
@@ -136,8 +422,11 @@ pub async fn replay_request(
     if !has_host {
         builder = builder.header(hyper::header::HOST, &host_port);
     }
+    if let Some(auth_val) = proxy_auth_hdr {
+        builder = builder.header("Proxy-Authorization", auth_val);
+    }
     let hyper_req = builder
-        .body(Full::new(Bytes::from(req.body.clone())))
+        .body(Full::new(Bytes::from(wire_body.to_vec())))
         .map_err(|e| ReplayError::Transport(e.to_string()))?;
 
     let upstream_resp = if scheme == "https" {
@@ -150,9 +439,9 @@ pub async fn replay_request(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        sender
-            .send_request(hyper_req)
+        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
             .await
+            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(e.to_string()))?
     } else {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
@@ -161,78 +450,207 @@ pub async fn replay_request(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        sender
-            .send_request(hyper_req)
+        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
             .await
+            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(e.to_string()))?
     };
 
-    let status_code = upstream_resp.status().as_u16();
-    let mut resp_headers = BTreeMap::new();
+    let mut status_code = upstream_resp.status().as_u16();
+    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in upstream_resp.headers() {
         if let Ok(val) = v.to_str() {
-            resp_headers.insert(k.as_str().to_string(), val.to_string());
+            let key = k.as_str().to_string();
+            if key.eq_ignore_ascii_case("set-cookie")
+                && let Some(existing) = resp_headers.get_mut(&key)
+            {
+                existing.push('\n');
+                existing.push_str(val);
+            } else {
+                resp_headers.insert(key, val.to_string());
+            }
         }
     }
-    let resp_bytes = upstream_resp
-        .into_body()
-        .collect()
+    let (sse_max_bytes, sse_duration) = options
+        .pipeline
+        .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
+            (p.sse_capture_max_bytes, p.sse_capture_duration)
+        });
+    let mut resp_bytes = if egress::is_sse_response(&resp_headers) {
+        egress::read_sse_body_bounded(upstream_resp.into_body(), sse_max_bytes, sse_duration)
+            .await
+            .map_err(ReplayError::Transport)?
+            .bytes
+    } else {
+        let (resp_parts, resp_body) = upstream_resp.into_parts();
+        match tokio::time::timeout(
+            REPLAY_REQUEST_TIMEOUT,
+            crate::read_incoming_body_bounded(
+                &resp_parts.headers,
+                resp_body,
+                crate::MAX_PROXY_BODY_BYTES,
+            ),
+        )
         .await
-        .map_err(|e| ReplayError::Transport(e.to_string()))?
-        .to_bytes()
-        .to_vec();
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(crate::BoundedBodyError::TooLarge { limit })) => {
+                return Err(ReplayError::Transport(format!(
+                    "upstream response body exceeded maximum allowed size of {limit} bytes"
+                )));
+            }
+            Ok(Err(crate::BoundedBodyError::ReadFailed(err))) => {
+                return Err(ReplayError::Transport(err));
+            }
+            Err(_) => {
+                return Err(ReplayError::Transport(
+                    "upstream response body read timed out".to_string(),
+                ));
+            }
+        }
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-    let body_utf8 = String::from_utf8_lossy(&resp_bytes).into_owned();
+    if let Some(pipeline) = options.pipeline {
+        pipeline.record_egress_status(&host_port, status_code);
+    }
 
-    let req_hash = if req.body.is_empty() {
-        None
-    } else {
-        blobs.and_then(|b| b.put(&req.body).ok())
-    };
-    let resp_hash = if resp_bytes.is_empty() {
-        None
-    } else {
-        blobs.and_then(|b| b.put(&resp_bytes).ok())
-    };
+    // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
+    // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
+    if let Some(ref inj) = injected
+        && !inj.injected_handles.is_empty()
+    {
+        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes);
+    }
 
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0);
+
+    if let Some(pipeline) = options.pipeline {
+        let mut hook_resp = HookHttpResponse {
+            method: working_method.clone(),
+            host: host_port.clone(),
+            path: stored_path_and_query.clone(),
+            status_code,
+            headers: resp_headers,
+            body: resp_bytes,
+        };
+        pipeline
+            .process_incoming_response(&host, &mut hook_resp, ts_ms)
+            .map_err(|e| ReplayError::Transport(format!("response hook error: {e}")))?;
+        status_code = hook_resp.status_code;
+        resp_headers = hook_resp.headers;
+        resp_bytes = hook_resp.body;
+    }
+
+    let resp_enc = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let mut body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
+    if let Some(ref inj) = injected
+        && !inj.injected_handles.is_empty()
+    {
+        body_utf8 = inj.redactor.redact_text(&body_utf8);
+    }
+
+    // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
+    let req_hash = if working_body.is_empty() {
+        None
+    } else {
+        options.blobs.and_then(|b| b.put(&working_body).ok())
+    };
+    let resp_hash = if resp_bytes.is_empty() {
+        None
+    } else {
+        options.blobs.and_then(|b| b.put(&resp_bytes).ok())
+    };
+
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
-        method: req.method.to_ascii_uppercase(),
+        method: working_method.to_ascii_uppercase(),
         host: host_port.clone(),
-        path: path_and_query.clone(),
+        path: stored_path_and_query.clone(),
         status_code,
         request_blob_hash: req_hash,
         response_blob_hash: resp_hash,
-        request_headers_json: serde_json::to_string(&req.headers)
+        request_headers_json: serde_json::to_string(&working_headers)
             .unwrap_or_else(|_| "{}".to_string()),
         response_headers_json: serde_json::to_string(&resp_headers)
             .unwrap_or_else(|_| "{}".to_string()),
     };
     let traffic_id = store
-        .record_traffic_with_fts(&record, &String::from_utf8_lossy(&req.body), &body_utf8)
+        .record_traffic_with_fts(&record, &String::from_utf8_lossy(&working_body), &body_utf8)
         .map_err(|e| ReplayError::Store(e.to_string()))?;
 
-    if let Some(bus) = bus {
+    let req_origin = working_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let passive_ctx = crate::passive::PassiveScanContext {
+        status_code: Some(status_code),
+        request_origin: req_origin,
+        is_https: scheme == "https",
+        set_cookie_headers: &[],
+        timestamp_ms: ts_ms,
+    };
+    let _ = crate::passive::scan_and_persist_passive_alerts_with_context(
+        store,
+        traffic_id,
+        &host_port,
+        &stored_path_and_query,
+        &resp_headers,
+        &body_utf8,
+        &passive_ctx,
+    );
+    let _ = crate::passive::extract_and_persist_sse_events(
+        store,
+        traffic_id,
+        &resp_headers,
+        &body_utf8,
+        ts_ms,
+    );
+
+    if let Some(pipeline) = options.pipeline
+        && (pipeline.suite_logger.is_some() || pipeline.site_map.is_some())
+    {
+        let exchange = HttpExchange {
+            id: Some(traffic_id.to_string()),
+            timestamp_ms: ts_ms,
+            scheme: scheme.clone(),
+            host: host.clone(),
+            port,
+            method: working_method.to_ascii_uppercase(),
+            path: stored_path_and_query.clone(),
+            request_headers: working_headers,
+            request_body: working_body,
+            status_code: Some(status_code),
+            response_headers: resp_headers.clone(),
+            response_body: resp_bytes.clone(),
+            duration_ms,
+        };
+        pipeline.record_suite_exchange(options.tool_source, &exchange, policy, None);
+    }
+
+    if let Some(bus) = options.bus {
         bus.publish_with_payload(
             Actor::Operator,
             EventKind::TrafficExchangeCaptured,
             format!(
                 "Replayed {} {}{} -> {} ({duration_ms}ms)",
-                req.method, host_port, path_and_query, status_code
+                working_method, host_port, stored_path_and_query, status_code
             ),
             json!({
                 "traffic_id": traffic_id,
                 "replay": true,
-                "method": req.method,
+                "method": working_method,
                 "host": host_port,
-                "path": path_and_query,
+                "path": stored_path_and_query,
                 "status": status_code,
                 "duration_ms": duration_ms,
+                "vault_handles_injected": injected.as_ref().map_or(0, |i| i.injected_handles.len()),
             }),
         );
     }

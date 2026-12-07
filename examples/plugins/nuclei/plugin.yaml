@@ -3,6 +3,7 @@ id: nuclei
 name: nuclei
 version: 3.3.7
 summary: Template-based vulnerability scanner for known CVEs and misconfigurations.
+suite: app-web
 license: MIT
 
 capabilities:

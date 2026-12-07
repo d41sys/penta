@@ -1,10 +1,11 @@
 import type { PluginItem } from "./types";
 
 export function formatScopeBadge(hosts: readonly string[]): string {
-  if (hosts.length === 0) {
+  const cleaned = hosts.map((host) => host.trim()).filter(Boolean);
+  if (cleaned.length === 0) {
     return "Scope: Locked (fail-closed)";
   }
-  return `Scope: ${hosts.join(", ")}`;
+  return `Scope: ${cleaned.join(", ")}`;
 }
 
 export function requiresApprovalForPlugin(plugin: Pick<PluginItem, "risk">): boolean {
@@ -16,5 +17,8 @@ export function suggestPluginsForCapability(
   capability: string,
 ): PluginItem[] {
   const needle = capability.trim().toLowerCase();
-  return plugins.filter((p) => p.capabilities.some((cap) => cap.toLowerCase() === needle));
+  if (!needle) {
+    return [];
+  }
+  return plugins.filter((p) => p.capabilities.some((cap) => cap.trim().toLowerCase() === needle));
 }

@@ -9,7 +9,7 @@ description = "Bundled loopback-only beginner practice labs for Penta (4 starter
 [dependencies]
 axum.workspace = true
 base64.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["limits", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
