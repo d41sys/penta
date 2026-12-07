@@ -3,6 +3,7 @@ import type { LoaderStyle, UiLocale } from "../lib/appearance";
 import { t } from "../lib/i18n";
 import { invokeNative, listenNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
+import { createRafBatcher, DEFAULT_RAF_BATCH_CAPACITY } from "../lib/rafBatch";
 import type {
   AcpProvider,
   AgentToolTrace,
@@ -64,6 +65,7 @@ export type AgentStreamSubscriber = (
 
 export const MAX_STREAM_DRAFT_CHARS = 128_000;
 export const MAX_STREAM_TOOLS = 64;
+export const MAX_AGENT_STREAM_BATCH_QUEUE = DEFAULT_RAF_BATCH_CAPACITY;
 
 export const INITIAL_AGENT_STREAM_STATE: AgentStreamState = {
   active: false,
@@ -226,6 +228,86 @@ export function reduceAgentStreamEvent(state: AgentStreamState, event: unknown):
       return state;
     }
   }
+}
+
+export function reduceAgentStreamBatch(
+  state: AgentStreamState,
+  events: readonly unknown[],
+): AgentStreamState {
+  if (events.length === 0) {
+    return state;
+  }
+
+  let current = state;
+  let pendingTokenChunks: string[] | null = null;
+  let pendingRunId: string | null = null;
+  let pendingProvider: string | null = null;
+  let pendingBaseDraft = "";
+  let pendingBaseTools: AgentStreamToolChip[] = [];
+
+  const flushPendingTokens = (): void => {
+    if (!pendingTokenChunks) {
+      return;
+    }
+    const mergedDelta =
+      pendingTokenChunks.length === 1 ? (pendingTokenChunks[0] ?? "") : pendingTokenChunks.join("");
+    current = {
+      active: true,
+      runId: pendingRunId,
+      provider: pendingProvider,
+      draftText: appendBoundedDraft(pendingBaseDraft, mergedDelta),
+      tools: pendingBaseTools,
+      error: null,
+    };
+    pendingTokenChunks = null;
+  };
+
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i];
+    if (
+      event &&
+      typeof event === "object" &&
+      !Array.isArray(event) &&
+      readStringField(event, "kind") === "token"
+    ) {
+      const runId = readStringField(event, "run_id");
+      const delta = readStringField(event, "delta") ?? "";
+      const provider = readStringField(event, "provider");
+
+      if (!pendingTokenChunks) {
+        const isNewRun = Boolean(runId && current.runId && runId !== current.runId);
+        pendingBaseDraft = isNewRun ? "" : current.draftText;
+        pendingBaseTools = isNewRun ? [] : current.tools;
+        pendingRunId = runId ?? current.runId;
+        pendingProvider = provider ?? (isNewRun ? null : current.provider);
+        pendingTokenChunks = [delta];
+        continue;
+      }
+
+      const isNewRun = Boolean(runId && pendingRunId && runId !== pendingRunId);
+      if (isNewRun) {
+        flushPendingTokens();
+        pendingBaseDraft = "";
+        pendingBaseTools = [];
+        pendingRunId = runId ?? null;
+        pendingProvider = provider ?? null;
+        pendingTokenChunks = [delta];
+      } else {
+        pendingRunId = runId ?? pendingRunId;
+        if (provider !== undefined) {
+          pendingProvider = provider;
+        }
+        pendingTokenChunks.push(delta);
+      }
+      continue;
+    }
+
+    flushPendingTokens();
+    current = reduceAgentStreamEvent(current, event);
+  }
+
+  flushPendingTokens();
+  return current;
 }
 
 export function attachAgentStreamSubscription(
@@ -415,13 +497,21 @@ export function MentorPane({
     toolTracesRef.current = toolTraces;
   }, [toolTraces]);
 
-  useEffect(
-    () =>
-      attachAgentStreamSubscription(subscribeAgentStream, (event) => {
-        setStreamState((prev) => reduceAgentStreamEvent(prev, event));
-      }),
-    [subscribeAgentStream],
-  );
+  useEffect(() => {
+    const batcher = createRafBatcher<AgentStreamEvent>({
+      maxQueueSize: MAX_AGENT_STREAM_BATCH_QUEUE,
+      onFlush: (batch) => {
+        setStreamState((prev) => reduceAgentStreamBatch(prev, batch));
+      },
+    });
+    const unsubscribe = attachAgentStreamSubscription(subscribeAgentStream, (event) => {
+      batcher.push(event);
+    });
+    return () => {
+      unsubscribe();
+      batcher.dispose();
+    };
+  }, [subscribeAgentStream]);
 
   useEffect(() => {
     return () => {

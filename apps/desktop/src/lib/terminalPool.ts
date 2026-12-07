@@ -3,7 +3,10 @@ import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import type { CursorShape } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
+import { createRafBatcher, DEFAULT_RAF_BATCH_CAPACITY, type RafBatcher } from "./rafBatch";
 import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
+
+export const MAX_PTY_OUTPUT_BATCH_QUEUE = DEFAULT_RAF_BATCH_CAPACITY;
 
 const TERN_DARK_XTERM: ITheme = {
   background: "#151820",
@@ -61,6 +64,7 @@ interface PooledTerminal {
   previewLine: string;
   sawFirstPrompt: boolean;
   initRafId: number | null;
+  outputBatcher: RafBatcher<string>;
   unlisten: (() => void) | null;
   dataDispose: () => void;
   disposed: boolean;
@@ -263,6 +267,29 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     previewLine: "",
     sawFirstPrompt: false,
     initRafId: null,
+    outputBatcher: createRafBatcher<string>({
+      maxQueueSize: MAX_PTY_OUTPUT_BATCH_QUEUE,
+      onFlush: (chunks) => {
+        if (entry.disposed || chunks.length === 0) {
+          return;
+        }
+        const combined = chunks.length === 1 ? (chunks[0] ?? "") : chunks.join("");
+        if (!combined) {
+          return;
+        }
+        if (!entry.sawFirstPrompt) {
+          const cleaned = stripInitialLeadingBlankLine(combined);
+          if (cleaned.sawContent) {
+            entry.sawFirstPrompt = true;
+          }
+          if (cleaned.out) {
+            term.write(cleaned.out);
+          }
+        } else {
+          term.write(combined);
+        }
+      },
+    }),
     unlisten: null,
     dataDispose: () => {},
     disposed: false,
@@ -328,20 +355,10 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
         try {
           const attached = await bindTerminalOutputListener(entry, () =>
             listenNative<PtyOutputEvent>("pty://output", (payload) => {
-              if (entry.disposed || payload.session_id !== sessionId) {
+              if (entry.disposed || payload.session_id !== sessionId || payload.data.length === 0) {
                 return;
               }
-              if (!entry.sawFirstPrompt) {
-                const cleaned = stripInitialLeadingBlankLine(payload.data);
-                if (cleaned.sawContent) {
-                  entry.sawFirstPrompt = true;
-                }
-                if (cleaned.out) {
-                  term.write(cleaned.out);
-                }
-              } else {
-                term.write(payload.data);
-              }
+              entry.outputBatcher.push(payload.data);
             }),
           );
           if (!attached || entry.disposed) {
@@ -465,6 +482,7 @@ export function disposeTerminal(sessionId: string): void {
     cancelAnimationFrame(entry.initRafId);
     entry.initRafId = null;
   }
+  entry.outputBatcher.dispose();
   entry.dataDispose();
   const unlisten = entry.unlisten;
   entry.unlisten = null;
