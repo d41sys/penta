@@ -92,6 +92,8 @@
       "capabilities": ["http-probe", "tech-detect"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/httpx/plugin.yaml",
+      "manifest_sha256": "3548f431ddbde0018bc23e53208e3bbbdbf9a9379b093bdccf91a7c607cbad91",
+      "bundle_sha256": "bde2b2d4fc7794ab889fcc115bfebca0698a9ae75a507d6bd004d5a062a9f93b",
       "ephemeral_supported": true
     },
     {
@@ -105,6 +107,8 @@
       "capabilities": ["dir-fuzz", "param-fuzz"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/ffuf/plugin.yaml",
+      "manifest_sha256": "5fc48bc56f3c8082d54eb04d7d7606b5834b177d97d95af11e7e97572ad683fa",
+      "bundle_sha256": "d37254f23fd93df638fa1615a211c74c8d17693b13bad619e55aa9db5b27792d",
       "ephemeral_supported": true
     },
     {
@@ -118,6 +122,8 @@
       "capabilities": ["template-scan", "cve-check"],
       "suggest_tech": ["nginx", "spring", "wordpress"],
       "manifest_path": "examples/plugins/nuclei/plugin.yaml",
+      "manifest_sha256": "d88e66ef9446a4ec020d3b603ac95c6622d5667f33819d567098996758ca6b60",
+      "bundle_sha256": "fe4a458d2bfae82eeeaf1e886627729ce3554e11fdbc710a03b886a8a9c1f982",
       "ephemeral_supported": true
     },
     {
@@ -131,6 +137,8 @@
       "capabilities": ["jwt-audit", "auth-test"],
       "suggest_tech": ["jwt"],
       "manifest_path": "examples/plugins/jwt-tool/plugin.yaml",
+      "manifest_sha256": "e39f425f7ee5db178b1e0b34ee8475670f6238649afb559694ca4a9f2da1897a",
+      "bundle_sha256": "40310fadc8634f3058bde228d07d0b7b61cf8aa6426a4a159e5c9f475745e7c5",
       "ephemeral_supported": true
     },
     {
@@ -144,6 +152,8 @@
       "capabilities": ["sast-scan", "greybox-audit"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/opengrep/plugin.yaml",
+      "manifest_sha256": "e0a3569d8217af62b364601a4235fc99f0ca0b8c6af849243241d3751b5b1d41",
+      "bundle_sha256": "1c7e67a6d32f3d222cc783cc96acd09f265c5d6159f6e35a3d5476b3228c365f",
       "ephemeral_supported": true
     },
     {
@@ -157,6 +167,8 @@
       "capabilities": ["sqli-test"],
       "suggest_tech": ["sql", "mysql", "postgres", "sqlite"],
       "manifest_path": "examples/plugins/sqlmap/plugin.yaml",
+      "manifest_sha256": "30eda36e1e5bd3109a470f324ef0735aeee7bce1b6632e9583cb76477a7aa7ff",
+      "bundle_sha256": "b2395b07cd5b95edd93c245b13c560cbb43b4a203839bf0e7d8c4aeda236ccdd",
       "ephemeral_supported": true
     },
     {
@@ -170,6 +182,8 @@
       "capabilities": ["port-scan", "service-fingerprint"],
       "suggest_tech": ["ssh", "smb", "ldap", "postgres"],
       "manifest_path": "examples/plugins/nmap/plugin.yaml",
+      "manifest_sha256": "f411c64d6c9024b2842da02e2ef0e097d132ba10cc75e8028d2a571a129f50a8",
+      "bundle_sha256": "b4ebfa1756844d32310edbd558e6d640973867053164e48e391053fbd36f1de2",
       "ephemeral_supported": true
     },
     {
@@ -183,6 +197,8 @@
       "capabilities": ["container-scan", "iac-scan", "sbom-sca"],
       "suggest_tech": ["docker", "kubernetes", "terraform"],
       "manifest_path": "examples/plugins/trivy/plugin.yaml",
+      "manifest_sha256": "8024f8a194f3241d0db3cbc708c230a2a3ea8866a509ceb816e8026ed6bb987a",
+      "bundle_sha256": "5ab02d455682828a2352f36d0c340749b2f895c5e887c3f21c1d010ae239c75e",
       "ephemeral_supported": true
     },
     {
@@ -196,6 +212,8 @@
       "capabilities": ["mobile-decompile", "static-mobile-audit"],
       "suggest_tech": ["android", "apk"],
       "manifest_path": "examples/plugins/jadx/plugin.yaml",
+      "manifest_sha256": "6d875b36ea49be502551fe3bce33b6c460911568154cade1be4a07103da660ed",
+      "bundle_sha256": "68b77992831f0afffe7cb7303755a050317c7dc5655e21a13a01f0afd64f6ba9",
       "ephemeral_supported": true
     },
     {
@@ -209,6 +227,8 @@
       "capabilities": ["llm-redteam", "mcp-audit"],
       "suggest_tech": ["openai", "anthropic", "mcp", "langchain"],
       "manifest_path": "examples/plugins/promptfoo/plugin.yaml",
+      "manifest_sha256": "c4291c8db3cfc90ea8542fecc084611617a97bfb25ac97ac6d8951f40711a29a",
+      "bundle_sha256": "c75870bc5edb68f71d3acde47a9754e6f76acbf6b2cbe785082d4490e3736562",
       "ephemeral_supported": true
     },
     {
@@ -222,6 +242,8 @@
       "capabilities": ["yara-scan", "dfir-triage"],
       "suggest_tech": ["elf", "pe", "firmware"],
       "manifest_path": "examples/plugins/yara-x/plugin.yaml",
+      "manifest_sha256": "ccd99a3dbae1788db197992228a5f6a364be9bc7e4cf172eec7609ff469800f7",
+      "bundle_sha256": "2d65f2c8a52e0fd825e98805c0606c61dc93108bc92df3024e24cbfd631a6ebf",
       "ephemeral_supported": true
     },
     {
@@ -235,6 +257,8 @@
       "capabilities": ["binary-lift", "deobfuscate", "static-binary-re"],
       "suggest_tech": ["elf", "pe", "macho", "dex", "wasm"],
       "manifest_path": "examples/plugins/kraftwerk/plugin.yaml",
+      "manifest_sha256": "6b1797aaaaa73992e721a154f3699783063218ed8b4e58f6e035da6426a478b2",
+      "bundle_sha256": "a1af6e883e858b1e3f9a58cb7c9cd6480b23835d9a4678e7adaf200323d20e9b",
       "ephemeral_supported": true
     },
     {
@@ -248,6 +272,8 @@
       "capabilities": ["string-deobfuscate", "dfir-triage", "malware-strings"],
       "suggest_tech": ["pe", "elf", "shellcode", "dotnet"],
       "manifest_path": "examples/plugins/floss/plugin.yaml",
+      "manifest_sha256": "bb9847d3ce6f8f9d2bacd813664fb4c967ec459beaf1e955ff1cbd32412b76be",
+      "bundle_sha256": "a8f0f9faec008fc18309b078c720eadc25b34a40571c07bcdb410b55192e1d9b",
       "ephemeral_supported": true
     },
     {
@@ -261,6 +287,8 @@
       "capabilities": ["capability-detect", "attack-mapping", "dfir-triage"],
       "suggest_tech": ["pe", "elf", "dotnet"],
       "manifest_path": "examples/plugins/capa/plugin.yaml",
+      "manifest_sha256": "09b410b00622eed5c1efd84ba6d654945662a7b9bacfe0258ee449792aefa496",
+      "bundle_sha256": "acdaecc357b2bc43d191e47339c68d82fc73a1365a0a25010628da3ba8f4baf4",
       "ephemeral_supported": true
     },
     {
@@ -274,6 +302,8 @@
       "capabilities": ["browser-intercept", "spa-crawl", "mobile-emulation"],
       "suggest_tech": ["react", "nextjs", "vue", "angular", "spa"],
       "manifest_path": "examples/plugins/playwright/plugin.yaml",
+      "manifest_sha256": "da4751318a8b51f027d79a72bc64b22fe0b069b35b16af4be7243ffa27a4b07a",
+      "bundle_sha256": "d4d3a2d0f33a93e5db68d15fff35fcd0c373838cf88e1b08608ec296ccc36ece",
       "ephemeral_supported": true
     }
   ]
