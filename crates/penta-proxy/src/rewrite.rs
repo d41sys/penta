@@ -339,6 +339,46 @@ impl RewriteEngine {
         }
         trace
     }
+
+    /// Apply matching request-phase rewrite rules to an HTTP/2 message safely.
+    ///
+    /// Matches against `:authority` (`authority`) even when no `Host` header is present,
+    /// strips any pseudo-header keys and HTTP/1.1 hop-by-hop headers after rewriting,
+    /// and normalizes header names to RFC 9113 lowercase.
+    pub fn apply_h2_request(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &mut String,
+        headers: &mut BTreeMap<String, String>,
+        body: &mut Vec<u8>,
+    ) -> Vec<RewriteTraceEntry> {
+        let trace = self.apply_request(method, authority, path, headers, body);
+        normalize_h2_rewritten_headers(headers);
+        trace
+    }
+
+    /// Apply matching response-phase rewrite rules to an HTTP/2 message safely.
+    ///
+    /// Preserves RFC 9113 invariants: forbids changing the status to `101 Switching Protocols`,
+    /// strips pseudo-header keys and HTTP/1.1 hop-by-hop headers, and lowercases header names.
+    pub fn apply_h2_response(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        status: &mut u16,
+        headers: &mut BTreeMap<String, String>,
+        body: &mut Vec<u8>,
+    ) -> Vec<RewriteTraceEntry> {
+        let prev_status = *status;
+        let trace = self.apply_response(method, authority, path, status, headers, body);
+        if *status == 101 || !(100..=599).contains(status) {
+            *status = prev_status;
+        }
+        normalize_h2_rewritten_headers(headers);
+        trace
+    }
 }
 
 fn apply_action(
@@ -366,9 +406,12 @@ fn apply_action(
             Some(format!("set header {name}"))
         }
         CompiledAction::RemoveHeader { name } => {
+            if name.trim().starts_with(':') {
+                return None;
+            }
             let dup_keys: Vec<String> = headers
                 .keys()
-                .filter(|k| k.eq_ignore_ascii_case(name))
+                .filter(|k| !k.starts_with(':') && k.eq_ignore_ascii_case(name))
                 .cloned()
                 .collect();
             let removed = !dup_keys.is_empty();
@@ -467,6 +510,27 @@ fn update_content_length(headers: &mut BTreeMap<String, String>, new_len: usize)
         headers.remove(&k);
     }
     headers.insert(key, new_len.to_string());
+}
+
+fn normalize_h2_rewritten_headers(headers: &mut BTreeMap<String, String>) {
+    let mut normalized = BTreeMap::new();
+    for (name, value) in std::mem::take(headers) {
+        if name.starts_with(':') || !is_valid_header_name(&name) || !is_valid_header_value(&value) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        if lower == "te" && !value.trim().eq_ignore_ascii_case("trailers") {
+            continue;
+        }
+        normalized.insert(lower, value);
+    }
+    *headers = normalized;
 }
 
 #[cfg(test)]
