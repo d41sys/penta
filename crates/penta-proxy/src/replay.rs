@@ -19,12 +19,13 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::connect_upstream_tls;
+use crate::ca::UpstreamTlsConfig;
 use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
 use crate::suite::{HttpExchange, ToolSource};
+use crate::{connect_upstream_tls, connect_upstream_tls_with_config};
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -85,6 +86,7 @@ pub struct ReplayOptions<'a> {
     pub actor_label: &'a str,
     pub pipeline: Option<&'a ProxyPipelineControls>,
     pub tool_source: ToolSource,
+    pub upstream_tls: Option<&'a UpstreamTlsConfig>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -96,6 +98,7 @@ impl Default for ReplayOptions<'_> {
             actor_label: "operator",
             pipeline: None,
             tool_source: ToolSource::Repeater,
+            upstream_tls: None,
         }
     }
 }
@@ -133,6 +136,34 @@ pub async fn replay_with_pipeline(
             actor_label: "operator",
             pipeline: Some(pipeline),
             tool_source: ToolSource::Repeater,
+            upstream_tls: None,
+        },
+    )
+    .await
+}
+
+/// Execute an HTTP/HTTPS replay using a custom [`UpstreamTlsConfig`] (e.g., mTLS client certificate
+/// and/or private trusted root CA).
+pub async fn replay_with_tls(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    upstream_tls: &UpstreamTlsConfig,
+) -> Result<ReplayResponse, ReplayError> {
+    replay_with_options(
+        req,
+        policy,
+        store,
+        ReplayOptions {
+            blobs,
+            bus,
+            vault_broker: None,
+            actor_label: "operator",
+            pipeline: None,
+            tool_source: ToolSource::Repeater,
+            upstream_tls: Some(upstream_tls),
         },
     )
     .await
@@ -165,6 +196,7 @@ pub async fn replay_request_with_vault(
             actor_label,
             pipeline: None,
             tool_source: ToolSource::Repeater,
+            upstream_tls: None,
         },
     )
     .await
@@ -411,9 +443,11 @@ pub async fn replay_with_options(
         .map_err(|e| ReplayError::Transport(e.to_string()))?;
 
     let upstream_resp = if scheme == "https" {
-        let tls = connect_upstream_tls(tcp, &host)
-            .await
-            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+        let tls = match options.upstream_tls {
+            Some(tls_cfg) => connect_upstream_tls_with_config(tcp, &host, tls_cfg).await,
+            None => connect_upstream_tls(tcp, &host).await,
+        }
+        .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
