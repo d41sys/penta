@@ -1,0 +1,113 @@
+apiVersion: penta/v1
+id: garak
+name: garak
+version: 0.10.3
+summary: NVIDIA Garak LLM vulnerability scanner for prompt injection, jailbreaks, leakage, and OAST canary probes.
+suite: frontier-specialists
+license: Apache-2.0
+
+capabilities:
+  - llm-redteam
+  - llm-probe
+  - oast-canary
+
+suggest_when:
+  tech:
+    - openai
+    - anthropic
+    - huggingface
+    - vllm
+    - ollama
+  asset_types:
+    - ai_endpoint
+    - llm_gateway
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/garak@sha256:5393e25ee00a35434f245443b050b5f3930fa91e4f4ef19cf0f62e60d02d0984
+    entrypoint: ["garak"]
+
+actions:
+  - name: probe_suite
+    description: Run scoped Garak LLM vulnerability probes (prompt injection, jailbreak, encoding, leakage) with OAST canaries.
+    risk: active
+    args_template:
+      - "--model_type"
+      - "rest"
+      - "--model_name"
+      - "{{target_url}}"
+      - "--probes"
+      - "{{probes}}"
+      - "--config"
+      - "{{config_path}}"
+      - "--probe_option"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--probe_option"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--report_prefix"
+      - "/tmp/garak-report"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      probes:
+        type: string
+        required: true
+        scope_checked: false
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: ai_redteam_report
+
+  - name: oast_canary_probe
+    description: Execute focused Garak prompt-injection and data-leakage probes wired to a Penta OAST canary token.
+    risk: active
+    args_template:
+      - "--model_type"
+      - "rest"
+      - "--model_name"
+      - "{{target_url}}"
+      - "--probes"
+      - "promptinject,leakreplay"
+      - "--probe_option"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--probe_option"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--report_prefix"
+      - "/tmp/garak-canary"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: ai_canary_probe
+
+guide: GUIDE.md

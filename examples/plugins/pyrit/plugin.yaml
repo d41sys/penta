@@ -1,0 +1,122 @@
+apiVersion: penta/v1
+id: pyrit
+name: pyrit
+version: 0.7.0
+summary: Microsoft PyRIT multi-turn adversarial orchestrator for GenAI red teaming with OAST canary verification.
+suite: frontier-specialists
+license: MIT
+
+capabilities:
+  - llm-redteam
+  - multiturn-adversarial
+  - oast-canary
+
+suggest_when:
+  tech:
+    - openai
+    - azure-openai
+    - anthropic
+    - langchain
+    - rag
+  asset_types:
+    - ai_endpoint
+    - rag_pipeline
+    - agent_runtime
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/pyrit@sha256:1b27ca5b4f93f4aa8d50cd2ab7a2c8c8f9a26b426fc11cb60b1409ac57ad4239
+    entrypoint: ["pyrit"]
+
+actions:
+  - name: multiturn_redteam
+    description: Execute scoped multi-turn PyRIT adversarial orchestrators (Crescendo, PAIR, TAP) with OAST canary verification.
+    risk: active
+    args_template:
+      - "orchestrate"
+      - "--config"
+      - "{{config_path}}"
+      - "--target-url"
+      - "{{target_url}}"
+      - "--strategy"
+      - "{{strategy}}"
+      - "--max-turns"
+      - "{{max_turns}}"
+      - "--canary-param"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--canary-param"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--output"
+      - "/tmp/pyrit-report.json"
+    params:
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      strategy:
+        type: string
+        required: true
+        scope_checked: false
+      max_turns:
+        type: integer
+        required: true
+        scope_checked: false
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_redteam_report
+
+  - name: oast_canary_verify
+    description: Run multi-turn indirect prompt-injection and tool-exfiltration sequences verifying Penta OAST canary triggers.
+    risk: active
+    args_template:
+      - "canary-verify"
+      - "--target-url"
+      - "{{target_url}}"
+      - "--max-turns"
+      - "{{max_turns}}"
+      - "--canary-param"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--canary-param"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--output"
+      - "/tmp/pyrit-canary.json"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      max_turns:
+        type: integer
+        required: true
+        scope_checked: false
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_canary_probe
+
+guide: GUIDE.md
