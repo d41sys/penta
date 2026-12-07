@@ -254,7 +254,7 @@ impl RouteJumpIndex {
         for (route, template_segs) in &compiled_routes {
             let mut matched_assets = Vec::new();
             for ep in &asset_endpoints {
-                let (method_ok, method_exact) = route.method.compare(ep.method);
+                let (method_ok, method_exact) = ep.method.compare_with_route(route.method);
                 if !method_ok {
                     continue;
                 }
@@ -287,8 +287,8 @@ impl RouteJumpIndex {
 
             let mut matched_traffic = Vec::new();
             for rec in traffic {
-                let rec_method = HttpMethod::parse(&rec.method).unwrap_or(HttpMethod::Any);
-                let (method_ok, method_exact) = route.method.compare(rec_method);
+                let rec_method = ObservedMethod::parse(&rec.method);
+                let (method_ok, method_exact) = rec_method.compare_with_route(route.method);
                 if !method_ok {
                     continue;
                 }
@@ -1789,11 +1789,37 @@ struct SegmentMatchResult {
     captured_params: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedMethod {
+    Known(HttpMethod),
+    Unknown,
+}
+
+impl ObservedMethod {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::Known(HttpMethod::Any)
+        } else if let Some(m) = HttpMethod::parse(trimmed) {
+            Self::Known(m)
+        } else {
+            Self::Unknown
+        }
+    }
+
+    const fn compare_with_route(self, route_method: HttpMethod) -> (bool, bool) {
+        match self {
+            Self::Known(m) => route_method.compare(m),
+            Self::Unknown => (matches!(route_method, HttpMethod::Any), false),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ParsedAssetEndpoint {
     asset_id: String,
     label: String,
-    method: HttpMethod,
+    method: ObservedMethod,
     normalized_path: String,
 }
 
@@ -1862,11 +1888,27 @@ fn strip_query_outside_parens(s: &str) -> &str {
     s
 }
 
+fn is_rfc3986_scheme(prefix: &str) -> bool {
+    let Some((&first, rest)) = prefix.as_bytes().split_first() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 fn strip_scheme_and_authority(s: &str) -> &str {
-    if let Some(scheme_pos) = s.find("://") {
+    if let Some(scheme_pos) = s.find("://")
+        && is_rfc3986_scheme(&s[..scheme_pos])
+    {
         let after_scheme = &s[scheme_pos + 3..];
-        if let Some(slash_pos) = after_scheme.find('/') {
-            &after_scheme[slash_pos..]
+        if let Some(pos) = after_scheme.find(['/', '?', '#']) {
+            if after_scheme.as_bytes()[pos] == b'/' {
+                &after_scheme[pos..]
+            } else {
+                "/"
+            }
         } else {
             "/"
         }
@@ -2060,7 +2102,9 @@ fn parse_asset_endpoint(node: &AssetNode) -> Option<ParsedAssetEndpoint> {
         .metadata
         .get("method")
         .and_then(|v| v.as_str())
-        .and_then(HttpMethod::parse);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ObservedMethod::parse);
     let meta_path = node
         .metadata
         .get("path")
@@ -2075,7 +2119,7 @@ fn parse_asset_endpoint(node: &AssetNode) -> Option<ParsedAssetEndpoint> {
     let method = meta_method
         .or(label_method)
         .or(id_method)
-        .unwrap_or(HttpMethod::Any);
+        .unwrap_or(ObservedMethod::Known(HttpMethod::Any));
 
     // Preserve template syntax if the asset node itself stores a white-box template, else concrete normalize.
     let path_only = strip_scheme_and_authority(raw_path.trim());
@@ -2093,10 +2137,20 @@ fn parse_asset_endpoint(node: &AssetNode) -> Option<ParsedAssetEndpoint> {
     })
 }
 
-fn split_method_and_path(raw: &str) -> (Option<HttpMethod>, Option<&str>) {
+fn parse_prefixed_method(token: &str) -> Option<ObservedMethod> {
+    if let Some(m) = HttpMethod::parse(token) {
+        Some(ObservedMethod::Known(m))
+    } else if !token.is_empty() && token.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(ObservedMethod::Unknown)
+    } else {
+        None
+    }
+}
+
+fn split_method_and_path(raw: &str) -> (Option<ObservedMethod>, Option<&str>) {
     let trimmed = raw.trim();
     if let Some((first, rest)) = trimmed.split_once(' ')
-        && let Some(m) = HttpMethod::parse(first)
+        && let Some(m) = parse_prefixed_method(first)
     {
         let p = rest.trim();
         if p.starts_with('/') || p.contains("://") {
@@ -2105,7 +2159,7 @@ fn split_method_and_path(raw: &str) -> (Option<HttpMethod>, Option<&str>) {
     }
     if let Some((first, rest)) = trimmed.split_once(':')
         && !rest.starts_with("//")
-        && let Some(m) = HttpMethod::parse(first)
+        && let Some(m) = parse_prefixed_method(first)
     {
         let p = rest.trim();
         if p.starts_with('/') || p.contains("://") {
@@ -2285,18 +2339,53 @@ pub fn parse_opengrep_rule_yaml(yaml: &str) -> Result<OpengrepRuleFile, VariantE
 }
 
 /// Build safe, shell-free CLI arguments for running an external `opengrep` binary when requested.
-#[must_use]
-pub fn build_opengrep_cli_args(rule_file: &Path, target_dir: &Path) -> Vec<String> {
-    vec![
+pub fn build_opengrep_cli_args(
+    rule_file: &Path,
+    target_dir: &Path,
+) -> Result<Vec<String>, VariantError> {
+    let rule_str = validate_cli_path_arg("rule_file", rule_file, true)?;
+    let target_str = validate_cli_path_arg("target_dir", target_dir, false)?;
+    Ok(vec![
         "scan".to_string(),
         "--json".to_string(),
         "--quiet".to_string(),
         "--no-git-ignore".to_string(),
         "--config".to_string(),
-        rule_file.display().to_string(),
+        rule_str.to_string(),
         "--".to_string(),
-        target_dir.display().to_string(),
-    ]
+        target_str.to_string(),
+    ])
+}
+
+fn validate_cli_path_arg<'a>(
+    field: &str,
+    path: &'a Path,
+    reject_scheme: bool,
+) -> Result<&'a str, VariantError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| VariantError::InvalidInput(format!("{field} path must be valid UTF-8")))?;
+    if raw.trim().is_empty() {
+        return Err(VariantError::InvalidInput(format!(
+            "{field} path cannot be empty or whitespace"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(VariantError::InvalidInput(format!(
+            "{field} path cannot contain control or NUL characters"
+        )));
+    }
+    if raw.trim_start().starts_with('-') {
+        return Err(VariantError::InvalidInput(format!(
+            "{field} path cannot start with '-'"
+        )));
+    }
+    if reject_scheme && raw.contains("://") {
+        return Err(VariantError::InvalidInput(format!(
+            "{field} must be a local path, not a URL"
+        )));
+    }
+    Ok(raw)
 }
 
 fn sanitize_rule_id(sink_kind: VariantSinkKind, seed: &str) -> String {
@@ -2732,7 +2821,7 @@ fn line_has_sql_injection_sink(line: &str) -> bool {
 
     // Dynamic interpolation / concatenation indicators (parameterized `$1` / `?` / `%s` tuple args do NOT match).
     let has_template_interp = line.contains('`') && line.contains("${");
-    let has_fstring = (lower.contains("f\"") || lower.contains("f'")) && line.contains('{');
+    let has_fstring = has_python_fstring_prefix(line) && line.contains('{');
     let has_format_call = lower.contains("format!(")
         || lower.contains("fmt.sprintf(")
         || lower.contains("string.format(")
@@ -2772,6 +2861,44 @@ fn has_quoted_string_plus_concat(line: &str) -> bool {
         || line.contains("\"+")
 }
 
+fn has_python_fstring_prefix(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let single_f = i >= 1
+                && matches!(bytes[i - 1], b'f' | b'F')
+                && (i == 1 || !is_ident(bytes[i - 2]));
+            let combo_rf = i >= 2
+                && ((matches!(bytes[i - 2], b'r' | b'R') && matches!(bytes[i - 1], b'f' | b'F'))
+                    || (matches!(bytes[i - 2], b'f' | b'F')
+                        && matches!(bytes[i - 1], b'r' | b'R')))
+                && (i == 2 || !is_ident(bytes[i - 3]));
+            if single_f || combo_rf {
+                return true;
+            }
+            in_quote = Some(b);
+        }
+        i += 1;
+    }
+    false
+}
+
 fn line_has_shell_injection_sink(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     let has_shell_call = lower.contains("exec(")
@@ -2792,7 +2919,7 @@ fn line_has_shell_injection_sink(line: &str) -> bool {
     }
     (line.contains('`') && line.contains("${"))
         || has_quoted_string_plus_concat(line)
-        || ((lower.contains("f\"") || lower.contains("f'")) && line.contains('{'))
+        || (has_python_fstring_prefix(line) && line.contains('{'))
         || lower.contains("format!(")
         || lower.contains("fmt.sprintf(")
         || lower.contains(".format(")

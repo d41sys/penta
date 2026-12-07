@@ -477,9 +477,217 @@ fn opengrep_yaml_generation_prevents_yaml_injection_across_adversarial_payloads(
     let args = build_opengrep_cli_args(
         std::path::Path::new("/tmp/rule.yaml"),
         std::path::Path::new("/tmp/repo"),
-    );
+    )?;
     assert_eq!(args.first().map(String::as_str), Some("scan"));
     assert!(args.iter().any(|a| a == "--"));
+    Ok(())
+}
+
+#[test]
+fn build_opengrep_cli_args_rejects_option_injection_urls_and_control_bytes() {
+    use std::path::Path;
+
+    let valid_rule = Path::new("/tmp/rule.yaml");
+    let valid_repo = Path::new("/tmp/repo");
+
+    let bad_rules = [
+        "--config=https://evil.test/r.yml",
+        "-",
+        "-repo",
+        "https://evil.test/r.yml",
+        "/tmp/rule\0.yaml",
+        "/tmp/rule\n.yaml",
+        "",
+        "   ",
+    ];
+    for bad in bad_rules {
+        assert!(
+            build_opengrep_cli_args(Path::new(bad), valid_repo).is_err(),
+            "expected rule_file={bad:?} to be rejected"
+        );
+    }
+
+    let bad_targets = [
+        "--config=https://evil.test/r.yml",
+        "-",
+        "-repo",
+        "/tmp/repo\0dir",
+        "/tmp/repo\ndir",
+        "",
+        "   ",
+    ];
+    for bad in bad_targets {
+        assert!(
+            build_opengrep_cli_args(valid_rule, Path::new(bad)).is_err(),
+            "expected target_dir={bad:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn normalize_concrete_path_does_not_hijack_query_or_fragment_urls() {
+    assert_eq!(
+        normalize_concrete_path("/api/v1/proxy?url=https://evil.com/admin"),
+        "/api/v1/proxy"
+    );
+    assert_eq!(
+        normalize_concrete_path("https://example.com?next=https://evil.com/admin"),
+        "/"
+    );
+    assert_eq!(
+        normalize_concrete_path("https://example.com#https://evil.com/admin"),
+        "/"
+    );
+    assert_eq!(normalize_concrete_path("https://example.com"), "/");
+    assert_eq!(
+        normalize_concrete_path("http+unix://localhost/api/v1/items?ref=https://other.test/x"),
+        "/api/v1/items"
+    );
+    assert_eq!(
+        normalize_route_template("/api/v1/proxy?url=https://evil.com/:id"),
+        "/api/v1/proxy"
+    );
+}
+
+#[test]
+fn unknown_http_methods_only_match_wildcard_routes_never_typed_verbs() {
+    let src = r#"
+        app.get("/api/v1/users/:id", getUserById);
+        app.post("/api/v1/users/:id", updateUserById);
+        app.all("/api/v1/users/:id/audit", auditAnyVerb);
+    "#;
+    let routes = extract_routes_from_source("src/routes/users.ts", src);
+    assert_eq!(routes.len(), 3);
+
+    let mut graph = AssetGraph::new();
+    graph.upsert_node(AssetNode {
+        id: "endpoint:TRACE:/api/v1/users/42".to_string(),
+        kind: AssetKind::Endpoint,
+        label: "TRACE /api/v1/users/42".to_string(),
+        metadata: json!({"method": "TRACE", "path": "/api/v1/users/42"}),
+    });
+    graph.upsert_node(AssetNode {
+        id: "endpoint:TRACE:/api/v1/users/42/audit".to_string(),
+        kind: AssetKind::Endpoint,
+        label: "TRACE /api/v1/users/42/audit".to_string(),
+        metadata: json!({"method": "TRACE", "path": "/api/v1/users/42/audit"}),
+    });
+
+    let traffic = vec![
+        make_traffic(201, "TRACE", "app.local", "/api/v1/users/42", 405),
+        make_traffic(202, "CONNECT", "app.local", "/api/v1/users/42", 405),
+        make_traffic(203, "PROPFIND", "app.local", "/api/v1/users/42", 405),
+        make_traffic(204, "TRACE", "app.local", "/api/v1/users/42/audit", 200),
+        make_traffic(205, "", "app.local", "/api/v1/users/42", 200),
+    ];
+
+    let index = correlate_routes_with_blackbox(&routes, &graph, &traffic);
+
+    // Explicit unrecognized verbs must NOT match GET/POST routes.
+    assert!(index.jump_traffic_to_source(201).is_empty());
+    assert!(index.jump_traffic_to_source(202).is_empty());
+    assert!(index.jump_traffic_to_source(203).is_empty());
+    assert!(
+        index
+            .jump_asset_to_source("endpoint:TRACE:/api/v1/users/42")
+            .is_empty()
+    );
+
+    // Explicit unrecognized verb matches ONLY HttpMethod::Any route with non-exact penalty.
+    let trace_any = index.jump_traffic_to_source(204);
+    assert_eq!(trace_any.len(), 1);
+    assert_eq!(trace_any[0].route.method, HttpMethod::Any);
+    assert!(trace_any[0].confidence < 92);
+
+    let trace_asset_any = index.jump_asset_to_source("endpoint:TRACE:/api/v1/users/42/audit");
+    assert_eq!(trace_asset_any.len(), 1);
+    assert_eq!(trace_asset_any[0].route.method, HttpMethod::Any);
+
+    // Empty method remains wildcard Any and matches typed routes.
+    assert_eq!(index.jump_traffic_to_source(205).len(), 2);
+}
+
+#[test]
+fn safe_parameterized_sql_and_shell_calls_with_f_ending_literals_are_not_flagged()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("fstring-fp-fixture");
+    let _guard = TempDirGuard(dir.clone());
+    fs::create_dir_all(dir.join("app"))?;
+
+    fs::write(
+        dir.join("app/sql_origin.py"),
+        "def find_user(cursor, uid):\n    return cursor.execute(f\"SELECT * FROM users WHERE id = {uid}\")\n",
+    )?;
+    fs::write(
+        dir.join("app/sql_variant_rf.py"),
+        "def find_order(cursor, oid):\n    return cursor.execute(rf\"SELECT * FROM orders WHERE id = {oid}\")\n",
+    )?;
+    fs::write(
+        dir.join("app/sql_safe.py"),
+        "def list_staff(cursor, uid):\n    return cursor.execute(\"SELECT * FROM staff\", {\"id\": uid})\n",
+    )?;
+    fs::write(
+        dir.join("app/shell_origin.py"),
+        "import subprocess\ndef ping(host):\n    return subprocess.run(f\"ping -c 1 {host}\", shell=True)\n",
+    )?;
+    fs::write(
+        dir.join("app/shell_variant_fr.py"),
+        "import subprocess\ndef dig(host):\n    return subprocess.run(fr'dig {host}')\n",
+    )?;
+    fs::write(
+        dir.join("app/shell_safe.py"),
+        "import subprocess\ndef grep_if():\n    subprocess.run([\"grep\", \"if\"], env={\"A\": \"1\"})\n    return subprocess.run([\"grep\", \"-f\", \"pat\"], env={\"A\": \"1\"})\n",
+    )?;
+
+    let repo = ConfinedRepo::open(&dir)?;
+
+    let sql_rule = generate_opengrep_variant_rule(&VariantFindingInput {
+        finding_id: "F-SQLI-PY-01".to_string(),
+        title: "Python SQLi via f-string".to_string(),
+        severity: "high".to_string(),
+        vuln_class: "CWE-89".to_string(),
+        file_path: "app/sql_origin.py".to_string(),
+        line: 2,
+        sink_snippet: "return cursor.execute(f\"SELECT * FROM users WHERE id = {uid}\")"
+            .to_string(),
+        language_hint: Some("python".to_string()),
+        sink_kind: Some(VariantSinkKind::SqlInjection),
+    })?;
+    let sql_report = run_local_variant_sweep(&repo, &sql_rule)?;
+    assert_eq!(sql_report.origin_matches, 1);
+    assert_eq!(sql_report.variant_matches, 1);
+    assert_eq!(sql_report.matches[0].file_path, "app/sql_variant_rf.py");
+    assert!(
+        sql_report
+            .matches
+            .iter()
+            .all(|m| m.file_path != "app/sql_safe.py"),
+        "safe parameterized SQL call ending in 'staff\"' must not be flagged"
+    );
+
+    let shell_rule = generate_opengrep_variant_rule(&VariantFindingInput {
+        finding_id: "F-CMDI-PY-01".to_string(),
+        title: "Python shell injection via f-string".to_string(),
+        severity: "critical".to_string(),
+        vuln_class: "CWE-78".to_string(),
+        file_path: "app/shell_origin.py".to_string(),
+        line: 3,
+        sink_snippet: "return subprocess.run(f\"ping -c 1 {host}\", shell=True)".to_string(),
+        language_hint: Some("python".to_string()),
+        sink_kind: Some(VariantSinkKind::ShellCommandInjection),
+    })?;
+    let shell_report = run_local_variant_sweep(&repo, &shell_rule)?;
+    assert_eq!(shell_report.origin_matches, 1);
+    assert_eq!(shell_report.variant_matches, 1);
+    assert_eq!(shell_report.matches[0].file_path, "app/shell_variant_fr.py");
+    assert!(
+        shell_report
+            .matches
+            .iter()
+            .all(|m| m.file_path != "app/shell_safe.py"),
+        "safe argv subprocess.run with '\"if\"' or '\"-f\"' and env dict must not be flagged"
+    );
+
     Ok(())
 }
 
