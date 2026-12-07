@@ -637,6 +637,10 @@ const MAX_QUERY_LIMIT_I64: i64 = 10_000;
 pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
 /// Hard upper bound for `list_binary_triage_reports` query results.
 pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
+/// Maximum UTF-8 byte length accepted for a code review annotation body (16 KiB, CWE-400).
+pub const MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte length accepted for a code review annotation category (128 B, CWE-400).
+pub const MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES: usize = 128;
 
 const BLOB_REFERENCE_QUERIES: [&str; 5] = [
     "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
@@ -4804,21 +4808,9 @@ impl WorkspaceStore {
                 input.line_end, input.line_start
             )));
         }
-        let body = input.body.trim();
-        if body.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "annotation body must not be empty".to_string(),
-            ));
-        }
+        let body = validate_annotation_body(&input.body)?;
         let severity = normalize_annotation_severity(&input.severity)?;
-        let category = {
-            let trimmed = input.category.trim();
-            if trimmed.is_empty() {
-                "general".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
+        let category = validate_annotation_category(&input.category)?;
         let id = match input.id.as_deref().map(str::trim) {
             Some(existing) if !existing.is_empty() => existing.to_string(),
             _ => {
@@ -5183,6 +5175,41 @@ fn normalize_annotation_severity(raw: &str) -> Result<String, StoreError> {
             "invalid annotation severity '{raw}': expected critical, high, medium, low, or info"
         ))),
     }
+}
+
+fn validate_annotation_body(raw: &str) -> Result<&str, StoreError> {
+    if raw.len() > MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES {
+        return Err(StoreError::InvalidInput(format!(
+            "annotation body exceeds maximum length of {MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES} bytes"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "annotation body must not be empty".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_annotation_category(raw: &str) -> Result<String, StoreError> {
+    if raw.len() > MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES {
+        return Err(StoreError::InvalidInput(format!(
+            "annotation category exceeds maximum length of {MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(StoreError::InvalidInput(
+            "annotation category must not contain control characters".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "annotation category must not be empty".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn finding_status_rank(status: &str) -> u8 {
