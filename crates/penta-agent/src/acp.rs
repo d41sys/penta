@@ -537,8 +537,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use penta_plugins::mcp::McpStdioClient;
     use penta_protect::{AccessBundle, SecretVault};
+    #[cfg(unix)]
     use std::sync::Arc;
 
     #[test]

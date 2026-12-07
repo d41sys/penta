@@ -928,22 +928,24 @@ fn entrypoint_matches_path(path: &Path, safe_rel: &Path) -> bool {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == target || n == format!("{target}.exe"));
     }
-    if path.ends_with(safe_rel) {
-        return true;
+    #[cfg(not(windows))]
+    {
+        path.ends_with(safe_rel)
     }
     #[cfg(windows)]
     {
+        if path.ends_with(safe_rel) {
+            return true;
+        }
         let mut exe_rel = safe_rel.to_path_buf();
         if let Some(name) = exe_rel.file_name().and_then(|n| n.to_str())
             && !name.ends_with(".exe")
         {
             exe_rel.set_file_name(format!("{name}.exe"));
-            if path.ends_with(&exe_rel) {
-                return true;
-            }
+            return path.ends_with(&exe_rel);
         }
+        false
     }
-    false
 }
 
 fn find_entrypoint_in_dir(

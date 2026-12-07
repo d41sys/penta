@@ -448,13 +448,17 @@ fn validate_ephemeral_plugin_id(plugin_id: &str) -> std::io::Result<()> {
 }
 
 fn create_exclusive_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
+        builder.create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(path)
+    }
 }
 
 fn validate_ssh_remote_host(remote_host: &str) -> Result<(), RunnerError> {

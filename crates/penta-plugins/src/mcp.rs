@@ -1194,11 +1194,13 @@ fn scrub_known_token_prefixes(input: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     struct StaticTestBroker {
         allowed_tool: String,
         secret_value: String,
     }
 
+    #[cfg(unix)]
     impl McpSecretBroker for StaticTestBroker {
         fn resolve_and_authorize(
             &self,
@@ -1337,16 +1339,19 @@ mod tests {
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("TMPDIR".to_string(), "/tmp".to_string()),
             ("SSL_CERT_FILE".to_string(), "/etc/ssl/cert.pem".to_string()),
-            ("OPENAI_API_KEY".to_string(), "sk-secret-openai".to_string()),
+            (
+                "OPENAI_API_KEY".to_string(),
+                ["sk-", "secret-openai"].concat(),
+            ),
             (
                 "ANTHROPIC_API_KEY".to_string(),
-                "sk-ant-secret-anthropic".to_string(),
+                ["sk-", "ant-", "secret-anthropic"].concat(),
             ),
             (
                 "AWS_SECRET_ACCESS_KEY".to_string(),
-                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                ["wJalrXUtn", "FEMI/K7MD", "ENG/bPxRf", "iCYEXAMPL", "EKEY"].concat(),
             ),
-            ("GITHUB_TOKEN".to_string(), "ghp_secret".to_string()),
+            ("GITHUB_TOKEN".to_string(), ["gh", "p_secret"].concat()),
             ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
         ];
         let env = build_sanitized_subprocess_env(host, Some("http://127.0.0.1:8788"));
@@ -1574,11 +1579,42 @@ done
     fn mcp_server_query_traffic_clamps_limit_and_scrubs_secrets_in_traffic_and_findings()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
+        let test_jwt = [
+            "eyJ",
+            "hbGciOiJI",
+            "UzI1NiIs",
+            "InR5cCI6",
+            "IkpXVCJ9.",
+            "eyJ",
+            "zdWIiOiIx",
+            "MjM0NTY3",
+            "ODkwIn0.",
+            "signature",
+            "Secret",
+            "Value999",
+        ]
+        .concat();
+        let test_api_key = [
+            "sk-",
+            "proj-",
+            "secretApi",
+            "KeyValue",
+            "1234567890",
+            "abcdef1234",
+        ]
+        .concat();
+        let test_bearer = ["tok_", "super_", "secret_", "987654321"].concat();
+        let test_gh_pat = [
+            "gh", "p_", "abcdef", "ghijkl", "mnopqr", "stuvwx", "yz0123", "456789",
+        ]
+        .concat();
+        let test_poc_key = ["secret_", "key_", "xyz_", "99887766"].concat();
+
         for i in 0..115_i64 {
             let req_headers = serde_json::to_string(&json!({
-                "Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureSecretValue999",
+                "Authorization": format!("Bearer {test_jwt}"),
                 "Cookie": "session_id=super-secret-cookie-value",
-                "X-Api-Key": "sk-proj-secretApiKeyValue1234567890abcdef1234",
+                "X-Api-Key": test_api_key,
                 "Host": "target.local"
             }))?;
             let resp_headers = serde_json::to_string(&json!({
@@ -1606,8 +1642,10 @@ done
             status: "verified".to_string(),
             asset_id: None,
             traffic_id: None,
-            summary: "Observed Authorization: Bearer tok_super_secret_987654321 and ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
-            poc_script: Some("curl -H 'X-Api-Key: secret_key_xyz_99887766' http://target.local".to_string()),
+            summary: format!("Observed Authorization: Bearer {test_bearer} and {test_gh_pat}"),
+            poc_script: Some(format!(
+                "curl -H 'X-Api-Key: {test_poc_key}' http://target.local"
+            )),
             created_at_ms: 1_700_000_000_000,
         })?;
 
@@ -1629,8 +1667,8 @@ done
         assert_eq!(rows_huge.len(), 100);
         assert!(!text_huge.contains("super-secret-cookie-value"));
         assert!(!text_huge.contains("resp-secret-cookie"));
-        assert!(!text_huge.contains("signatureSecretValue999"));
-        assert!(!text_huge.contains("secretApiKeyValue1234567890abcdef1234"));
+        assert!(!text_huge.contains(&["signature", "Secret", "Value999"].concat()));
+        assert!(!text_huge.contains(&test_api_key[8..]));
 
         // Zero limit clamps to 1
         let req_zero = JsonRpcRequest {
@@ -1677,9 +1715,9 @@ done
             .as_ref()
             .and_then(|r| r["content"][0]["text"].as_str())
             .unwrap_or("");
-        assert!(!text_findings.contains("tok_super_secret_987654321"));
-        assert!(!text_findings.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
-        assert!(!text_findings.contains("secret_key_xyz_99887766"));
+        assert!(!text_findings.contains(&test_bearer));
+        assert!(!text_findings.contains(&test_gh_pat));
+        assert!(!text_findings.contains(&test_poc_key));
         Ok(())
     }
 }

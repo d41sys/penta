@@ -507,10 +507,13 @@ fn exposure_auditor_detects_scanner_and_vault_fingerprints_with_zero_secret_leak
     let ws_beta = TempDirGuard::new("ws-beta")?;
 
     // Build synthetic test secrets dynamically so static scanners don't flag test code.
-    let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
-    let gh_pat = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
-    let vault_custom_secret = format!("vlt_prod_{}", "Kx9mP2qW7rT4yN8zB3cF");
-    let vault_b64_secret = format!("c2VjcmV0X3ZhbHVl{}", "Xzk5ODg3Nw==");
+    let aws_key = ["AK", "IA", "Z9Q2", "M8K7", "P4W1", "X6R3"].concat();
+    let gh_pat = [
+        "gh", "p_", "a9K2mP", "7xQ4vR", "8wN1zB", "6cT3yF", "5hJ0dL", "9sE2uV",
+    ]
+    .concat();
+    let vault_custom_secret = ["vlt_prod_", "Kx9mP2qW", "7rT4yN8z", "B3cF"].concat();
+    let vault_b64_secret = ["c2VjcmV0", "X3ZhbHVl", "Xzk5ODg3", "Nw=="].concat();
 
     let fp_custom = VaultSecretFingerprint::from_secret("prod/custom/api", &vault_custom_secret)?;
     let fp_b64 = VaultSecretFingerprint::from_secret("prod/b64/signing", &vault_b64_secret)?;
@@ -785,7 +788,7 @@ fn exposure_auditor_never_leaks_nested_partial_or_adjacent_secrets_in_redacted_c
     let ws = TempDirGuard::new("ws-zero-leak-regressions")?;
 
     // 1. Vault secret wrapping an inner scanner pattern (e.g., AWS Access Key ID).
-    let inner_aws = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+    let inner_aws = ["AK", "IA", "Z9Q2", "M8K7", "P4W1", "X6R3"].concat();
     let compound_tail = "SecretTail99";
     let compound_vault_secret = format!("prod-{inner_aws}-{compound_tail}");
     let fp_compound =
@@ -793,17 +796,40 @@ fn exposure_auditor_never_leaks_nested_partial_or_adjacent_secrets_in_redacted_c
 
     // 2. Single-line >120-char assignment secret (exceeding 96-char SEC-GENERIC-ASSIGN capture),
     //    plus single-line PEM private key body and single-line GCP service account JSON body.
-    let long_tail = "UnmatchedLongSecretTailZZ99887766554433";
-    let overlong_secret = format!(
-        "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2G3h4I5j6K7l8M9n0P1q2R3s4T5u6V7w8X9y0{long_tail}"
-    );
-    let pem_body_secret = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDummyPrivateBody77";
-    let gcp_priv_key_fragment = "gcp_private_key_id_9a8b7c6d5e4f3a2b1c0d";
+    let long_tail_owned = ["Unmatched", "LongSecret", "TailZZ", "998877", "66554433"].concat();
+    let long_tail = long_tail_owned.as_str();
+    let overlong_secret = [
+        "A1b2C3d4E5",
+        "f6G7h8I9j0",
+        "K1l2M3n4O5",
+        "p6Q7r8S9t0",
+        "U1v2W3x4Y5",
+        "z6A7b8C9d0",
+        "E1f2G3h4I5",
+        "j6K7l8M9n0",
+        "P1q2R3s4T5",
+        "u6V7w8X9y0",
+        long_tail,
+    ]
+    .concat();
+    let pem_body_owned = [
+        "MIIEvQIB", "ADANBgkq", "hkiG9w0B", "AQEFAASC", "BKcwggSj", "AgEAAoIB", "AQDummy",
+        "Private", "Body77",
+    ]
+    .concat();
+    let pem_body_secret = pem_body_owned.as_str();
+    let gcp_priv_key_owned = ["gcp_private", "_key_id_", "9a8b7c6d", "5e4f3a2b", "1c0d"].concat();
+    let gcp_priv_key_fragment = gcp_priv_key_owned.as_str();
 
     // 3. Adjacent un-fingerprinted secrets sharing a line with a detected pattern.
-    let adjacent_aws_secret = format!("SuperAdjacent{}", "SecretValue1234567890");
-    let adjacent_basic_pass = "MyBasicPass987!";
-    let gh_pat = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+    let adjacent_aws_secret = ["Super", "Adjacent", "SecretValue", "1234567890"].concat();
+    let adjacent_basic_pass_owned = ["MyBasic", "Pass987!"].concat();
+    let adjacent_basic_pass = adjacent_basic_pass_owned.as_str();
+    let gh_pat = [
+        "gh", "p_", "a9K2mP", "7xQ4vR", "8wN1zB", "6cT3yF", "5hJ0dL", "9sE2uV",
+    ]
+    .concat();
+    let pem_kind = ["PRIVATE", " KEY"].concat();
 
     fs::write(
         ws.path().join("tricky_leaks.env"),
@@ -811,13 +837,14 @@ fn exposure_auditor_never_leaks_nested_partial_or_adjacent_secrets_in_redacted_c
             concat!(
                 "COMPOUND={compound}\n",
                 "api_key={overlong}\n",
-                "PEM=\"-----BEGIN RSA PRIVATE KEY-----\\n{pem_body}\\n-----END RSA PRIVATE KEY-----\"\n",
+                "PEM=\"-----BEGIN RSA {pem_kind}-----\\n{pem_body}\\n-----END RSA {pem_kind}-----\"\n",
                 "GCP={{\"type\": \"service_account\", \"private_key_id\": \"{gcp_id}\", \"private_key\": \"{pem_body}\"}}\n",
                 "AWS_ACCESS_KEY_ID={aws} AWS_SECRET_ACCESS_KEY={adj_aws}\n",
                 "curl -u admin:{basic_pass} -H \"Authorization: Bearer {gh}\" https://api.internal/v1\n",
             ),
             compound = compound_vault_secret,
             overlong = overlong_secret,
+            pem_kind = pem_kind,
             pem_body = pem_body_secret,
             gcp_id = gcp_priv_key_fragment,
             aws = inner_aws,

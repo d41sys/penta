@@ -829,10 +829,44 @@ async fn forward_http_request(
             Err(_) => Vec::new(),
         }
     } else {
-        match resp_body.collect().await {
-            Ok(collected) => collected.to_bytes().to_vec(),
-            Err(_) => Vec::new(),
+        const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+        if resp_headers_map.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-length")
+                && v.trim()
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > MAX_PROXY_RESPONSE_BODY_BYTES as u64)
+        }) {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "upstream response body exceeded maximum allowed size of {MAX_PROXY_RESPONSE_BODY_BYTES} bytes"
+                ),
+            );
         }
+        let mut resp_body = resp_body;
+        let mut out = Vec::new();
+        while let Some(frame_res) = resp_body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        if out.len().saturating_add(data.len()) > MAX_PROXY_RESPONSE_BODY_BYTES {
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                &format!(
+                                    "upstream response body exceeded maximum allowed size of {MAX_PROXY_RESPONSE_BODY_BYTES} bytes"
+                                ),
+                            );
+                        }
+                        out.extend_from_slice(&data);
+                    }
+                }
+                Err(_) => {
+                    out.clear();
+                    break;
+                }
+            }
+        }
+        out
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     state.pipeline.record_egress_status(&host_port, status_code);

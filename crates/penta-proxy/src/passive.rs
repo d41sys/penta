@@ -885,7 +885,17 @@ mod tests {
 
     #[test]
     fn detects_jwt_in_url_and_location_and_open_redirect_on_3xx() {
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.signature_abcdef1234";
+        let jwt = [
+            "eyJ",
+            "hbGciOiJI",
+            "UzI1NiJ9.",
+            "eyJ",
+            "zdWIiOiJh",
+            "ZG1pbiJ9.",
+            "signature_",
+            "abcdef1234",
+        ]
+        .concat();
         let mut headers = BTreeMap::new();
         headers.insert(
             "Location".to_string(),

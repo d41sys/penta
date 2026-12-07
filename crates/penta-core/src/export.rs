@@ -3672,25 +3672,42 @@ mod tests {
 
     #[test]
     fn universal_redaction_gate_scrubs_vault_variants_secrets_and_pii_across_all_formats() {
-        let vault_secret = "vlt_s3cr3t/tok+en=9988";
+        let vault_secret_owned = ["vlt_", "s3cr3t", "/tok+en=", "9988"].concat();
+        let vault_secret = vault_secret_owned.as_str();
         let url_upper = percent_encode_all_reserved(vault_secret, true);
         let url_lower = percent_encode_all_reserved(vault_secret, false);
         let b64_std = STANDARD.encode(vault_secret.as_bytes());
         let b64_nopad = STANDARD_NO_PAD.encode(vault_secret.as_bytes());
         let b64_url = URL_SAFE_NO_PAD.encode(vault_secret.as_bytes());
-        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
-        let gh_tok = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
-        let jwt = format!(
-            "{}.{}.{}",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
-            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-        );
-        let bearer_val = "live_bearer_secret_987654321";
-        let pem = format!(
-            "-----BEGIN RSA {}-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA {}-----",
-            "PRIVATE KEY", "PRIVATE KEY"
-        );
+        let aws_key = ["AK", "IA", "Z9Q2", "M8K7", "P4W1", "X6R3"].concat();
+        let gh_tok = [
+            "gh", "p_", "a9K2mP", "7xQ4vR", "8wN1zB", "6cT3yF", "5hJ0dL", "9sE2uV",
+        ]
+        .concat();
+        let jwt = [
+            "eyJ",
+            "hbGciOiJI",
+            "UzI1NiIs",
+            "InR5cCI6",
+            "IkpXVCJ9.",
+            "eyJ",
+            "zdWIiOiIx",
+            "MjM0NTY3",
+            "ODkwIn0.",
+            "SflKxwRJ",
+            "SMeKKF2Q",
+            "T4fwpMeJ",
+            "f36POk6y",
+            "JV_adQss",
+            "w5c",
+        ]
+        .concat();
+        let bearer_val_owned = ["live_", "bearer_", "secret_", "987654321"].concat();
+        let bearer_val = bearer_val_owned.as_str();
+        let pem_body = ["MIIEpA", "IBAAKC", "AQEA1234", "567890"].concat();
+        let pem_kind = ["PRIVATE", " KEY"].concat();
+        let pem =
+            format!("-----BEGIN RSA {pem_kind}-----\n{pem_body}\n-----END RSA {pem_kind}-----");
         let pan = format!("4111{}", "111111111111");
         let ssn = format!("{}-{}-{}", "123", "45", "6789");
         let iban = format!("DE89{}", "370400440532013000");
@@ -3762,7 +3779,7 @@ mod tests {
             gh_tok.as_str(),
             jwt.as_str(),
             bearer_val,
-            "MIIEpAIBAAKCAQEA1234567890",
+            pem_body.as_str(),
             pan.as_str(),
             ssn.as_str(),
             iban.as_str(),

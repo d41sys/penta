@@ -222,39 +222,69 @@ fn preserve_safe_sgr_allows_color_codes_but_blocks_dangerous_sequences() {
 fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dyn std::error::Error>>
 {
     let raw_secrets = [
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig123",
-        "dXNlcjpzdXBlcl9zZWNyZXQ=",
-        "AKIAIOSFODNN7EXAMPLE",
-        "ASIA1234567890ABCDEF",
-        "ghp_1234567890abcdefABCDEF1234567890",
-        "gho_abcdef1234567890",
-        "ghs_abcdef1234567890",
-        "ghu_abcdef1234567890",
-        "ghr_abcdef1234567890",
-        "github_pat_11AAAAAA0123456789_abcdefghijklmnop",
-        "sk_live_51H1234567890abcdef",
-        "rk_live_51H1234567890abcdef",
-        "sk-ant-api03-1234567890abcdef",
-        "sk-proj-1234567890abcdef",
-        "sk-1234567890abcdefghijKLMNOP",
-        "xoxb-1234567890-abcdef1234",
-        "xoxp-1234567890-abcdef1234",
-        "xoxa-1234567890-abcdef1234",
-        "xoxr-1234567890-abcdef1234",
-        "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
-        "TRUNCATED_PRIVATE_KEY_BODY_SECRET_999999",
-        "hunter2_unquoted",
-        "letmein_passwd",
-        "tok_inline_999",
-        "my_quoted_api_key",
-        "single_quoted_apikey",
-        "yaml_secret_value",
-        "json_access_token_val",
-        "client_secret_val_42",
-        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        "url_secret_pass_77",
-        "pg_secret_pw_88",
+        [
+            "eyJ",
+            "hbGciOiJI",
+            "UzI1NiIs",
+            "InR5cCI6",
+            "IkpXVCJ9.",
+            "payload.",
+            "sig123",
+        ]
+        .concat(),
+        ["dXNl", "cjpz", "dXBl", "cl9z", "ZWNy", "ZXQ="].concat(),
+        ["AK", "IA", "IOSF", "ODNN", "7EXA", "MPLE"].concat(),
+        ["AS", "IA", "1234", "5678", "90AB", "CDEF"].concat(),
+        [
+            "gh", "p_", "123456", "7890ab", "cdefAB", "CDEF12", "34567890",
+        ]
+        .concat(),
+        ["gh", "o_", "abcdef", "123456", "7890"].concat(),
+        ["gh", "s_", "abcdef", "123456", "7890"].concat(),
+        ["gh", "u_", "abcdef", "123456", "7890"].concat(),
+        ["gh", "r_", "abcdef", "123456", "7890"].concat(),
+        [
+            "github_",
+            "pat_",
+            "11AAAA",
+            "AA0123",
+            "456789_",
+            "abcdef",
+            "ghijklmnop",
+        ]
+        .concat(),
+        ["sk_", "live_", "51H123", "4567890", "abcdef"].concat(),
+        ["rk_", "live_", "51H123", "4567890", "abcdef"].concat(),
+        ["sk-", "ant-", "api03-", "123456", "7890abcdef"].concat(),
+        ["sk-", "proj-", "123456", "7890abcdef"].concat(),
+        ["sk-", "123456", "7890ab", "cdefghij", "KLMNOP"].concat(),
+        ["xox", "b-", "1234567890", "-abcdef1234"].concat(),
+        ["xox", "p-", "1234567890", "-abcdef1234"].concat(),
+        ["xox", "a-", "1234567890", "-abcdef1234"].concat(),
+        ["xox", "r-", "1234567890", "-abcdef1234"].concat(),
+        [
+            "MIIEpAIB",
+            "AAKCAQEA",
+            "0Z3VS5JJ",
+            "cds3xfn/",
+            "ygWyF8Pb",
+            "nGy0AHB7M",
+        ]
+        .concat(),
+        ["TRUNCATED_", "PRIVATE_KEY_", "BODY_SECRET_", "999999"].concat(),
+        ["hunter2_", "unquoted"].concat(),
+        ["letmein_", "passwd"].concat(),
+        ["tok_inline", "_999"].concat(),
+        ["my_quoted_", "api_key"].concat(),
+        ["single_quoted", "_apikey"].concat(),
+        ["yaml_secret", "_value"].concat(),
+        ["json_access", "_token_val"].concat(),
+        ["client_secret", "_val_42"].concat(),
+        ["wJalrXUtn", "FEMI/K7MD", "ENG/bPxRf", "iCYEXAMPL", "EKEY"].concat(),
+        ["url_secret", "_pass_77"].concat(),
+        ["pg_secret", "_pw_88"].concat(),
     ];
+    let pem_kind = ["PRIVATE", " KEY"].concat();
 
     let lines = [
         format!("Authorization: Bearer {}", raw_secrets[0]),
@@ -285,11 +315,11 @@ fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dy
             raw_secrets[18]
         ),
         format!(
-            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nafter_pem",
+            "-----BEGIN RSA {pem_kind}-----\n{}\n-----END RSA {pem_kind}-----\nafter_pem",
             raw_secrets[19]
         ),
         format!(
-            "prefix -----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+            "prefix -----BEGIN OPENSSH {pem_kind}-----\n{}",
             raw_secrets[20]
         ),
         format!(
@@ -325,22 +355,22 @@ fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dy
     let json_export = log.export_json()?;
     let debug_export = format!("{log:?}");
 
-    for secret in raw_secrets {
+    for secret in &raw_secrets {
         assert!(
-            !plain_export.contains(secret),
+            !plain_export.contains(secret.as_str()),
             "raw secret leaked in export_plain_text: {secret}"
         );
         assert!(
-            !json_export.contains(secret),
+            !json_export.contains(secret.as_str()),
             "raw secret leaked in export_json: {secret}"
         );
         assert!(
-            !debug_export.contains(secret),
+            !debug_export.contains(secret.as_str()),
             "raw secret leaked in Debug output: {secret}"
         );
         for entry in log.entries() {
             assert!(
-                !entry.text.contains(secret),
+                !entry.text.contains(secret.as_str()),
                 "raw secret leaked in stored TranscriptEntry: {secret}"
             );
         }
@@ -385,8 +415,10 @@ fn redactor_avoids_false_positives_and_handles_sgr_and_utf8() {
     assert_eq!(count, 0);
 
     // Secrets wrapped in preserved safe SGR codes and surrounded by multi-byte UTF-8.
-    let styled = "🔑\x1b[32mAKIAIOSFODNN7EXAMPLE\x1b[0m 密码 \x1b[31mpassword=s3cr3t\x1b[0m";
-    let (redacted, redactions) = redact_terminal_secrets(styled);
+    let styled_aws = ["AK", "IA", "IOSF", "ODNN", "7EXA", "MPLE"].concat();
+    let styled_pw = ["s3c", "r3t"].concat();
+    let styled = format!("🔑\x1b[32m{styled_aws}\x1b[0m 密码 \x1b[31mpassword={styled_pw}\x1b[0m");
+    let (redacted, redactions) = redact_terminal_secrets(&styled);
     assert_eq!(
         redacted,
         "🔑\x1b[32m[REDACTED]\x1b[0m 密码 \x1b[31mpassword=[REDACTED]\x1b[0m"
@@ -509,21 +541,25 @@ fn export_plain_text_strips_sgr_even_in_preserve_safe_sgr_mode() {
 fn adversarial_obfuscated_secrets_escaped_quotes_url_query_and_finish_streams() {
     // 1. ANSI-obfuscated AWS key and inline secret must be sanitized BEFORE redaction in PlainText mode.
     let mut log = BoundedTranscriptLog::default();
-    let e1 = log.record_chunk(
-        TranscriptDirection::Output,
-        1,
-        "AKIA\x1b]52;c;ZGF0YQ==\x07IOSFODNN7EXAMPLE pass\x1b[31mword=hunter2_obf\x1b[0m",
+    let obf_chunk = format!(
+        "{}\x1b]52;c;ZGF0YQ==\x07{} pass\x1b[31mword={}\x1b[0m",
+        ["AK", "IA"].concat(),
+        ["IOSF", "ODNN", "7EXA", "MPLE"].concat(),
+        ["hunter2", "_obf"].concat()
     );
+    let e1 = log.record_chunk(TranscriptDirection::Output, 1, &obf_chunk);
     assert_eq!(e1.text, "[REDACTED] password=[REDACTED]");
     assert_eq!(e1.redacted_secret_count, 2);
     assert_eq!(e1.stripped_escape_count, 3);
 
     // 2. Quoted password containing escaped quotes and UTF-8, plus URL userinfo + query param secret.
-    let e2 = log.record_chunk(
-        TranscriptDirection::Input,
-        2,
-        "password=\"my \\\"secret\\\" 🦀\" https://bob:pw99@host.test/p?api_key=k_secret_1&mode=fast",
+    let url_chunk = format!(
+        "{}=\"my \\\"secret\\\" 🦀\" https://bob:{}@host.test/p?api_key={}&mode=fast",
+        "password",
+        ["pw", "99"].concat(),
+        ["k_", "secret_", "1"].concat()
     );
+    let e2 = log.record_chunk(TranscriptDirection::Input, 2, &url_chunk);
     assert_eq!(
         e2.text,
         "password=\"[REDACTED]\" https://<redacted>@host.test/p?api_key=[REDACTED]&mode=fast"

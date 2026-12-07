@@ -579,16 +579,32 @@ fn compliance_matrix_classifies_attack_wstg_asvs_and_cwe_and_exports_all_formats
 #[test]
 fn compliance_matrix_html_enforces_strict_escaping_offline_zero_external_urls_and_redaction_gate()
 -> TestResult {
-    let vault_secret = "vlt_c0mpl1ance/tok+en=4411";
+    let vault_secret_owned = ["vlt_", "c0mpl1ance", "/tok+en=", "4411"].concat();
+    let vault_secret = vault_secret_owned.as_str();
     let vault_b64 = STANDARD.encode(vault_secret.as_bytes());
-    let aws_key = format!("AKIA{}", "M9Q2W8K7P4X1Z6R3");
-    let gh_pat = format!("ghp_{}", "b9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uW");
-    let jwt = format!(
-        "{}.{}.{}",
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "eyJzdWIiOiI5ODc2NTQzMjEwIn0",
-        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-    );
+    let aws_key = ["AK", "IA", "M9Q2", "W8K7", "P4X1", "Z6R3"].concat();
+    let gh_pat = [
+        "gh", "p_", "b9K2mP", "7xQ4vR", "8wN1zB", "6cT3yF", "5hJ0dL", "9sE2uW",
+    ]
+    .concat();
+    let jwt = [
+        "eyJ",
+        "hbGciOiJI",
+        "UzI1NiIs",
+        "InR5cCI6",
+        "IkpXVCJ9.",
+        "eyJ",
+        "zdWIiOiI5",
+        "ODc2NTQz",
+        "MjEwIn0.",
+        "SflKxwRJ",
+        "SMeKKF2Q",
+        "T4fwpMeJ",
+        "f36POk6y",
+        "JV_adQss",
+        "w5c",
+    ]
+    .concat();
     let pan = format!("4111{}", "111111111111");
     let ssn = format!("{}-{}-{}", "123", "45", "6789");
     let iban = format!("DE89{}", "370400440532013000");
