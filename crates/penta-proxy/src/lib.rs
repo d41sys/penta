@@ -464,7 +464,9 @@ async fn forward_http_request(
         };
 
     let host_port = format!("{host}:{port}");
-    let decision = check_proxy_target(&state.policy, &host_port, &method_str);
+    let decision = state
+        .policy
+        .evaluate_http_request(&host_port, &path_and_query, &method_str);
     match decision {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -615,8 +617,11 @@ async fn forward_http_request(
     req_bytes = hook_req.body;
     full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
-    // Re-evaluate ScopePolicy (including passive_only_lock) after hook/rewrite/intercept mutations
-    match check_proxy_target(&state.policy, &host_port, &method_str) {
+    // Re-evaluate ScopePolicy (host, path rules, and passive_only_lock) after hook/rewrite/intercept mutations
+    match state
+        .policy
+        .evaluate_http_request(&host_port, &path_and_query, &method_str)
+    {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
@@ -674,6 +679,17 @@ async fn forward_http_request(
 
     if let Err(err) = egress::validate_request_target_path(&wire_path) {
         return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+
+    // Re-evaluate ScopePolicy on final wire path after any vault URL interpolation
+    match state
+        .policy
+        .evaluate_http_request(&host_port, &wire_path, &method_str)
+    {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return denied_response(&reason);
+        }
     }
 
     let upstream_proxy = match state.pipeline.select_upstream_proxy() {

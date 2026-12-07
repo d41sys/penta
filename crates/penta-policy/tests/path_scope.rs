@@ -131,15 +131,30 @@ fn normalizer_rejects_double_encoding_null_control_invalid_escapes_and_matrix_tr
         Err(PathNormalizationError::InvalidUtf8)
     );
 
-    // Tomcat/Spring dot-segment path parameter traversal
-    assert_eq!(
-        normalize_url_path("/api/v1/..;bypass/admin"),
-        Err(PathNormalizationError::PathParameterTraversal)
-    );
-    assert_eq!(
-        normalize_url_path("/api/v1/.;/users"),
-        Err(PathNormalizationError::PathParameterTraversal)
-    );
+    // Tomcat/Spring dot-segment, empty-base matrix parameter, and decoded '?'/'#' traversal
+    for param_traversal in [
+        "/api/v1/..;bypass/admin",
+        "/api/v1/.;/users",
+        "/api/v1/;/admin",
+        "/api/v1/;foo/admin",
+        "/api/v1/%3b/admin",
+        "/api/v1/%3bfoo/admin",
+        "/api/v1/;foo/%2e%2e/admin",
+        "/api/v1/..%3f/admin",
+        "/api/v1/..%23/admin",
+        "/api/v1/.%3f/admin",
+        "/api/v1/.%23/admin",
+        "/api/v1/%3f/admin",
+        "/api/v1/%23/admin",
+        "/api/v1/%2e%2e%3f/admin",
+        "/api/v1/%2e%2e%23/admin",
+    ] {
+        assert_eq!(
+            normalize_url_path(param_traversal),
+            Err(PathNormalizationError::PathParameterTraversal),
+            "expected PathParameterTraversal for `{param_traversal}`"
+        );
+    }
 
     assert_eq!(
         normalize_url_path(""),
@@ -210,6 +225,15 @@ fn path_allowlist_enforces_segment_boundaries_case_and_traversal_defense() {
         "https://app.example.com/api/v1/us\ters",
         "https://app.example.com/api/v1/%zz",
         "https://app.example.com/api/v1/..;foo/admin",
+        "https://app.example.com/api/v1/;/admin",
+        "https://app.example.com/api/v1/%3b/admin",
+        "https://app.example.com/api/v1/;foo/admin",
+        "https://app.example.com/api/v1/%3bfoo/admin",
+        "https://app.example.com/api/v1/;foo/%2e%2e/admin",
+        "https://app.example.com/api/v1/..%3f/admin",
+        "https://app.example.com/api/v1/..%23/admin",
+        "https://app.example.com/api/v1/%3f/admin",
+        "https://app.example.com/api/v1/%23/admin",
         "https://app.example.com/api/v1/%c0%afadmin",
     ] {
         assert!(
@@ -271,6 +295,15 @@ fn deny_paths_take_precedence_over_allow_paths_and_resist_case_and_matrix_bypass
         "https://app.example.com/api/v1/users/%2e%2e/admin",
         "https://app.example.com/api/v1/admin;jsessionid=xyz/keys",
         "https://app.example.com/api/v1/admin%3f/keys",
+        "https://app.example.com/api/v1/;/admin",
+        "https://app.example.com/api/v1/%3b/admin",
+        "https://app.example.com/api/v1/;foo/admin",
+        "https://app.example.com/api/v1/%3bfoo/admin",
+        "https://app.example.com/api/v1/;foo/%2e%2e/admin",
+        "https://app.example.com/api/v1/..%3f/admin",
+        "https://app.example.com/api/v1/..%23/admin",
+        "https://app.example.com/api/v1/%3f/admin",
+        "https://app.example.com/api/v1/%23/admin",
     ] {
         assert!(
             matches!(

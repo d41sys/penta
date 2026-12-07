@@ -97,7 +97,7 @@ pub enum PathNormalizationError {
 /// Fails closed on overlong inputs (`> MAX_SCOPE_PATH_BYTES`), NUL bytes (`\0` / `%00`),
 /// ASCII control characters, invalid/truncated `%XX` escapes, double-percent encoding
 /// (`%252e`, `%252f`, `%255c`, `%25%32%65`, etc.), invalid/overlong UTF-8 (`%c0%af`),
-/// and Tomcat/Spring `;` dot-segment traversal (`..;foo`, `.;bar`).
+/// and Tomcat/Spring `;` or encoded `?`/`#` empty-base/dot-segment traversal (`..;foo`, `.;bar`, `;foo`, `..%3f`, `..%23`).
 /// Resolves `.`, `..`, `%2e`/`%2E`, `%2f`/`%2F`, `%5c`/`%5C`, repeated slashes (`//`),
 /// and backslashes (`\`) into a canonical segment-clean path.
 pub fn normalize_url_path(raw_path: &str) -> Result<CanonicalPath, PathNormalizationError> {
@@ -213,9 +213,9 @@ fn canonicalize_path_slice(
             }
             continue;
         }
-        if seg.contains(';') {
-            let base = seg.split(';').next().unwrap_or("");
-            if base == "." || base == ".." {
+        if seg.contains([';', '?', '#']) {
+            let base = strip_segment_matrix_suffix(seg);
+            if base.is_empty() || base == "." || base == ".." {
                 return Err(PathNormalizationError::PathParameterTraversal);
             }
         }

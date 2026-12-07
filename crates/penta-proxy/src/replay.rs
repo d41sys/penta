@@ -204,7 +204,7 @@ pub async fn replay_with_options(
             "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
             _ => ActionRisk::Active,
         };
-        match policy.evaluate_host(&orig_host_port, initial_risk) {
+        match policy.evaluate_url(&req.url, initial_risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -302,7 +302,7 @@ pub async fn replay_with_options(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    match policy.evaluate_host(&host_port, risk) {
+    match policy.evaluate_url(wire_url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return Err(ReplayError::PolicyDenied(reason));
