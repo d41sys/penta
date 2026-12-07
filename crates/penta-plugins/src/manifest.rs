@@ -2,7 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum accepted byte size for a `plugin.yaml` manifest (1 MiB).
+pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Maximum accepted byte size for a plugin `GUIDE.md` file (2 MiB).
+pub const MAX_PLUGIN_GUIDE_BYTES: u64 = 2 * 1024 * 1024;
 
 use penta_policy::ActionRisk;
 use serde::{Deserialize, Serialize};
@@ -349,15 +356,71 @@ fn resolve_contained_guide_path(
     Ok(canonical_guide)
 }
 
+fn resolve_contained_manifest_path(canonical_dir: &Path) -> Result<PathBuf, ManifestError> {
+    let candidate = canonical_dir.join("plugin.yaml");
+    let meta = fs::symlink_metadata(&candidate)?;
+    if meta.file_type().is_symlink() {
+        return Err(ManifestError::Invalid {
+            id: "<unknown>".to_string(),
+            reason: "plugin.yaml must not traverse or point through a symlink".to_string(),
+        });
+    }
+    let canonical_manifest = fs::canonicalize(&candidate)?;
+    if !canonical_manifest.starts_with(canonical_dir) || canonical_manifest == canonical_dir {
+        return Err(ManifestError::Invalid {
+            id: "<unknown>".to_string(),
+            reason: "plugin.yaml resolves outside plugin directory".to_string(),
+        });
+    }
+    if !canonical_manifest.is_file() {
+        return Err(ManifestError::Invalid {
+            id: "<unknown>".to_string(),
+            reason: "plugin.yaml must be a regular file".to_string(),
+        });
+    }
+    Ok(canonical_manifest)
+}
+
+fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+    id: &str,
+    label: &str,
+) -> Result<String, ManifestError> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(ManifestError::Invalid {
+            id: id.to_string(),
+            reason: format!("{label} exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+    String::from_utf8(buf)
+        .map_err(|err| ManifestError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+}
+
 impl PluginManifest {
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<(Self, String), ManifestError> {
         let dir = dir.as_ref();
         let canonical_dir = fs::canonicalize(dir)?;
-        let raw = fs::read_to_string(canonical_dir.join("plugin.yaml"))?;
+        let canonical_manifest = resolve_contained_manifest_path(&canonical_dir)?;
+        let raw = read_bounded_utf8_file(
+            &canonical_manifest,
+            MAX_PLUGIN_MANIFEST_BYTES,
+            "<unknown>",
+            "plugin.yaml",
+        )?;
         let manifest: Self = serde_yaml_ng::from_str(&raw)?;
         manifest.validate()?;
         let canonical_guide = resolve_contained_guide_path(&canonical_dir, &manifest)?;
-        let guide = fs::read_to_string(&canonical_guide)?;
+        let guide = read_bounded_utf8_file(
+            &canonical_guide,
+            MAX_PLUGIN_GUIDE_BYTES,
+            &manifest.id,
+            "guide",
+        )?;
         Ok((manifest, guide))
     }
 
@@ -516,6 +579,104 @@ impl PluginManifest {
                 reason,
             }
         })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("penta-manifest-{label}-{nanos}-{seq}"))
+    }
+
+    const VALID_PLUGIN_YAML: &str = r#"apiVersion: penta/v1
+id: sample-tool
+name: Sample Tool
+version: 1.0.0
+summary: Minimal test plugin manifest
+license: MIT
+risk: passive
+runtime:
+  tier: 1
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: sample-tool
+    artifacts:
+      linux-amd64:
+        url: https://example.com/releases/sample-tool.tar.gz
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+guide: GUIDE.md
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_dir_rejects_symlink_escaping_plugin_yaml() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_tmp("symlink-manifest");
+        let outside = unique_tmp("symlink-manifest-outside");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&outside)?;
+
+        let outside_yaml = outside.join("plugin.yaml");
+        fs::write(&outside_yaml, VALID_PLUGIN_YAML)?;
+        fs::write(dir.join("GUIDE.md"), "# Guide\n")?;
+        symlink(&outside_yaml, dir.join("plugin.yaml"))?;
+
+        let res = PluginManifest::load_from_dir(&dir);
+        assert!(
+            matches!(res, Err(ManifestError::Invalid { .. })),
+            "symlinked plugin.yaml escaping plugin dir must be rejected, got: {res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn load_from_dir_rejects_oversized_manifest_and_guide() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Oversized plugin.yaml (> 1 MiB)
+        let manifest_dir = unique_tmp("oversized-manifest");
+        fs::create_dir_all(&manifest_dir)?;
+        let mut big_yaml = VALID_PLUGIN_YAML.as_bytes().to_vec();
+        big_yaml.resize(usize::try_from(MAX_PLUGIN_MANIFEST_BYTES)? + 16, b' ');
+        fs::write(manifest_dir.join("plugin.yaml"), big_yaml)?;
+        fs::write(manifest_dir.join("GUIDE.md"), "# Guide\n")?;
+        let res = PluginManifest::load_from_dir(&manifest_dir);
+        assert!(
+            matches!(res, Err(ManifestError::Invalid { .. })),
+            "oversized plugin.yaml must be rejected, got: {res:?}"
+        );
+
+        // Oversized GUIDE.md (> 2 MiB)
+        let guide_dir = unique_tmp("oversized-guide");
+        fs::create_dir_all(&guide_dir)?;
+        fs::write(guide_dir.join("plugin.yaml"), VALID_PLUGIN_YAML)?;
+        let big_guide = vec![b'A'; usize::try_from(MAX_PLUGIN_GUIDE_BYTES)? + 16];
+        fs::write(guide_dir.join("GUIDE.md"), big_guide)?;
+        let guide_res = PluginManifest::load_from_dir(&guide_dir);
+        assert!(
+            matches!(guide_res, Err(ManifestError::Invalid { .. })),
+            "oversized GUIDE.md must be rejected, got: {guide_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&manifest_dir);
+        let _ = fs::remove_dir_all(&guide_dir);
         Ok(())
     }
 }

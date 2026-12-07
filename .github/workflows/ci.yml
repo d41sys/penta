@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/full-security-workbench]
   pull_request:
-    branches: [main]
+    branches: [main, feat/full-security-workbench]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -47,8 +47,8 @@ jobs:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: "npm"
@@ -64,21 +64,60 @@ jobs:
       - name: Production build (Vite)
         run: npm run build
 
+  desktop-tauri:
+    name: Desktop Tauri Rust (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux Tauri v2 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+      - name: Check formatting
+        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Test desktop Tauri crate
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
   security-audit:
     name: Security & Spec Hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify all 6 starter plugin manifests, beginner guides, and registry
+      - uses: actions/checkout@v7
+      - name: Verify all 14 plugins, beginner guides, and registry alignment
         run: |
           test -f registry/registry.json
           count=0
           for dir in examples/plugins/*; do
+            test -d "$dir" || continue
             test -f "$dir/plugin.yaml"
             test -f "$dir/GUIDE.md"
             count=$((count + 1))
           done
-          test "$count" -ge 6
+          test "$count" -ge 14
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          registry = json.loads(pathlib.Path("registry/registry.json").read_text(encoding="utf-8"))
+          plugins = registry.get("plugins", [])
+          if len(plugins) < 14:
+              sys.exit(f"expected at least 14 registry plugins, found {len(plugins)}")
+          for entry in plugins:
+              pid = entry["id"]
+              plugin_dir = pathlib.Path("examples/plugins") / pid
+              for required in ("plugin.yaml", "GUIDE.md"):
+                  if not (plugin_dir / required).is_file():
+                      sys.exit(f"missing {plugin_dir / required} for registry plugin '{pid}'")
+          PY
       - name: Verify Tauri v2 strict CSP configuration
         run: |
           grep -q '"csp":' apps/desktop/src-tauri/tauri.conf.json

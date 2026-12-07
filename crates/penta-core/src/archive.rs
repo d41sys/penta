@@ -138,8 +138,10 @@ pub fn export_workspace_archive(
     output_tar_gz: &Path,
     created_at_ms: i64,
 ) -> Result<ArchiveSummary, ArchiveError> {
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut digests = BTreeMap::new();
+    // Pass 1: walk canonical entries in deterministic path order and compute streaming BLAKE3
+    // digests + byte sizes without buffering file contents in memory.
+    let mut entries: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    let mut digests: BTreeMap<String, String> = BTreeMap::new();
 
     for name in ["workspace.sqlite", "workspace.db", "notes.md", "penta.yaml"] {
         let full = workspace_dir.join(name);
@@ -147,9 +149,9 @@ pub fn export_workspace_archive(
             if matches!(name, "workspace.sqlite" | "workspace.db") {
                 checkpoint_sqlite_wal_if_present(&full);
             }
-            let bytes = fs::read(&full)?;
-            digests.insert(name.to_string(), blake3::hash(&bytes).to_hex().to_string());
-            files.insert(name.to_string(), bytes);
+            let (size, digest) = hash_file_streaming(&full)?;
+            digests.insert(name.to_string(), digest);
+            entries.insert(name.to_string(), (full, size));
         }
     }
 
@@ -172,9 +174,9 @@ pub fn export_workspace_archive(
                 }
                 let rel = format!("blobs/{pref_name}/{fname}");
                 validate_archive_rel_path(Path::new(&rel), false)?;
-                let bytes = fs::read(&e_path)?;
-                digests.insert(rel.clone(), blake3::hash(&bytes).to_hex().to_string());
-                files.insert(rel, bytes);
+                let (size, digest) = hash_file_streaming(&e_path)?;
+                digests.insert(rel.clone(), digest);
+                entries.insert(rel, (e_path, size));
             }
         }
     }
@@ -191,6 +193,9 @@ pub fn export_workspace_archive(
     {
         fs::create_dir_all(parent)?;
     }
+
+    // Pass 2: write manifest.json, then stream each file directly into the tar.gz archive while
+    // re-checking symlink status, byte length, and BLAKE3 digest so concurrent mutations fail closed.
     let out_file = File::create(output_tar_gz)?;
     let encoder = GzBuilder::new()
         .mtime(0)
@@ -199,8 +204,18 @@ pub fn export_workspace_archive(
     let mut builder = tar::Builder::new(encoder);
 
     append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
-    for (rel, data) in &files {
-        append_bytes(&mut builder, rel, data)?;
+    for (rel, (disk_path, expected_size)) in &entries {
+        let expected_digest = manifest
+            .file_digests
+            .get(rel)
+            .ok_or_else(|| ArchiveError::MissingEntry(rel.clone()))?;
+        append_file_streaming(
+            &mut builder,
+            rel,
+            disk_path,
+            *expected_size,
+            expected_digest,
+        )?;
     }
     let gz = builder.into_inner()?;
     gz.finish()?;
@@ -209,7 +224,7 @@ pub fn export_workspace_archive(
 
     Ok(ArchiveSummary {
         archive_path: output_tar_gz.display().to_string(),
-        file_count: files.len(),
+        file_count: entries.len(),
         total_bytes,
         archive_blake3,
     })
@@ -852,6 +867,39 @@ fn hash_file_streaming(path: &Path) -> Result<(u64, String), ArchiveError> {
     Ok((total, hasher.finalize().to_hex().to_string()))
 }
 
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    bytes_read: u64,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            bytes_read: 0,
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        self.hasher.finalize().to_hex().to_string()
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self
+                .bytes_read
+                .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        }
+        Ok(n)
+    }
+}
+
 fn append_bytes<W: std::io::Write>(
     builder: &mut tar::Builder<W>,
     rel_path: &str,
@@ -866,6 +914,53 @@ fn append_bytes<W: std::io::Write>(
     header.set_mtime(0);
     header.set_cksum();
     builder.append_data(&mut header, rel_path, data)?;
+    Ok(())
+}
+
+fn append_file_streaming<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    rel_path: &str,
+    disk_path: &Path,
+    expected_size: u64,
+    expected_digest: &str,
+) -> Result<(), ArchiveError> {
+    let meta = fs::symlink_metadata(disk_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(ArchiveError::SymlinkDetected(
+            disk_path.display().to_string(),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(ArchiveError::UnsafePath(disk_path.display().to_string()));
+    }
+    let file = File::open(disk_path)?;
+    let actual_len = file.metadata()?.len();
+    if actual_len != expected_size {
+        return Err(ArchiveError::Io(io::Error::other(format!(
+            "file '{rel_path}' changed size during archive export (expected {expected_size} bytes, found {actual_len})"
+        ))));
+    }
+    let mut reader = HashingReader::new(file);
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(expected_size);
+    header.set_mode(0o600);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_cksum();
+    builder.append_data(&mut header, rel_path, &mut reader)?;
+    if reader.bytes_read != expected_size {
+        return Err(ArchiveError::Io(io::Error::other(format!(
+            "file '{rel_path}' read length mismatch during archive export (expected {expected_size} bytes, read {})",
+            reader.bytes_read
+        ))));
+    }
+    if reader.finalize_hex() != expected_digest {
+        return Err(ArchiveError::ChecksumMismatch {
+            path: rel_path.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -1296,6 +1391,72 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_export_skips_blob_symlinks_and_is_deterministic_across_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let src = unique_tmp("stream-blobs-src");
+        let outside = unique_tmp("stream-blobs-outside");
+        let tar_a = unique_tmp("stream-blobs-a.tar.gz");
+        let tar_b = unique_tmp("stream-blobs-b.tar.gz");
+        let dst = unique_tmp("stream-blobs-dst");
+
+        fs::create_dir_all(src.join("blobs/aa"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("leak.bin"), b"OUTSIDE-BLOB-SECRET")?;
+
+        // Multi-chunk (> 64 KiB) payload exercises streaming across multiple read buffers.
+        let large_blob: Vec<u8> = (0..(150 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        fs::write(src.join("blobs/aa/largeblob"), &large_blob)?;
+        fs::write(src.join("notes.md"), b"streaming notes\n")?;
+        // Symlinks under blobs/ (both direct file symlink and symlinked prefix dir) must be skipped.
+        symlink(outside.join("leak.bin"), src.join("blobs/aa/linkedblob"))?;
+        symlink(&outside, src.join("blobs/bb"))?;
+
+        let sum_a = export_workspace_archive(&src, &tar_a, 777)?;
+        let sum_b = export_workspace_archive(&src, &tar_b, 777)?;
+        assert_eq!(sum_a.file_count, 2);
+        assert_eq!(
+            sum_a.archive_blake3, sum_b.archive_blake3,
+            "streaming export must remain byte-for-byte deterministic"
+        );
+
+        let report = verify_workspace_archive(&tar_a)?;
+        assert!(report.valid);
+        assert_eq!(
+            report.verified_files,
+            vec!["blobs/aa/largeblob".to_string(), "notes.md".to_string()]
+        );
+
+        let restored = restore_workspace_archive(&tar_a, &dst)?;
+        assert_eq!(restored.file_count, 2);
+        assert_eq!(fs::read(dst.join("blobs/aa/largeblob"))?, large_blob);
+        assert!(!dst.join("blobs/aa/linkedblob").exists());
+        assert!(!dst.join("blobs/bb").exists());
+
+        // Also ensure a symlinked top-level blobs/ directory is never traversed.
+        let sym_root_src = unique_tmp("stream-symroot-src");
+        let sym_root_tar = unique_tmp("stream-symroot.tar.gz");
+        fs::create_dir_all(&sym_root_src)?;
+        fs::write(sym_root_src.join("notes.md"), b"only note")?;
+        symlink(&outside, sym_root_src.join("blobs"))?;
+        let sym_root_sum = export_workspace_archive(&sym_root_src, &sym_root_tar, 888)?;
+        assert_eq!(sym_root_sum.file_count, 1);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&sym_root_src);
+        let _ = fs::remove_file(&tar_a);
+        let _ = fs::remove_file(&tar_b);
+        let _ = fs::remove_file(&sym_root_tar);
         Ok(())
     }
 }

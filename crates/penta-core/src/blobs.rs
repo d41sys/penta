@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -98,7 +98,36 @@ impl BlobStore {
     /// Read raw bytes by BLAKE3 digest and verify integrity on read.
     pub fn get(&self, hash: &str) -> Result<Vec<u8>, BlobError> {
         let target = self.path_for_hash(hash)?;
-        let bytes = fs::read(&target)?;
+        if let Some(parent) = target.parent() {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+                return Err(BlobError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "blob prefix directory for '{hash}' must be a regular directory, not a symlink"
+                    ),
+                )));
+            }
+        }
+        let meta = fs::symlink_metadata(&target)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(BlobError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob '{hash}' must be a regular file, not a symlink"),
+            )));
+        }
+        let file = fs::File::open(&target)?;
+        let read_limit = u64::try_from(self.max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut bytes = Vec::new();
+        file.take(read_limit).read_to_end(&mut bytes)?;
+        if bytes.len() > self.max_bytes {
+            return Err(BlobError::TooLarge {
+                size: bytes.len(),
+                limit: self.max_bytes,
+            });
+        }
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != hash {
             return Err(BlobError::IntegrityMismatch {
@@ -294,6 +323,72 @@ mod tests {
         assert_eq!(store.get(&only_hash)?, *payload);
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn get_rejects_oversized_blob_on_disk() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("oversized-read");
+        let payload = vec![b'X'; 32];
+        let hash = blake3::hash(&payload).to_hex().to_string();
+
+        let writer_store = BlobStore::open(&dir)?.with_max_bytes(64);
+        let stored_hash = writer_store.put(&payload)?;
+        assert_eq!(stored_hash, hash);
+
+        let tight_store = BlobStore::open(&dir)?.with_max_bytes(16);
+        assert!(matches!(
+            tight_store.get(&hash),
+            Err(BlobError::TooLarge {
+                size: 17,
+                limit: 16
+            })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_rejects_symlinked_blob_and_prefix_dir() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_tmp("symlink-read");
+        let outside = unique_tmp("symlink-read-outside");
+        fs::create_dir_all(&outside)?;
+        let store = BlobStore::open(&dir)?;
+
+        // Case 1: Symlinked blob file pointing outside the store.
+        let payload = b"secret-outside-blob";
+        let hash = blake3::hash(payload).to_hex().to_string();
+        let outside_file = outside.join(&hash);
+        fs::write(&outside_file, payload)?;
+        let prefix_dir = dir.join(&hash[..2]);
+        fs::create_dir_all(&prefix_dir)?;
+        symlink(&outside_file, prefix_dir.join(&hash))?;
+        assert!(matches!(
+            store.get(&hash),
+            Err(BlobError::Io(ref err)) if err.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Case 2: Symlinked prefix directory pointing outside the store.
+        let payload2 = b"secret-outside-prefix";
+        let hash2 = blake3::hash(payload2).to_hex().to_string();
+        let outside_prefix = outside.join("prefix-dir");
+        fs::create_dir_all(&outside_prefix)?;
+        fs::write(outside_prefix.join(&hash2), payload2)?;
+        let prefix_dir2 = dir.join(&hash2[..2]);
+        if !prefix_dir2.exists() {
+            symlink(&outside_prefix, &prefix_dir2)?;
+            assert!(matches!(
+                store.get(&hash2),
+                Err(BlobError::Io(ref err)) if err.kind() == io::ErrorKind::InvalidData
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
         Ok(())
     }
 }

@@ -1,8 +1,11 @@
 //! Portable engagement workspace folder management (`penta.yaml`, `notes.md`, `findings/*.md`).
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+/// Maximum accepted byte size for a workspace `penta.yaml` manifest (1 MiB).
+pub const MAX_WORKSPACE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 use serde::{Deserialize, Serialize};
 
@@ -116,7 +119,40 @@ pub fn init_workspace_with_passive_lock(
 }
 
 pub fn load_manifest(layout: &WorkspaceLayout) -> io::Result<WorkspaceManifest> {
-    let raw = fs::read_to_string(&layout.config_file)?;
+    let meta = fs::symlink_metadata(&layout.config_file)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' must not be a symlink",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' must be a regular file",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    let file = fs::File::open(&layout.config_file)?;
+    let mut buf = Vec::new();
+    file.take(MAX_WORKSPACE_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_WORKSPACE_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "workspace manifest '{}' exceeds maximum size of {MAX_WORKSPACE_MANIFEST_BYTES} bytes",
+                layout.config_file.display()
+            ),
+        ));
+    }
+    let raw =
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     serde_yaml_ng::from_str(&raw).map_err(io::Error::other)
 }
 
@@ -270,6 +306,57 @@ plugins: []
         assert!(manifest.scope.passive_only_lock);
         assert!(manifest.scope.allow_loopback_lab);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn load_manifest_rejects_oversized_file() -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-oversized-{nanos}"));
+        let layout = init_workspace(&dir, "oversized-lab", &["127.0.0.1:8080".to_string()])?;
+
+        let oversized = vec![b'#'; usize::try_from(MAX_WORKSPACE_MANIFEST_BYTES)? + 16];
+        fs::write(&layout.config_file, oversized)?;
+        let err = load_manifest(&layout);
+        assert!(
+            matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "expected InvalidData for oversized penta.yaml, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-symlink-{nanos}"));
+        let outside = std::env::temp_dir().join(format!("penta-ws-symlink-out-{nanos}"));
+        fs::create_dir_all(&outside)?;
+        let layout = init_workspace(&dir, "symlink-lab", &["127.0.0.1:8080".to_string()])?;
+
+        let outside_yaml = outside.join("external-penta.yaml");
+        fs::copy(&layout.config_file, &outside_yaml)?;
+        fs::remove_file(&layout.config_file)?;
+        symlink(&outside_yaml, &layout.config_file)?;
+
+        let err = load_manifest(&layout);
+        assert!(
+            matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "expected InvalidData for symlinked penta.yaml, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
         Ok(())
     }
 }
