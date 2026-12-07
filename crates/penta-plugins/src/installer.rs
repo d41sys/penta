@@ -1,20 +1,22 @@
 //! Real JIT plugin downloader, Ed25519 + SHA-256 verifier, zip-slip-proof archive extractor,
 //! and OS-sandboxed Tier-1 executor with Luau output parsing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use penta_core::{Actor, EventBus, EventKind};
 use penta_policy::{
-    SandboxBackend, SandboxProfile, ScopePolicy, run_sandboxed_command, verify_ed25519_hex,
+    ActionRisk, PinnedResolver, SandboxBackend, SandboxProfile, ScopePolicy, run_sandboxed_command,
+    verify_ed25519_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
 
 use crate::luau::run_sandboxed_parser;
 use crate::manifest::PluginManifest;
@@ -23,6 +25,8 @@ use crate::runner::{RunnerError, render_and_gate_action_args};
 
 /// Maximum compressed artifact download size (128 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of HTTP redirects followed when downloading an artifact.
+pub const MAX_ARTIFACT_REDIRECTS: usize = 5;
 /// Maximum number of entries allowed inside a plugin archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 4_096;
 /// Maximum uncompressed size of any single extracted file (64 MiB).
@@ -108,23 +112,199 @@ pub fn verify_and_load_signed_registry(
     Ok(reg)
 }
 
-/// Download a plugin artifact over HTTPS (or loopback HTTP for local tests), streaming chunks
-/// with incremental size enforcement before SHA-256 verification and bounded archive extraction.
+/// Download policy controlling whether loopback HTTP endpoints (`127.0.0.1`, `[::1]`, `localhost`)
+/// are permitted for local test harnesses. Defaults to strict HTTPS + public-IP-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArtifactDownloadPolicy {
+    allow_loopback: bool,
+}
+
+impl ArtifactDownloadPolicy {
+    /// Strict production policy: HTTPS only, public routable IPs only, no loopback or private IPs.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            allow_loopback: false,
+        }
+    }
+
+    /// Loopback test/lab policy: permits `http://` and `https://` to loopback hosts (`127.0.0.1`,
+    /// `[::1]`, `localhost`) while still rejecting non-loopback HTTP, HTTPS-to-HTTP downgrades,
+    /// private/link-local/metadata IPs, IPv4-mapped IPv6 literals, and URL userinfo credentials.
+    #[must_use]
+    pub const fn allowing_loopback() -> Self {
+        Self {
+            allow_loopback: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_loopback(self) -> bool {
+        self.allow_loopback
+    }
+}
+
+/// Download a plugin artifact over strict HTTPS from a public routable host, enforcing bounded
+/// redirect re-validation (max 5 hops), dial-time DNS pinning per hop, and streaming size caps
+/// before SHA-256 verification and bounded archive extraction.
 pub async fn install_artifact_from_url(
     url: &str,
     expected_sha256: &str,
     dest_dir: &Path,
     entrypoint_name: &str,
 ) -> Result<InstalledArtifact, InstallError> {
-    let parsed = validate_artifact_url(url)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("Penta-JIT-Installer/0.2")
-        .build()?;
-    let resp = client.get(parsed).send().await?.error_for_status()?;
-    let bytes = read_response_bounded(resp, MAX_ARTIFACT_BYTES).await?;
+    install_artifact_from_url_with_policy(
+        url,
+        expected_sha256,
+        dest_dir,
+        entrypoint_name,
+        ArtifactDownloadPolicy::strict(),
+    )
+    .await
+}
 
-    install_artifact_bytes(url, &bytes, expected_sha256, dest_dir, entrypoint_name)
+/// Download a plugin artifact using an explicit [`ArtifactDownloadPolicy`].
+///
+/// Production callers should use [`install_artifact_from_url`]; [`ArtifactDownloadPolicy::allowing_loopback`]
+/// is intended only for local test harnesses.
+pub async fn install_artifact_from_url_with_policy(
+    url: &str,
+    expected_sha256: &str,
+    dest_dir: &Path,
+    entrypoint_name: &str,
+    download_policy: ArtifactDownloadPolicy,
+) -> Result<InstalledArtifact, InstallError> {
+    let resolver = PinnedResolver::from_system().map_err(|e| {
+        InstallError::InsecureUrl(format!("failed to initialize DNS resolver: {e}"))
+    })?;
+
+    let mut current_url = validate_artifact_url_with_policy(url, download_policy)?;
+    let mut visited = HashSet::new();
+    visited.insert(canonical_redirect_key(&current_url));
+    let mut hops: usize = 0;
+
+    loop {
+        let (bare_host, pinned_addr) =
+            resolve_and_pin_artifact_host(&resolver, &current_url, download_policy).await?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent("Penta-JIT-Installer/0.2")
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(&bare_host, pinned_addr)
+            .build()?;
+
+        let resp = client.get(current_url.clone()).send().await?;
+        if resp.status().is_redirection() {
+            if hops >= MAX_ARTIFACT_REDIRECTS {
+                return Err(InstallError::InsecureUrl(format!(
+                    "artifact download exceeded maximum redirect limit ({MAX_ARTIFACT_REDIRECTS} hops)"
+                )));
+            }
+            let location_header =
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .ok_or_else(|| {
+                        InstallError::InsecureUrl(format!(
+                            "redirect response ({}) from '{current_url}' missing Location header",
+                            resp.status()
+                        ))
+                    })?;
+            let location_str = location_header.to_str().map_err(|_| {
+                InstallError::InsecureUrl(format!(
+                    "redirect response from '{current_url}' contained non-ASCII Location header"
+                ))
+            })?;
+            let location_trimmed = location_str.trim();
+            if location_trimmed.is_empty() {
+                return Err(InstallError::InsecureUrl(format!(
+                    "redirect response from '{current_url}' contained empty Location header"
+                )));
+            }
+
+            let next_url = current_url.join(location_trimmed).map_err(|e| {
+                InstallError::InsecureUrl(format!(
+                    "invalid redirect Location '{location_trimmed}' from '{current_url}': {e}"
+                ))
+            })?;
+            if current_url.scheme() == "https" && next_url.scheme() != "https" {
+                return Err(InstallError::InsecureUrl(format!(
+                    "HTTPS downgrade redirect from '{current_url}' to '{next_url}' is forbidden"
+                )));
+            }
+            let validated_next =
+                validate_artifact_url_with_policy(next_url.as_str(), download_policy)?;
+            if !visited.insert(canonical_redirect_key(&validated_next)) {
+                return Err(InstallError::InsecureUrl(format!(
+                    "redirect loop detected targeting '{validated_next}'"
+                )));
+            }
+            hops += 1;
+            current_url = validated_next;
+            continue;
+        }
+
+        let resp = resp.error_for_status()?;
+        let bytes = read_response_bounded(resp, MAX_ARTIFACT_BYTES).await?;
+        let source_name =
+            if detect_artifact_format(current_url.as_str()) != ArtifactFormat::RawBinary {
+                current_url.as_str()
+            } else {
+                url
+            };
+        return install_artifact_bytes(
+            source_name,
+            &bytes,
+            expected_sha256,
+            dest_dir,
+            entrypoint_name,
+        );
+    }
+}
+
+fn canonical_redirect_key(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    normalized.to_string()
+}
+
+async fn resolve_and_pin_artifact_host(
+    resolver: &PinnedResolver,
+    parsed: &Url,
+    download_policy: ArtifactDownloadPolicy,
+) -> Result<(String, SocketAddr), InstallError> {
+    let host = parsed.host_str().ok_or_else(|| {
+        InstallError::InsecureUrl(format!("artifact URL '{parsed}' is missing a host"))
+    })?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        InstallError::InsecureUrl(format!("artifact URL '{parsed}' has no known port"))
+    })?;
+    let scope_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let allow_loopback_for_host = download_policy.allow_loopback && is_loopback_url_host(parsed);
+    let pin_policy = ScopePolicy::new(vec![scope_host], vec![], allow_loopback_for_host);
+    let pinned = resolver
+        .resolve_and_pin(&pin_policy, host, port, ActionRisk::Passive)
+        .await
+        .map_err(|e| InstallError::InsecureUrl(e.to_string()))?;
+
+    for addr in &pinned {
+        if let IpAddr::V6(v6) = addr.ip()
+            && v6.to_ipv4_mapped().is_some()
+        {
+            return Err(InstallError::InsecureUrl(format!(
+                "resolved IPv4-mapped IPv6 address '{addr}' for '{host}' is forbidden"
+            )));
+        }
+    }
+
+    let pinned_addr = *pinned.first().ok_or_else(|| {
+        InstallError::InsecureUrl(format!("no routable addresses resolved for '{host}'"))
+    })?;
+    let bare_host = host.trim_matches(['[', ']']).to_string();
+    Ok((bare_host, pinned_addr))
 }
 
 async fn read_response_bounded(
@@ -148,17 +328,111 @@ async fn read_response_bounded(
     Ok(bytes)
 }
 
-fn validate_artifact_url(raw_url: &str) -> Result<Url, InstallError> {
+fn is_loopback_url_host(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(Host::Domain(domain)) => is_localhost_domain(domain),
+        None => false,
+    }
+}
+
+fn is_localhost_domain(domain: &str) -> bool {
+    let norm = domain.trim_end_matches('.').to_ascii_lowercase();
+    norm == "localhost" || norm.ends_with(".localhost")
+}
+
+/// Validate an artifact download URL under strict production policy:
+/// HTTPS only, no embedded userinfo credentials, and no private/loopback/link-local/IPv4-mapped
+/// IP literals or `localhost` hostnames.
+pub fn validate_artifact_url(raw_url: &str) -> Result<Url, InstallError> {
+    validate_artifact_url_with_policy(raw_url, ArtifactDownloadPolicy::strict())
+}
+
+/// Validate an artifact download URL under an explicit [`ArtifactDownloadPolicy`].
+pub fn validate_artifact_url_with_policy(
+    raw_url: &str,
+    download_policy: ArtifactDownloadPolicy,
+) -> Result<Url, InstallError> {
     let parsed =
         Url::parse(raw_url).map_err(|e| InstallError::InsecureUrl(format!("{raw_url}: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(InstallError::InsecureUrl(format!(
+            "embedded URL credentials (userinfo) are forbidden for artifact download '{raw_url}'"
+        )));
+    }
+
+    let host = parsed.host().ok_or_else(|| {
+        InstallError::InsecureUrl(format!("artifact URL '{raw_url}' is missing a host"))
+    })?;
+
+    let is_loopback = is_loopback_url_host(&parsed);
     match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) => {
-            Ok(parsed)
+        "https" => {}
+        "http" if download_policy.allow_loopback && is_loopback => {}
+        other => {
+            return Err(InstallError::InsecureUrl(format!(
+                "scheme '{other}' is forbidden for remote artifact download '{raw_url}' (https required)"
+            )));
         }
-        other => Err(InstallError::InsecureUrl(format!(
-            "scheme '{other}' is forbidden for remote artifact download '{raw_url}' (https required)"
-        ))),
+    }
+
+    let ip_policy = ScopePolicy::new(vec![], vec![], download_policy.allow_loopback);
+    match host {
+        Host::Ipv4(v4) => {
+            if !ip_policy.is_dial_ip_allowed(IpAddr::V4(v4)) {
+                return Err(InstallError::InsecureUrl(format!(
+                    "non-public IPv4 address '{v4}' is forbidden for artifact download '{raw_url}'"
+                )));
+            }
+        }
+        Host::Ipv6(v6) => {
+            if v6.to_ipv4_mapped().is_some() || !ip_policy.is_dial_ip_allowed(IpAddr::V6(v6)) {
+                return Err(InstallError::InsecureUrl(format!(
+                    "non-public or IPv4-mapped IPv6 address '{v6}' is forbidden for artifact download '{raw_url}'"
+                )));
+            }
+        }
+        Host::Domain(domain) => {
+            let trimmed = domain.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return Err(InstallError::InsecureUrl(format!(
+                    "empty host is forbidden for artifact download '{raw_url}'"
+                )));
+            }
+            if !download_policy.allow_loopback && is_localhost_domain(trimmed) {
+                return Err(InstallError::InsecureUrl(format!(
+                    "loopback hostname '{trimmed}' is forbidden for remote artifact download '{raw_url}'"
+                )));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactFormat {
+    TarGz,
+    Zip,
+    RawBinary,
+}
+
+fn detect_artifact_format(source_name: &str) -> ArtifactFormat {
+    let without_fragment = source_name
+        .split_once('#')
+        .map_or(source_name, |(before, _)| before);
+    let path_only = without_fragment
+        .split_once('?')
+        .map_or(without_fragment, |(before, _)| before);
+    let lower = path_only.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        ArtifactFormat::TarGz
+    } else if lower.ends_with(".zip") {
+        ArtifactFormat::Zip
+    } else {
+        ArtifactFormat::RawBinary
     }
 }
 
@@ -171,25 +445,28 @@ pub fn install_artifact_bytes(
     entrypoint_name: &str,
 ) -> Result<InstalledArtifact, InstallError> {
     verify_sha256(bytes, expected_sha256)?;
+    let safe_entrypoint = sanitize_relative_path(Path::new(entrypoint_name))?;
     fs::create_dir_all(dest_dir)?;
 
-    let lower = source_name.to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        extract_tar_gz_safe(bytes, dest_dir)?;
-    } else if lower.ends_with(".zip") {
-        extract_zip_safe(bytes, dest_dir)?;
-    } else {
-        let safe_name = sanitize_relative_path(Path::new(entrypoint_name))?;
-        let out_path = dest_dir.join(safe_name);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
+    match detect_artifact_format(source_name) {
+        ArtifactFormat::TarGz => {
+            extract_tar_gz_safe(bytes, dest_dir)?;
         }
-        fs::write(&out_path, bytes)?;
-        mark_executable(&out_path)?;
+        ArtifactFormat::Zip => {
+            extract_zip_safe(bytes, dest_dir)?;
+        }
+        ArtifactFormat::RawBinary => {
+            ensure_no_symlink_components(dest_dir, &safe_entrypoint)?;
+            let out_path = dest_dir.join(&safe_entrypoint);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out_path, bytes)?;
+            mark_executable(&out_path)?;
+        }
     }
 
-    let entrypoint_path = find_entrypoint(dest_dir, entrypoint_name)
-        .ok_or_else(|| InstallError::EntrypointNotFound(entrypoint_name.to_string()))?;
+    let entrypoint_path = find_entrypoint(dest_dir, entrypoint_name)?;
     mark_executable(&entrypoint_path)?;
 
     Ok(InstalledArtifact {
@@ -400,6 +677,7 @@ pub fn extract_tar_gz_safe(
             .map_err(|e| InstallError::Archive(e.to_string()))?
             .into_owned();
         let rel = sanitize_relative_path(&raw_path)?;
+        ensure_no_symlink_components(dest_dir, &rel)?;
         let out_path = dest_dir.join(&rel);
         if entry_type.is_dir() {
             fs::create_dir_all(&out_path)?;
@@ -457,6 +735,7 @@ pub fn extract_zip_safe(
             )));
         }
         let rel = sanitize_relative_path(Path::new(file.name()))?;
+        ensure_no_symlink_components(dest_dir, &rel)?;
         let out_path = dest_dir.join(&rel);
         if file.is_dir() {
             fs::create_dir_all(&out_path)?;
@@ -532,9 +811,10 @@ pub async fn execute_tier1_plugin_action(
 }
 
 fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, InstallError> {
-    if raw.to_string_lossy().contains('\\') {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.contains('\\') || raw_str.contains('\0') {
         return Err(InstallError::ArchiveEscape(format!(
-            "disallowed backslash in archive path: {}",
+            "disallowed character in archive path: {}",
             raw.display()
         )));
     }
@@ -556,36 +836,158 @@ fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, InstallError> {
     Ok(clean)
 }
 
-fn find_entrypoint(root: &Path, name: &str) -> Option<PathBuf> {
-    let direct = root.join(name);
-    if direct.is_file() {
-        return Some(direct);
+fn ensure_no_symlink_components(dest_dir: &Path, rel: &Path) -> Result<(), InstallError> {
+    let mut cursor = dest_dir.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cursor.push(part);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(InstallError::ArchiveEscape(format!(
+                        "disallowed symlink in destination path: {}",
+                        cursor.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => return Err(InstallError::Io(err)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_confined_entrypoint(
+    canonical_dest: &Path,
+    candidate: &Path,
+) -> Result<Option<PathBuf>, InstallError> {
+    let meta = match fs::symlink_metadata(candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(InstallError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(InstallError::ArchiveEscape(format!(
+            "entrypoint '{}' is a symlink",
+            candidate.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let canonical_entrypoint = fs::canonicalize(candidate)?;
+    if !canonical_entrypoint.starts_with(canonical_dest) {
+        return Err(InstallError::ArchiveEscape(format!(
+            "entrypoint '{}' escapes destination directory '{}'",
+            canonical_entrypoint.display(),
+            canonical_dest.display()
+        )));
+    }
+    Ok(Some(canonical_entrypoint))
+}
+
+fn find_entrypoint(dest_dir: &Path, entrypoint_name: &str) -> Result<PathBuf, InstallError> {
+    let safe_rel = sanitize_relative_path(Path::new(entrypoint_name))?;
+    let canonical_dest = fs::canonicalize(dest_dir)?;
+
+    ensure_no_symlink_components(dest_dir, &safe_rel)?;
+    let direct = dest_dir.join(&safe_rel);
+    if let Some(found) = verify_confined_entrypoint(&canonical_dest, &direct)? {
+        return Ok(found);
     }
     #[cfg(windows)]
     {
-        let exe = root.join(format!("{name}.exe"));
-        if exe.is_file() {
-            return Some(exe);
+        let mut exe_rel = safe_rel.clone();
+        if let Some(name) = exe_rel.file_name().and_then(|n| n.to_str())
+            && !name.ends_with(".exe")
+        {
+            exe_rel.set_file_name(format!("{name}.exe"));
+            ensure_no_symlink_components(dest_dir, &exe_rel)?;
+            let exe = dest_dir.join(&exe_rel);
+            if let Some(found) = verify_confined_entrypoint(&canonical_dest, &exe)? {
+                return Ok(found);
+            }
         }
     }
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
+
+    if let Some(found) = find_entrypoint_in_dir(dest_dir, &canonical_dest, &safe_rel)? {
+        return Ok(found);
+    }
+    Err(InstallError::EntrypointNotFound(
+        entrypoint_name.to_string(),
+    ))
+}
+
+fn entrypoint_matches_path(path: &Path, safe_rel: &Path) -> bool {
+    if safe_rel.components().count() == 1 {
+        let Some(target) = safe_rel.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        return path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == target || n == format!("{target}.exe"));
+    }
+    if path.ends_with(safe_rel) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let mut exe_rel = safe_rel.to_path_buf();
+        if let Some(name) = exe_rel.file_name().and_then(|n| n.to_str())
+            && !name.ends_with(".exe")
+        {
+            exe_rel.set_file_name(format!("{name}.exe"));
+            if path.ends_with(&exe_rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_entrypoint_in_dir(
+    dir: &Path,
+    canonical_dest: &Path,
+    safe_rel: &Path,
+) -> Result<Option<PathBuf>, InstallError> {
+    let entries = fs::read_dir(dir)?;
+    for entry_res in entries {
+        let entry = entry_res?;
         let path = entry.path();
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == name || n == format!("{name}.exe"))
-        {
-            return Some(path);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(InstallError::ArchiveEscape(format!(
+                "disallowed symlink encountered while locating entrypoint: {}",
+                path.display()
+            )));
         }
-        if path.is_dir()
-            && let Some(found) = find_entrypoint(&path, name)
-        {
-            return Some(found);
+        if meta.is_file() && entrypoint_matches_path(&path, safe_rel) {
+            let canonical_entrypoint = fs::canonicalize(&path)?;
+            if !canonical_entrypoint.starts_with(canonical_dest) {
+                return Err(InstallError::ArchiveEscape(format!(
+                    "entrypoint '{}' escapes destination directory '{}'",
+                    canonical_entrypoint.display(),
+                    canonical_dest.display()
+                )));
+            }
+            return Ok(Some(canonical_entrypoint));
+        }
+        if meta.is_dir() {
+            let canonical_dir = fs::canonicalize(&path)?;
+            if !canonical_dir.starts_with(canonical_dest) {
+                return Err(InstallError::ArchiveEscape(format!(
+                    "subdirectory '{}' escapes destination directory '{}'",
+                    canonical_dir.display(),
+                    canonical_dest.display()
+                )));
+            }
+            if let Some(found) = find_entrypoint_in_dir(&path, canonical_dest, safe_rel)? {
+                return Ok(Some(found));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 fn mark_executable(path: &Path) -> std::io::Result<()> {
@@ -609,16 +1011,46 @@ mod tests {
     use crate::runner::EphemeralPluginDir;
 
     #[test]
-    fn artifact_url_validation_requires_https_except_loopback() {
+    fn artifact_url_validation_requires_strict_https_and_allows_loopback_only_with_policy() {
         assert!(validate_artifact_url("https://releases.example.com/tool.tar.gz").is_ok());
-        assert!(validate_artifact_url("http://127.0.0.1:8080/tool.tar.gz").is_ok());
-        assert!(validate_artifact_url("http://localhost:8080/tool.tar.gz").is_ok());
+        assert!(matches!(
+            validate_artifact_url("http://127.0.0.1:8080/tool.tar.gz"),
+            Err(InstallError::InsecureUrl(_))
+        ));
+        assert!(matches!(
+            validate_artifact_url("http://localhost:8080/tool.tar.gz"),
+            Err(InstallError::InsecureUrl(_))
+        ));
         assert!(matches!(
             validate_artifact_url("http://releases.example.com/tool.tar.gz"),
             Err(InstallError::InsecureUrl(_))
         ));
         assert!(matches!(
             validate_artifact_url("file:///etc/passwd"),
+            Err(InstallError::InsecureUrl(_))
+        ));
+
+        let loopback_policy = ArtifactDownloadPolicy::allowing_loopback();
+        assert!(
+            validate_artifact_url_with_policy("http://127.0.0.1:8080/tool.tar.gz", loopback_policy)
+                .is_ok()
+        );
+        assert!(
+            validate_artifact_url_with_policy("http://localhost:8080/tool.tar.gz", loopback_policy)
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_artifact_url_with_policy(
+                "http://releases.example.com/tool.tar.gz",
+                loopback_policy
+            ),
+            Err(InstallError::InsecureUrl(_))
+        ));
+        assert!(matches!(
+            validate_artifact_url_with_policy(
+                "http://169.254.169.254/latest/meta-data",
+                loopback_policy
+            ),
             Err(InstallError::InsecureUrl(_))
         ));
     }
