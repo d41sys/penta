@@ -14,6 +14,26 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+/// Sensitive host credential directories masked/denied inside OS sandboxes.
+pub const SENSITIVE_CREDENTIAL_SUBDIRS: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg", ".docker"];
+
+/// Dynamic-linker injection and shell-hook environment variables forbidden in `env_allowlist`.
+pub const FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "PROMPT_COMMAND",
+];
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("sandbox I/O error: {0}")]
@@ -22,6 +42,8 @@ pub enum SandboxError {
     TimedOut(u64),
     #[error("working directory does not exist: {0}")]
     InvalidWorkingDir(PathBuf),
+    #[error("forbidden loader/shell-injection environment variable in allowlist: '{0}'")]
+    ForbiddenEnvVar(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,14 +91,60 @@ pub struct SandboxOutcome {
     pub duration_ms: u64,
 }
 
-/// Generate a strict Apple Seatbelt (`.sb`) sandbox policy confining writes strictly to `working_dir`.
+/// Check whether an environment variable name is a forbidden dynamic-loader or shell-hook variable.
 #[must_use]
-pub fn render_macos_seatbelt_profile(working_dir: &Path, allow_network: bool) -> String {
-    let escaped = working_dir
-        .display()
+pub fn is_forbidden_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    FORBIDDEN_ENV_KEYS.contains(&upper.as_str())
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+}
+
+/// Return sensitive host credential directories under `home` (`.ssh`, `.aws`, `.kube`, `.gnupg`, `.docker`).
+#[must_use]
+pub fn sensitive_credential_paths(home: &Path) -> Vec<PathBuf> {
+    SENSITIVE_CREDENTIAL_SUBDIRS
+        .iter()
+        .map(|sub| home.join(sub))
+        .collect()
+}
+
+fn escape_seatbelt_string(path: &Path) -> String {
+    path.display()
         .to_string()
         .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+        .replace('"', "\\\"")
+}
+
+/// Generate a strict Apple Seatbelt (`.sb`) sandbox policy confining writes strictly to `working_dir`
+/// and denying reads of host credential directories (`$HOME/.ssh`, `.aws`, `.kube`, `.gnupg`, `.docker`).
+#[must_use]
+pub fn render_macos_seatbelt_profile(working_dir: &Path, allow_network: bool) -> String {
+    let escaped_wd = escape_seatbelt_string(working_dir);
+    let mut deny_rules = String::from(
+        "(deny file-read*\n\
+         \x20\x20(regex #\"^/Users/[^/]+/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
+         \x20\x20(regex #\"^/home/[^/]+/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
+         \x20\x20(regex #\"^/(private/)?var/root/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n",
+    );
+    if let Some(home_os) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home_os);
+        let mut homes = vec![home.clone()];
+        if let Ok(canon) = std::fs::canonicalize(&home)
+            && canon != home
+        {
+            homes.push(canon);
+        }
+        for h in homes {
+            for cred_dir in sensitive_credential_paths(&h) {
+                let esc = escape_seatbelt_string(&cred_dir);
+                deny_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
+            }
+        }
+    }
+    deny_rules.push_str(")\n");
+
     let net_rule = if allow_network {
         "(allow network-outbound)\n(allow network-inbound (local ip \"localhost:*\"))\n"
     } else {
@@ -91,9 +159,46 @@ pub fn render_macos_seatbelt_profile(working_dir: &Path, allow_network: bool) ->
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
          (allow file-read*)\n\
-         (allow file-write* (subpath \"{escaped}\") (subpath \"/private/tmp\") (subpath \"/tmp\") (literal \"/dev/null\"))\n\
+         {deny_rules}\
+         (allow file-write* (subpath \"{escaped_wd}\") (subpath \"/private/tmp\") (subpath \"/tmp\") (literal \"/dev/null\"))\n\
          {net_rule}"
     )
+}
+
+/// Build Linux `bwrap` arguments isolating writes to `working_dir` and masking `masked_dirs` via `--tmpfs`.
+#[must_use]
+pub fn build_linux_bwrap_args(
+    working_dir: &Path,
+    allow_network: bool,
+    masked_dirs: &[PathBuf],
+) -> Vec<String> {
+    let wd = working_dir.display().to_string();
+    let mut bwrap_args = vec![
+        "--die-with-parent".to_string(),
+        "--new-session".to_string(),
+        "--ro-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+    ];
+    for dir in masked_dirs {
+        if !working_dir.starts_with(dir) {
+            bwrap_args.push("--tmpfs".to_string());
+            bwrap_args.push(dir.display().to_string());
+        }
+    }
+    bwrap_args.extend([
+        "--bind".to_string(),
+        wd.clone(),
+        wd,
+        "--dev".to_string(),
+        "/dev".to_string(),
+        "--proc".to_string(),
+        "/proc".to_string(),
+    ]);
+    if !allow_network {
+        bwrap_args.push("--unshare-net".to_string());
+    }
+    bwrap_args
 }
 
 /// Detect the strongest available OS sandbox backend on the current host.
@@ -117,8 +222,8 @@ pub fn detect_sandbox_backend(use_os_sandbox: bool) -> SandboxBackend {
     SandboxBackend::RestrictedSubprocess
 }
 
-/// Execute `program` with `args` under `profile`, stripping ambient host secrets, capping output,
-/// and enforcing a hard wall-clock timeout with `kill_on_drop(true)`.
+/// Execute `program` with `args` under `profile`, stripping ambient host secrets, rejecting
+/// loader-injection env vars, capping output, and enforcing a hard wall-clock timeout.
 pub async fn run_sandboxed_command(
     program: &str,
     args: &[String],
@@ -126,6 +231,11 @@ pub async fn run_sandboxed_command(
 ) -> Result<SandboxOutcome, SandboxError> {
     if !profile.working_dir.exists() {
         return Err(SandboxError::InvalidWorkingDir(profile.working_dir.clone()));
+    }
+    for key in profile.env_allowlist.keys() {
+        if is_forbidden_env_key(key) {
+            return Err(SandboxError::ForbiddenEnvVar(key.clone()));
+        }
     }
     let canonical_wd =
         std::fs::canonicalize(&profile.working_dir).unwrap_or_else(|_| profile.working_dir.clone());
@@ -139,16 +249,18 @@ pub async fn run_sandboxed_command(
             c
         }
         SandboxBackend::LinuxBubblewrap => {
+            let masked_dirs: Vec<PathBuf> = std::env::var_os("HOME")
+                .map(|home| {
+                    sensitive_credential_paths(&PathBuf::from(home))
+                        .into_iter()
+                        .filter(|p| p.is_dir())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let bwrap_args =
+                build_linux_bwrap_args(&canonical_wd, profile.allow_network, &masked_dirs);
             let mut c = Command::new("bwrap");
-            c.args(["--die-with-parent", "--new-session", "--ro-bind", "/", "/"])
-                .arg("--bind")
-                .arg(&canonical_wd)
-                .arg(&canonical_wd)
-                .args(["--dev", "/dev", "--proc", "/proc"]);
-            if !profile.allow_network {
-                c.arg("--unshare-net");
-            }
-            c.arg("--").arg(program).args(args);
+            c.args(&bwrap_args).arg("--").arg(program).args(args);
             c
         }
         SandboxBackend::RestrictedSubprocess => {
@@ -278,4 +390,49 @@ fn which_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_env_keys_blocks_loader_and_shell_injection_vars() {
+        for bad in [
+            "LD_PRELOAD",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "IFS",
+            "BASH_ENV",
+            "ENV",
+            "BASH_FUNC_evil%%",
+        ] {
+            assert!(is_forbidden_env_key(bad), "expected {bad} to be forbidden");
+        }
+        assert!(!is_forbidden_env_key("PENTA_RUN_ID"));
+        assert!(!is_forbidden_env_key("RUST_LOG"));
+    }
+
+    #[test]
+    fn linux_bwrap_args_mask_sensitive_credential_dirs_with_tmpfs() {
+        let wd = PathBuf::from("/tmp/penta-ws");
+        let home = PathBuf::from("/home/alice");
+        let masked = sensitive_credential_paths(&home);
+        let args = build_linux_bwrap_args(&wd, false, &masked);
+        assert!(args.contains(&"--unshare-net".to_string()));
+        for sub in SENSITIVE_CREDENTIAL_SUBDIRS {
+            let expected = format!("/home/alice/{sub}");
+            let pos = args.iter().position(|a| a == &expected);
+            assert!(pos.is_some(), "expected bwrap to mask {expected}");
+            if let Some(idx) = pos {
+                assert_eq!(
+                    args.get(idx.saturating_sub(1)),
+                    Some(&"--tmpfs".to_string())
+                );
+            }
+        }
+    }
 }

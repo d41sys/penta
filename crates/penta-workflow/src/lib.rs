@@ -18,16 +18,16 @@ pub use cross_plane::{
     parse_bloodhound_edges_json, parse_k8s_rbac_yaml, probe_tls_endpoint_cbom,
 };
 pub use diff::{
-    HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip,
-    compute_recon_delta,
+    HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,
+    compute_recon_delta, hash_js_bundle,
 };
 pub use distiller::{
     DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_HIGHLIGHTS, DistilledToolDelta, distill_tool_output,
 };
 pub use engine::{
-    NodeExecutionRecord, NodeExecutionStatus, WorkflowEngineError, WorkflowRunContext,
-    WorkflowRunState, WorkflowRunStatus, load_workflow_checkpoint, run_workflow,
-    run_workflow_with_runtime,
+    NodeExecutionRecord, NodeExecutionStatus, WorkflowCleanupHook, WorkflowEngineError,
+    WorkflowRunContext, WorkflowRunState, WorkflowRunStatus, WorkflowRuntime,
+    load_workflow_checkpoint, run_workflow, run_workflow_with_hooks, run_workflow_with_runtime,
 };
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,

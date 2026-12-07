@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command};
+use penta_policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,7 +44,7 @@ pub fn dry_run_custom_tool(
     let rendered_body = render_placeholders(&template.body, params);
 
     let (decision, reason) = if kind.eq_ignore_ascii_case("command") {
-        match evaluate_shell_command(&rendered_target) {
+        match evaluate_shell_command_with_policy(&rendered_target, scope) {
             PolicyDecision::Allow => (
                 "allow".to_string(),
                 "Allowed by shell AST policy.".to_string(),
@@ -53,31 +53,36 @@ pub fn dry_run_custom_tool(
             PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
         }
     } else {
-        let host = url::Url::parse(&rendered_target)
-            .ok()
-            .and_then(|u| match (u.host_str(), u.port()) {
-                (Some(h), Some(p)) => Some(format!("{h}:{p}")),
-                (Some(h), None) => Some(h.to_string()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        if host.is_empty() {
-            (
+        match url::Url::parse(&rendered_target) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") => {
+                let host = match (parsed.host_str(), parsed.port()) {
+                    (Some(h), Some(p)) => format!("{h}:{p}"),
+                    (Some(h), None) => h.to_string(),
+                    _ => String::new(),
+                };
+                if host.is_empty() {
+                    (
+                        "deny".to_string(),
+                        "Rendered URL is missing a valid host.".to_string(),
+                    )
+                } else {
+                    match scope.evaluate_http_method(&host, &template.method) {
+                        PolicyDecision::Allow => {
+                            ("allow".to_string(), format!("In-scope target '{host}'."))
+                        }
+                        PolicyDecision::RequireApproval { reason } => ("ask".to_string(), reason),
+                        PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
+                    }
+                }
+            }
+            Ok(parsed) => (
+                "deny".to_string(),
+                format!("Disallowed URL scheme '{}'.", parsed.scheme()),
+            ),
+            Err(_) => (
                 "deny".to_string(),
                 "Rendered URL is missing a valid host.".to_string(),
-            )
-        } else {
-            let risk = match template.method.to_ascii_uppercase().as_str() {
-                "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
-                _ => ActionRisk::Active,
-            };
-            match scope.evaluate_host(&host, risk) {
-                PolicyDecision::Allow => {
-                    ("allow".to_string(), format!("In-scope target '{host}'."))
-                }
-                PolicyDecision::RequireApproval { reason } => ("ask".to_string(), reason),
-                PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
-            }
+            ),
         }
     };
 
@@ -132,5 +137,64 @@ mod tests {
         };
         let denied = dry_run_custom_tool("command", &bad_cmd, &params, &scope);
         assert_eq!(denied.policy_decision, "deny");
+    }
+
+    #[test]
+    fn custom_tool_dry_run_enforces_passive_only_lock_for_commands_and_http() {
+        let locked = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true)
+            .with_passive_only_lock(true);
+        let params = BTreeMap::new();
+
+        // Passive HTTP GET allowed; mutating methods denied
+        let get_tpl = CustomToolTemplate {
+            method: "GET".to_string(),
+            target: "http://127.0.0.1:3000/api/health".to_string(),
+            body: String::new(),
+        };
+        assert_eq!(
+            dry_run_custom_tool("http", &get_tpl, &params, &locked).policy_decision,
+            "allow"
+        );
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let mut_tpl = CustomToolTemplate {
+                method: method.to_string(),
+                target: "http://127.0.0.1:3000/api/items".to_string(),
+                body: "{}".to_string(),
+            };
+            assert_eq!(
+                dry_run_custom_tool("http", &mut_tpl, &params, &locked).policy_decision,
+                "deny",
+                "expected deny for HTTP {method} under passive_only_lock"
+            );
+        }
+
+        // Command templates: sqlmap and curl -X POST denied (never ask/allow); curl -sI allowed
+        let sqlmap_tpl = CustomToolTemplate {
+            method: String::new(),
+            target: "sqlmap -u http://127.0.0.1:3000/search?q=1".to_string(),
+            body: String::new(),
+        };
+        assert_eq!(
+            dry_run_custom_tool("command", &sqlmap_tpl, &params, &locked).policy_decision,
+            "deny"
+        );
+        let curl_post = CustomToolTemplate {
+            method: String::new(),
+            target: "curl -X POST -d 'x=1' http://127.0.0.1:3000/api".to_string(),
+            body: String::new(),
+        };
+        assert_eq!(
+            dry_run_custom_tool("command", &curl_post, &params, &locked).policy_decision,
+            "deny"
+        );
+        let curl_head = CustomToolTemplate {
+            method: String::new(),
+            target: "curl -sI http://127.0.0.1:3000/health".to_string(),
+            body: String::new(),
+        };
+        assert_eq!(
+            dry_run_custom_tool("command", &curl_head, &params, &locked).policy_decision,
+            "allow"
+        );
     }
 }
