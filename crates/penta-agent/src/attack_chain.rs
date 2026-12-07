@@ -195,8 +195,6 @@ pub struct AttackChainReport {
 #[derive(Debug, Clone)]
 struct IndexedSignal {
     signal: PlaneSignal,
-    sanitized_title: String,
-    sanitized_evidence: String,
     stage: u8,
     topo_key: (u8, u8, u8, u8),
     pivot_ids: Vec<usize>,
@@ -244,18 +242,17 @@ pub fn build_attack_path_chains(
         .filter(|s| s.severity >= config.min_severity)
         .cloned()
         .collect();
-    canonical_inputs.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.plane.cmp(&b.plane))
-            .then_with(|| a.target_host.cmp(&b.target_host))
-            .then_with(|| a.endpoint_or_symbol.cmp(&b.endpoint_or_symbol))
-            .then_with(|| a.title.cmp(&b.title))
-    });
-
     let truncated_signals = canonical_inputs.len().saturating_sub(MAX_CHAIN_SIGNALS);
     if canonical_inputs.len() > MAX_CHAIN_SIGNALS {
+        canonical_inputs.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.plane.cmp(&b.plane))
+                .then_with(|| a.target_host.cmp(&b.target_host))
+                .then_with(|| a.endpoint_or_symbol.cmp(&b.endpoint_or_symbol))
+                .then_with(|| a.title.cmp(&b.title))
+        });
         canonical_inputs.truncate(MAX_CHAIN_SIGNALS);
     }
 
@@ -293,10 +290,11 @@ pub fn build_attack_path_chains(
         config.require_cross_plane,
     );
     let deduped = deduplicate_subset_chains(candidates);
+    let mut sanitized_cache: Vec<Option<(String, String)>> = vec![None; nodes.len()];
     let chains: Vec<AttackPathChain> = deduped
         .into_iter()
         .take(max_results)
-        .map(|cand| materialize_chain(&nodes, cand))
+        .map(|cand| materialize_chain(&nodes, &mut sanitized_cache, cand))
         .collect();
 
     AttackChainReport {
@@ -333,8 +331,9 @@ fn index_signals(signals: Vec<PlaneSignal>) -> (Vec<IndexedSignal>, PivotTable) 
         .into_iter()
         .zip(raw_pivots_per_signal)
         .map(|(signal, pivots)| {
-            let stage = classify_kill_chain_stage(&signal);
-            let sub_stage = classify_sub_stage(&signal);
+            let haystack = signal_classification_haystack(&signal);
+            let stage = classify_kill_chain_stage(&signal, &haystack);
+            let sub_stage = classify_sub_stage(&haystack);
             let topo_key = (
                 stage,
                 signal.plane.ordering_rank(),
@@ -345,13 +344,9 @@ fn index_signals(signals: Vec<PlaneSignal>) -> (Vec<IndexedSignal>, PivotTable) 
                 .iter()
                 .filter_map(|p| pivot_to_id.get(p).copied())
                 .collect();
-            let sanitized_title = sanitize_evidence_text(&signal.title);
-            let sanitized_evidence = sanitize_evidence_text(&signal.evidence_summary);
 
             IndexedSignal {
                 signal,
-                sanitized_title,
-                sanitized_evidence,
                 stage,
                 topo_key,
                 pivot_ids,
@@ -362,13 +357,22 @@ fn index_signals(signals: Vec<PlaneSignal>) -> (Vec<IndexedSignal>, PivotTable) 
     (nodes, PivotTable { names, is_specific })
 }
 
-fn classify_kill_chain_stage(signal: &PlaneSignal) -> u8 {
+fn signal_classification_haystack(signal: &PlaneSignal) -> String {
+    format!(
+        "{} {} {}",
+        signal.category.to_ascii_lowercase(),
+        signal.title.to_ascii_lowercase(),
+        signal.cwe.as_deref().unwrap_or("").to_ascii_lowercase()
+    )
+}
+
+fn classify_kill_chain_stage(signal: &PlaneSignal, haystack: &str) -> u8 {
     match signal.plane {
         SignalPlane::NetworkRecon => 0,
         SignalPlane::StaticBinary | SignalPlane::MobileApk | SignalPlane::JavaScript => 1,
         SignalPlane::CredentialVault => 2,
         SignalPlane::WebProxyApi => {
-            if is_high_impact_compromise(signal) {
+            if is_high_impact_compromise(haystack) {
                 4
             } else {
                 3
@@ -377,15 +381,9 @@ fn classify_kill_chain_stage(signal: &PlaneSignal) -> u8 {
     }
 }
 
-fn classify_sub_stage(signal: &PlaneSignal) -> u8 {
-    let haystack = format!(
-        "{} {} {}",
-        signal.category.to_ascii_lowercase(),
-        signal.title.to_ascii_lowercase(),
-        signal.cwe.as_deref().unwrap_or("").to_ascii_lowercase()
-    );
+fn classify_sub_stage(haystack: &str) -> u8 {
     if contains_any(
-        &haystack,
+        haystack,
         &[
             "rce",
             "takeover",
@@ -398,7 +396,7 @@ fn classify_sub_stage(signal: &PlaneSignal) -> u8 {
     ) {
         3
     } else if contains_any(
-        &haystack,
+        haystack,
         &[
             "api3",
             "bopla",
@@ -410,7 +408,7 @@ fn classify_sub_stage(signal: &PlaneSignal) -> u8 {
     ) {
         2
     } else if contains_any(
-        &haystack,
+        haystack,
         &[
             "api5",
             "bfla",
@@ -431,15 +429,9 @@ fn classify_sub_stage(signal: &PlaneSignal) -> u8 {
     }
 }
 
-fn is_high_impact_compromise(signal: &PlaneSignal) -> bool {
-    let haystack = format!(
-        "{} {} {}",
-        signal.category.to_ascii_lowercase(),
-        signal.title.to_ascii_lowercase(),
-        signal.cwe.as_deref().unwrap_or("").to_ascii_lowercase()
-    );
+fn is_high_impact_compromise(haystack: &str) -> bool {
     contains_any(
-        &haystack,
+        haystack,
         &[
             "api3",
             "bopla",
@@ -814,7 +806,11 @@ fn is_sorted_subset(sub: &[usize], sup: &[usize]) -> bool {
     i == sub.len()
 }
 
-fn materialize_chain(nodes: &[IndexedSignal], cand: CandidateChain) -> AttackPathChain {
+fn materialize_chain(
+    nodes: &[IndexedSignal],
+    sanitized_cache: &mut [Option<(String, String)>],
+    cand: CandidateChain,
+) -> AttackPathChain {
     let mut steps = Vec::with_capacity(cand.node_indices.len());
     let mut mitre_set = BTreeSet::new();
     let mut owasp_set = BTreeSet::new();
@@ -823,6 +819,13 @@ fn materialize_chain(nodes: &[IndexedSignal], cand: CandidateChain) -> AttackPat
         cand.node_indices.iter().zip(cand.edge_pivots).enumerate()
     {
         let node = &nodes[node_idx];
+        let (sanitized_title, sanitized_evidence) =
+            sanitized_cache[node_idx].get_or_insert_with(|| {
+                (
+                    sanitize_evidence_text(&node.signal.title),
+                    sanitize_evidence_text(&node.signal.evidence_summary),
+                )
+            });
         if let Some(mitre) = node
             .signal
             .mitre_attack
@@ -841,7 +844,7 @@ fn materialize_chain(nodes: &[IndexedSignal], cand: CandidateChain) -> AttackPat
             signal_id: node.signal.id.clone(),
             plane: node.signal.plane,
             category: node.signal.category.clone(),
-            title: node.sanitized_title.clone(),
+            title: sanitized_title.clone(),
             severity: node.signal.severity,
             target_host: node.signal.target_host.clone(),
             endpoint_or_symbol: sanitize_evidence_text(&node.signal.endpoint_or_symbol),
@@ -849,7 +852,7 @@ fn materialize_chain(nodes: &[IndexedSignal], cand: CandidateChain) -> AttackPat
             stage_label: stage_label_for(node.stage, node.signal.plane).to_string(),
             cwe: node.signal.cwe.clone(),
             mitre_attack: node.signal.mitre_attack.clone(),
-            sanitized_evidence: node.sanitized_evidence.clone(),
+            sanitized_evidence: sanitized_evidence.clone(),
         });
     }
 

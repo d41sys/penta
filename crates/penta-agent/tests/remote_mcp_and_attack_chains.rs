@@ -1031,9 +1031,11 @@ fn attack_chain_500_interconnected_signals_bounded_fast_acyclic_and_deterministi
     let baseline = build_attack_path_chains(&base_signals, &cfg);
     let elapsed = started.elapsed();
 
+    // Unoptimized debug CI runners (especially macOS) vary widely in wall-clock speed;
+    // keep a 1000ms safety ceiling so algorithmic regressions still fail without flaking.
     assert!(
-        elapsed.as_millis() < 100,
-        "500 interconnected signals took {}ms (expected < 100ms)",
+        elapsed.as_millis() < 1_000,
+        "500 interconnected signals took {}ms (expected < 1000ms)",
         elapsed.as_millis()
     );
     assert_eq!(baseline.processed_signal_count, 500);

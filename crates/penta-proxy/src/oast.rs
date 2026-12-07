@@ -4,10 +4,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -16,7 +16,13 @@ use penta_core::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore}
 use penta_protect::{HoneytokenRegistry, ProtectionAuditLog};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
+
+/// Maximum OAST callback request body size buffered in memory (64 KiB).
+pub const MAX_OAST_CALLBACK_BODY_BYTES: usize = 64 * 1024;
+/// Maximum number of concurrent accepted OAST callback connections.
+pub const MAX_CONCURRENT_OAST_CONNECTIONS: usize = 64;
+const OAST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct RunningOastCatcher {
@@ -81,6 +87,7 @@ pub async fn start_loopback_oast_catcher_with_honeytokens(
         .map_err(|e| format!("Failed to read OAST local addr: {e}"))?;
     let hits_total = Arc::new(AtomicU64::new(0));
     let hits_clone = Arc::clone(&hits_total);
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_OAST_CONNECTIONS));
     let (tx, mut rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -89,12 +96,17 @@ pub async fn start_loopback_oast_catcher_with_honeytokens(
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
                     let Ok((stream, remote)) = accepted else { break };
+                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let st = store.clone();
                     let ev_bus = bus.clone();
                     let hits = Arc::clone(&hits_clone);
                     let ht_reg = honeytokens.clone();
                     let audit_log = audit.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                             let st = st.clone();
@@ -120,12 +132,40 @@ pub async fn start_loopback_oast_catcher_with_honeytokens(
                                     }
                                 }
                                 let headers_json = serde_json::Value::Object(hdrs).to_string();
-                                let body_bytes = req
-                                    .into_body()
-                                    .collect()
-                                    .await
-                                    .map(|c| c.to_bytes())
-                                    .unwrap_or_default();
+                                let (parts, body) = req.into_parts();
+                                let body_bytes = match crate::read_incoming_body_bounded(
+                                    &parts.headers,
+                                    body,
+                                    MAX_OAST_CALLBACK_BODY_BYTES,
+                                )
+                                .await
+                                {
+                                    Ok(bytes) => bytes,
+                                    Err(crate::BoundedBodyError::TooLarge { limit }) => {
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                                .body(Full::new(Bytes::from(format!(
+                                                    "OAST callback body exceeded maximum allowed size of {limit} bytes"
+                                                ))))
+                                                .unwrap_or_else(|_| {
+                                                    Response::new(Full::new(Bytes::new()))
+                                                }),
+                                        );
+                                    }
+                                    Err(crate::BoundedBodyError::ReadFailed(_)) => {
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::BAD_REQUEST)
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"failed to read OAST callback body",
+                                                )))
+                                                .unwrap_or_else(|_| {
+                                                    Response::new(Full::new(Bytes::new()))
+                                                }),
+                                        );
+                                    }
+                                };
                                 let body_text = String::from_utf8_lossy(&body_bytes);
                                 let preview: String = body_text.chars().take(240).collect();
 
@@ -175,7 +215,11 @@ pub async fn start_loopback_oast_catcher_with_honeytokens(
                                 )
                             }
                         });
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let _ = tokio::time::timeout(
+                            OAST_CONNECTION_TIMEOUT,
+                            http1::Builder::new().serve_connection(io, svc),
+                        )
+                        .await;
                     });
                 }
             }

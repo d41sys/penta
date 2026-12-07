@@ -527,10 +527,22 @@ async fn forward_http_request(
 
     let mut req_headers_map = headers_to_map(req.headers());
     let (parts, body) = req.into_parts();
-    let mut req_bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes().to_vec(),
-        Err(_) => Vec::new(),
-    };
+    let mut req_bytes =
+        match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(BoundedBodyError::TooLarge { limit }) => {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("request body exceeded maximum allowed size of {limit} bytes"),
+                );
+            }
+            Err(BoundedBodyError::ReadFailed(err)) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("failed to read request body: {err}"),
+                );
+            }
+        };
 
     // 1. Request-phase compiled rewrite rules
     let req_trace = state.rewrite.apply_request(
@@ -1487,6 +1499,51 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
         .status(status)
         .body(Full::new(Bytes::from(msg.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))))
+}
+
+pub(crate) const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum BoundedBodyError {
+    TooLarge { limit: usize },
+    ReadFailed(String),
+}
+
+pub(crate) fn content_length_exceeds(headers: &hyper::HeaderMap, max_bytes: usize) -> bool {
+    headers
+        .get_all(hyper::header::CONTENT_LENGTH)
+        .iter()
+        .any(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|n| n > max_bytes as u64)
+        })
+}
+
+pub(crate) async fn read_incoming_body_bounded(
+    headers: &hyper::HeaderMap,
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if content_length_exceeds(headers, max_bytes) {
+        return Err(BoundedBodyError::TooLarge { limit: max_bytes });
+    }
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if out.len().saturating_add(data.len()) > max_bytes {
+                        return Err(BoundedBodyError::TooLarge { limit: max_bytes });
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+            Err(err) => return Err(BoundedBodyError::ReadFailed(err.to_string())),
+        }
+    }
+    Ok(out)
 }
 
 fn now_ms() -> i64 {

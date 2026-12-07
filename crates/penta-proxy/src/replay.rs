@@ -4,10 +4,10 @@
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
 use std::collections::BTreeMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
@@ -347,6 +347,9 @@ pub async fn replay_with_options(
     egress::validate_request_target_path(&path_and_query)
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
 
+    const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
     let started = Instant::now();
     let (tcp, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
         if proxy_entry.scheme() != "http" || scheme == "https" {
@@ -365,9 +368,14 @@ pub async fn replay_with_options(
             .resolve_and_pin_upstream_proxy(&resolver, policy, proxy_entry)
             .await
             .map_err(ReplayError::PolicyDenied)?;
-        let tcp = match TcpStream::connect(pinned_proxy_addr).await {
-            Ok(s) => s,
-            Err(e) => {
+        let tcp = match tokio::time::timeout(
+            REPLAY_CONNECT_TIMEOUT,
+            TcpStream::connect(pinned_proxy_addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
                 if let Some(pipeline) = options.pipeline
                     && let Some(ref sel) = pipeline.upstream_proxies
                 {
@@ -377,6 +385,16 @@ pub async fn replay_with_options(
                     "upstream proxy connect failed: {e}"
                 )));
             }
+            Err(_) => {
+                if let Some(pipeline) = options.pipeline
+                    && let Some(ref sel) = pipeline.upstream_proxies
+                {
+                    sel.mark_healthy(proxy_entry.id(), false);
+                }
+                return Err(ReplayError::Transport(
+                    "upstream proxy connect timed out".to_string(),
+                ));
+            }
         };
         (
             tcp,
@@ -384,8 +402,9 @@ pub async fn replay_with_options(
             proxy_entry.proxy_authorization_header(),
         )
     } else {
-        let tcp = TcpStream::connect(target_addr)
+        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
             .await
+            .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
         (tcp, path_and_query.clone(), None)
     };
@@ -420,9 +439,9 @@ pub async fn replay_with_options(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        sender
-            .send_request(hyper_req)
+        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
             .await
+            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(e.to_string()))?
     } else {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
@@ -431,9 +450,9 @@ pub async fn replay_with_options(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        sender
-            .send_request(hyper_req)
+        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
             .await
+            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(e.to_string()))?
     };
 
@@ -463,13 +482,32 @@ pub async fn replay_with_options(
             .map_err(ReplayError::Transport)?
             .bytes
     } else {
-        upstream_resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ReplayError::Transport(e.to_string()))?
-            .to_bytes()
-            .to_vec()
+        let (resp_parts, resp_body) = upstream_resp.into_parts();
+        match tokio::time::timeout(
+            REPLAY_REQUEST_TIMEOUT,
+            crate::read_incoming_body_bounded(
+                &resp_parts.headers,
+                resp_body,
+                crate::MAX_PROXY_BODY_BYTES,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(crate::BoundedBodyError::TooLarge { limit })) => {
+                return Err(ReplayError::Transport(format!(
+                    "upstream response body exceeded maximum allowed size of {limit} bytes"
+                )));
+            }
+            Ok(Err(crate::BoundedBodyError::ReadFailed(err))) => {
+                return Err(ReplayError::Transport(err));
+            }
+            Err(_) => {
+                return Err(ReplayError::Transport(
+                    "upstream response body read timed out".to_string(),
+                ));
+            }
+        }
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     if let Some(pipeline) = options.pipeline {
