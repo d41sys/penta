@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invokeNative } from "../lib/ipc";
+import { invokeNative, listenNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
 import type {
   CustomToolDryRunItem,
@@ -24,6 +24,29 @@ import { SlidingSeg } from "./SlidingSeg";
 
 type SidebarTab = "tools" | "mcp" | "custom";
 
+export const INSTALL_PROGRESS_EVENT_TYPE = "plugin_install_progress" as const;
+
+export type PluginInstallProgressState =
+  | {
+      plugin_id: string;
+      stage: "downloading";
+      bytes_downloaded: number;
+      total_bytes?: number | null;
+    }
+  | { plugin_id: string; stage: "verifying_sha256" }
+  | { plugin_id: string; stage: "extracting" }
+  | { plugin_id: string; stage: "ready" }
+  | { plugin_id: string; stage: "failed"; reason: string };
+
+export interface InstallProgressPresentation {
+  badgeLabel: "Downloading" | "Verifying SHA-256" | "Extracting" | "Ready" | "Failed";
+  badgeVariant: "info" | "accent" | "ok" | "danger";
+  percent: number;
+  detail: string;
+  ariaValueText: string;
+  barColor: string;
+}
+
 interface Props {
   plugins: PluginItem[];
   activeGuide: PluginItem | null;
@@ -31,6 +54,7 @@ interface Props {
   onRequestInstall: (plugin: PluginItem) => void;
   onPasteToTerminal: (cmd: string) => void;
   initialTab?: SidebarTab;
+  installProgressByPlugin?: Record<string, PluginInstallProgressState>;
 }
 
 type ToolFilter = "all" | "installed" | "tier1";
@@ -63,6 +87,164 @@ export interface CustomToolExecutionResult {
 }
 
 const MAX_CUSTOM_TOOL_OUTPUT_CHARS = 4096;
+const MAX_INSTALL_ERROR_REASON_CHARS = 120;
+
+function formatCompactBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
+  if (safe < 1024) {
+    return `${Math.round(safe)} B`;
+  }
+  if (safe < 1024 * 1024) {
+    return `${(safe / 1024).toFixed(1)} KB`;
+  }
+  return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Parse a live plugin install progress payload (either direct or wrapped inside a WorkspaceEvent
+ * `payload` field) into a strongly typed `PluginInstallProgressState`.
+ */
+export function parseInstallProgressPayload(raw: unknown): PluginInstallProgressState | null {
+  if (!isPlainJsonObject(raw)) {
+    return null;
+  }
+  const candidate =
+    isPlainJsonObject(raw.payload) && raw.payload.event_type === INSTALL_PROGRESS_EVENT_TYPE
+      ? raw.payload
+      : raw;
+
+  if (candidate.event_type !== INSTALL_PROGRESS_EVENT_TYPE) {
+    return null;
+  }
+  const pluginId = typeof candidate.plugin_id === "string" ? candidate.plugin_id.trim() : "";
+  if (!pluginId) {
+    return null;
+  }
+
+  switch (candidate.stage) {
+    case "downloading": {
+      const downloaded = candidate.bytes_downloaded;
+      if (typeof downloaded !== "number" || !Number.isFinite(downloaded) || downloaded < 0) {
+        return null;
+      }
+      const totalRaw = candidate.total_bytes;
+      const totalBytes =
+        typeof totalRaw === "number" && Number.isFinite(totalRaw) && totalRaw >= 0
+          ? totalRaw
+          : null;
+      return {
+        plugin_id: pluginId,
+        stage: "downloading",
+        bytes_downloaded: downloaded,
+        total_bytes: totalBytes,
+      };
+    }
+    case "verifying_sha256":
+      return { plugin_id: pluginId, stage: "verifying_sha256" };
+    case "extracting":
+      return { plugin_id: pluginId, stage: "extracting" };
+    case "ready":
+      return { plugin_id: pluginId, stage: "ready" };
+    case "failed": {
+      const reason =
+        typeof candidate.reason === "string" && candidate.reason.trim().length > 0
+          ? candidate.reason.trim()
+          : "Install aborted";
+      return { plugin_id: pluginId, stage: "failed", reason };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Compute bounded `0..=100` progress percentage for ARIA `aria-valuenow` and bar width. */
+export function computeInstallProgressPercent(progress: PluginInstallProgressState): number {
+  switch (progress.stage) {
+    case "downloading": {
+      const total = progress.total_bytes;
+      if (typeof total === "number" && Number.isFinite(total) && total > 0) {
+        const ratio = progress.bytes_downloaded / total;
+        return Math.min(100, Math.max(0, Math.round(ratio * 100)));
+      }
+      return progress.bytes_downloaded > 0 ? 15 : 0;
+    }
+    case "verifying_sha256":
+      return 80;
+    case "extracting":
+      return 92;
+    case "ready":
+      return 100;
+    case "failed":
+      return 0;
+  }
+}
+
+/** Map a typed install progress state to accessible monochrome badge + bar presentation metadata. */
+export function describeInstallProgress(
+  progress: PluginInstallProgressState,
+): InstallProgressPresentation {
+  const percent = computeInstallProgressPercent(progress);
+  switch (progress.stage) {
+    case "downloading": {
+      const hasTotal =
+        typeof progress.total_bytes === "number" &&
+        Number.isFinite(progress.total_bytes) &&
+        progress.total_bytes > 0;
+      const detail = hasTotal
+        ? `${formatCompactBytes(progress.bytes_downloaded)} / ${formatCompactBytes(progress.total_bytes ?? 0)} (${percent}%)`
+        : formatCompactBytes(progress.bytes_downloaded);
+      return {
+        badgeLabel: "Downloading",
+        badgeVariant: "info",
+        percent,
+        detail,
+        ariaValueText: `Downloading: ${detail}`,
+        barColor: "var(--ink-bright)",
+      };
+    }
+    case "verifying_sha256":
+      return {
+        badgeLabel: "Verifying SHA-256",
+        badgeVariant: "info",
+        percent,
+        detail: "Checking digest",
+        ariaValueText: "Verifying SHA-256 digest",
+        barColor: "var(--ink-bright)",
+      };
+    case "extracting":
+      return {
+        badgeLabel: "Extracting",
+        badgeVariant: "accent",
+        percent,
+        detail: "Confined unpack",
+        ariaValueText: "Extracting verified archive",
+        barColor: "var(--ink-bright)",
+      };
+    case "ready":
+      return {
+        badgeLabel: "Ready",
+        badgeVariant: "ok",
+        percent,
+        detail: "Verified",
+        ariaValueText: "Ready: verified plugin installed",
+        barColor: "var(--sem-ok)",
+      };
+    case "failed": {
+      const compactReason =
+        progress.reason.length > MAX_INSTALL_ERROR_REASON_CHARS
+          ? `${progress.reason.slice(0, MAX_INSTALL_ERROR_REASON_CHARS)}…`
+          : progress.reason;
+      return {
+        badgeLabel: "Failed",
+        badgeVariant: "danger",
+        percent,
+        detail: compactReason,
+        ariaValueText: `Failed: ${compactReason}`,
+        barColor: "var(--sem-err)",
+      };
+    }
+  }
+}
 
 const OFFLINE_REVERSING_PLUGIN_IDS = new Set([
   "kraftwerk",
@@ -189,8 +371,12 @@ export function PluginSidebar({
   onRequestInstall,
   onPasteToTerminal,
   initialTab = "tools",
+  installProgressByPlugin,
 }: Props) {
   const [tab, setTab] = useState<SidebarTab>(initialTab);
+  const [liveInstallProgress, setLiveInstallProgress] = useState<
+    Record<string, PluginInstallProgressState>
+  >({});
   const [customTools, setCustomTools] = useState<CustomToolItem[]>([]);
   const [ctName, setCtName] = useState("Check Invoice API");
   const [ctKind, setCtKind] = useState<"http" | "command">("http");
@@ -224,6 +410,44 @@ export function PluginSidebar({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+    const onProgressEvent = (raw: unknown) => {
+      if (cancelled || !mountedRef.current) {
+        return;
+      }
+      const parsed = parseInstallProgressPayload(raw);
+      if (!parsed) {
+        return;
+      }
+      setLiveInstallProgress((prev) => ({
+        ...prev,
+        [parsed.plugin_id]: parsed,
+      }));
+    };
+
+    void Promise.all([
+      listenNative<unknown>("penta://event", onProgressEvent),
+      listenNative<unknown>("penta://plugin-install-progress", onProgressEvent),
+    ]).then((fns) => {
+      if (cancelled) {
+        for (const fn of fns) {
+          fn();
+        }
+        return;
+      }
+      unlisteners.push(...fns);
+    });
+
+    return () => {
+      cancelled = true;
+      for (const fn of unlisteners) {
+        fn();
+      }
     };
   }, []);
 
@@ -370,6 +594,9 @@ export function PluginSidebar({
 
   const detectedCount = plugins.filter((p) => p.installed).length;
   const selected = visible.find((p) => p.id === activeGuide?.id) ?? visible[0] ?? null;
+  const progressByPlugin = installProgressByPlugin
+    ? { ...liveInstallProgress, ...installProgressByPlugin }
+    : liveInstallProgress;
 
   useFlipIndicator(tableWrapRef, rowSliderRef, {
     activeKey: selected ? `${filter}:${query}:${selected.id}` : null,
@@ -1023,6 +1250,10 @@ export function PluginSidebar({
                 <tbody>
                   {visible.map((p) => {
                     const isSelected = selected?.id === p.id;
+                    const installProgress = progressByPlugin[p.id];
+                    const progressMeta = installProgress
+                      ? describeInstallProgress(installProgress)
+                      : null;
                     return (
                       <tr
                         key={p.id}
@@ -1072,16 +1303,81 @@ export function PluginSidebar({
                           </RuneBadge>
                         </td>
                         <td style={{ whiteSpace: "nowrap" }}>
-                          <span
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "var(--space-xs)",
-                            }}
-                          >
-                            <span className={`wb-dot ${p.installed ? "ok" : ""}`} />
-                            {p.installed ? "On PATH" : "Not found"}
-                          </span>
+                          {progressMeta ? (
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: "var(--space-2xs)",
+                                minWidth: 132,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "var(--space-2xs)",
+                                }}
+                              >
+                                <RuneBadge variant={progressMeta.badgeVariant} mono>
+                                  {progressMeta.badgeLabel}
+                                </RuneBadge>
+                              </div>
+                              <div
+                                role="progressbar"
+                                aria-label={`${p.name} install progress`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={progressMeta.percent}
+                                aria-valuetext={progressMeta.ariaValueText}
+                                style={{
+                                  width: 132,
+                                  height: 4,
+                                  borderRadius: "var(--radius-pill)",
+                                  background: "var(--layer-03)",
+                                  border: "1px solid var(--border-subtle)",
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    width: `${progressMeta.percent}%`,
+                                    height: "100%",
+                                    background: progressMeta.barColor,
+                                    transition: "width var(--dur-short) var(--ease-out)",
+                                  }}
+                                />
+                              </div>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: "var(--text-2xs)",
+                                  color:
+                                    installProgress?.stage === "failed"
+                                      ? "var(--sem-err)"
+                                      : "var(--ink-muted)",
+                                  maxWidth: 180,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                                title={progressMeta.detail}
+                              >
+                                {progressMeta.detail}
+                              </span>
+                            </div>
+                          ) : (
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "var(--space-xs)",
+                              }}
+                            >
+                              <span className={`wb-dot ${p.installed ? "ok" : ""}`} />
+                              {p.installed ? "On PATH" : "Not found"}
+                            </span>
+                          )}
                         </td>
                         <td>
                           <button

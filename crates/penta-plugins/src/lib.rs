@@ -23,9 +23,12 @@ pub use custom_tool::{
     MAX_SCHEMA_DEPTH, dry_run_custom_tool, execute_custom_tool, validate_params_against_schema,
 };
 pub use installer::{
-    InstallError, InstalledArtifact, PluginExecutionReport, current_platform_key,
-    execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe, install_artifact_bytes,
-    install_artifact_from_url, install_plugin_from_manifest, verify_and_load_signed_registry,
+    ArtifactDownloadPolicy, INSTALL_PROGRESS_EVENT_TYPE, InstallError, InstallProgressEvent,
+    InstallProgressStage, InstalledArtifact, PluginExecutionReport, current_platform_key,
+    emit_install_progress, execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe,
+    install_artifact_bytes, install_artifact_bytes_with_progress, install_artifact_from_url,
+    install_artifact_from_url_with_policy, install_artifact_from_url_with_progress,
+    install_plugin_from_manifest, verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser};
 pub use manifest::{ManifestError, PluginAction, PluginManifest, PluginRuntime};
@@ -43,8 +46,9 @@ pub use mobile_wizard::{
     escape_xml, export_mobile_ca_bundle, generate_mobile_intercept_wizard,
 };
 pub use registry::{
-    DataPackEntry, DomainSuiteMeta, PluginRegistry, RegistryEntry, RegistryError, sha256_hex,
-    verify_sha256,
+    DataPackEntry, DomainSuiteMeta, PluginRegistry, REGISTRY_SIGNING_DOMAIN, RegistryEntry,
+    RegistryError, sha256_hex, validate_oci_image_digest, validate_registry_digests,
+    validate_sha256_digest_strict, verify_sha256,
 };
 pub use runner::{
     EphemeralPluginDir, RunnerError, Tier0ProbeResult, build_remote_ssh_argv,

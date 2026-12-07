@@ -6,9 +6,11 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
-use penta_core::{Actor, EventBus, EventKind};
+use penta_core::{Actor, EventBus, EventKind, WorkspaceEvent};
 use penta_policy::{
     ActionRisk, PinnedResolver, SandboxBackend, SandboxProfile, ScopePolicy, run_sandboxed_command,
     verify_ed25519_hex,
@@ -37,6 +39,105 @@ pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_DECOMPRESSION_RATIO: u64 = 100;
 /// Minimum extracted byte threshold before enforcing decompression ratio (avoids tiny-file false positives).
 const MIN_RATIO_CHECK_BYTES: u64 = 64 * 1024;
+/// Minimum byte delta between intermediate `Downloading` progress events (keeps EventBus bounded).
+const PROGRESS_EMIT_INTERVAL_BYTES: u64 = 64 * 1024;
+/// Structured event type tag carried in `WorkspaceEvent.payload` for plugin install progress.
+pub const INSTALL_PROGRESS_EVENT_TYPE: &str = "plugin_install_progress";
+
+static STAGING_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Typed lifecycle stage emitted on `penta_core::EventBus` while installing a plugin artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum InstallProgressStage {
+    Downloading {
+        bytes_downloaded: u64,
+        total_bytes: Option<u64>,
+    },
+    VerifyingSha256,
+    Extracting,
+    Ready,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Structured install progress payload published onto `penta_core::EventBus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallProgressEvent {
+    pub event_type: String,
+    pub plugin_id: String,
+    #[serde(flatten)]
+    pub stage: InstallProgressStage,
+}
+
+impl InstallProgressEvent {
+    #[must_use]
+    pub fn new(plugin_id: impl Into<String>, stage: InstallProgressStage) -> Self {
+        Self {
+            event_type: INSTALL_PROGRESS_EVENT_TYPE.to_string(),
+            plugin_id: plugin_id.into(),
+            stage,
+        }
+    }
+
+    /// Parse a typed [`InstallProgressEvent`] out of a `WorkspaceEvent` published on `EventBus`.
+    #[must_use]
+    pub fn from_workspace_event(event: &WorkspaceEvent) -> Option<Self> {
+        if event.kind != EventKind::PluginInstalled {
+            return None;
+        }
+        let parsed: Self = serde_json::from_value(event.payload.clone()).ok()?;
+        if parsed.event_type != INSTALL_PROGRESS_EVENT_TYPE || parsed.plugin_id.trim().is_empty() {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match &self.stage {
+            InstallProgressStage::Downloading {
+                bytes_downloaded,
+                total_bytes: Some(total),
+            } => format!(
+                "Downloading plugin '{}' ({bytes_downloaded}/{total} bytes)",
+                self.plugin_id
+            ),
+            InstallProgressStage::Downloading {
+                bytes_downloaded,
+                total_bytes: None,
+            } => format!(
+                "Downloading plugin '{}' ({bytes_downloaded} bytes)",
+                self.plugin_id
+            ),
+            InstallProgressStage::VerifyingSha256 => {
+                format!("Verifying SHA-256 digest for plugin '{}'", self.plugin_id)
+            }
+            InstallProgressStage::Extracting => {
+                format!(
+                    "Extracting verified archive for plugin '{}'",
+                    self.plugin_id
+                )
+            }
+            InstallProgressStage::Ready => format!("Plugin '{}' is ready", self.plugin_id),
+            InstallProgressStage::Failed { reason } => {
+                format!("Plugin '{}' install failed: {reason}", self.plugin_id)
+            }
+        }
+    }
+}
+
+/// Publish a typed [`InstallProgressEvent`] onto `EventBus` when a bus is attached.
+pub fn emit_install_progress(bus: Option<&EventBus>, plugin_id: &str, stage: InstallProgressStage) {
+    let Some(bus) = bus else {
+        return;
+    };
+    let progress = InstallProgressEvent::new(plugin_id, stage);
+    let summary = progress.summary();
+    let payload = serde_json::to_value(&progress).unwrap_or(Value::Null);
+    bus.publish_with_payload(Actor::Plugin, EventKind::PluginInstalled, summary, payload);
+}
 
 #[derive(Debug, Error)]
 pub enum InstallError {
@@ -99,7 +200,8 @@ pub fn current_platform_key() -> String {
     format!("{os}-{arch}")
 }
 
-/// Verify an Ed25519-signed `registry.json` payload before parsing any plugin metadata.
+/// Verify an Ed25519-signed `registry.json` payload before parsing any plugin metadata,
+/// enforcing schema and strict SHA-256 digest validation.
 pub fn verify_and_load_signed_registry(
     raw_json: &[u8],
     public_key_hex: &str,
@@ -109,6 +211,7 @@ pub fn verify_and_load_signed_registry(
         .map_err(|e| InstallError::Signature(e.to_string()))?;
     let reg: PluginRegistry =
         serde_json::from_slice(raw_json).map_err(|e| InstallError::Archive(e.to_string()))?;
+    reg.validate()?;
     Ok(reg)
 }
 
@@ -174,6 +277,62 @@ pub async fn install_artifact_from_url_with_policy(
     entrypoint_name: &str,
     download_policy: ArtifactDownloadPolicy,
 ) -> Result<InstalledArtifact, InstallError> {
+    install_artifact_from_url_with_progress(
+        entrypoint_name,
+        url,
+        expected_sha256,
+        dest_dir,
+        entrypoint_name,
+        download_policy,
+        None,
+    )
+    .await
+}
+
+/// Download, SHA-256 verify in memory, and safely extract a plugin artifact while streaming typed
+/// [`InstallProgressStage`] updates onto `EventBus`.
+pub async fn install_artifact_from_url_with_progress(
+    plugin_id: &str,
+    url: &str,
+    expected_sha256: &str,
+    dest_dir: &Path,
+    entrypoint_name: &str,
+    download_policy: ArtifactDownloadPolicy,
+    bus: Option<&EventBus>,
+) -> Result<InstalledArtifact, InstallError> {
+    let download_res =
+        download_artifact_bytes_with_progress(plugin_id, url, download_policy, bus).await;
+    let (source_name, bytes) = match download_res {
+        Ok(res) => res,
+        Err(err) => {
+            emit_install_progress(
+                bus,
+                plugin_id,
+                InstallProgressStage::Failed {
+                    reason: err.to_string(),
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    install_artifact_bytes_with_progress(
+        plugin_id,
+        &source_name,
+        &bytes,
+        expected_sha256,
+        dest_dir,
+        entrypoint_name,
+        bus,
+    )
+}
+
+async fn download_artifact_bytes_with_progress(
+    plugin_id: &str,
+    url: &str,
+    download_policy: ArtifactDownloadPolicy,
+    bus: Option<&EventBus>,
+) -> Result<(String, Vec<u8>), InstallError> {
     let resolver = PinnedResolver::from_system().map_err(|e| {
         InstallError::InsecureUrl(format!("failed to initialize DNS resolver: {e}"))
     })?;
@@ -244,20 +403,15 @@ pub async fn install_artifact_from_url_with_policy(
         }
 
         let resp = resp.error_for_status()?;
-        let bytes = read_response_bounded(resp, MAX_ARTIFACT_BYTES).await?;
+        let bytes =
+            read_response_bounded_with_progress(resp, MAX_ARTIFACT_BYTES, plugin_id, bus).await?;
         let source_name =
             if detect_artifact_format(current_url.as_str()) != ArtifactFormat::RawBinary {
-                current_url.as_str()
+                current_url.to_string()
             } else {
-                url
+                url.to_string()
             };
-        return install_artifact_bytes(
-            source_name,
-            &bytes,
-            expected_sha256,
-            dest_dir,
-            entrypoint_name,
-        );
+        return Ok((source_name, bytes));
     }
 }
 
@@ -307,23 +461,59 @@ async fn resolve_and_pin_artifact_host(
     Ok((bare_host, pinned_addr))
 }
 
+#[cfg(test)]
 async fn read_response_bounded(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, InstallError> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
+    read_response_bounded_with_progress(resp, max_bytes, "artifact", None).await
+}
+
+async fn read_response_bounded_with_progress(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    plugin_id: &str,
+    bus: Option<&EventBus>,
+) -> Result<Vec<u8>, InstallError> {
+    let total_bytes = resp.content_length();
+    if total_bytes.is_some_and(|len| len > max_bytes as u64) {
         return Err(InstallError::ArtifactTooLarge(max_bytes));
     }
 
     let mut bytes = Vec::new();
+    let mut last_emitted: u64 = 0;
+    let mut emitted_any = false;
+
     while let Some(chunk) = resp.chunk().await? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(InstallError::ArtifactTooLarge(max_bytes));
         }
         bytes.extend_from_slice(&chunk);
+        let downloaded = bytes.len() as u64;
+        if !emitted_any || downloaded.saturating_sub(last_emitted) >= PROGRESS_EMIT_INTERVAL_BYTES {
+            emit_install_progress(
+                bus,
+                plugin_id,
+                InstallProgressStage::Downloading {
+                    bytes_downloaded: downloaded,
+                    total_bytes,
+                },
+            );
+            last_emitted = downloaded;
+            emitted_any = true;
+        }
+    }
+
+    let final_downloaded = bytes.len() as u64;
+    if !emitted_any || final_downloaded != last_emitted {
+        emit_install_progress(
+            bus,
+            plugin_id,
+            InstallProgressStage::Downloading {
+                bytes_downloaded: final_downloaded,
+                total_bytes: total_bytes.or(Some(final_downloaded)),
+            },
+        );
     }
     Ok(bytes)
 }
@@ -436,6 +626,115 @@ fn detect_artifact_format(source_name: &str) -> ArtifactFormat {
     }
 }
 
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create() -> Result<Self, InstallError> {
+        let seq = STAGING_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "penta-install-stage-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn ensure_no_symlinks_in_existing_tree(root: &Path) -> Result<(), InstallError> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(InstallError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(InstallError::ArchiveEscape(format!(
+            "destination path '{}' is a symlink",
+            root.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited: usize = 0;
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir)? {
+            visited += 1;
+            if visited > MAX_ARCHIVE_ENTRIES {
+                return Err(InstallError::ArchiveLimitExceeded(format!(
+                    "destination directory exceeds safety traversal cap of {MAX_ARCHIVE_ENTRIES} entries"
+                )));
+            }
+            let entry = entry_res?;
+            let path = entry.path();
+            let entry_meta = fs::symlink_metadata(&path)?;
+            if entry_meta.file_type().is_symlink() {
+                return Err(InstallError::ArchiveEscape(format!(
+                    "disallowed pre-existing symlink in destination directory: {}",
+                    path.display()
+                )));
+            }
+            if entry_meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_staging_tree(staging_root: &Path, dest_dir: &Path) -> Result<(), InstallError> {
+    fs::create_dir_all(dest_dir)?;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let src_dir = if rel_dir.as_os_str().is_empty() {
+            staging_root.to_path_buf()
+        } else {
+            staging_root.join(&rel_dir)
+        };
+        for entry_res in fs::read_dir(&src_dir)? {
+            let entry = entry_res?;
+            let src_path = entry.path();
+            let meta = fs::symlink_metadata(&src_path)?;
+            if meta.file_type().is_symlink() {
+                return Err(InstallError::ArchiveEscape(format!(
+                    "disallowed symlink in staging tree: {}",
+                    src_path.display()
+                )));
+            }
+            let rel_child = rel_dir.join(entry.file_name());
+            ensure_no_symlink_components(dest_dir, &rel_child)?;
+            let target_path = dest_dir.join(&rel_child);
+            if meta.is_dir() {
+                fs::create_dir_all(&target_path)?;
+                stack.push(rel_child);
+            } else if meta.is_file() {
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_path, &target_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify raw artifact bytes (SHA-256 first!) and safely extract them into `dest_dir`.
 pub fn install_artifact_bytes(
     source_name: &str,
@@ -444,20 +743,89 @@ pub fn install_artifact_bytes(
     dest_dir: &Path,
     entrypoint_name: &str,
 ) -> Result<InstalledArtifact, InstallError> {
-    verify_sha256(bytes, expected_sha256)?;
-    let safe_entrypoint = sanitize_relative_path(Path::new(entrypoint_name))?;
-    fs::create_dir_all(dest_dir)?;
+    install_artifact_bytes_with_progress(
+        entrypoint_name,
+        source_name,
+        bytes,
+        expected_sha256,
+        dest_dir,
+        entrypoint_name,
+        None,
+    )
+}
 
+/// Verify raw artifact bytes strictly in memory (`VerifyingSha256`), extract into an isolated
+/// staging directory (`Extracting`) with zip-slip/symlink/bomb confinement, commit to `dest_dir`
+/// only after verification passes, and emit [`InstallProgressStage`] updates onto `EventBus`.
+pub fn install_artifact_bytes_with_progress(
+    plugin_id: &str,
+    source_name: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+    dest_dir: &Path,
+    entrypoint_name: &str,
+    bus: Option<&EventBus>,
+) -> Result<InstalledArtifact, InstallError> {
+    emit_install_progress(bus, plugin_id, InstallProgressStage::VerifyingSha256);
+
+    if let Err(err) = verify_sha256(bytes, expected_sha256) {
+        let install_err = InstallError::Checksum(err);
+        emit_install_progress(
+            bus,
+            plugin_id,
+            InstallProgressStage::Failed {
+                reason: install_err.to_string(),
+            },
+        );
+        return Err(install_err);
+    }
+
+    let res = install_verified_bytes_staged(
+        plugin_id,
+        source_name,
+        bytes,
+        expected_sha256,
+        dest_dir,
+        entrypoint_name,
+        bus,
+    );
+    if let Err(ref err) = res {
+        emit_install_progress(
+            bus,
+            plugin_id,
+            InstallProgressStage::Failed {
+                reason: err.to_string(),
+            },
+        );
+    }
+    res
+}
+
+fn install_verified_bytes_staged(
+    plugin_id: &str,
+    source_name: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+    dest_dir: &Path,
+    entrypoint_name: &str,
+    bus: Option<&EventBus>,
+) -> Result<InstalledArtifact, InstallError> {
+    let safe_entrypoint = sanitize_relative_path(Path::new(entrypoint_name))?;
+    ensure_no_symlinks_in_existing_tree(dest_dir)?;
+
+    emit_install_progress(bus, plugin_id, InstallProgressStage::Extracting);
+
+    let staging = StagingDirGuard::create()?;
     match detect_artifact_format(source_name) {
         ArtifactFormat::TarGz => {
-            extract_tar_gz_safe(bytes, dest_dir)?;
+            extract_tar_gz_safe(bytes, staging.path())?;
         }
         ArtifactFormat::Zip => {
-            extract_zip_safe(bytes, dest_dir)?;
+            extract_zip_safe(bytes, staging.path())?;
         }
         ArtifactFormat::RawBinary => {
-            ensure_no_symlink_components(dest_dir, &safe_entrypoint)?;
-            let out_path = dest_dir.join(&safe_entrypoint);
+            ensure_no_symlink_components(staging.path(), &safe_entrypoint)?;
+            let out_path = staging.path().join(&safe_entrypoint);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -466,8 +834,15 @@ pub fn install_artifact_bytes(
         }
     }
 
+    let _staged_entrypoint = find_entrypoint(staging.path(), entrypoint_name)?;
+
+    commit_staging_tree(staging.path(), dest_dir)?;
+    drop(staging);
+
     let entrypoint_path = find_entrypoint(dest_dir, entrypoint_name)?;
     mark_executable(&entrypoint_path)?;
+
+    emit_install_progress(bus, plugin_id, InstallProgressStage::Ready);
 
     Ok(InstalledArtifact {
         entrypoint_path,
@@ -493,9 +868,16 @@ pub async fn install_plugin_from_manifest(
         .get(&plat)
         .ok_or_else(|| InstallError::UnsupportedPlatform(plat.clone()))?;
 
-    let installed =
-        install_artifact_from_url(&artifact.url, &artifact.sha256, dest_dir, &bin.entrypoint)
-            .await?;
+    let installed = install_artifact_from_url_with_progress(
+        &manifest.id,
+        &artifact.url,
+        &artifact.sha256,
+        dest_dir,
+        &bin.entrypoint,
+        ArtifactDownloadPolicy::strict(),
+        bus,
+    )
+    .await?;
 
     if let Some(bus) = bus {
         bus.publish_with_payload(

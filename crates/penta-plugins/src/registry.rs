@@ -1,14 +1,23 @@
 //! Signed plugin registry index, JIT capability matching, schema validation,
 //! and constant-time SHA-256 verification.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 
-use penta_policy::{ActionRisk, verify_ed25519_hex};
+use penta_policy::{ActionRisk, SigningKeyPair, verify_ed25519_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+/// Domain separation prefix for canonical Ed25519 signatures over `PluginRegistry` metadata.
+pub const REGISTRY_SIGNING_DOMAIN: &str = "penta-plugin-registry-v2";
+
+/// Minimum leading `'0'` hex nibbles (192 zero bits) treated as a sequential stub placeholder.
+const MAX_LEADING_ZERO_HEX_CHARS: usize = 48;
+
+const TRIVIAL_RAMP_SHA256: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -65,6 +74,18 @@ pub struct RegistryEntry {
     #[serde(default)]
     pub suggest_tech: Vec<String>,
     pub manifest_path: String,
+    /// Strict 64-char lowercase hex SHA-256 digest of the plugin's `plugin.yaml` manifest bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// Optional deterministic 64-char lowercase hex SHA-256 digest of the full plugin bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_sha256: Option<String>,
+    /// Optional OCI container image pinned with `@sha256:<64-lowercase-hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
+    /// Optional map of platform/artifact keys to strict SHA-256 digests or `@sha256:` OCI refs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifact_digests: BTreeMap<String, String>,
     pub ephemeral_supported: bool,
 }
 
@@ -91,7 +112,7 @@ impl PluginRegistry {
         Ok(reg)
     }
 
-    /// Verify Ed25519 signature over `bytes`, deserialize, and validate schema invariants.
+    /// Verify Ed25519 signature over `bytes`, deserialize, and validate schema + digest invariants.
     pub fn from_signed_bytes(
         bytes: &[u8],
         signature_hex: &str,
@@ -102,6 +123,157 @@ impl PluginRegistry {
         let reg: Self = serde_json::from_slice(bytes)?;
         reg.validate()?;
         Ok(reg)
+    }
+
+    /// Deterministically serialize registry metadata into a domain-separated canonical byte
+    /// representation independent of JSON whitespace or array/object formatting order.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2048);
+        push_len_prefixed_bytes(&mut out, REGISTRY_SIGNING_DOMAIN.as_bytes());
+        out.push(0);
+        push_len_prefixed_str(&mut out, &self.registry_version);
+
+        let mut suites: Vec<&DomainSuiteMeta> = self.suites.iter().collect();
+        suites.sort_by(|a, b| a.id.cmp(&b.id));
+        push_u64(&mut out, suites.len() as u64);
+        for suite in suites {
+            push_len_prefixed_str(&mut out, &suite.id);
+            push_len_prefixed_str(&mut out, &suite.name);
+            push_len_prefixed_str(&mut out, &suite.summary);
+            push_str_slice(&mut out, &suite.standards);
+            push_str_slice(&mut out, &suite.workflow_ids);
+            out.push(u8::from(suite.default_passive_only));
+        }
+
+        let mut packs: Vec<&DataPackEntry> = self.data_packs.iter().collect();
+        packs.sort_by(|a, b| a.id.cmp(&b.id));
+        push_u64(&mut out, packs.len() as u64);
+        for pack in packs {
+            push_len_prefixed_str(&mut out, &pack.id);
+            push_len_prefixed_str(&mut out, &pack.name);
+            push_len_prefixed_str(&mut out, &pack.summary);
+            out.push(pack.layer);
+            out.push(u8::from(pack.air_gap_safe));
+        }
+
+        let mut plugins: Vec<&RegistryEntry> = self.plugins.iter().collect();
+        plugins.sort_by(|a, b| a.id.cmp(&b.id));
+        push_u64(&mut out, plugins.len() as u64);
+        for plugin in plugins {
+            push_len_prefixed_str(&mut out, &plugin.id);
+            push_len_prefixed_str(&mut out, &plugin.name);
+            push_len_prefixed_str(&mut out, &plugin.version);
+            push_len_prefixed_str(&mut out, &plugin.summary);
+            push_len_prefixed_str(&mut out, &plugin.suite);
+            out.push(plugin.tier);
+            push_len_prefixed_str(&mut out, risk_tag(plugin.risk));
+            push_str_slice(&mut out, &plugin.capabilities);
+            push_str_slice(&mut out, &plugin.suggest_tech);
+            push_len_prefixed_str(&mut out, &plugin.manifest_path);
+            push_opt_str(&mut out, plugin.manifest_sha256.as_deref());
+            push_opt_str(&mut out, plugin.bundle_sha256.as_deref());
+            push_opt_str(&mut out, plugin.container_image.as_deref());
+            push_u64(&mut out, plugin.artifact_digests.len() as u64);
+            for (k, v) in &plugin.artifact_digests {
+                push_len_prefixed_str(&mut out, k);
+                push_len_prefixed_str(&mut out, v);
+            }
+            out.push(u8::from(plugin.ephemeral_supported));
+        }
+
+        out
+    }
+
+    /// Validate schema + strict digests and sign canonicalized registry metadata with Ed25519.
+    pub fn sign_canonical(&self, keypair: &SigningKeyPair) -> Result<String, RegistryError> {
+        self.validate()?;
+        Ok(keypair.sign_hex(&self.canonical_bytes()))
+    }
+
+    /// Strictly verify an Ed25519 signature (`verify_strict`) over canonicalized registry metadata
+    /// and enforce schema + digest integrity.
+    pub fn verify_canonical_signature(
+        &self,
+        public_key_hex: &str,
+        signature_hex: &str,
+    ) -> Result<(), RegistryError> {
+        let canonical = self.canonical_bytes();
+        verify_ed25519_hex(public_key_hex, &canonical, signature_hex)
+            .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
+        self.validate()?;
+        Ok(())
+    }
+
+    /// Deserialize `raw_json`, strictly verify its Ed25519 signature over canonicalized metadata,
+    /// and enforce schema + SHA-256 digest validation.
+    pub fn from_canonical_signed_json(
+        raw_json: &[u8],
+        public_key_hex: &str,
+        signature_hex: &str,
+    ) -> Result<Self, RegistryError> {
+        let reg: Self = serde_json::from_slice(raw_json)?;
+        reg.verify_canonical_signature(public_key_hex, signature_hex)?;
+        Ok(reg)
+    }
+
+    /// Enforce strict 64-character lowercase hex SHA-256 (and OCI `@sha256:`) format validation
+    /// across every plugin entry, rejecting missing, empty, placeholder, uppercase, or malformed
+    /// digests.
+    pub fn validate_registry_digests(&self) -> Result<(), RegistryError> {
+        for plugin in &self.plugins {
+            let Some(manifest_digest) = plugin.manifest_sha256.as_deref() else {
+                return Err(RegistryError::InvalidDigest(format!(
+                    "plugin '{}' is missing required manifest_sha256 digest",
+                    plugin.id
+                )));
+            };
+            validate_sha256_digest_strict(manifest_digest).map_err(|_| {
+                RegistryError::InvalidDigest(format!(
+                    "plugin '{}' has invalid or placeholder manifest_sha256 '{manifest_digest}'",
+                    plugin.id
+                ))
+            })?;
+
+            if let Some(bundle_digest) = plugin.bundle_sha256.as_deref() {
+                validate_sha256_digest_strict(bundle_digest).map_err(|_| {
+                    RegistryError::InvalidDigest(format!(
+                        "plugin '{}' has invalid or placeholder bundle_sha256 '{bundle_digest}'",
+                        plugin.id
+                    ))
+                })?;
+            }
+
+            if let Some(container_image) = plugin.container_image.as_deref() {
+                validate_oci_image_digest(container_image).map_err(|_| {
+                    RegistryError::InvalidDigest(format!(
+                        "plugin '{}' has invalid or placeholder container_image digest '{container_image}'",
+                        plugin.id
+                    ))
+                })?;
+            }
+
+            for (platform, digest) in &plugin.artifact_digests {
+                if platform.trim().is_empty() {
+                    return Err(RegistryError::InvalidSchema(format!(
+                        "plugin '{}' has empty platform key in artifact_digests",
+                        plugin.id
+                    )));
+                }
+                let check = if digest.contains("@sha256:") {
+                    validate_oci_image_digest(digest)
+                } else {
+                    validate_sha256_digest_strict(digest)
+                };
+                check.map_err(|_| {
+                    RegistryError::InvalidDigest(format!(
+                        "plugin '{}' artifact '{platform}' has invalid or placeholder digest '{digest}'",
+                        plugin.id
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Validate structural, uniqueness, tier, path-safety, and suite-reference invariants.
@@ -187,6 +359,7 @@ impl PluginRegistry {
             }
         }
 
+        self.validate_registry_digests()?;
         Ok(())
     }
 
@@ -248,6 +421,99 @@ fn is_safe_relative_manifest_path(raw: &str) -> bool {
         }
     }
     has_component
+}
+
+/// Validate every plugin entry's digests in `registry` under strict 64-char lowercase hex / OCI
+/// `@sha256:` rules, rejecting missing, placeholder, uppercase, or malformed digests.
+pub fn validate_registry_digests(registry: &PluginRegistry) -> Result<(), RegistryError> {
+    registry.validate_registry_digests()
+}
+
+/// Strictly validate a 64-character lowercase hexadecimal SHA-256 digest, rejecting empty values,
+/// whitespace, uppercase hex, non-hex characters, and placeholder stubs (all-same-char runs,
+/// sequential zero-padded stubs, or trivial hex ramps).
+pub fn validate_sha256_digest_strict(digest: &str) -> Result<(), RegistryError> {
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(RegistryError::InvalidDigest(digest.to_string()));
+    }
+    let first = bytes[0];
+    if bytes.iter().all(|&b| b == first) {
+        return Err(RegistryError::InvalidDigest(format!(
+            "placeholder repeated-character digest '{digest}'"
+        )));
+    }
+    let leading_zeros = bytes.iter().take_while(|&&b| b == b'0').count();
+    if leading_zeros >= MAX_LEADING_ZERO_HEX_CHARS {
+        return Err(RegistryError::InvalidDigest(format!(
+            "placeholder zero-padded stub digest '{digest}'"
+        )));
+    }
+    if digest == TRIVIAL_RAMP_SHA256 {
+        return Err(RegistryError::InvalidDigest(format!(
+            "placeholder sequential ramp digest '{digest}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validate an OCI container image reference pinned with `@sha256:<64-lowercase-hex>`.
+pub fn validate_oci_image_digest(image_ref: &str) -> Result<(), RegistryError> {
+    if image_ref.is_empty()
+        || image_ref != image_ref.trim()
+        || image_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RegistryError::InvalidDigest(image_ref.to_string()));
+    }
+    let Some((image_name, digest)) = image_ref.split_once("@sha256:") else {
+        return Err(RegistryError::InvalidDigest(format!(
+            "OCI image '{image_ref}' must be pinned with @sha256:<64-lowercase-hex>"
+        )));
+    };
+    if image_name.is_empty() || image_name.contains('@') {
+        return Err(RegistryError::InvalidDigest(image_ref.to_string()));
+    }
+    validate_sha256_digest_strict(digest)
+}
+
+fn risk_tag(risk: ActionRisk) -> &'static str {
+    match risk {
+        ActionRisk::Passive => "passive",
+        ActionRisk::Active => "active",
+        ActionRisk::Intrusive => "intrusive",
+    }
+}
+
+fn push_u64(buf: &mut Vec<u8>, value: u64) {
+    buf.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_len_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    push_u64(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+}
+
+fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
+    push_len_prefixed_bytes(buf, value.as_bytes());
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            buf.push(1);
+            push_len_prefixed_str(buf, v);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_str_slice(buf: &mut Vec<u8>, values: &[String]) {
+    push_u64(buf, values.len() as u64);
+    for value in values {
+        push_len_prefixed_str(buf, value);
+    }
 }
 
 /// Compute lowercase hex SHA-256 digest of raw bytes.
@@ -322,6 +588,14 @@ mod tests {
                 capabilities: vec!["http-probe".to_string()],
                 suggest_tech: vec!["nginx".to_string()],
                 manifest_path: "examples/plugins/httpx/plugin.yaml".to_string(),
+                manifest_sha256: Some(
+                    "3548f431ddbde0018bc23e53208e3bbbdbf9a9379b093bdccf91a7c607cbad91".to_string(),
+                ),
+                bundle_sha256: Some(
+                    "bde2b2d4fc7794ab889fcc115bfebca0698a9ae75a507d6bd004d5a062a9f93b".to_string(),
+                ),
+                container_image: None,
+                artifact_digests: BTreeMap::new(),
                 ephemeral_supported: true,
             }],
         }
