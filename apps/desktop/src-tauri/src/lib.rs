@@ -62,6 +62,8 @@ use penta_proxy::{
 use penta_pty::{PtyConfig, PtySession};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
@@ -5222,6 +5224,212 @@ fn default_workspace_dir() -> PathBuf {
     fallback
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_wkwebview {
+    use std::ffi::c_void;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool, Sel};
+    use objc2::{MainThreadMarker, msg_send, sel};
+    use objc2_foundation::{NSArray, NSString};
+
+    pub(crate) const PREFER_60FPS_FEATURE_KEY: &str = "PreferPageRenderingUpdatesNear60FPSEnabled";
+
+    #[derive(Clone, Copy)]
+    enum FeatureSetterKind {
+        Feature,
+        ExperimentalFeature,
+        InternalDebugFeature,
+    }
+
+    fn disable_feature_in_list(
+        prefs: &AnyObject,
+        features: &NSArray<AnyObject>,
+        setter_kind: FeatureSetterKind,
+    ) -> bool {
+        let count = features.count();
+        for idx in 0..count {
+            let feature = features.objectAtIndex(idx);
+            // SAFETY: `feature` is a live Objective-C object retained from `NSArray`.
+            // Guarding with `respondsToSelector:` guarantees calling `key` never throws.
+            let has_key: Bool = unsafe { msg_send![&*feature, respondsToSelector: sel!(key)] };
+            if !has_key.as_bool() {
+                continue;
+            }
+            // SAFETY: `feature` confirmed it responds to `key`, which returns `NSString*` (nullable).
+            let key: Option<Retained<NSString>> = unsafe { msg_send![&*feature, key] };
+            let Some(key_str) = key else {
+                continue;
+            };
+            if key_str.to_string() != PREFER_60FPS_FEATURE_KEY {
+                continue;
+            }
+            match setter_kind {
+                FeatureSetterKind::Feature => {
+                    // SAFETY: Caller verified `prefs` responds to `_setEnabled:forFeature:` and
+                    // `feature` is a `_WKFeature` object from `WKPreferences._features`.
+                    let (): () =
+                        unsafe { msg_send![prefs, _setEnabled: Bool::NO, forFeature: &*feature] };
+                }
+                FeatureSetterKind::ExperimentalFeature => {
+                    // SAFETY: Caller verified `prefs` responds to
+                    // `_setEnabled:forExperimentalFeature:` and `feature` came from
+                    // `WKPreferences._experimentalFeatures`.
+                    let (): () = unsafe {
+                        msg_send![prefs, _setEnabled: Bool::NO, forExperimentalFeature: &*feature]
+                    };
+                }
+                FeatureSetterKind::InternalDebugFeature => {
+                    // SAFETY: Caller verified `prefs` responds to
+                    // `_setEnabled:forInternalDebugFeature:` and `feature` came from
+                    // `WKPreferences._internalDebugFeatures`.
+                    let (): () = unsafe {
+                        msg_send![prefs, _setEnabled: Bool::NO, forInternalDebugFeature: &*feature]
+                    };
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn responds_to(obj: &AnyObject, selector: Sel) -> bool {
+        // SAFETY: `respondsToSelector:` is part of `NSObject` protocol on every Objective-C object.
+        let ok: Bool = unsafe { msg_send![obj, respondsToSelector: selector] };
+        ok.as_bool()
+    }
+
+    /// Core selector-guarded implementation used by `disable_wkpreferences_60fps_cap`.
+    ///
+    /// Separated so unit tests can exercise all Objective-C dispatch paths against pure
+    /// thread-safe `NSObject` mocks without instantiating `WKPreferences` off the main thread.
+    pub(crate) fn disable_preferences_60fps_cap_on_object(prefs: &AnyObject) -> bool {
+        let prefs_class = prefs.class();
+
+        // Modern WebKit (macOS 14+): `WKPreferences._features` + `_setEnabled:forFeature:`.
+        // SAFETY: Querying class method availability via `respondsToSelector:` is exception-safe.
+        let has_features_list: Bool =
+            unsafe { msg_send![prefs_class, respondsToSelector: sel!(_features)] };
+        if has_features_list.as_bool() && responds_to(prefs, sel!(_setEnabled:forFeature:)) {
+            // SAFETY: Class confirmed it responds to `_features`, which returns `NSArray<_WKFeature*>*`.
+            let features: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![prefs_class, _features] };
+            if let Some(features) = features
+                && disable_feature_in_list(prefs, &features, FeatureSetterKind::Feature)
+            {
+                return true;
+            }
+        }
+
+        // Legacy WebKit fallback: `WKPreferences._experimentalFeatures` + `_setEnabled:forExperimentalFeature:`.
+        // SAFETY: Querying class method availability via `respondsToSelector:` is exception-safe.
+        let has_exp_list: Bool =
+            unsafe { msg_send![prefs_class, respondsToSelector: sel!(_experimentalFeatures)] };
+        if has_exp_list.as_bool() && responds_to(prefs, sel!(_setEnabled:forExperimentalFeature:)) {
+            // SAFETY: Class confirmed it responds to `_experimentalFeatures`.
+            let features: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![prefs_class, _experimentalFeatures] };
+            if let Some(features) = features
+                && disable_feature_in_list(prefs, &features, FeatureSetterKind::ExperimentalFeature)
+            {
+                return true;
+            }
+        }
+
+        // Older macOS WebKit fallback: `_internalDebugFeatures` + `_setEnabled:forInternalDebugFeature:`.
+        // SAFETY: Querying class method availability via `respondsToSelector:` is exception-safe.
+        let has_debug_list: Bool =
+            unsafe { msg_send![prefs_class, respondsToSelector: sel!(_internalDebugFeatures)] };
+        if has_debug_list.as_bool()
+            && responds_to(prefs, sel!(_setEnabled:forInternalDebugFeature:))
+        {
+            // SAFETY: Class confirmed it responds to `_internalDebugFeatures`.
+            let features: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![prefs_class, _internalDebugFeatures] };
+            if let Some(features) = features
+                && disable_feature_in_list(
+                    prefs,
+                    &features,
+                    FeatureSetterKind::InternalDebugFeature,
+                )
+            {
+                return true;
+            }
+        }
+
+        // Direct private setter fallback if exposed on a specific WebKit build.
+        if responds_to(prefs, sel!(_setPreferPageRenderingUpdatesNear60FPSEnabled:)) {
+            // SAFETY: `prefs` confirmed it responds to `_setPreferPageRenderingUpdatesNear60FPSEnabled:`.
+            let (): () = unsafe {
+                msg_send![prefs, _setPreferPageRenderingUpdatesNear60FPSEnabled: Bool::NO]
+            };
+            return true;
+        }
+
+        false
+    }
+
+    /// Disables WebKit's 60fps rendering cap on a `WKPreferences` instance in a fail-safe way.
+    ///
+    /// Requires a `MainThreadMarker` because WebKit asserts main-thread affinity on macOS,
+    /// and checks selector availability before every private Objective-C message send so
+    /// unsupported macOS/WebKit versions safely no-op and return `false`.
+    pub(crate) fn disable_wkpreferences_60fps_cap(
+        prefs: &AnyObject,
+        _mtm: MainThreadMarker,
+    ) -> bool {
+        disable_preferences_60fps_cap_on_object(prefs)
+    }
+
+    /// Unlocks 120Hz ProMotion frame pacing on a macOS `WKWebView` handle from `PlatformWebview::inner()`.
+    ///
+    /// Returns `true` when `PreferPageRenderingUpdatesNear60FPSEnabled` was disabled, or `false`
+    /// if the pointer is null, if invoked off the macOS main thread, or if the selector is
+    /// unavailable on this macOS version.
+    ///
+    /// # Safety
+    /// If non-null, `webview_ptr` must point to a valid, live Objective-C object (such as the
+    /// `WKWebView*` yielded by Tauri's `with_webview` callback on the main thread).
+    pub(crate) unsafe fn unlock_wkwebview_120hz(webview_ptr: *mut c_void) -> bool {
+        if webview_ptr.is_null() {
+            return false;
+        }
+        // WebKit (`WKWebView` / `WKPreferences`) enforces main-thread affinity on macOS;
+        // fail-safe to `false` if ever called off the main thread.
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        // SAFETY: Caller guarantees non-null `webview_ptr` points to a live Objective-C object.
+        let webview: &AnyObject = unsafe { &*webview_ptr.cast::<AnyObject>() };
+        if !responds_to(webview, sel!(configuration)) {
+            return false;
+        }
+        // SAFETY: `webview` confirmed it responds to `configuration`, returning `WKWebViewConfiguration*`.
+        let config: Option<Retained<AnyObject>> = unsafe { msg_send![webview, configuration] };
+        let Some(config) = config else {
+            return false;
+        };
+        if !responds_to(&config, sel!(preferences)) {
+            return false;
+        }
+        // SAFETY: `config` confirmed it responds to `preferences`, returning `WKPreferences*`.
+        let prefs: Option<Retained<AnyObject>> = unsafe { msg_send![&*config, preferences] };
+        let Some(prefs) = prefs else {
+            return false;
+        };
+        disable_wkpreferences_60fps_cap(&prefs, mtm)
+    }
+
+    /// Wrapper invoked inside Tauri's `WebviewWindow::with_webview` callback on macOS.
+    pub(crate) fn configure_tauri_webview(
+        platform_webview: &tauri::webview::PlatformWebview,
+    ) -> bool {
+        // SAFETY: `PlatformWebview::inner()` returns the live `WKWebView*` owned by wry on the main thread.
+        unsafe { unlock_wkwebview_120hz(platform_webview.inner()) }
+    }
+}
+
 /// Launch the Tauri v2 desktop application with live EventBus forwarding.
 pub fn run() {
     let workspace_dir = default_workspace_dir();
@@ -5265,6 +5473,13 @@ pub fn run() {
     let _ = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            for window in app.webview_windows().values() {
+                let _ = window.with_webview(|platform_webview| {
+                    let _ = macos_wkwebview::configure_tauri_webview(&platform_webview);
+                });
+            }
+
             let handle = app.handle().clone();
             let mut rx = bus.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -7279,5 +7494,188 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    #[test]
+    fn macos_wkwebview_120hz_unlock_is_fail_safe_and_disables_60fps_cap() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::macos_wkwebview;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+        use objc2_foundation::{NSArray, NSObject, NSString};
+
+        // 1. Null pointer must fail-safe to `false` without panicking.
+        // SAFETY: Null pointer is explicitly handled by `unlock_wkwebview_120hz`.
+        assert!(!unsafe { macos_wkwebview::unlock_wkwebview_120hz(std::ptr::null_mut()) });
+
+        // 2. Plain NSObject without `configuration` / `WKPreferences` selectors fail-safes to `false`,
+        //    both directly and when invoked from a non-main worker thread.
+        let plain_obj = NSObject::new();
+        let plain_ptr = std::ptr::from_ref::<NSObject>(&*plain_obj)
+            .cast::<std::ffi::c_void>()
+            .cast_mut();
+        // SAFETY: `plain_obj` is a valid live `NSObject` for the duration of this call.
+        assert!(!unsafe { macos_wkwebview::unlock_wkwebview_120hz(plain_ptr) });
+        assert!(!macos_wkwebview::disable_preferences_60fps_cap_on_object(
+            &plain_obj
+        ));
+
+        // Explicit non-main-thread check: `unlock_wkwebview_120hz` returns `false` off main thread.
+        let worker_result = std::thread::spawn(|| {
+            let worker_obj = NSObject::new();
+            let ptr = std::ptr::from_ref::<NSObject>(&*worker_obj)
+                .cast::<std::ffi::c_void>()
+                .cast_mut();
+            // SAFETY: `worker_obj` is alive for the call and returns early off the main thread.
+            unsafe { macos_wkwebview::unlock_wkwebview_120hz(ptr) }
+        })
+        .join()
+        .expect("worker thread must not crash");
+        assert!(!worker_result);
+
+        // 3. Thread-safe class metadata inspection on real macOS `WKPreferences` (no off-main-thread allocation).
+        if let Some(wk_prefs_cls) = AnyClass::get(c"WKPreferences") {
+            let meta = wk_prefs_cls.metaclass();
+            let has_modern = meta.instance_method(sel!(_features)).is_some()
+                && wk_prefs_cls
+                    .instance_method(sel!(_setEnabled:forFeature:))
+                    .is_some();
+            let has_experimental = meta.instance_method(sel!(_experimentalFeatures)).is_some()
+                && wk_prefs_cls
+                    .instance_method(sel!(_setEnabled:forExperimentalFeature:))
+                    .is_some();
+            let has_internal_debug = meta.instance_method(sel!(_internalDebugFeatures)).is_some()
+                && wk_prefs_cls
+                    .instance_method(sel!(_setEnabled:forInternalDebugFeature:))
+                    .is_some();
+            let has_direct = wk_prefs_cls
+                .instance_method(sel!(_setPreferPageRenderingUpdatesNear60FPSEnabled:))
+                .is_some();
+            assert!(
+                has_modern || has_experimental || has_internal_debug || has_direct,
+                "expected WKPreferences on macOS to expose at least one 60fps feature toggle selector"
+            );
+        }
+
+        // 4. End-to-end Objective-C dispatch verification via pure thread-safe `NSObject` mocks.
+        struct MockFeatureIvars {
+            key: Retained<NSString>,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[ivars = MockFeatureIvars]
+            struct PentaMockWkFeature;
+
+            impl PentaMockWkFeature {
+                #[unsafe(method_id(key))]
+                fn key(&self) -> Retained<NSString> {
+                    self.ivars().key.clone()
+                }
+            }
+        );
+
+        impl PentaMockWkFeature {
+            fn new(key: &str) -> Retained<Self> {
+                let this = Self::alloc().set_ivars(MockFeatureIvars {
+                    key: NSString::from_str(key),
+                });
+                // SAFETY: Standard `NSObject::init` on freshly allocated subclass instance.
+                unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        struct MockPrefsIvars {
+            setter_calls: AtomicUsize,
+            disabled_60fps: AtomicBool,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[ivars = MockPrefsIvars]
+            struct PentaMockWkPreferences;
+
+            impl PentaMockWkPreferences {
+                #[unsafe(method_id(_features))]
+                fn features() -> Retained<NSArray<AnyObject>> {
+                    let other = PentaMockWkFeature::new("OtherFeature");
+                    let target = PentaMockWkFeature::new(macos_wkwebview::PREFER_60FPS_FEATURE_KEY);
+                    let other_obj: Retained<AnyObject> = Retained::into_super(other).into_super();
+                    let target_obj: Retained<AnyObject> = Retained::into_super(target).into_super();
+                    NSArray::from_retained_slice(&[other_obj, target_obj])
+                }
+
+                #[unsafe(method(_setEnabled:forFeature:))]
+                fn set_enabled_for_feature(&self, enabled: Bool, feature: &AnyObject) {
+                    self.ivars().setter_calls.fetch_add(1, Ordering::SeqCst);
+                    // SAFETY: `feature` comes from `PentaMockWkPreferences::_features` and responds to `key`.
+                    let key: Option<Retained<NSString>> = unsafe { msg_send![feature, key] };
+                    if key
+                        .is_some_and(|k| k.to_string() == macos_wkwebview::PREFER_60FPS_FEATURE_KEY)
+                        && !enabled.as_bool()
+                    {
+                        self.ivars().disabled_60fps.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        );
+
+        impl PentaMockWkPreferences {
+            fn new() -> Retained<Self> {
+                let this = Self::alloc().set_ivars(MockPrefsIvars {
+                    setter_calls: AtomicUsize::new(0),
+                    disabled_60fps: AtomicBool::new(false),
+                });
+                // SAFETY: Standard `NSObject::init` on freshly allocated subclass instance.
+                unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        let mock_prefs = PentaMockWkPreferences::new();
+        assert!(macos_wkwebview::disable_preferences_60fps_cap_on_object(
+            &mock_prefs
+        ));
+        assert_eq!(mock_prefs.ivars().setter_calls.load(Ordering::SeqCst), 1);
+        assert!(mock_prefs.ivars().disabled_60fps.load(Ordering::SeqCst));
+
+        // 5. Direct private setter fallback path verification via pure thread-safe `NSObject` mock.
+        struct MockDirectPrefsIvars {
+            disabled_direct: AtomicBool,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[ivars = MockDirectPrefsIvars]
+            struct PentaMockDirectWkPreferences;
+
+            impl PentaMockDirectWkPreferences {
+                #[unsafe(method(_setPreferPageRenderingUpdatesNear60FPSEnabled:))]
+                fn set_prefer_60fps(&self, enabled: Bool) {
+                    if !enabled.as_bool() {
+                        self.ivars().disabled_direct.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        );
+
+        impl PentaMockDirectWkPreferences {
+            fn new() -> Retained<Self> {
+                let this = Self::alloc().set_ivars(MockDirectPrefsIvars {
+                    disabled_direct: AtomicBool::new(false),
+                });
+                // SAFETY: Standard `NSObject::init` on freshly allocated subclass instance.
+                unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        let mock_direct = PentaMockDirectWkPreferences::new();
+        assert!(macos_wkwebview::disable_preferences_60fps_cap_on_object(
+            &mock_direct
+        ));
+        assert!(mock_direct.ivars().disabled_direct.load(Ordering::SeqCst));
     }
 }

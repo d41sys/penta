@@ -3774,6 +3774,8 @@ dependencies = [
 name = "penta-desktop-tauri"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "objc2",
+ "objc2-foundation",
  "penta-agent",
  "penta-core",
  "penta-lab",
