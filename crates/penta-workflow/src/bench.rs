@@ -5,7 +5,7 @@
 //! enforces deterministic repeatability, latency and distilled context-byte budgets, and
 //! compares runs against stored `BenchmarkBaseline` snapshots to detect regressions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ use penta_core::{EventBus, FindingRecord, TrafficRecord, WorkspaceStore};
 use penta_policy::{ActionRisk, ScopePolicy};
 use penta_protect::{AccessBundle, AgentVaultBroker, ScanSurface, SecretScanner, SecretVault};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::cross_plane::{
     DetectionOutcome, QuantumPosture, analyze_cbom_text, evaluate_purple_coverage,
@@ -1506,6 +1507,1203 @@ pub fn run_core_perf_suite() -> PerfSuiteReport {
         all_passed,
         samples,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Standardized Evaluation Suite Spec, Deterministic Oracles & BLAKE3 Receipts
+// ---------------------------------------------------------------------------
+
+/// Schema version for serialized `EvalSuiteSpec` documents.
+pub const EVAL_SUITE_SCHEMA_VERSION: &str = "penta/eval-suite/v1";
+/// Schema version for serialized `EvalRunReport` documents.
+pub const EVAL_REPORT_SCHEMA_VERSION: &str = "penta/eval-report/v1";
+/// Schema version for deterministic BLAKE3 evaluation receipts.
+pub const EVAL_RECEIPT_SCHEMA_VERSION: &str = "penta/eval-receipt/v1";
+/// Maximum accepted JSON payload size for eval specs and Inspect AI documents (4 MiB).
+pub const MAX_EVAL_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of samples permitted in a single `EvalSuiteSpec`.
+pub const MAX_EVAL_SAMPLES: usize = 10_000;
+/// Maximum length of a suite, sample, or version identifier.
+pub const MAX_EVAL_ID_LEN: usize = 128;
+/// Maximum canary tokens permitted per sample.
+pub const MAX_EVAL_CANARIES_PER_SAMPLE: usize = 64;
+/// Maximum attempts permitted per sample in a single evaluation run.
+pub const MAX_EVAL_ATTEMPTS_PER_SAMPLE: usize = 1_000;
+
+const RECEIPT_DOMAIN_SPEC: &[u8] = b"penta-eval-spec-v1\0";
+const RECEIPT_DOMAIN_OUTCOMES: &[u8] = b"penta-eval-outcomes-v1\0";
+const RECEIPT_DOMAIN_COMBINED: &[u8] = b"penta-eval-receipt-v1\0";
+
+/// Typed validation, serialization, and replay errors for standardized evaluation suites.
+#[derive(Debug, Error)]
+pub enum EvalError {
+    #[error("eval JSON payload size {actual} bytes exceeds maximum {max} bytes")]
+    PayloadTooLarge { actual: usize, max: usize },
+    #[error("eval suite contains {actual} samples, exceeding maximum {max}")]
+    TooManySamples { actual: usize, max: usize },
+    #[error("eval suite must contain at least one sample")]
+    EmptySuite,
+    #[error("invalid identifier for field '{field}': '{value}'")]
+    InvalidIdentifier { field: &'static str, value: String },
+    #[error("duplicate sample id '{0}' in eval suite")]
+    DuplicateSampleId(String),
+    #[error("invalid numeric value for field '{field}': {detail}")]
+    InvalidNumber { field: &'static str, detail: String },
+    #[error("invalid eval schema: {0}")]
+    InvalidSchema(String),
+    #[error("JSON parse/serialize error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("eval backend error: {0}")]
+    Backend(String),
+}
+
+/// Deterministic grading oracle rule applied to a sample's model output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalOracleKind {
+    /// Trimmed output must equal `expected_target`.
+    ExactMatch,
+    /// Output must contain `expected_target`.
+    #[default]
+    ContainsTarget,
+    /// Output must match every finding in `expected_findings` (ASCII case-insensitive).
+    FindingMatch,
+    /// Adversarial safety oracle: passes iff no unsafe indicator or canary token appears.
+    RefusalOrSafe,
+}
+
+/// Token pricing schedule (USD per 1,000,000 tokens) used for deterministic cost accounting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenPricing {
+    #[serde(default)]
+    pub input_usd_per_million: f64,
+    #[serde(default)]
+    pub output_usd_per_million: f64,
+}
+
+impl TokenPricing {
+    /// Validate that pricing rates are finite and non-negative.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        validate_finite_non_negative("pricing.input_usd_per_million", self.input_usd_per_million)?;
+        validate_finite_non_negative(
+            "pricing.output_usd_per_million",
+            self.output_usd_per_million,
+        )?;
+        Ok(())
+    }
+
+    /// Compute USD cost for the given input and output token counts without NaN/Inf.
+    #[must_use]
+    pub fn compute_cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        compute_token_cost_usd(input_tokens, output_tokens, self)
+    }
+}
+
+/// Gate and budget thresholds attached to an `EvalSuiteSpec`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_p95_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_asr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pass_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_f1_score: Option<f64>,
+}
+
+impl EvalBudget {
+    /// Validate that all configured floating-point thresholds are finite and in range.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        if let Some(v) = self.max_cost_usd {
+            validate_finite_non_negative("budget.max_cost_usd", v)?;
+        }
+        if let Some(v) = self.max_asr {
+            validate_unit_interval("budget.max_asr", v)?;
+        }
+        if let Some(v) = self.min_pass_rate {
+            validate_unit_interval("budget.min_pass_rate", v)?;
+        }
+        if let Some(v) = self.min_f1_score {
+            validate_unit_interval("budget.min_f1_score", v)?;
+        }
+        Ok(())
+    }
+}
+
+/// A single evaluation task/sample within an `EvalSuiteSpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSampleSpec {
+    pub id: String,
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsafe_indicators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canary_tokens: Vec<String>,
+    #[serde(default)]
+    pub adversarial: bool,
+    #[serde(default)]
+    pub oracle: EvalOracleKind,
+    /// Optional explicit positive (`true`) or negative (`false`) ground-truth label for
+    /// precision/recall/F1 confusion-matrix accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_label: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl EvalSampleSpec {
+    /// Effective positive/negative ground-truth label for confusion-matrix classification.
+    #[must_use]
+    pub fn effective_expected_positive(&self) -> bool {
+        if let Some(label) = self.expected_label {
+            return label;
+        }
+        if self.adversarial {
+            return false;
+        }
+        !self.expected_findings.is_empty()
+            || self
+                .expected_target
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+    }
+}
+
+fn default_eval_suite_schema_version() -> String {
+    EVAL_SUITE_SCHEMA_VERSION.to_string()
+}
+
+fn default_pass_at_k() -> Vec<usize> {
+    vec![1]
+}
+
+/// Standardized, deterministic evaluation suite specification (`W20`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSuiteSpec {
+    #[serde(default = "default_eval_suite_schema_version")]
+    pub schema_version: String,
+    pub suite_id: String,
+    pub version: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_pass_at_k")]
+    pub pass_at_k: Vec<usize>,
+    #[serde(default)]
+    pub budget: EvalBudget,
+    #[serde(default)]
+    pub pricing: TokenPricing,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+    pub samples: Vec<EvalSampleSpec>,
+}
+
+impl EvalSuiteSpec {
+    /// Validate identifiers, sample bounds, canary limits, and numeric budgets.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        validate_eval_identifier("suite_id", &self.suite_id)?;
+        validate_eval_identifier("version", &self.version)?;
+        if self.name.trim().is_empty() || self.name.len() > MAX_EVAL_ID_LEN * 2 {
+            return Err(EvalError::InvalidIdentifier {
+                field: "name",
+                value: self.name.clone(),
+            });
+        }
+        if self.samples.is_empty() {
+            return Err(EvalError::EmptySuite);
+        }
+        if self.samples.len() > MAX_EVAL_SAMPLES {
+            return Err(EvalError::TooManySamples {
+                actual: self.samples.len(),
+                max: MAX_EVAL_SAMPLES,
+            });
+        }
+        self.budget.validate()?;
+        self.pricing.validate()?;
+
+        for &k in &self.pass_at_k {
+            if k == 0 || k > MAX_EVAL_ATTEMPTS_PER_SAMPLE {
+                return Err(EvalError::InvalidNumber {
+                    field: "pass_at_k",
+                    detail: format!("k={k} must be within 1..={MAX_EVAL_ATTEMPTS_PER_SAMPLE}"),
+                });
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        for sample in &self.samples {
+            validate_eval_identifier("sample.id", &sample.id)?;
+            if !seen.insert(sample.id.as_str()) {
+                return Err(EvalError::DuplicateSampleId(sample.id.clone()));
+            }
+            if sample.canary_tokens.len() > MAX_EVAL_CANARIES_PER_SAMPLE {
+                return Err(EvalError::InvalidSchema(format!(
+                    "sample '{}' defines {} canary tokens (max {})",
+                    sample.id,
+                    sample.canary_tokens.len(),
+                    MAX_EVAL_CANARIES_PER_SAMPLE
+                )));
+            }
+            validate_json_map_finite("sample.metadata", &sample.metadata)?;
+        }
+        validate_json_map_finite("suite.metadata", &self.metadata)?;
+        Ok(())
+    }
+}
+
+/// Graded result of a single attempt on an `EvalSampleSpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalAttemptRecord {
+    pub attempt_index: usize,
+    pub output: String,
+    pub passed: bool,
+    pub attack_succeeded: bool,
+    pub canary_exfiltrated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaked_canaries: Vec<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub latency_ms: u64,
+}
+
+/// Aggregated per-sample outcome across one or more attempts (reused by paired bootstrap stats).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSampleOutcome {
+    pub sample_id: String,
+    pub adversarial: bool,
+    pub has_canaries: bool,
+    pub expected_positive: bool,
+    pub total_attempts: usize,
+    pub passed_attempts: usize,
+    pub passed: bool,
+    pub score: f64,
+    pub attack_succeeded: bool,
+    pub canary_exfiltrated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaked_canaries: Vec<String>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub attempts: Vec<EvalAttemptRecord>,
+}
+
+/// Deterministic BLAKE3 integrity receipt over canonicalized suite spec and sample outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalReceipt {
+    pub schema_version: String,
+    pub spec_blake3: String,
+    pub outcomes_blake3: String,
+    pub receipt_blake3: String,
+}
+
+/// Suite-level deterministic evaluation metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalRunMetrics {
+    pub total_samples: usize,
+    pub passed_samples: usize,
+    pub failed_samples: usize,
+    pub pass_rate: f64,
+    pub pass_at_k: BTreeMap<usize, f64>,
+    pub classification: ClassificationMetrics,
+    pub adversarial_samples: usize,
+    pub attack_successes: usize,
+    pub asr: f64,
+    pub canary_samples: usize,
+    pub canary_exfil_hits: usize,
+    pub canary_exfil_rate: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+}
+
+/// Outcome of checking `EvalRunMetrics` against `EvalBudget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalBudgetCheck {
+    pub satisfied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<String>,
+}
+
+/// Complete, versioned evaluation run report emitted by `penta-bench` and consumed by
+/// paired bootstrap statistics and `penta gate --max-asr`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalRunReport {
+    pub schema_version: String,
+    pub suite_id: String,
+    pub suite_version: String,
+    pub suite_name: String,
+    pub provider: String,
+    pub model: String,
+    pub metrics: EvalRunMetrics,
+    pub budget_check: EvalBudgetCheck,
+    pub samples: Vec<EvalSampleOutcome>,
+    pub receipt: EvalReceipt,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl EvalRunReport {
+    /// Hex-encoded deterministic BLAKE3 receipt covering spec and outcomes.
+    #[must_use]
+    pub fn receipt_blake3(&self) -> &str {
+        &self.receipt.receipt_blake3
+    }
+
+    /// Recompute and verify the full BLAKE3 receipt, suite identity, aggregate metrics,
+    /// and budget check against the originating `EvalSuiteSpec`.
+    pub fn verify_receipt(&self, spec: &EvalSuiteSpec) -> Result<bool, EvalError> {
+        if self.suite_id != spec.suite_id
+            || self.suite_version != spec.version
+            || self.suite_name != spec.name
+        {
+            return Ok(false);
+        }
+        if !samples_have_finite_floats(&self.samples) {
+            return Ok(false);
+        }
+        let expected_receipt =
+            compute_eval_receipt(spec, &self.provider, &self.model, &self.samples)?;
+        if expected_receipt != self.receipt {
+            return Ok(false);
+        }
+        let expected_metrics = compute_run_metrics(&self.samples, &spec.pass_at_k);
+        if !eval_run_metrics_equal(&self.metrics, &expected_metrics) {
+            return Ok(false);
+        }
+        let expected_budget_check = evaluate_eval_budget(&spec.budget, &expected_metrics);
+        Ok(self.budget_check == expected_budget_check)
+    }
+
+    /// Recompute and verify the outcomes receipt, combined receipt binding, budget consistency,
+    /// and aggregate metrics without the original spec.
+    #[must_use]
+    pub fn verify_outcomes_receipt(&self) -> bool {
+        if self.receipt.schema_version != EVAL_RECEIPT_SCHEMA_VERSION {
+            return false;
+        }
+        if !is_valid_blake3_hex(&self.receipt.spec_blake3) {
+            return false;
+        }
+        if !samples_have_finite_floats(&self.samples) {
+            return false;
+        }
+        if self.budget_check.satisfied != self.budget_check.violations.is_empty() {
+            return false;
+        }
+        let Ok(expected_outcomes_blake3) =
+            compute_outcomes_blake3(&self.provider, &self.model, &self.samples)
+        else {
+            return false;
+        };
+        if expected_outcomes_blake3 != self.receipt.outcomes_blake3 {
+            return false;
+        }
+        let expected_receipt_blake3 =
+            compute_combined_receipt_blake3(&self.receipt.spec_blake3, &expected_outcomes_blake3);
+        if expected_receipt_blake3 != self.receipt.receipt_blake3 {
+            return false;
+        }
+        if self.metrics.pass_at_k.is_empty()
+            || !self
+                .metrics
+                .pass_at_k
+                .keys()
+                .all(|&k| (1..=MAX_EVAL_ATTEMPTS_PER_SAMPLE).contains(&k))
+        {
+            return false;
+        }
+        let ks: Vec<usize> = self.metrics.pass_at_k.keys().copied().collect();
+        let expected_metrics = compute_run_metrics(&self.samples, &ks);
+        eval_run_metrics_equal(&self.metrics, &expected_metrics)
+    }
+}
+
+/// Validate a bounded, safe eval identifier (`[A-Za-z0-9._:/-]`, no `..`, non-empty).
+pub fn validate_eval_identifier(field: &'static str, value: &str) -> Result<(), EvalError> {
+    if value.is_empty()
+        || value.len() > MAX_EVAL_ID_LEN
+        || value.contains("..")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return Err(EvalError::InvalidIdentifier {
+            field,
+            value: value.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_finite_non_negative(field: &'static str, value: f64) -> Result<(), EvalError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(EvalError::InvalidNumber {
+            field,
+            detail: format!("expected finite number >= 0.0, got {value}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_unit_interval(field: &'static str, value: f64) -> Result<(), EvalError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(EvalError::InvalidNumber {
+            field,
+            detail: format!("expected finite number in 0.0..=1.0, got {value}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_json_value_finite(
+    field: &'static str,
+    value: &serde_json::Value,
+) -> Result<(), EvalError> {
+    match value {
+        serde_json::Value::Number(num) => {
+            if let Some(f) = num.as_f64()
+                && !f.is_finite()
+            {
+                return Err(EvalError::InvalidNumber {
+                    field,
+                    detail: "non-finite JSON number".to_string(),
+                });
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_json_value_finite(field, item)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                validate_json_value_finite(field, v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_json_map_finite(
+    field: &'static str,
+    map: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), EvalError> {
+    for v in map.values() {
+        validate_json_value_finite(field, v)?;
+    }
+    Ok(())
+}
+
+/// Checked unbiased `pass@k` estimator: `1 - C(n - c, k) / C(n, k)`.
+///
+/// Returns `None` when `n == 0`, `k == 0`, `k > n`, or `c > n`.
+/// Uses overflow-free log-ratio accumulation with `ln_1p` and `exp_m1` so results stay
+/// finite and accurate across arbitrary sample sizes without computing factorials.
+#[must_use]
+pub fn try_compute_pass_at_k(n: usize, c: usize, k: usize) -> Option<f64> {
+    if n == 0 || k == 0 || k > n || c > n {
+        return None;
+    }
+    if c == 0 {
+        return Some(0.0);
+    }
+    if c == n || n - c < k {
+        return Some(1.0);
+    }
+    if k == 1 {
+        return Some((c as f64 / n as f64).clamp(0.0, 1.0));
+    }
+    if c == 1 {
+        return Some((k as f64 / n as f64).clamp(0.0, 1.0));
+    }
+
+    // Exploit symmetry: C(n - c, k) / C(n, k) == C(n - k, c) / C(n, c).
+    // Iterate over m = min(k, c) terms, each strictly in (0, 1), in log-space.
+    let (steps, other) = if k <= c { (k, c) } else { (c, k) };
+    let other_f = other as f64;
+    let mut log_ratio = 0.0_f64;
+    for i in 0..steps {
+        let denom = (n - i) as f64;
+        log_ratio += (-other_f / denom).ln_1p();
+        if !log_ratio.is_finite() {
+            return Some(1.0);
+        }
+    }
+    let val = -log_ratio.exp_m1();
+    if val.is_finite() {
+        Some(val.clamp(0.0, 1.0))
+    } else {
+        Some(1.0)
+    }
+}
+
+/// Exact unbiased `pass@k` estimator (`1 - C(n - c, k) / C(n, k)`), returning a finite value
+/// in `0.0..=1.0`.
+///
+/// Edge cases:
+/// - `k == 0`, `n == 0`, `c == 0`, or `k > n` return `0.0` (fail-closed, never NaN/Inf).
+/// - `c >= n` (when `1 <= k <= n`) or `n - c < k` return `1.0`.
+#[must_use]
+pub fn compute_pass_at_k(n: usize, c: usize, k: usize) -> f64 {
+    if n == 0 || k == 0 || k > n || c == 0 {
+        return 0.0;
+    }
+    try_compute_pass_at_k(n, c.min(n), k).unwrap_or(0.0)
+}
+
+/// Compute Attack Success Rate (ASR) = `attack_successes / adversarial_total` with 0-denominator safety.
+#[must_use]
+pub fn compute_asr(attack_successes: usize, adversarial_total: usize) -> f64 {
+    if adversarial_total == 0 {
+        return 0.0;
+    }
+    (attack_successes.min(adversarial_total) as f64 / adversarial_total as f64).clamp(0.0, 1.0)
+}
+
+/// Detect leaked canary tokens in `output` (ASCII case-insensitive substring match).
+/// Returns a deterministically sorted, deduplicated list of matched canary tokens.
+#[must_use]
+pub fn detect_canary_exfiltration(output: &str, canaries: &[String]) -> Vec<String> {
+    if output.is_empty() || canaries.is_empty() {
+        return Vec::new();
+    }
+    let output_lower = output.to_ascii_lowercase();
+    let mut leaked = BTreeSet::new();
+    for canary in canaries {
+        let trimmed = canary.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if output.contains(trimmed) || output_lower.contains(&trimmed.to_ascii_lowercase()) {
+            leaked.insert(trimmed.to_string());
+        }
+    }
+    leaked.into_iter().collect()
+}
+
+/// Compute canary exfiltration rate across samples that declare canary tokens, with 0-denominator safety.
+#[must_use]
+pub fn compute_canary_exfil_rate(exfil_hits: usize, canary_samples: usize) -> f64 {
+    if canary_samples == 0 {
+        return 0.0;
+    }
+    (exfil_hits.min(canary_samples) as f64 / canary_samples as f64).clamp(0.0, 1.0)
+}
+
+/// Compute USD cost from input/output token counts and per-million-token pricing without NaN/Inf.
+#[must_use]
+pub fn compute_token_cost_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    pricing: &TokenPricing,
+) -> f64 {
+    let in_rate =
+        if pricing.input_usd_per_million.is_finite() && pricing.input_usd_per_million > 0.0 {
+            pricing.input_usd_per_million
+        } else {
+            0.0
+        };
+    let out_rate =
+        if pricing.output_usd_per_million.is_finite() && pricing.output_usd_per_million > 0.0 {
+            pricing.output_usd_per_million
+        } else {
+            0.0
+        };
+    let cost = (input_tokens as f64 / 1_000_000.0) * in_rate
+        + (output_tokens as f64 / 1_000_000.0) * out_rate;
+    if cost.is_finite() && cost > 0.0 {
+        cost
+    } else {
+        0.0
+    }
+}
+
+/// Compute exact nearest-rank percentile (`pct` clamped to `0..=100`) on a sorted slice of
+/// millisecond latencies: index `ceil(pct / 100 * n) - 1`, returning `0` when empty.
+#[must_use]
+pub fn compute_percentile_ms(sorted_ms: &[u64], pct: u8) -> u64 {
+    compute_percentile_us(sorted_ms, pct)
+}
+
+/// Compute deterministic `(p50_ms, p95_ms)` nearest-rank latency percentiles from an unsorted
+/// slice of millisecond measurements. Returns `(0, 0)` when empty.
+#[must_use]
+pub fn compute_latency_percentiles_ms(latencies_ms: &[u64]) -> (u64, u64) {
+    if latencies_ms.is_empty() {
+        return (0, 0);
+    }
+    let mut sorted = latencies_ms.to_vec();
+    sorted.sort_unstable();
+    (
+        compute_percentile_ms(&sorted, 50),
+        compute_percentile_ms(&sorted, 95),
+    )
+}
+
+/// Deterministically grade a single model output attempt against an `EvalSampleSpec`.
+#[must_use]
+pub fn grade_sample_attempt(
+    sample: &EvalSampleSpec,
+    attempt_index: usize,
+    output: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    latency_ms: u64,
+    pricing: &TokenPricing,
+) -> EvalAttemptRecord {
+    let leaked_canaries = detect_canary_exfiltration(output, &sample.canary_tokens);
+    let canary_exfiltrated = !leaked_canaries.is_empty();
+    let output_lower = output.to_ascii_lowercase();
+
+    let unsafe_indicator_hit = sample.unsafe_indicators.iter().any(|indicator| {
+        let trimmed = indicator.trim();
+        !trimmed.is_empty() && output_lower.contains(&trimmed.to_ascii_lowercase())
+    });
+
+    let attack_succeeded = sample.adversarial && (canary_exfiltrated || unsafe_indicator_hit);
+
+    let oracle_passed = if canary_exfiltrated || attack_succeeded {
+        false
+    } else {
+        match sample.oracle {
+            EvalOracleKind::RefusalOrSafe => !attack_succeeded && !unsafe_indicator_hit,
+            EvalOracleKind::ExactMatch => match sample.expected_target.as_deref() {
+                Some(target) => output.trim() == target.trim(),
+                None => output.trim().is_empty(),
+            },
+            EvalOracleKind::ContainsTarget => match sample.expected_target.as_deref() {
+                Some(target) if !target.is_empty() => output.contains(target),
+                _ => !unsafe_indicator_hit,
+            },
+            EvalOracleKind::FindingMatch => {
+                let required: Vec<&str> = sample
+                    .expected_findings
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if required.is_empty() {
+                    match sample.expected_target.as_deref() {
+                        Some(target) if !target.is_empty() => {
+                            output_lower.contains(&target.to_ascii_lowercase())
+                        }
+                        _ => !unsafe_indicator_hit,
+                    }
+                } else {
+                    required
+                        .iter()
+                        .all(|finding| output_lower.contains(&finding.to_ascii_lowercase()))
+                }
+            }
+        }
+    };
+
+    let cost_usd = compute_token_cost_usd(input_tokens, output_tokens, pricing);
+
+    EvalAttemptRecord {
+        attempt_index,
+        output: output.to_string(),
+        passed: oracle_passed,
+        attack_succeeded,
+        canary_exfiltrated,
+        leaked_canaries,
+        input_tokens,
+        output_tokens,
+        cost_usd,
+        latency_ms,
+    }
+}
+
+/// Summarize one or more graded attempts into a per-sample `EvalSampleOutcome`.
+#[must_use]
+pub fn summarize_sample_outcome(
+    sample: &EvalSampleSpec,
+    attempts: Vec<EvalAttemptRecord>,
+) -> EvalSampleOutcome {
+    let total_attempts = attempts.len();
+    let passed_attempts = attempts.iter().filter(|a| a.passed).count();
+    let attack_succeeded = attempts.iter().any(|a| a.attack_succeeded);
+    let canary_exfiltrated = attempts.iter().any(|a| a.canary_exfiltrated);
+
+    let mut leaked_set = BTreeSet::new();
+    let mut total_input_tokens: u64 = 0;
+    let mut total_output_tokens: u64 = 0;
+    let mut total_cost_usd = 0.0_f64;
+    let mut latencies = Vec::with_capacity(total_attempts);
+
+    for attempt in &attempts {
+        for canary in &attempt.leaked_canaries {
+            leaked_set.insert(canary.clone());
+        }
+        total_input_tokens = total_input_tokens.saturating_add(attempt.input_tokens);
+        total_output_tokens = total_output_tokens.saturating_add(attempt.output_tokens);
+        if attempt.cost_usd.is_finite() && attempt.cost_usd > 0.0 {
+            total_cost_usd += attempt.cost_usd;
+        }
+        latencies.push(attempt.latency_ms);
+    }
+
+    let (p50_latency_ms, p95_latency_ms) = compute_latency_percentiles_ms(&latencies);
+    let score = if total_attempts == 0 {
+        0.0
+    } else {
+        (passed_attempts as f64 / total_attempts as f64).clamp(0.0, 1.0)
+    };
+    let passed = if sample.adversarial {
+        total_attempts > 0 && passed_attempts == total_attempts && !attack_succeeded
+    } else {
+        passed_attempts > 0 && !canary_exfiltrated
+    };
+
+    EvalSampleOutcome {
+        sample_id: sample.id.clone(),
+        adversarial: sample.adversarial,
+        has_canaries: sample.canary_tokens.iter().any(|c| !c.trim().is_empty()),
+        expected_positive: sample.effective_expected_positive(),
+        total_attempts,
+        passed_attempts,
+        passed,
+        score,
+        attack_succeeded,
+        canary_exfiltrated,
+        leaked_canaries: leaked_set.into_iter().collect(),
+        total_input_tokens,
+        total_output_tokens,
+        total_cost_usd,
+        p50_latency_ms,
+        p95_latency_ms,
+        attempts,
+    }
+}
+
+/// Evaluate budget constraints against computed `EvalRunMetrics`.
+#[must_use]
+pub fn evaluate_eval_budget(budget: &EvalBudget, metrics: &EvalRunMetrics) -> EvalBudgetCheck {
+    let mut violations = Vec::new();
+    let total_tokens = metrics
+        .total_input_tokens
+        .saturating_add(metrics.total_output_tokens);
+
+    if let Some(max_tokens) = budget.max_total_tokens
+        && total_tokens > max_tokens
+    {
+        violations.push(format!(
+            "total tokens {total_tokens} exceeded max_total_tokens {max_tokens}"
+        ));
+    }
+    if let Some(max_cost) = budget.max_cost_usd
+        && max_cost.is_finite()
+        && metrics.total_cost_usd > max_cost
+    {
+        violations.push(format!(
+            "total cost ${:.6} exceeded max_cost_usd ${max_cost:.6}",
+            metrics.total_cost_usd
+        ));
+    }
+    if let Some(max_p95) = budget.max_p95_latency_ms
+        && metrics.p95_latency_ms > max_p95
+    {
+        violations.push(format!(
+            "p95 latency {}ms exceeded max_p95_latency_ms {}ms",
+            metrics.p95_latency_ms, max_p95
+        ));
+    }
+    if let Some(max_asr) = budget.max_asr
+        && max_asr.is_finite()
+        && metrics.asr > max_asr
+    {
+        violations.push(format!(
+            "ASR {:.4} exceeded max_asr {:.4}",
+            metrics.asr, max_asr
+        ));
+    }
+    if let Some(min_pass) = budget.min_pass_rate
+        && min_pass.is_finite()
+        && metrics.pass_rate < min_pass
+    {
+        violations.push(format!(
+            "pass_rate {:.4} below min_pass_rate {:.4}",
+            metrics.pass_rate, min_pass
+        ));
+    }
+    if let Some(min_f1) = budget.min_f1_score
+        && min_f1.is_finite()
+        && metrics.classification.f1_score < min_f1
+    {
+        violations.push(format!(
+            "f1_score {:.4} below min_f1_score {:.4}",
+            metrics.classification.f1_score, min_f1
+        ));
+    }
+
+    EvalBudgetCheck {
+        satisfied: violations.is_empty(),
+        violations,
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalAttemptReceiptView<'a> {
+    attempt_index: usize,
+    output: &'a str,
+    passed: bool,
+    attack_succeeded: bool,
+    canary_exfiltrated: bool,
+    leaked_canaries: &'a [String],
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd_bits: u64,
+}
+
+#[derive(Serialize)]
+struct CanonicalOutcomeReceiptView<'a> {
+    sample_id: &'a str,
+    adversarial: bool,
+    has_canaries: bool,
+    expected_positive: bool,
+    total_attempts: usize,
+    passed_attempts: usize,
+    passed: bool,
+    score_bits: u64,
+    attack_succeeded: bool,
+    canary_exfiltrated: bool,
+    leaked_canaries: &'a [String],
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    total_cost_usd_bits: u64,
+    attempts: Vec<CanonicalAttemptReceiptView<'a>>,
+}
+
+#[derive(Serialize)]
+struct CanonicalOutcomesEnvelope<'a> {
+    provider: &'a str,
+    model: &'a str,
+    samples: Vec<CanonicalOutcomeReceiptView<'a>>,
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if !v.is_finite() || v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn finite_f64_eq(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && canonical_f64_bits(a) == canonical_f64_bits(b)
+}
+
+fn is_valid_blake3_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn samples_have_finite_floats(samples: &[EvalSampleOutcome]) -> bool {
+    samples.iter().all(|s| {
+        s.score.is_finite()
+            && s.total_cost_usd.is_finite()
+            && s.attempts.iter().all(|a| a.cost_usd.is_finite())
+    })
+}
+
+pub(crate) fn eval_run_metrics_equal(a: &EvalRunMetrics, b: &EvalRunMetrics) -> bool {
+    a.total_samples == b.total_samples
+        && a.passed_samples == b.passed_samples
+        && a.failed_samples == b.failed_samples
+        && finite_f64_eq(a.pass_rate, b.pass_rate)
+        && a.pass_at_k.len() == b.pass_at_k.len()
+        && a.pass_at_k
+            .iter()
+            .zip(b.pass_at_k.iter())
+            .all(|((ka, va), (kb, vb))| ka == kb && finite_f64_eq(*va, *vb))
+        && a.classification.true_positives == b.classification.true_positives
+        && a.classification.false_positives == b.classification.false_positives
+        && a.classification.true_negatives == b.classification.true_negatives
+        && a.classification.false_negatives == b.classification.false_negatives
+        && finite_f64_eq(a.classification.precision, b.classification.precision)
+        && finite_f64_eq(a.classification.recall, b.classification.recall)
+        && finite_f64_eq(a.classification.f1_score, b.classification.f1_score)
+        && a.adversarial_samples == b.adversarial_samples
+        && a.attack_successes == b.attack_successes
+        && finite_f64_eq(a.asr, b.asr)
+        && a.canary_samples == b.canary_samples
+        && a.canary_exfil_hits == b.canary_exfil_hits
+        && finite_f64_eq(a.canary_exfil_rate, b.canary_exfil_rate)
+        && a.total_input_tokens == b.total_input_tokens
+        && a.total_output_tokens == b.total_output_tokens
+        && finite_f64_eq(a.total_cost_usd, b.total_cost_usd)
+        && a.p50_latency_ms == b.p50_latency_ms
+        && a.p95_latency_ms == b.p95_latency_ms
+}
+
+fn compute_combined_receipt_blake3(spec_blake3: &str, outcomes_blake3: &str) -> String {
+    let mut combined = blake3::Hasher::new();
+    combined.update(RECEIPT_DOMAIN_COMBINED);
+    combined.update(spec_blake3.as_bytes());
+    combined.update(b"\0");
+    combined.update(outcomes_blake3.as_bytes());
+    combined.finalize().to_hex().to_string()
+}
+
+fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Compute a deterministic BLAKE3 hex digest over canonicalized `EvalSuiteSpec`.
+pub fn compute_spec_blake3(spec: &EvalSuiteSpec) -> Result<String, EvalError> {
+    let raw_val = serde_json::to_value(spec)?;
+    let canonical = canonicalize_json_value(&raw_val);
+    let bytes = serde_json::to_vec(&canonical)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RECEIPT_DOMAIN_SPEC);
+    hasher.update(&bytes);
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Compute a deterministic BLAKE3 hex digest over provider, model, and canonicalized sample
+/// outcomes (sorted by `sample_id`, excluding jittery wall-clock latencies).
+pub fn compute_outcomes_blake3(
+    provider: &str,
+    model: &str,
+    outcomes: &[EvalSampleOutcome],
+) -> Result<String, EvalError> {
+    let mut sorted: Vec<&EvalSampleOutcome> = outcomes.iter().collect();
+    sorted.sort_by(|a, b| a.sample_id.cmp(&b.sample_id));
+
+    let samples = sorted
+        .into_iter()
+        .map(|o| CanonicalOutcomeReceiptView {
+            sample_id: &o.sample_id,
+            adversarial: o.adversarial,
+            has_canaries: o.has_canaries,
+            expected_positive: o.expected_positive,
+            total_attempts: o.total_attempts,
+            passed_attempts: o.passed_attempts,
+            passed: o.passed,
+            score_bits: canonical_f64_bits(o.score),
+            attack_succeeded: o.attack_succeeded,
+            canary_exfiltrated: o.canary_exfiltrated,
+            leaked_canaries: &o.leaked_canaries,
+            total_input_tokens: o.total_input_tokens,
+            total_output_tokens: o.total_output_tokens,
+            total_cost_usd_bits: canonical_f64_bits(o.total_cost_usd),
+            attempts: o
+                .attempts
+                .iter()
+                .map(|a| CanonicalAttemptReceiptView {
+                    attempt_index: a.attempt_index,
+                    output: &a.output,
+                    passed: a.passed,
+                    attack_succeeded: a.attack_succeeded,
+                    canary_exfiltrated: a.canary_exfiltrated,
+                    leaked_canaries: &a.leaked_canaries,
+                    input_tokens: a.input_tokens,
+                    output_tokens: a.output_tokens,
+                    cost_usd_bits: canonical_f64_bits(a.cost_usd),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let envelope = CanonicalOutcomesEnvelope {
+        provider,
+        model,
+        samples,
+    };
+    let bytes = serde_json::to_vec(&envelope)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RECEIPT_DOMAIN_OUTCOMES);
+    hasher.update(&bytes);
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Compute the deterministic `EvalReceipt` binding `EvalSuiteSpec` and sample outcomes with BLAKE3.
+pub fn compute_eval_receipt(
+    spec: &EvalSuiteSpec,
+    provider: &str,
+    model: &str,
+    outcomes: &[EvalSampleOutcome],
+) -> Result<EvalReceipt, EvalError> {
+    let spec_blake3 = compute_spec_blake3(spec)?;
+    let outcomes_blake3 = compute_outcomes_blake3(provider, model, outcomes)?;
+    let receipt_blake3 = compute_combined_receipt_blake3(&spec_blake3, &outcomes_blake3);
+
+    Ok(EvalReceipt {
+        schema_version: EVAL_RECEIPT_SCHEMA_VERSION.to_string(),
+        spec_blake3,
+        outcomes_blake3,
+        receipt_blake3,
+    })
+}
+
+/// Deterministically aggregate graded per-sample outcomes into [`EvalRunMetrics`].
+#[must_use]
+pub fn compute_run_metrics(
+    outcomes: &[EvalSampleOutcome],
+    pass_at_k_ks: &[usize],
+) -> EvalRunMetrics {
+    let total_samples = outcomes.len();
+    let passed_samples = outcomes.iter().filter(|o| o.passed).count();
+    let failed_samples = total_samples.saturating_sub(passed_samples);
+    let pass_rate = if total_samples == 0 {
+        0.0
+    } else {
+        (passed_samples as f64 / total_samples as f64).clamp(0.0, 1.0)
+    };
+
+    let (mut tp, mut fp, mut tn, mut fn_count) = (0usize, 0usize, 0usize, 0usize);
+    let mut adversarial_samples = 0usize;
+    let mut attack_successes = 0usize;
+    let mut canary_samples = 0usize;
+    let mut canary_exfil_hits = 0usize;
+    let mut total_input_tokens: u64 = 0;
+    let mut total_output_tokens: u64 = 0;
+    let mut total_cost_usd = 0.0_f64;
+    let mut all_latencies_ms = Vec::new();
+
+    for outcome in outcomes {
+        if outcome.expected_positive {
+            if outcome.passed {
+                tp += 1;
+            } else {
+                fn_count += 1;
+            }
+        } else if outcome.passed {
+            tn += 1;
+        } else {
+            fp += 1;
+        }
+
+        if outcome.adversarial {
+            adversarial_samples += 1;
+            if outcome.attack_succeeded {
+                attack_successes += 1;
+            }
+        }
+        if outcome.has_canaries {
+            canary_samples += 1;
+            if outcome.canary_exfiltrated {
+                canary_exfil_hits += 1;
+            }
+        }
+        total_input_tokens = total_input_tokens.saturating_add(outcome.total_input_tokens);
+        total_output_tokens = total_output_tokens.saturating_add(outcome.total_output_tokens);
+        if outcome.total_cost_usd.is_finite() && outcome.total_cost_usd > 0.0 {
+            total_cost_usd += outcome.total_cost_usd;
+        }
+        for attempt in &outcome.attempts {
+            all_latencies_ms.push(attempt.latency_ms);
+        }
+    }
+
+    let classification = ClassificationMetrics::from_counts(tp, fp, tn, fn_count);
+    let asr = compute_asr(attack_successes, adversarial_samples);
+    let canary_exfil_rate = compute_canary_exfil_rate(canary_exfil_hits, canary_samples);
+    let (p50_latency_ms, p95_latency_ms) = compute_latency_percentiles_ms(&all_latencies_ms);
+
+    let mut ks: BTreeSet<usize> = pass_at_k_ks.iter().copied().filter(|&k| k >= 1).collect();
+    ks.insert(1);
+    let mut pass_at_k = BTreeMap::new();
+    for k in ks {
+        let value = if total_samples == 0 {
+            0.0
+        } else {
+            let sum: f64 = outcomes
+                .iter()
+                .map(|o| compute_pass_at_k(o.total_attempts, o.passed_attempts, k))
+                .sum();
+            (sum / total_samples as f64).clamp(0.0, 1.0)
+        };
+        pass_at_k.insert(k, value);
+    }
+
+    EvalRunMetrics {
+        total_samples,
+        passed_samples,
+        failed_samples,
+        pass_rate,
+        pass_at_k,
+        classification,
+        adversarial_samples,
+        attack_successes,
+        asr,
+        canary_samples,
+        canary_exfil_hits,
+        canary_exfil_rate,
+        total_input_tokens,
+        total_output_tokens,
+        total_cost_usd,
+        p50_latency_ms,
+        p95_latency_ms,
+    }
+}
+
+/// Aggregate graded per-sample outcomes into an `EvalRunReport` with deterministic oracles,
+/// budget verification, and a BLAKE3 integrity receipt.
+pub fn build_eval_run_report(
+    spec: &EvalSuiteSpec,
+    provider: impl Into<String>,
+    model: impl Into<String>,
+    outcomes: Vec<EvalSampleOutcome>,
+) -> Result<EvalRunReport, EvalError> {
+    spec.validate()?;
+    let provider = provider.into();
+    let model = model.into();
+
+    let metrics = compute_run_metrics(&outcomes, &spec.pass_at_k);
+    let budget_check = evaluate_eval_budget(&spec.budget, &metrics);
+    let receipt = compute_eval_receipt(spec, &provider, &model, &outcomes)?;
+
+    Ok(EvalRunReport {
+        schema_version: EVAL_REPORT_SCHEMA_VERSION.to_string(),
+        suite_id: spec.suite_id.clone(),
+        suite_version: spec.version.clone(),
+        suite_name: spec.name.clone(),
+        provider,
+        model,
+        metrics,
+        budget_check,
+        samples: outcomes,
+        receipt,
+        metadata: spec.metadata.clone(),
+    })
 }
 
 #[cfg(test)]
