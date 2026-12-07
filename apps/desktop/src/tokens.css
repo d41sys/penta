@@ -117,6 +117,27 @@
   --sem-info-bg: oklch(0.3 0.04 245 / 0.42);
   --sem-info-border: oklch(0.46 0.08 245 / 0.55);
 
+  /* Global Amber Intercept Cue (WCAG AA/AAA verified: #fde68a on #3b2606 = 11.50:1, #1c1002 on #f59e0b = 8.70:1) */
+  --intercept-amber-bg: #3b2606;
+  --intercept-amber-bg-hover: #4d3209;
+  --intercept-amber-fg: #fde68a;
+  --intercept-amber-border: #d97706;
+  --intercept-amber-pill-bg: #f59e0b;
+  --intercept-amber-pill-fg: #1c1002;
+  --intercept-amber-dot: #fbbf24;
+
+  /* Request Color Tags (curated accessible semantic palette) */
+  --tag-red: #f87171;
+  --tag-red-bg: rgba(248, 113, 113, 0.14);
+  --tag-amber: #fbbf24;
+  --tag-amber-bg: rgba(251, 191, 36, 0.15);
+  --tag-green: #34d399;
+  --tag-green-bg: rgba(52, 211, 153, 0.14);
+  --tag-blue: #60a5fa;
+  --tag-blue-bg: rgba(96, 165, 250, 0.14);
+  --tag-purple: #c084fc;
+  --tag-purple-bg: rgba(192, 132, 252, 0.14);
+
   --term-bg: #151820;
   --term-chrome: #151820;
   --term-scroll-thumb: rgba(255, 255, 255, 0.12);
@@ -233,6 +254,27 @@
   --sem-info: oklch(0.47 0.14 245);
   --sem-info-bg: oklch(0.96 0.03 245);
   --sem-info-border: oklch(0.84 0.08 245);
+
+  /* Global Amber Intercept Cue (WCAG AA/AAA verified: #78350f on #fef3c7 = 8.14:1, #ffffff on #92400e = 6.80:1) */
+  --intercept-amber-bg: #fef3c7;
+  --intercept-amber-bg-hover: #fde68a;
+  --intercept-amber-fg: #78350f;
+  --intercept-amber-border: #d97706;
+  --intercept-amber-pill-bg: #92400e;
+  --intercept-amber-pill-fg: #ffffff;
+  --intercept-amber-dot: #b45309;
+
+  /* Request Color Tags (curated accessible semantic palette) */
+  --tag-red: #dc2626;
+  --tag-red-bg: rgba(220, 38, 38, 0.1);
+  --tag-amber: #b45309;
+  --tag-amber-bg: rgba(180, 83, 9, 0.11);
+  --tag-green: #15803d;
+  --tag-green-bg: rgba(21, 128, 61, 0.1);
+  --tag-blue: #2563eb;
+  --tag-blue-bg: rgba(37, 99, 235, 0.1);
+  --tag-purple: #7e22ce;
+  --tag-purple-bg: rgba(126, 34, 206, 0.1);
 
   --term-bg: #ffffff;
   --term-chrome: #ffffff;

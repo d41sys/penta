@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
-import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import {
+  CommandPalette,
+  InterceptWarningCue,
+  type PaletteAction,
+  resolveGlobalWorkbenchShortcut,
+  WORKBENCH_KEYBOARD_SHORTCUTS,
+} from "./components/CommandPalette";
 import { ComparerPane } from "./components/ComparerPane";
 import {
   ContextMenu,
@@ -13,6 +19,7 @@ import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
 import { IntruderPane } from "./components/IntruderPane";
+import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { MentorPane } from "./components/MentorPane";
 import { type AppNotification, NotificationCenter } from "./components/NotificationCenter";
 import {
@@ -169,6 +176,7 @@ export function App() {
     setAppearance((prev) => ({ ...prev, theme: updater(prev.theme) }));
   }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -839,55 +847,137 @@ export function App() {
     }
   }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, openBlockInNewTab, showToast]);
 
-  // Tern / Ghostty keyboard shortcuts
-  useEffect(() => {
-    const quickBlock: Record<string, PaneKind> = {
-      "1": "history",
-      "2": "intercept",
-      "3": "repeater",
-      "4": "findings",
-      "5": "graph",
-      "6": "agent",
-      "7": "tools",
-      "8": "notes",
-      ",": "settings",
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) {
+  const focusPersistentTerminal = useCallback(() => {
+    if (activeTab) {
+      const existingInTab = findFirstTerminalId(activeTab.root);
+      if (existingInTab) {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === activeTab.id ? { ...t, focusedPaneId: existingInTab } : t)),
+        );
         return;
       }
-      const key = e.key.toLowerCase();
-      if (key === "k" && !e.shiftKey) {
-        e.preventDefault();
-        setPaletteOpen((o) => !o);
+    }
+    for (const tab of tabs) {
+      const termId = findFirstTerminalId(tab.root);
+      if (termId) {
+        setActiveTabId(tab.id);
+        setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: termId } : t)));
         return;
       }
-      if (key === "t" && !e.shiftKey) {
-        e.preventDefault();
-        openBlockInNewTab("terminal");
-        return;
-      }
-      if (key === "d") {
-        e.preventDefault();
-        splitFocusedWith("terminal", e.shiftKey ? "vertical" : "horizontal");
-        return;
-      }
-      if (key === "w" && !e.shiftKey && activeTab) {
-        e.preventDefault();
-        handleClosePane(activeTab.id, activeTab.focusedPaneId);
-        return;
-      }
-      if (!e.shiftKey && quickBlock[e.key]) {
-        e.preventDefault();
-        const kind = quickBlock[e.key];
-        if (kind) {
-          openBlockInNewTab(kind);
+    }
+    openBlockInNewTab("terminal");
+  }, [activeTab, tabs, openBlockInNewTab]);
+
+  const toggleToolsSidebar = useCallback(() => {
+    if (activeTab) {
+      const toolsInTab = findLeafByKind(activeTab.root, "tools");
+      if (toolsInTab) {
+        if (countLeaves(activeTab.root) > 1) {
+          handleClosePane(activeTab.id, toolsInTab.id);
+        } else {
+          focusPersistentTerminal();
         }
+        return;
+      }
+    }
+    openBlockInNewTab("tools");
+  }, [activeTab, handleClosePane, focusPersistentTerminal, openBlockInNewTab]);
+
+  const handleToggleIntercept = useCallback(
+    async (enabled: boolean) => {
+      try {
+        await invokeNative("set_intercept_enabled", { enabled });
+        setInterceptEnabled(enabled);
+        await refreshLiveWorkspace();
+        showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    },
+    [refreshLiveWorkspace, showToast],
+  );
+
+  // Tern / Ghostty keyboard shortcuts (zero collisions with TrafficPane J/K/⌘R/⌘↵/⌘F/Esc)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hasOpenOverlay = Boolean(
+        contextMenu || addMenuOpen || notifOpen || shortcutsOpen || paletteOpen,
+      );
+      const action = resolveGlobalWorkbenchShortcut(e, {
+        hasActiveTab: Boolean(activeTab),
+        hasOpenOverlay,
+      });
+
+      switch (action.kind) {
+        case "none":
+          return;
+        case "toggle_palette":
+          e.preventDefault();
+          setShortcutsOpen(false);
+          setPaletteOpen((o) => !o);
+          return;
+        case "focus_terminal":
+          e.preventDefault();
+          focusPersistentTerminal();
+          return;
+        case "toggle_tools_sidebar":
+          e.preventDefault();
+          toggleToolsSidebar();
+          return;
+        case "new_terminal_tab":
+          e.preventDefault();
+          openBlockInNewTab("terminal");
+          return;
+        case "split_terminal":
+          e.preventDefault();
+          splitFocusedWith("terminal", action.direction);
+          return;
+        case "close_focused_pane":
+          if (activeTab) {
+            e.preventDefault();
+            handleClosePane(activeTab.id, activeTab.focusedPaneId);
+          }
+          return;
+        case "open_pane":
+          e.preventDefault();
+          openBlockInNewTab(action.paneKind);
+          return;
+        case "open_shortcuts":
+          e.preventDefault();
+          setPaletteOpen(false);
+          setShortcutsOpen((o) => !o);
+          return;
+        case "dismiss_overlay":
+          e.preventDefault();
+          if (contextMenu) {
+            setContextMenu(null);
+          } else if (addMenuOpen) {
+            setAddMenuOpen(false);
+          } else if (notifOpen) {
+            setNotifOpen(false);
+          } else if (shortcutsOpen) {
+            setShortcutsOpen(false);
+          } else if (paletteOpen) {
+            setPaletteOpen(false);
+          }
+          return;
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab]);
+  }, [
+    openBlockInNewTab,
+    splitFocusedWith,
+    handleClosePane,
+    activeTab,
+    focusPersistentTerminal,
+    toggleToolsSidebar,
+    contextMenu,
+    addMenuOpen,
+    notifOpen,
+    shortcutsOpen,
+    paletteOpen,
+  ]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const renderIcon = (kind: PaneKind) => {
@@ -923,7 +1013,53 @@ export function App() {
         run: () => splitFocusedWith("terminal", "vertical"),
       },
     ];
+    const keyboardFlow: PaletteAction[] = [
+      {
+        id: "kb-focus-terminal",
+        group: "Keyboard Flow",
+        label: "Focus Persistent Terminal",
+        keywords: "terminal shell focus persistent cmd+j",
+        icon: renderIcon("terminal"),
+        shortcut: "⌘J",
+        run: () => focusPersistentTerminal(),
+      },
+      {
+        id: "kb-toggle-tools",
+        group: "Keyboard Flow",
+        label: "Toggle Tools Sidebar",
+        keywords: "sidebar tools plugins toggle cmd+b",
+        icon: renderIcon("tools"),
+        shortcut: "⌘B",
+        run: () => toggleToolsSidebar(),
+      },
+      {
+        id: "kb-history-filter",
+        group: "Keyboard Flow",
+        label: "Traffic: Filter History",
+        keywords: "traffic history filter search fts httpql cmd+f",
+        icon: <MagnifierIcon size={14} />,
+        shortcut: "⌘F",
+        run: () => openBlockInNewTab("history"),
+      },
+      {
+        id: "kb-send-repeater",
+        group: "Keyboard Flow",
+        label: "Traffic: Send Selected to Repeater",
+        keywords: "traffic repeater send selected cmd+r",
+        icon: renderIcon("repeater"),
+        shortcut: "⌘R",
+        run: () => openBlockInNewTab("repeater"),
+      },
+    ];
     const controls: PaletteAction[] = [
+      {
+        id: "act-intercept",
+        group: "Workspace & Daemons",
+        label: interceptEnabled ? "Turn Live Intercept Off" : "Turn Live Intercept On",
+        keywords: "proxy mitm intercept pause hold amber",
+        icon: <ShieldWarningIcon size={14} />,
+        run: () => void handleToggleIntercept(!interceptEnabled),
+      },
       {
         id: "act-proxy",
         group: "Workspace & Daemons",
@@ -957,10 +1093,14 @@ export function App() {
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
     ];
-    return [...openViews, ...splitRight, ...splitDown, ...controls];
+    return [...openViews, ...keyboardFlow, ...splitRight, ...splitDown, ...controls];
   }, [
     splitFocusedWith,
     openBlockInNewTab,
+    focusPersistentTerminal,
+    toggleToolsSidebar,
+    interceptEnabled,
+    handleToggleIntercept,
     proxyAddr,
     labBaseUrl,
     theme,
@@ -1002,17 +1142,6 @@ export function App() {
     }
   };
 
-  const handleToggleIntercept = async (enabled: boolean) => {
-    try {
-      await invokeNative("set_intercept_enabled", { enabled });
-      setInterceptEnabled(enabled);
-      await refreshLiveWorkspace();
-      showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
-    } catch (err) {
-      showToast(String(err), "error");
-    }
-  };
-
   const handleResolveIntercept = async (
     id: number,
     resolution:
@@ -1051,6 +1180,10 @@ export function App() {
   const defaultTargetUrl =
     labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
 
+  const hasOpenOverlay = Boolean(
+    contextMenu || addMenuOpen || notifOpen || shortcutsOpen || paletteOpen || approval,
+  );
+
   const renderLeaf = (pane: LeafPane, isTabActive: boolean, focused: boolean) => {
     switch (pane.kind) {
       case "terminal":
@@ -1060,6 +1193,7 @@ export function App() {
       case "repeater":
         return (
           <TrafficPane
+            isActive={isTabActive && focused && !hasOpenOverlay}
             section={pane.kind}
             exchanges={exchanges}
             pendingIntercepts={pendingIntercepts}
@@ -1494,7 +1628,10 @@ export function App() {
   return (
     <div className="tern-shell">
       {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip (single handler prevents double toggleMaximize) */}
-      <header ref={headerRef} className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}>
+      <header
+        ref={headerRef}
+        className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""} ${interceptEnabled ? "intercept-live" : ""}`}
+      >
         <div className="tern-tabbar-left">
           <button
             type="button"
@@ -1690,18 +1827,12 @@ export function App() {
             <MagnifierIcon size={16} />
           </button>
 
-          {(interceptEnabled || pendingIntercepts.length > 0) && (
-            <button
-              type="button"
-              className="tern-tool-icon warn"
-              aria-label={`Intercept active (${pendingIntercepts.length} queued)`}
-              title={`Intercept holding traffic (${pendingIntercepts.length} queued)`}
-              onClick={() => openBlockInNewTab("intercept")}
-            >
-              <ShieldWarningIcon size={15} />
-              <span className="mono">{pendingIntercepts.length}</span>
-            </button>
-          )}
+          <InterceptWarningCue
+            interceptEnabled={interceptEnabled}
+            heldCount={pendingIntercepts.length}
+            onJumpToIntercept={() => openBlockInNewTab("intercept")}
+            onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
+          />
 
           <button
             type="button"
@@ -1834,6 +1965,13 @@ export function App() {
         open={paletteOpen}
         actions={paletteActions}
         onClose={() => setPaletteOpen(false)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      <KeyboardShortcutsModal
+        open={shortcutsOpen}
+        shortcuts={WORKBENCH_KEYBOARD_SHORTCUTS}
+        onClose={() => setShortcutsOpen(false)}
       />
 
       <ApprovalModal
