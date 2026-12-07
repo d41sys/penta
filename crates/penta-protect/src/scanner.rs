@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -494,6 +495,10 @@ pub struct SecretScanner {
     pub include_pii: bool,
 }
 
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_FILES: usize = 20_000;
+const MAX_SCAN_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 impl SecretScanner {
     #[must_use]
     pub fn new() -> Self {
@@ -655,7 +660,7 @@ impl SecretScanner {
         hits
     }
 
-    /// Recursively scan a local file or repository directory (skipping `.git`, `target`, `node_modules`, and binaries).
+    /// Recursively scan a local file or repository directory (skipping symlinks, `.git`, `target`, `node_modules`, and binaries).
     pub fn scan_path(
         &self,
         root: &Path,
@@ -663,24 +668,38 @@ impl SecretScanner {
         audit: Option<&ProtectionAuditLog>,
     ) -> Result<Vec<SecretScanHit>, std::io::Error> {
         let mut all = Vec::new();
-        self.walk_path(root, &mut all, bus, audit)?;
+        let mut files_scanned = 0usize;
+        self.walk_path(root, 0, &mut files_scanned, &mut all, bus, audit)?;
         Ok(all)
     }
 
     fn walk_path(
         &self,
         path: &Path,
+        depth: usize,
+        files_scanned: &mut usize,
         out: &mut Vec<SecretScanHit>,
         bus: Option<&EventBus>,
         audit: Option<&ProtectionAuditLog>,
     ) -> Result<(), std::io::Error> {
-        if path.is_file() {
-            let meta = fs::metadata(path)?;
-            if meta.len() > 2 * 1024 * 1024 {
+        if *files_scanned >= MAX_SCAN_FILES {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Ok(());
+        }
+        if ft.is_file() {
+            if meta.len() > MAX_SCAN_FILE_BYTES as u64 {
                 return Ok(());
             }
-            let bytes = fs::read(path)?;
-            if bytes.contains(&0) {
+            *files_scanned += 1;
+            let file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take((MAX_SCAN_FILE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_SCAN_FILE_BYTES || bytes.contains(&0) {
                 return Ok(());
             }
             if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -689,7 +708,11 @@ impl SecretScanner {
             }
             return Ok(());
         }
-        if path.is_dir() {
+        if ft.is_dir() {
+            if depth >= MAX_SCAN_DEPTH {
+                return Ok(());
+            }
+            let mut entries = Vec::new();
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -700,7 +723,14 @@ impl SecretScanner {
                 ) {
                     continue;
                 }
-                self.walk_path(&entry.path(), out, bus, audit)?;
+                entries.push(entry.path());
+            }
+            entries.sort();
+            for child in entries {
+                if *files_scanned >= MAX_SCAN_FILES {
+                    break;
+                }
+                self.walk_path(&child, depth + 1, files_scanned, out, bus, audit)?;
             }
         }
         Ok(())
@@ -949,5 +979,74 @@ mod tests {
         assert!(!redacted.contains(valid_iban));
         assert!(redacted.contains("[REDACTED:PII-IBAN]"));
         assert!(redacted.contains(invalid_iban));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_skips_symlink_cycles_and_external_file_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let base = std::env::temp_dir().join(format!("penta-scan-sym-{nanos}"));
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&outside)?;
+
+        let in_repo_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let external_key = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+        fs::write(repo.join("app.env"), format!("AWS_KEY={in_repo_key}\n"))?;
+        let outside_file = outside.join("secret.env");
+        fs::write(&outside_file, format!("GITHUB_TOKEN={external_key}\n"))?;
+
+        // Symlink cycle back to repo root + symlink pointing to external secret file
+        symlink(&repo, sub.join("cycle_to_root"))?;
+        symlink(&outside_file, repo.join("external_link.env"))?;
+
+        let scanner = SecretScanner::new();
+        let hits = scanner.scan_path(&repo, None, None)?;
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            hits.iter().any(|h| h.detector_id == "SEC-AWS-ACCESS-KEY"),
+            "expected in-repo secret to be detected: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h.detector_id != "SEC-GITHUB-PAT"),
+            "external symlinked file must be skipped: {hits:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_path_enforces_depth_and_file_size_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("penta-scan-bounds-{nanos}"));
+        let mut deep = root.clone();
+        for idx in 0..=MAX_SCAN_DEPTH {
+            deep = deep.join(format!("d{idx}"));
+        }
+        fs::create_dir_all(&deep)?;
+
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        // Secret placed deeper than MAX_SCAN_DEPTH must be skipped
+        fs::write(deep.join("too_deep.env"), format!("AWS_KEY={aws_key}\n"))?;
+        // Secret placed inside an oversized file (> MAX_SCAN_FILE_BYTES) must be skipped
+        let mut oversized = "A".repeat(MAX_SCAN_FILE_BYTES + 16);
+        oversized.push_str(&format!("\nAWS_KEY={aws_key}\n"));
+        fs::write(root.join("oversized.env"), oversized)?;
+
+        let hits = SecretScanner::new().scan_path(&root, None, None)?;
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            hits.is_empty(),
+            "expected deep and oversized files to be skipped, got {hits:?}"
+        );
+        Ok(())
     }
 }

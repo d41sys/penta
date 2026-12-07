@@ -252,6 +252,35 @@ pub fn build_infisical_sync_plan(
     })
 }
 
+const MAX_INFISICAL_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_infisical_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<serde_json::Value, InfisicalSyncError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(InfisicalSyncError::Http(format!(
+            "Infisical JSON response Content-Length ({len} bytes) exceeded maximum limit of {max_bytes} bytes"
+        )));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| InfisicalSyncError::Http(e.to_string()))?
+    {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(InfisicalSyncError::Http(format!(
+                "Infisical JSON response exceeded maximum limit of {max_bytes} bytes"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&raw).map_err(|e| InfisicalSyncError::Http(e.to_string()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfisicalSyncOutcome {
     pub synced_count: usize,
@@ -318,10 +347,8 @@ pub async fn sync_from_infisical(
             login_resp.status()
         )));
     }
-    let login_json: serde_json::Value = login_resp
-        .json()
-        .await
-        .map_err(|e| InfisicalSyncError::Http(e.to_string()))?;
+    let login_json =
+        read_bounded_infisical_json(login_resp, MAX_INFISICAL_JSON_RESPONSE_BYTES).await?;
     let access_token = Zeroizing::new(
         login_json
             .get("accessToken")
@@ -350,10 +377,7 @@ pub async fn sync_from_infisical(
             sec_resp.status()
         )));
     }
-    let sec_json: serde_json::Value = sec_resp
-        .json()
-        .await
-        .map_err(|e| InfisicalSyncError::Http(e.to_string()))?;
+    let sec_json = read_bounded_infisical_json(sec_resp, MAX_INFISICAL_JSON_RESPONSE_BYTES).await?;
     let secrets = sec_json
         .get("secrets")
         .and_then(serde_json::Value::as_array)
@@ -538,6 +562,79 @@ mod tests {
         let err = sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
         srv.await?;
         assert!(matches!(err, Err(InfisicalSyncError::Http(msg)) if msg.contains("redirect")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_from_infisical_rejects_oversized_json_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            // 1: oversized login JSON, 2: valid login + oversized secrets JSON
+            for step in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if step == 1 {
+                    let body = r#"{"accessToken":"tok-valid"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let chunk = vec![b'X'; 64 * 1024];
+                    let hdr = format!("{:x}\r\n", chunk.len());
+                    let count = (MAX_INFISICAL_JSON_RESPONSE_BYTES / chunk.len()) + 2;
+                    for _ in 0..count {
+                        if stream.write_all(hdr.as_bytes()).await.is_err()
+                            || stream.write_all(&chunk).await.is_err()
+                            || stream.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                }
+            }
+        });
+
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let cfg = InfisicalSyncConfig {
+            base_url: format!("http://{addr}"),
+            project_id: "proj-1".to_string(),
+            environment: "staging".to_string(),
+            secret_path: "/".to_string(),
+        };
+        let mut vault = SecretVault::generate_ephemeral();
+        let bundle = AccessBundle::for_http(
+            vec!["127.0.0.1".to_string()],
+            vec!["GET".to_string()],
+            vec!["/".to_string()],
+        );
+
+        let login_err =
+            sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
+        assert!(
+            matches!(login_err, Err(InfisicalSyncError::Http(ref msg)) if msg.contains("maximum limit")),
+            "expected oversized login JSON rejection, got {login_err:?}"
+        );
+
+        let sec_err = sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
+        assert!(
+            matches!(sec_err, Err(InfisicalSyncError::Http(ref msg)) if msg.contains("maximum limit")),
+            "expected oversized secrets JSON rejection, got {sec_err:?}"
+        );
+
+        let _ = srv.await;
         Ok(())
     }
 }

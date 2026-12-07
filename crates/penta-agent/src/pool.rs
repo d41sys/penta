@@ -16,7 +16,7 @@ use crate::autonomous::{
     AgentMessage, HttpLlmBackend, LlmBackend, LlmTurnResponse, TokenUsage, ToolCall, ToolSchema,
     build_provider_payload, parse_provider_response,
 };
-use crate::llm::{LlmError, LlmProviderKind, ModelProfile};
+use crate::llm::{LlmError, LlmProviderKind, ModelProfile, build_llm_http_client};
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
 const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
@@ -733,7 +733,9 @@ pub(crate) struct StreamAttemptError {
 
 /// Execute a single HTTP streaming completion against a provider profile, bounded by
 /// `MAX_SSE_TOTAL_BYTES` and `MAX_SSE_CHUNKS`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_http_completion(
+    client: &reqwest::Client,
     profile: &ModelProfile,
     provider_label: &str,
     api_key: Option<&str>,
@@ -742,14 +744,6 @@ pub(crate) async fn stream_http_completion(
     tools: &[ToolSchema],
     on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
 ) -> Result<LlmTurnResponse, StreamAttemptError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| StreamAttemptError {
-            error: LlmError::Http(e),
-            emitted_any: false,
-        })?;
-
     let body = build_provider_payload(
         profile.provider,
         &profile.model,
@@ -779,14 +773,23 @@ pub(crate) async fn stream_http_completion(
         }
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| StreamAttemptError {
-            error: LlmError::Http(e),
+    let resp = req.send().await.map_err(|e| StreamAttemptError {
+        error: LlmError::Http(e),
+        emitted_any: false,
+    })?;
+    if resp.status().is_redirection() {
+        return Err(StreamAttemptError {
+            error: LlmError::InvalidResponse(format!(
+                "LLM provider redirect refused (HTTP {})",
+                resp.status()
+            )),
             emitted_any: false,
-        })?;
+        });
+    }
+    let mut resp = resp.error_for_status().map_err(|e| StreamAttemptError {
+        error: LlmError::Http(e),
+        emitted_any: false,
+    })?;
 
     let is_sse = resp
         .headers()
@@ -876,7 +879,7 @@ pub(crate) async fn stream_http_completion(
 pub struct LlmPool {
     profiles: Vec<LlmPoolEntry>,
     breakers: BreakerRegistry,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
     last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
 }
 
@@ -884,16 +887,21 @@ impl LlmPool {
     #[must_use]
     pub fn new(mut profiles: Vec<LlmPoolEntry>, breakers: BreakerRegistry) -> Self {
         profiles.sort_by_key(|p| p.priority);
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_llm_http_client(Duration::from_secs(60)).map_err(|e| e.to_string());
         Self {
             profiles,
             breakers,
             client,
             last_telemetry: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
+        self.client.as_ref().map_err(|err| {
+            LlmError::InvalidResponse(format!(
+                "failed to initialize configured LLM HTTP client: {err}"
+            ))
+        })
     }
 
     #[must_use]
@@ -939,6 +947,20 @@ impl LlmPool {
         tools: &[ToolSchema],
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
         let started = Instant::now();
+        let client = match self.configured_client() {
+            Ok(client) => client,
+            Err(err) => {
+                self.record_telemetry(PoolTurnTelemetry {
+                    provider: "unconfigured".to_string(),
+                    model: "unconfigured".to_string(),
+                    latency_ms: elapsed_ms(started),
+                    failover_from: None,
+                    attempt_count: 0,
+                    status: "failed".to_string(),
+                });
+                return Err(err);
+            }
+        };
         let candidates = self.enabled_candidates(now_ms());
         if candidates.is_empty() {
             let err =
@@ -974,7 +996,7 @@ impl LlmPool {
                     model: entry.model.clone(),
                 },
                 entry.api_key.clone(),
-                self.client.clone(),
+                client.clone(),
             );
 
             match backend.complete(messages, tools).await {
@@ -1051,6 +1073,20 @@ impl LlmPool {
         on_chunk: Option<StreamCallback>,
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
         let started = Instant::now();
+        let client = match self.configured_client() {
+            Ok(client) => client,
+            Err(err) => {
+                self.record_telemetry(PoolTurnTelemetry {
+                    provider: "unconfigured".to_string(),
+                    model: "unconfigured".to_string(),
+                    latency_ms: elapsed_ms(started),
+                    failover_from: None,
+                    attempt_count: 0,
+                    status: "failed".to_string(),
+                });
+                return Err(err);
+            }
+        };
         let candidates = self.enabled_candidates(now_ms());
         if candidates.is_empty() {
             let err =
@@ -1086,6 +1122,7 @@ impl LlmPool {
             };
 
             match stream_http_completion(
+                client,
                 &profile,
                 &provider_name,
                 entry.api_key.as_deref(),
@@ -1523,6 +1560,75 @@ mod tests {
         let snap = breakers.snapshot(&["rl-primary".to_string()], now_ms());
         assert!(snap[0].is_open);
         assert_eq!(snap[0].trip_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_pool_streaming_refuses_redirects_without_leaking_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let redirect_addr = redirect_listener.local_addr()?;
+        let redirect_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = LlmPool::new(
+            vec![LlmPoolEntry {
+                id: "redir-primary".to_string(),
+                name: "Redirect Primary".to_string(),
+                provider: LlmProviderKind::OpenAiCompatible,
+                base_url: format!("http://{redirect_addr}/v1/chat/completions"),
+                model: "gpt-primary".to_string(),
+                api_key: Some("sk-pool-secret".to_string()),
+                enabled: true,
+                priority: 1,
+            }],
+            BreakerRegistry::new(),
+        );
+
+        let err = pool
+            .complete_streaming(
+                &[AgentMessage::User {
+                    content: "Stream ping".to_string(),
+                }],
+                &[],
+                None,
+            )
+            .await;
+        redirect_srv.await?;
+        target_srv.abort();
+
+        assert!(
+            matches!(err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("redirect")),
+            "expected streaming redirect refusal, got {err:?}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

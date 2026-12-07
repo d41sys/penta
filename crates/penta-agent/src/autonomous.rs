@@ -37,7 +37,10 @@ use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
 use crate::knowledge::search_knowledge;
-use crate::llm::{LlmError, LlmProviderKind, ModelProfile};
+use crate::llm::{
+    LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelProfile, build_llm_http_client,
+    read_bounded_json_response,
+};
 use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
 use crate::skills::list_playbook_skills;
 use crate::vault::{AuthRole, CredentialVault};
@@ -214,7 +217,7 @@ pub struct HttpLlmBackend {
     pub profile: ModelProfile,
     pub api_key: Option<String>,
     pub max_tokens: u32,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
 }
 
 impl std::fmt::Debug for HttpLlmBackend {
@@ -228,13 +231,22 @@ impl std::fmt::Debug for HttpLlmBackend {
 }
 
 impl HttpLlmBackend {
+    /// Construct a hardened HTTP LLM backend with redirects disabled and a 60s timeout.
+    pub fn try_new(profile: ModelProfile, api_key: Option<String>) -> Result<Self, LlmError> {
+        let client = build_llm_http_client(std::time::Duration::from_secs(60))?;
+        Ok(Self::with_client(profile, api_key, client))
+    }
+
     #[must_use]
     pub fn new(profile: ModelProfile, api_key: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self::with_client(profile, api_key, client)
+        let client =
+            build_llm_http_client(std::time::Duration::from_secs(60)).map_err(|e| e.to_string());
+        Self {
+            profile,
+            api_key,
+            max_tokens: 2048,
+            client,
+        }
     }
 
     #[must_use]
@@ -247,8 +259,16 @@ impl HttpLlmBackend {
             profile,
             api_key,
             max_tokens: 2048,
-            client,
+            client: Ok(client),
         }
+    }
+
+    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
+        self.client.as_ref().map_err(|err| {
+            LlmError::InvalidResponse(format!(
+                "failed to initialize configured LLM HTTP client: {err}"
+            ))
+        })
     }
 
     /// Stream a live SSE completion from this provider, invoking `on_chunk` as token deltas arrive.
@@ -258,8 +278,10 @@ impl HttpLlmBackend {
         tools: &[ToolSchema],
         on_chunk: Option<StreamCallback>,
     ) -> Result<LlmTurnResponse, LlmError> {
+        let client = self.configured_client()?;
         let provider_label = self.provider_label();
         stream_http_completion(
+            client,
             &self.profile,
             &provider_label,
             self.api_key.as_deref(),
@@ -297,7 +319,8 @@ impl LlmBackend for HttpLlmBackend {
                 false,
             );
 
-            let mut req = self.client.post(&self.profile.base_url).json(&body);
+            let client = self.configured_client()?;
+            let mut req = client.post(&self.profile.base_url).json(&body);
             let clean_key = self
                 .api_key
                 .as_deref()
@@ -317,7 +340,8 @@ impl LlmBackend for HttpLlmBackend {
                 }
             }
 
-            let resp: Value = req.send().await?.error_for_status()?.json().await?;
+            let http_resp = req.send().await?;
+            let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
             parse_provider_response(&resp, self.profile.provider)
         })
     }
@@ -3218,6 +3242,104 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
 
         lab.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_llm_backend_refuses_redirects_and_rejects_oversized_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let srv_addr = srv_listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            // 1: non-streaming redirect, 2: streaming redirect, 3: oversized chunked JSON
+            for idx in 0..3 {
+                let Ok((mut sock, _)) = srv_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if idx < 2 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let chunk = vec![b'B'; 64 * 1024];
+                    let hdr = format!("{:x}\r\n", chunk.len());
+                    let count = (MAX_LLM_JSON_RESPONSE_BYTES / chunk.len()) + 2;
+                    for _ in 0..count {
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || sock.write_all(&chunk).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                }
+            }
+        });
+
+        let backend = HttpLlmBackend::try_new(
+            ModelProfile {
+                id: "oa".to_string(),
+                provider: LlmProviderKind::OpenAiCompatible,
+                base_url: format!("http://{srv_addr}/v1/chat/completions"),
+                model: "gpt-test".to_string(),
+            },
+            Some("sk-live-secret".to_string()),
+        )?;
+        let msgs = vec![AgentMessage::User {
+            content: "ping".to_string(),
+        }];
+
+        let redir_err = backend.complete(&msgs, &[]).await;
+        assert!(
+            matches!(redir_err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("redirect")),
+            "expected non-streaming redirect refusal, got {redir_err:?}"
+        );
+
+        let stream_redir_err = backend.complete_streaming(&msgs, &[], None).await;
+        assert!(
+            matches!(stream_redir_err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("redirect")),
+            "expected streaming redirect refusal, got {stream_redir_err:?}"
+        );
+
+        let big_err = backend.complete(&msgs, &[]).await;
+        assert!(
+            matches!(big_err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("maximum limit")),
+            "expected oversized JSON rejection, got {big_err:?}"
+        );
+
+        let _ = srv.await;
+        target_srv.abort();
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1006,7 +1007,8 @@ fn correlate_whitebox_repo(repo_dir: &Path, store: &WorkspaceStore) -> usize {
     );
 
     let mut routes = BTreeSet::new();
-    collect_routes_recursive(repo_dir, re, &mut routes);
+    let mut files_scanned = 0usize;
+    collect_routes_recursive(repo_dir, 0, &mut files_scanned, re, &mut routes);
     for route in &routes {
         let ep_id = format!("endpoint:{route}");
         let _ = store.upsert_asset(
@@ -1023,16 +1025,48 @@ fn correlate_whitebox_repo(repo_dir: &Path, store: &WorkspaceStore) -> usize {
     routes.len()
 }
 
-fn collect_routes_recursive(dir: &Path, re: &Regex, out: &mut BTreeSet<String>) {
-    if dir.is_file() {
-        let Ok(meta) = fs::metadata(dir) else {
-            return;
-        };
-        if meta.len() > 1024 * 1024 {
+const MAX_ROUTE_WALK_DEPTH: usize = 32;
+const MAX_ROUTE_WALK_FILES: usize = 10_000;
+const MAX_ROUTE_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+fn collect_routes_recursive(
+    path: &Path,
+    depth: usize,
+    files_scanned: &mut usize,
+    re: &Regex,
+    out: &mut BTreeSet<String>,
+) {
+    if *files_scanned >= MAX_ROUTE_WALK_FILES {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    if ft.is_file() {
+        if meta.len() > MAX_ROUTE_FILE_BYTES as u64 {
             return;
         }
-        if let Ok(txt) = fs::read_to_string(dir) {
-            for cap in re.captures_iter(&txt) {
+        *files_scanned += 1;
+        let Ok(file) = fs::File::open(path) else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take((MAX_ROUTE_FILE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return;
+        }
+        if bytes.len() > MAX_ROUTE_FILE_BYTES || bytes.contains(&0) {
+            return;
+        }
+        if let Ok(txt) = std::str::from_utf8(&bytes) {
+            for cap in re.captures_iter(txt) {
                 if let Some(m) = cap.get(1) {
                     out.insert(m.as_str().to_string());
                 }
@@ -1040,16 +1074,27 @@ fn collect_routes_recursive(dir: &Path, re: &Regex, out: &mut BTreeSet<String>) 
         }
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    if !ft.is_dir() || depth >= MAX_ROUTE_WALK_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
         return;
     };
+    let mut children = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if matches!(s.as_ref(), ".git" | "target" | "node_modules" | "dist") {
             continue;
         }
-        collect_routes_recursive(&entry.path(), re, out);
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        if *files_scanned >= MAX_ROUTE_WALK_FILES {
+            break;
+        }
+        collect_routes_recursive(&child, depth + 1, files_scanned, re, out);
     }
 }
 
@@ -1548,6 +1593,84 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EventKind::WorkflowCleanupFinished)
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_routes_skips_symlink_cycles_and_external_file_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let base = std::env::temp_dir().join(format!("penta-routes-sym-{nanos}"));
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&outside)?;
+
+        fs::write(repo.join("routes.rs"), "app.route(\"/api/v1/items\");\n")?;
+        let outside_file = outside.join("external.rs");
+        fs::write(&outside_file, "app.route(\"/api/v1/secret-external\");\n")?;
+
+        symlink(&repo, sub.join("cycle_to_root"))?;
+        symlink(&outside_file, repo.join("linked_external.rs"))?;
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let found = correlate_whitebox_repo(&repo, &store);
+        let _ = fs::remove_dir_all(&base);
+
+        let endpoints: Vec<String> = store
+            .load_asset_graph()?
+            .export_snapshot()
+            .nodes
+            .into_iter()
+            .filter(|a| a.kind == AssetKind::Endpoint)
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(found, 1);
+        assert!(endpoints.contains(&"/api/v1/items".to_string()));
+        assert!(
+            !endpoints.contains(&"/api/v1/secret-external".to_string()),
+            "external symlinked file must be skipped: {endpoints:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_routes_enforces_depth_and_file_size_bounds() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("penta-routes-bounds-{nanos}"));
+        let mut deep = root.clone();
+        for idx in 0..=MAX_ROUTE_WALK_DEPTH {
+            deep = deep.join(format!("d{idx}"));
+        }
+        fs::create_dir_all(&deep)?;
+
+        fs::write(deep.join("deep.rs"), "app.route(\"/api/v1/too-deep\");\n")?;
+        let mut oversized = " ".repeat(MAX_ROUTE_FILE_BYTES + 16);
+        oversized.push_str("app.route(\"/api/v1/oversized\");\n");
+        fs::write(root.join("big.rs"), oversized)?;
+        fs::write(root.join("ok.rs"), "app.route(\"/api/v1/in-bounds\");\n")?;
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let found = correlate_whitebox_repo(&root, &store);
+        let _ = fs::remove_dir_all(&root);
+
+        let endpoints: Vec<String> = store
+            .load_asset_graph()?
+            .export_snapshot()
+            .nodes
+            .into_iter()
+            .filter(|a| a.kind == AssetKind::Endpoint)
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(found, 1);
+        assert!(endpoints.contains(&"/api/v1/in-bounds".to_string()));
+        assert!(!endpoints.contains(&"/api/v1/too-deep".to_string()));
+        assert!(!endpoints.contains(&"/api/v1/oversized".to_string()));
         Ok(())
     }
 }

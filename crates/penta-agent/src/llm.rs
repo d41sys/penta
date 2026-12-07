@@ -7,6 +7,48 @@ use thiserror::Error;
 use url::Url;
 
 const MAX_ERROR_PREVIEW_CHARS: usize = 512;
+/// Hard upper bound on non-streaming LLM JSON response payloads (16 MiB).
+pub(crate) const MAX_LLM_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn build_llm_http_client(
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+pub(crate) async fn read_bounded_json_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, LlmError> {
+    if resp.status().is_redirection() {
+        return Err(LlmError::InvalidResponse(format!(
+            "LLM provider redirect refused (HTTP {})",
+            resp.status()
+        )));
+    }
+    resp = resp.error_for_status()?;
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(LlmError::InvalidResponse(format!(
+            "LLM JSON response Content-Length ({len} bytes) exceeded maximum limit of {max_bytes} bytes"
+        )));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LlmError::InvalidResponse(format!(
+                "LLM JSON response exceeded maximum limit of {max_bytes} bytes"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|e| LlmError::InvalidResponse(format!("invalid LLM JSON response: {e}")))
+}
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -70,9 +112,7 @@ impl ModelRouter {
         let profile = self.select(tier);
         let validated_url = validate_provider_base_url(&profile.base_url)?;
         let framed = frame_untrusted_output(nonce, untrusted_source, untrusted_content);
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = build_llm_http_client(std::time::Duration::from_secs(30))?;
 
         let body = match profile.provider {
             LlmProviderKind::Anthropic => json!({
@@ -114,7 +154,8 @@ impl ModelRouter {
             }
         }
 
-        let resp: Value = req.send().await?.error_for_status()?.json().await?;
+        let http_resp = req.send().await?;
+        let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
         extract_text(&resp, profile.provider)
             .ok_or_else(|| LlmError::InvalidResponse(truncate_preview(&resp.to_string())))
     }
@@ -383,6 +424,135 @@ mod tests {
         assert!(req0_low.contains("anthropic-version: 2023-06-01"));
         assert!(!req0_low.contains("x-api-key:"));
         assert!(reqs[1].contains("\"stream\":false"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_refuses_redirects_without_leaking_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let redirect_addr = redirect_listener.local_addr()?;
+        let redirect_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let profile = ModelProfile {
+            id: "ant".to_string(),
+            provider: LlmProviderKind::Anthropic,
+            base_url: format!("http://{redirect_addr}/v1/messages"),
+            model: "claude-sonnet".to_string(),
+        };
+        let router = ModelRouter {
+            fast_profile: profile.clone(),
+            frontier_profile: profile,
+        };
+
+        let err = router
+            .complete_with_untrusted_context(
+                TaskTier::Frontier,
+                Some("sk-ant-secret"),
+                "nonce-redir",
+                "sys",
+                "src",
+                "body",
+            )
+            .await;
+        redirect_srv.await?;
+        target_srv.abort();
+
+        assert!(
+            matches!(err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("redirect")),
+            "expected redirect refusal, got {err:?}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_oversized_json_response() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk_data = vec![b'A'; 64 * 1024];
+                let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+                // Stream slightly more than MAX_LLM_JSON_RESPONSE_BYTES without allocating it all at once
+                let chunks_needed = (MAX_LLM_JSON_RESPONSE_BYTES / chunk_data.len()) + 2;
+                for _ in 0..chunks_needed {
+                    if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk_data).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let profile = ModelProfile {
+            id: "oa".to_string(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: format!("http://{addr}/v1/chat/completions"),
+            model: "gpt-test".to_string(),
+        };
+        let router = ModelRouter {
+            fast_profile: profile.clone(),
+            frontier_profile: profile,
+        };
+        let err = router
+            .complete_with_untrusted_context(
+                TaskTier::FastLocal,
+                Some("sk-test"),
+                "nonce-big",
+                "sys",
+                "src",
+                "body",
+            )
+            .await;
+        let _ = srv.await;
+
+        assert!(
+            matches!(err, Err(LlmError::InvalidResponse(ref msg)) if msg.contains("maximum limit")),
+            "expected oversized JSON rejection, got {err:?}"
+        );
         Ok(())
     }
 }
