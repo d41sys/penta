@@ -121,6 +121,17 @@ fn escape_seatbelt_string(path: &Path) -> String {
 /// and denying reads of host credential directories (`$HOME/.ssh`, `.aws`, `.kube`, `.gnupg`, `.docker`).
 #[must_use]
 pub fn render_macos_seatbelt_profile(working_dir: &Path, allow_network: bool) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    render_macos_seatbelt_profile_with_home(working_dir, allow_network, home.as_deref())
+}
+
+/// Deterministic variant of [`render_macos_seatbelt_profile`] with an explicit home directory.
+#[must_use]
+pub fn render_macos_seatbelt_profile_with_home(
+    working_dir: &Path,
+    allow_network: bool,
+    home_dir: Option<&Path>,
+) -> String {
     let escaped_wd = escape_seatbelt_string(working_dir);
     let mut deny_rules = String::from(
         "(deny file-read*\n\
@@ -128,10 +139,9 @@ pub fn render_macos_seatbelt_profile(working_dir: &Path, allow_network: bool) ->
          \x20\x20(regex #\"^/home/[^/]+/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
          \x20\x20(regex #\"^/(private/)?var/root/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n",
     );
-    if let Some(home_os) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home_os);
-        let mut homes = vec![home.clone()];
-        if let Ok(canon) = std::fs::canonicalize(&home)
+    if let Some(home) = home_dir {
+        let mut homes = vec![home.to_path_buf()];
+        if let Ok(canon) = std::fs::canonicalize(home)
             && canon != home
         {
             homes.push(canon);

@@ -628,7 +628,9 @@ fn adversarial_luau_top_level_budget_and_stdlib_caps_enforced() {
 #[tokio::test]
 async fn adversarial_os_sandbox_blocks_credentials_and_loader_injection_env()
 -> Result<(), Box<dyn std::error::Error>> {
-    use penta_policy::sandbox::{build_linux_bwrap_args, sensitive_credential_paths};
+    use penta_policy::sandbox::{
+        build_linux_bwrap_args, render_macos_seatbelt_profile_with_home, sensitive_credential_paths,
+    };
     use penta_policy::{
         SandboxError, SandboxProfile, render_macos_seatbelt_profile, run_sandboxed_command,
     };
@@ -642,7 +644,18 @@ async fn adversarial_os_sandbox_blocks_credentials_and_loader_injection_env()
     fs::create_dir_all(&dir)?;
 
     // 1. Seatbelt profile and Linux bwrap args must explicitly deny/mask sensitive credential subdirs
-    let sb = render_macos_seatbelt_profile(&dir, false);
+    // Test both the default ambient profile (regex fallback when HOME is unset, e.g. Windows)
+    // and explicit home-dir subpath rules deterministically across all OSes.
+    let sb_default = render_macos_seatbelt_profile(&dir, false);
+    assert!(
+        sb_default.contains(r"\.(ssh|aws|kube|gnupg|docker)"),
+        "expected default macOS Seatbelt profile to include credential regex deny rules"
+    );
+    let sb = render_macos_seatbelt_profile_with_home(
+        &dir,
+        false,
+        Some(&PathBuf::from("/Users/operator")),
+    );
     let bwrap = build_linux_bwrap_args(
         &dir,
         false,
