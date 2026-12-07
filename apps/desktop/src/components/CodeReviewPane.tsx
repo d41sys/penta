@@ -94,6 +94,7 @@ export interface CodeReviewSessionSnapshot {
 
 export interface CodeReviewKeyboardEventLike {
   key: string;
+  defaultPrevented?: boolean;
   metaKey?: boolean;
   ctrlKey?: boolean;
   altKey?: boolean;
@@ -120,6 +121,7 @@ export interface CodeReviewPaneProps {
   initialStatusFilter?: CodeReviewStatusFilter;
   initialViewMode?: CodeReviewViewMode;
   initialComposerLine?: number | null;
+  initialErrorMessage?: string | null;
   ipc?: CodeReviewIpcClient;
   onStatusChanged?: (record: CodeReviewFileRecord) => void;
   onAnnotationCreated?: (record: CodeReviewAnnotationRecord) => void;
@@ -462,6 +464,9 @@ export function resolveCodeReviewKeyAction(
   if (!options.isActive) {
     return null;
   }
+  if (event.defaultPrevented) {
+    return null;
+  }
   if (event.metaKey || event.ctrlKey || event.altKey) {
     return null;
   }
@@ -656,6 +661,165 @@ export async function removeInlineAnnotation(
   return { deleted, annotations, summary };
 }
 
+export interface CodeReviewDiffReloadTargets {
+  setDiff: (diff: CodeReviewDiff | null) => void;
+  setHotspots: (hotspots: HotspotScore[]) => void;
+  setFileRecords: (records: CodeReviewFileRecord[]) => void;
+  setAnnotations: (annotations: CodeReviewAnnotationRecord[]) => void;
+  setSourceByFile: (sources: Record<string, string>) => void;
+  setComposerLine: (line: number | null) => void;
+  setSelectedFilePath: (filePath: string | null) => void;
+}
+
+export function applyLoadedCodeReviewSession(
+  session: CodeReviewSessionSnapshot,
+  targets: CodeReviewDiffReloadTargets,
+): string | null {
+  targets.setDiff(session.diff);
+  targets.setHotspots(session.hotspots);
+  targets.setFileRecords(session.fileRecords);
+  targets.setAnnotations(session.annotations);
+  targets.setSourceByFile({});
+  targets.setComposerLine(null);
+  const nextRows = buildRankedFileRows(
+    session.diff,
+    session.hotspots,
+    session.fileRecords,
+    session.annotations,
+  );
+  const nextSelected = nextRows[0]?.file_path ?? null;
+  targets.setSelectedFilePath(nextSelected);
+  return nextSelected;
+}
+
+export interface StartSelectedFileSourceLoadParams {
+  viewMode: CodeReviewViewMode;
+  selectedFilePath: string | null;
+  repoPath: string;
+  sourceByFile: Readonly<Record<string, string>>;
+  ipc: CodeReviewIpcClient;
+  locale: UiLocale;
+  isMounted: () => boolean;
+  onSourceLoaded: (updater: (prev: Record<string, string>) => Record<string, string>) => void;
+  onError: (message: string | null) => void;
+}
+
+export function startSelectedFileSourceLoad(
+  params: StartSelectedFileSourceLoadParams,
+): (() => void) | undefined {
+  const {
+    viewMode,
+    selectedFilePath,
+    repoPath,
+    sourceByFile,
+    ipc,
+    locale,
+    isMounted,
+    onSourceLoaded,
+    onError,
+  } = params;
+  if (viewMode !== "source" || !selectedFilePath) {
+    return undefined;
+  }
+  if (Object.hasOwn(sourceByFile, selectedFilePath)) {
+    return undefined;
+  }
+  const trimmedRepo = repoPath.trim();
+  if (!trimmedRepo) {
+    return undefined;
+  }
+  let cancelled = false;
+  onError(null);
+  void ipc
+    .readFileSource({
+      repoPath: trimmedRepo,
+      filePath: selectedFilePath,
+    })
+    .then((loaded) => {
+      if (cancelled || !isMounted() || !loaded) {
+        return;
+      }
+      onSourceLoaded((prev) => ({
+        ...prev,
+        [selectedFilePath]: loaded.content,
+      }));
+    })
+    .catch((err: unknown) => {
+      if (cancelled || !isMounted()) {
+        return;
+      }
+      onError(
+        err instanceof Error && err.message
+          ? err.message
+          : tr(locale, "codeReview.errorLoadFailed"),
+      );
+    });
+  return () => {
+    cancelled = true;
+  };
+}
+
+export async function applyFileReviewStatusUpdate(
+  ipc: CodeReviewIpcClient,
+  filePath: string,
+  status: CodeReviewStatus,
+  options: {
+    isMounted: () => boolean;
+    setFileRecords: (updater: (prev: CodeReviewFileRecord[]) => CodeReviewFileRecord[]) => void;
+    onStatusChanged?: (record: CodeReviewFileRecord) => void;
+  },
+): Promise<CodeReviewFileRecord | null> {
+  const record = await ipc.setFileStatus({ filePath, status });
+  if (!options.isMounted()) {
+    return null;
+  }
+  options.setFileRecords((prev) => upsertFileRecordInList(prev, record));
+  options.onStatusChanged?.(record);
+  return record;
+}
+
+export async function applyInlineAnnotationCreate(
+  ipc: CodeReviewIpcClient,
+  input: CodeReviewAnnotationInput,
+  options: {
+    isMounted: () => boolean;
+    setAnnotations: (
+      updater: (prev: CodeReviewAnnotationRecord[]) => CodeReviewAnnotationRecord[],
+    ) => void;
+    onAnnotationCreated?: (record: CodeReviewAnnotationRecord) => void;
+  },
+): Promise<CodeReviewAnnotationRecord | null> {
+  const annotation = await ipc.addAnnotation(input);
+  if (!options.isMounted()) {
+    return null;
+  }
+  options.setAnnotations((prev) => upsertAnnotationInList(prev, annotation));
+  options.onAnnotationCreated?.(annotation);
+  return annotation;
+}
+
+export async function applyInlineAnnotationDelete(
+  ipc: CodeReviewIpcClient,
+  annotationId: string,
+  options: {
+    isMounted: () => boolean;
+    setAnnotations: (
+      updater: (prev: CodeReviewAnnotationRecord[]) => CodeReviewAnnotationRecord[],
+    ) => void;
+    onAnnotationDeleted?: (id: string) => void;
+  },
+): Promise<boolean> {
+  const deleted = await ipc.deleteAnnotation(annotationId);
+  if (!options.isMounted()) {
+    return false;
+  }
+  if (deleted) {
+    options.setAnnotations((prev) => prev.filter((ann) => ann.id !== annotationId));
+    options.onAnnotationDeleted?.(annotationId);
+  }
+  return deleted;
+}
+
 function getDiffLineColors(kind: DiffLine["kind"]): {
   background: string;
   sign: string;
@@ -707,6 +871,7 @@ export function CodeReviewPane({
   initialStatusFilter = "all",
   initialViewMode = "diff",
   initialComposerLine = null,
+  initialErrorMessage = null,
   ipc = CODE_REVIEW_IPC,
   onStatusChanged,
   onAnnotationCreated,
@@ -723,7 +888,7 @@ export function CodeReviewPane({
   const [statusFilter, setStatusFilter] = useState<CodeReviewStatusFilter>(initialStatusFilter);
   const [viewMode, setViewMode] = useState<CodeReviewViewMode>(initialViewMode);
   const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(initialErrorMessage);
 
   const [composerLine, setComposerLine] = useState<number | null>(initialComposerLine);
   const [draftSeverity, setDraftSeverity] = useState<CodeReviewAnnotationSeverity>("medium");
@@ -831,18 +996,15 @@ export function CodeReviewPane({
       if (!mountedRef.current) {
         return;
       }
-      setDiff(session.diff);
-      setHotspots(session.hotspots);
-      setFileRecords(session.fileRecords);
-      setAnnotations(session.annotations);
-      setComposerLine(null);
-      const nextRows = buildRankedFileRows(
-        session.diff,
-        session.hotspots,
-        session.fileRecords,
-        session.annotations,
-      );
-      setSelectedFilePath(nextRows[0]?.file_path ?? null);
+      applyLoadedCodeReviewSession(session, {
+        setDiff,
+        setHotspots,
+        setFileRecords,
+        setAnnotations,
+        setSourceByFile,
+        setComposerLine,
+        setSelectedFilePath,
+      });
     } catch (err) {
       if (mountedRef.current) {
         setErrorMessage(
@@ -868,17 +1030,11 @@ export function CodeReviewPane({
     async (filePath: string, status: CodeReviewStatus) => {
       setErrorMessage(null);
       try {
-        const result = await updateFileReviewStatus(
-          ipc,
-          { diff, hotspots, fileRecords, annotations },
-          filePath,
-          status,
-        );
-        if (!mountedRef.current) {
-          return;
-        }
-        setFileRecords(result.fileRecords);
-        onStatusChanged?.(result.record);
+        await applyFileReviewStatusUpdate(ipc, filePath, status, {
+          isMounted: () => mountedRef.current,
+          setFileRecords,
+          onStatusChanged,
+        });
       } catch (err) {
         if (mountedRef.current) {
           setErrorMessage(
@@ -889,33 +1045,26 @@ export function CodeReviewPane({
         }
       }
     },
-    [ipc, diff, hotspots, fileRecords, annotations, locale, onStatusChanged],
+    [ipc, locale, onStatusChanged],
   );
 
-  const handleSwitchViewMode = async (nextMode: CodeReviewViewMode) => {
+  const handleSwitchViewMode = (nextMode: CodeReviewViewMode) => {
     setViewMode(nextMode);
-    if (
-      nextMode === "source" &&
-      selectedRow &&
-      !Object.hasOwn(sourceByFile, selectedRow.file_path) &&
-      repoPath.trim()
-    ) {
-      try {
-        const loaded = await ipc.readFileSource({
-          repoPath: repoPath.trim(),
-          filePath: selectedRow.file_path,
-        });
-        if (mountedRef.current && loaded) {
-          setSourceByFile((prev) => ({
-            ...prev,
-            [loaded.file_path]: loaded.content,
-          }));
-        }
-      } catch {
-        // Keep fallback message in source viewer when confined file read fails
-      }
-    }
   };
+
+  useEffect(() => {
+    return startSelectedFileSourceLoad({
+      viewMode,
+      selectedFilePath: resolvedSelectedPath,
+      repoPath,
+      sourceByFile,
+      ipc,
+      locale,
+      isMounted: () => mountedRef.current,
+      onSourceLoaded: setSourceByFile,
+      onError: setErrorMessage,
+    });
+  }, [viewMode, resolvedSelectedPath, repoPath, ipc, sourceByFile, locale]);
 
   const handleOpenComposer = (lineNumber: number, suggestedCategory?: HotspotCategory) => {
     setComposerLine((prev) => (prev === lineNumber ? null : lineNumber));
@@ -943,9 +1092,8 @@ export function CodeReviewPane({
     setComposerError(null);
     setErrorMessage(null);
     try {
-      const result = await createInlineAnnotation(
+      const annotation = await applyInlineAnnotationCreate(
         ipc,
-        { diff, hotspots, fileRecords, annotations },
         {
           id: null,
           file_path: selectedRow.file_path,
@@ -956,14 +1104,17 @@ export function CodeReviewPane({
           body: trimmed,
           linked_finding_id: null,
         },
+        {
+          isMounted: () => mountedRef.current,
+          setAnnotations,
+          onAnnotationCreated,
+        },
       );
-      if (!mountedRef.current) {
+      if (!annotation) {
         return;
       }
-      setAnnotations(result.annotations);
       setDraftBody("");
       setComposerLine(null);
-      onAnnotationCreated?.(result.annotation);
     } catch (err) {
       if (mountedRef.current) {
         setComposerError(
@@ -982,18 +1133,11 @@ export function CodeReviewPane({
   const handleDeleteAnnotation = async (annotationId: string) => {
     setErrorMessage(null);
     try {
-      const result = await removeInlineAnnotation(
-        ipc,
-        { diff, hotspots, fileRecords, annotations },
-        annotationId,
-      );
-      if (!mountedRef.current) {
-        return;
-      }
-      if (result.deleted) {
-        setAnnotations(result.annotations);
-        onAnnotationDeleted?.(annotationId);
-      }
+      await applyInlineAnnotationDelete(ipc, annotationId, {
+        isMounted: () => mountedRef.current,
+        setAnnotations,
+        onAnnotationDeleted,
+      });
     } catch (err) {
       if (mountedRef.current) {
         setErrorMessage(
@@ -1010,6 +1154,9 @@ export function CodeReviewPane({
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
       const action = resolveCodeReviewKeyAction(event, {
         isActive,
         hasSelectedFile: Boolean(selectedRow),
@@ -1907,7 +2054,7 @@ export function CodeReviewPane({
                       aria-pressed={viewMode === "diff"}
                       data-view-mode="diff"
                       className={`wb-btn wb-btn-xs ${viewMode === "diff" ? "wb-btn-primary" : "wb-btn-ghost"}`}
-                      onClick={() => void handleSwitchViewMode("diff")}
+                      onClick={() => handleSwitchViewMode("diff")}
                     >
                       {tr(locale, "codeReview.viewMode.diff")}
                     </button>
@@ -1916,7 +2063,7 @@ export function CodeReviewPane({
                       aria-pressed={viewMode === "source"}
                       data-view-mode="source"
                       className={`wb-btn wb-btn-xs ${viewMode === "source" ? "wb-btn-primary" : "wb-btn-ghost"}`}
-                      onClick={() => void handleSwitchViewMode("source")}
+                      onClick={() => handleSwitchViewMode("source")}
                     >
                       {tr(locale, "codeReview.viewMode.source")}
                     </button>

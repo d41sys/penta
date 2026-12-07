@@ -16,9 +16,14 @@ import type {
   CodeReviewAnnotationRecord,
   CodeReviewDiff,
   CodeReviewFileRecord,
+  CodeReviewFileSource,
   HotspotScore,
 } from "../lib/types";
 import {
+  applyFileReviewStatusUpdate,
+  applyInlineAnnotationCreate,
+  applyInlineAnnotationDelete,
+  applyLoadedCodeReviewSession,
   buildRankedFileRows,
   CODE_REVIEW_STATUS_ORDER,
   CodeReviewPane,
@@ -32,6 +37,7 @@ import {
   loadCodeReviewSession,
   removeInlineAnnotation,
   resolveCodeReviewKeyAction,
+  startSelectedFileSourceLoad,
   updateFileReviewStatus,
 } from "./CodeReviewPane";
 
@@ -567,6 +573,357 @@ describe("CodeReviewPane status filters, IPC mutations, and coverage counts", ()
     expect(removed.annotations).toHaveLength(1);
     expect(removed.summary.total_annotations).toBe(1);
   });
+
+  it("preserves both updates when rapid back-to-back status mutations on different files resolve out of order", async () => {
+    const deferredResolvers = new Map<string, (record: CodeReviewFileRecord) => void>();
+    const ipc = createStubIpc({
+      setFileStatus: vi.fn(
+        ({ filePath }) =>
+          new Promise<CodeReviewFileRecord>((resolve) => {
+            deferredResolvers.set(filePath, resolve);
+          }),
+      ),
+    });
+
+    let fileRecordsState: CodeReviewFileRecord[] = [...SAMPLE_FILE_RECORDS];
+    const setFileRecords = (updater: (prev: CodeReviewFileRecord[]) => CodeReviewFileRecord[]) => {
+      fileRecordsState = updater(fileRecordsState);
+    };
+    const onStatusChanged = vi.fn();
+
+    const firstPending = applyFileReviewStatusUpdate(ipc, "src/db/query.rs", "clean", {
+      isMounted: () => true,
+      setFileRecords,
+      onStatusChanged,
+    });
+    const secondPending = applyFileReviewStatusUpdate(ipc, "src/auth/rbac.rs", "flagged", {
+      isMounted: () => true,
+      setFileRecords,
+      onStatusChanged,
+    });
+
+    // Resolve the second IPC call before the first to exercise concurrent overlapping updates
+    deferredResolvers.get("src/auth/rbac.rs")?.({
+      file_path: "src/auth/rbac.rs",
+      status: "flagged",
+      hotspot_score: 0,
+      hotspot_categories: [],
+      updated_at_ms: 1733500201000,
+    });
+    await secondPending;
+
+    deferredResolvers.get("src/db/query.rs")?.({
+      file_path: "src/db/query.rs",
+      status: "clean",
+      hotspot_score: 0,
+      hotspot_categories: [],
+      updated_at_ms: 1733500202000,
+    });
+    await firstPending;
+
+    const queryRec = fileRecordsState.find((r) => r.file_path === "src/db/query.rs");
+    const rbacRec = fileRecordsState.find((r) => r.file_path === "src/auth/rbac.rs");
+    const readmeRec = fileRecordsState.find((r) => r.file_path === "README.md");
+
+    expect(queryRec?.status).toBe("clean");
+    expect(queryRec?.hotspot_score).toBe(95);
+    expect(rbacRec?.status).toBe("flagged");
+    expect(rbacRec?.hotspot_score).toBe(72);
+    expect(readmeRec?.status).toBe("unreviewed");
+    expect(onStatusChanged).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves concurrent inline annotation creates and deletes via functional state updaters", async () => {
+    const createResolvers: Array<(record: CodeReviewAnnotationRecord) => void> = [];
+    const deleteResolvers = new Map<string, (deleted: boolean) => void>();
+    const ipc = createStubIpc({
+      addAnnotation: vi.fn(
+        () =>
+          new Promise<CodeReviewAnnotationRecord>((resolve) => {
+            createResolvers.push(resolve);
+          }),
+      ),
+      deleteAnnotation: vi.fn(
+        (id) =>
+          new Promise<boolean>((resolve) => {
+            deleteResolvers.set(id, resolve);
+          }),
+      ),
+    });
+
+    let annotationsState: CodeReviewAnnotationRecord[] = [...SAMPLE_ANNOTATIONS];
+    const setAnnotations = (
+      updater: (prev: CodeReviewAnnotationRecord[]) => CodeReviewAnnotationRecord[],
+    ) => {
+      annotationsState = updater(annotationsState);
+    };
+
+    const createOne = applyInlineAnnotationCreate(
+      ipc,
+      {
+        id: null,
+        file_path: "src/auth/rbac.rs",
+        line_start: 21,
+        line_end: 21,
+        severity: "high",
+        category: "auth_rbac",
+        body: "First concurrent note",
+        linked_finding_id: null,
+      },
+      { isMounted: () => true, setAnnotations },
+    );
+    const createTwo = applyInlineAnnotationCreate(
+      ipc,
+      {
+        id: null,
+        file_path: "src/db/query.rs",
+        line_start: 12,
+        line_end: 12,
+        severity: "medium",
+        category: "sql_sink",
+        body: "Second concurrent note",
+        linked_finding_id: null,
+      },
+      { isMounted: () => true, setAnnotations },
+    );
+    const deleteExisting = applyInlineAnnotationDelete(ipc, "cra-1", {
+      isMounted: () => true,
+      setAnnotations,
+    });
+
+    createResolvers[1]?.({
+      id: "cra-new-2",
+      file_path: "src/db/query.rs",
+      line_start: 12,
+      line_end: 12,
+      severity: "medium",
+      category: "sql_sink",
+      body: "Second concurrent note",
+      linked_finding_id: null,
+      created_at_ms: 1733500302000,
+      updated_at_ms: 1733500302000,
+    });
+    deleteResolvers.get("cra-1")?.(true);
+    createResolvers[0]?.({
+      id: "cra-new-1",
+      file_path: "src/auth/rbac.rs",
+      line_start: 21,
+      line_end: 21,
+      severity: "high",
+      category: "auth_rbac",
+      body: "First concurrent note",
+      linked_finding_id: null,
+      created_at_ms: 1733500301000,
+      updated_at_ms: 1733500301000,
+    });
+
+    await Promise.all([createOne, createTwo, deleteExisting]);
+
+    expect(annotationsState.map((ann) => ann.id)).toEqual(["cra-new-1", "cra-new-2"]);
+  });
+
+  it("fetches source when switching files in Source mode, cancels stale loads, surfaces errors, and resets cache on diff reload", async () => {
+    let sourceByFile: Record<string, string> = {};
+    let errorMessage: string | null = null;
+    const onSourceLoaded = (updater: (prev: Record<string, string>) => Record<string, string>) => {
+      sourceByFile = updater(sourceByFile);
+    };
+    const onError = (message: string | null) => {
+      errorMessage = message;
+    };
+
+    const ipc = createStubIpc({
+      readFileSource: vi.fn(async ({ filePath }) => ({
+        file_path: filePath,
+        content: `content of ${filePath}`,
+        line_count: 1,
+      })),
+    });
+
+    // (a) Switching files in Source mode fetches each uncached file and skips already-cached ones
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "src/db/query.rs",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sourceByFile["src/db/query.rs"]).toBe("content of src/db/query.rs");
+    expect(errorMessage).toBeNull();
+
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "src/auth/rbac.rs",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sourceByFile["src/auth/rbac.rs"]).toBe("content of src/auth/rbac.rs");
+    expect(ipc.readFileSource).toHaveBeenCalledTimes(2);
+    expect(ipc.readFileSource).toHaveBeenNthCalledWith(2, {
+      repoPath: "/workspace/repo-a",
+      filePath: "src/auth/rbac.rs",
+    });
+
+    // Cached entry is skipped on subsequent selection
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "src/db/query.rs",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    expect(ipc.readFileSource).toHaveBeenCalledTimes(2);
+
+    // Rapid switch cancellation ignores stale late-resolving source response
+    const staleReadmeDeferred: {
+      resolve: ((value: CodeReviewFileSource | null) => void) | null;
+    } = { resolve: null };
+    const racingIpc = createStubIpc({
+      readFileSource: vi.fn(
+        ({ filePath }) =>
+          new Promise<CodeReviewFileSource | null>((resolve) => {
+            if (filePath === "README.md") {
+              staleReadmeDeferred.resolve = resolve;
+              return;
+            }
+            resolve({ file_path: filePath, content: `fresh ${filePath}`, line_count: 1 });
+          }),
+      ),
+    });
+    const cancelReadme = startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "README.md",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc: racingIpc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    cancelReadme?.();
+    staleReadmeDeferred.resolve?.({
+      file_path: "README.md",
+      content: "stale readme",
+      line_count: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(Object.hasOwn(sourceByFile, "README.md")).toBe(false);
+
+    // (b) readFileSource rejection surfaces the error message and renders in CodeReviewPane
+    const failingIpc = createStubIpc({
+      readFileSource: vi.fn(async () => {
+        throw new Error("Path escapes confined repository root");
+      }),
+    });
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "README.md",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc: failingIpc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorMessage).toBe("Path escapes confined repository root");
+
+    const errorHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialViewMode="source"
+        initialSelectedFile="README.md"
+        initialErrorMessage={errorMessage}
+      />,
+    );
+    expect(errorHtml).toContain("Path escapes confined repository root");
+
+    // Non-Error rejection falls back to localized errorLoadFailed message
+    const nonErrorFailingIpc = createStubIpc({
+      readFileSource: vi.fn(async () => {
+        throw "unexpected-failure";
+      }),
+    });
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "README.md",
+      repoPath: "/workspace/repo-a",
+      sourceByFile,
+      ipc: nonErrorFailingIpc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorMessage).toBe(tr("en", "codeReview.errorLoadFailed"));
+
+    // (c) Reloading a diff clears cached sources so stale source from a prior repo/ref never renders
+    const reloadedSession = await loadCodeReviewSession(ipc, {
+      repoPath: "/workspace/repo-b",
+      baseRef: "main",
+      headRef: "HEAD",
+    });
+    applyLoadedCodeReviewSession(reloadedSession, {
+      setDiff: vi.fn(),
+      setHotspots: vi.fn(),
+      setFileRecords: vi.fn(),
+      setAnnotations: vi.fn(),
+      setSourceByFile: (nextSources) => {
+        sourceByFile = nextSources;
+      },
+      setComposerLine: vi.fn(),
+      setSelectedFilePath: vi.fn(),
+    });
+    expect(sourceByFile).toEqual({});
+
+    const repoBIpc = createStubIpc({
+      readFileSource: vi.fn(async ({ filePath }) => ({
+        file_path: filePath,
+        content: `repo-b fresh ${filePath}`,
+        line_count: 1,
+      })),
+    });
+    startSelectedFileSourceLoad({
+      viewMode: "source",
+      selectedFilePath: "src/db/query.rs",
+      repoPath: "/workspace/repo-b",
+      sourceByFile,
+      ipc: repoBIpc,
+      locale: "en",
+      isMounted: () => true,
+      onSourceLoaded,
+      onError,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sourceByFile["src/db/query.rs"]).toBe("repo-b fresh src/db/query.rs");
+  });
 });
 
 describe("CodeReviewPane keyboard navigation & focus guards", () => {
@@ -687,6 +1044,24 @@ describe("CodeReviewPane keyboard navigation & focus guards", () => {
         { isActive: true, hasSelectedFile: true },
       ),
     ).toBeNull();
+  });
+
+  it("ignores Escape, j/k, ArrowDown/ArrowUp, and 1-4 when event.defaultPrevented is true", () => {
+    const guardedKeys = ["Escape", "j", "J", "k", "K", "ArrowDown", "ArrowUp", "1", "2", "3", "4"];
+    for (const key of guardedKeys) {
+      expect(
+        resolveCodeReviewKeyAction(
+          { key, defaultPrevented: true },
+          { isActive: true, hasSelectedFile: true },
+        ),
+      ).toBeNull();
+      expect(
+        resolveCodeReviewKeyAction(
+          { key, defaultPrevented: false },
+          { isActive: true, hasSelectedFile: true },
+        ),
+      ).not.toBeNull();
+    }
   });
 });
 
