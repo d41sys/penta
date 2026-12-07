@@ -2,7 +2,12 @@
 //!
 //! Computes LCS line diffs with optional whitespace normalization plus byte/line/word delta stats.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+
+const MAX_DIFF_LINES: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,40 +32,50 @@ pub struct DiffResult {
     pub equal_lines: usize,
     pub left_bytes: usize,
     pub right_bytes: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub lines: Vec<DiffLine>,
 }
 
 /// Compute a clean LCS line diff between `left` and `right` (bounded at 2000 lines per side).
 #[must_use]
 pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> DiffResult {
-    let a: Vec<&str> = left.lines().take(2000).collect();
-    let b: Vec<&str> = right.lines().take(2000).collect();
+    let mut left_iter = left.lines();
+    let a: Vec<&str> = left_iter.by_ref().take(MAX_DIFF_LINES).collect();
+    let left_truncated = left_iter.next().is_some();
+
+    let mut right_iter = right.lines();
+    let b: Vec<&str> = right_iter.by_ref().take(MAX_DIFF_LINES).collect();
+    let right_truncated = right_iter.next().is_some();
+
+    let truncated = left_truncated || right_truncated;
     let n = a.len();
     let m = b.len();
 
-    let norm = |s: &str| -> String {
-        if ignore_whitespace {
-            s.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            s.to_string()
-        }
-    };
-    let a_norm: Vec<String> = a.iter().map(|s| norm(s)).collect();
-    let b_norm: Vec<String> = b.iter().map(|s| norm(s)).collect();
+    // Intern normalized lines into compact u32 IDs so the O(N*M) LCS DP compares integers
+    // rather than scanning full line strings on every cell.
+    let mut interner: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(n + m);
+    let mut next_id = 0_u32;
+    let a_ids = intern_lines(&a, ignore_whitespace, &mut interner, &mut next_id);
+    let b_ids = intern_lines(&b, ignore_whitespace, &mut interner, &mut next_id);
 
-    // Standard DP LCS table (fast for HTTP exchanges)
-    let mut dp = vec![vec![0_u32; m + 1]; n + 1];
+    // Single contiguous flattened DP table
+    let cols = m + 1;
+    let mut dp = vec![0_u32; (n + 1) * cols];
     for i in (0..n).rev() {
+        let row = i * cols;
+        let next_row = (i + 1) * cols;
+        let a_id = a_ids[i];
         for j in (0..m).rev() {
-            if a_norm[i] == b_norm[j] {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
+            if a_id == b_ids[j] {
+                dp[row + j] = dp[next_row + j + 1] + 1;
             } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+                dp[row + j] = dp[next_row + j].max(dp[row + j + 1]);
             }
         }
     }
 
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(n.max(m));
     let mut i = 0;
     let mut j = 0;
     let mut added_lines = 0;
@@ -68,7 +83,7 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
     let mut equal_lines = 0;
 
     while i < n && j < m {
-        if a_norm[i] == b_norm[j] {
+        if a_ids[i] == b_ids[j] {
             equal_lines += 1;
             lines.push(DiffLine {
                 op: DiffOp::Equal,
@@ -78,7 +93,7 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
             });
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
             removed_lines += 1;
             lines.push(DiffLine {
                 op: DiffOp::Removed,
@@ -125,8 +140,35 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
         equal_lines,
         left_bytes: left.len(),
         right_bytes: right.len(),
+        truncated,
         lines,
     }
+}
+
+fn intern_lines<'a>(
+    lines: &[&'a str],
+    ignore_whitespace: bool,
+    interner: &mut HashMap<Cow<'a, str>, u32>,
+    next_id: &mut u32,
+) -> Vec<u32> {
+    lines
+        .iter()
+        .map(|&s| {
+            let key: Cow<'a, str> = if ignore_whitespace {
+                Cow::Owned(s.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                Cow::Borrowed(s)
+            };
+            if let Some(&id) = interner.get(&key) {
+                id
+            } else {
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                interner.insert(key, id);
+                id
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -141,9 +183,39 @@ mod tests {
         assert_eq!(diff.equal_lines, 2);
         assert_eq!(diff.removed_lines, 1);
         assert_eq!(diff.added_lines, 2);
+        assert!(!diff.truncated);
 
         let ws = compute_text_diff("a   b\n", "a b\n", true);
         assert_eq!(ws.equal_lines, 1);
         assert_eq!(ws.added_lines, 0);
+        assert!(!ws.truncated);
+    }
+
+    #[test]
+    fn marks_truncated_when_exceeding_line_limit_and_handles_long_lines_quickly() {
+        let long_left = (0..=MAX_DIFF_LINES)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diff = compute_text_diff(&long_left, "line-0\n", false);
+        assert!(diff.truncated);
+        assert_eq!(diff.equal_lines, 1);
+        assert_eq!(diff.removed_lines, MAX_DIFF_LINES - 1);
+
+        // Many long lines with shared prefix must intern cleanly without O(N*M*L) blowup
+        let prefix = "X".repeat(8192);
+        let a = (0..200)
+            .map(|i| format!("{prefix}-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let b = (1..201)
+            .map(|i| format!("{prefix}-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fast = compute_text_diff(&a, &b, false);
+        assert!(!fast.truncated);
+        assert_eq!(fast.equal_lines, 199);
+        assert_eq!(fast.removed_lines, 1);
+        assert_eq!(fast.added_lines, 1);
     }
 }
