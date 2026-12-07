@@ -1,4 +1,5 @@
-//! Multi-role Credential Vault sealed with AES-256-GCM and per-row AAD (`credentials.<id>.<role>`).
+//! Multi-role Credential Vault sealed with AES-256-GCM and length-prefixed per-row AAD
+//! binding `(id, role, header_name)` with `zeroize` memory hygiene.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -20,6 +22,8 @@ pub enum VaultError {
     Base64(#[from] base64::DecodeError),
     #[error("credential '{0}' not found")]
     NotFound(String),
+    #[error("invalid credential input: {0}")]
+    InvalidInput(String),
 }
 
 /// Standard pentest identity roles for cross-role IDOR/BOLA verification.
@@ -79,12 +83,13 @@ impl CredentialVault {
 
     #[must_use]
     pub fn generate_ephemeral() -> Self {
-        let mut key = [0_u8; 32];
-        rand::rng().fill_bytes(&mut key);
+        let mut key = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(&mut *key);
         Self::from_key(&key)
     }
 
-    /// Seal a secret header value (e.g., `Bearer ...` or `session=...`) bound by AAD to `(id, role)`.
+    /// Seal a secret header value (e.g., `Bearer ...` or `session=...`) bound by unambiguous
+    /// length-prefixed AAD to `(id, role, header_name)`.
     pub fn store_role_secret(
         &mut self,
         id: impl Into<String>,
@@ -94,17 +99,20 @@ impl CredentialVault {
     ) -> Result<SealedCredential, VaultError> {
         let id = id.into();
         let header_name = header_name.into();
+        validate_header_name(&header_name)?;
+        validate_secret_value(secret_value)?;
+
         let mut nonce_bytes = [0_u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let aad = aad_for(&id, role);
+        let aad = aad_for(&id, role, &header_name);
         let ct = self
             .cipher
             .encrypt(
                 nonce,
                 Payload {
                     msg: secret_value.as_bytes(),
-                    aad: aad.as_bytes(),
+                    aad: &aad,
                 },
             )
             .map_err(|_| VaultError::EncryptFailed)?;
@@ -120,7 +128,7 @@ impl CredentialVault {
         Ok(sealed)
     }
 
-    /// Unseal a credential for `role`, verifying its per-row AAD matches `(id, role)`.
+    /// Unseal a credential for `role`, verifying its length-prefixed AAD matches `(id, role, header_name)`.
     pub fn unseal_record(&self, sealed: &SealedCredential) -> Result<String, VaultError> {
         let ct = STANDARD.decode(&sealed.ciphertext_b64)?;
         let nonce_bytes = STANDARD.decode(&sealed.nonce_b64)?;
@@ -128,18 +136,21 @@ impl CredentialVault {
             return Err(VaultError::DecryptFailed);
         }
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let aad = aad_for(&sealed.id, sealed.role);
-        let plain = self
-            .cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &ct,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| VaultError::DecryptFailed)?;
-        String::from_utf8(plain).map_err(|_| VaultError::DecryptFailed)
+        let aad = aad_for(&sealed.id, sealed.role, &sealed.header_name);
+        let plain = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: &ct,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::DecryptFailed)?,
+        );
+        std::str::from_utf8(&plain)
+            .map(ToOwned::to_owned)
+            .map_err(|_| VaultError::DecryptFailed)
     }
 
     pub fn header_for_role(&self, role: AuthRole) -> Result<(String, String), VaultError> {
@@ -152,6 +163,131 @@ impl CredentialVault {
     }
 }
 
-fn aad_for(id: &str, role: AuthRole) -> String {
-    format!("credentials.{id}.{}", role.as_str())
+fn validate_header_name(name: &str) -> Result<(), VaultError> {
+    if name.is_empty() {
+        return Err(VaultError::InvalidInput(
+            "header_name must not be empty".to_string(),
+        ));
+    }
+    if !name.bytes().all(is_rfc9110_tchar) {
+        return Err(VaultError::InvalidInput(
+            "header_name must be a valid RFC 9110 token without whitespace or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_secret_value(value: &str) -> Result<(), VaultError> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(VaultError::InvalidInput(
+            "secret_value must not contain CR, LF, or NUL bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+const fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn aad_for(id: &str, role: AuthRole, header_name: &str) -> Vec<u8> {
+    let fields = [
+        id.as_bytes(),
+        role.as_str().as_bytes(),
+        header_name.as_bytes(),
+    ];
+    let mut aad = Vec::with_capacity(14 + fields.iter().map(|f| 8 + f.len()).sum::<usize>());
+    aad.extend_from_slice(b"penta.vault.v2");
+    for field in fields {
+        let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        aad.extend_from_slice(&len.to_be_bytes());
+        aad.extend_from_slice(field);
+    }
+    aad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_name_and_id_swap_fail_aad_authentication() -> Result<(), Box<dyn std::error::Error>> {
+        let mut vault = CredentialVault::generate_ephemeral();
+        let mut sealed = vault.store_role_secret(
+            "cred-hdr",
+            AuthRole::UserA,
+            "X-Custom-Token",
+            "secret-value-123",
+        )?;
+        assert_eq!(vault.unseal_record(&sealed)?, "secret-value-123");
+
+        let mut swapped_header = sealed.clone();
+        swapped_header.header_name = "Authorization".to_string();
+        assert!(matches!(
+            vault.unseal_record(&swapped_header),
+            Err(VaultError::DecryptFailed)
+        ));
+
+        sealed.id = "cred-other".to_string();
+        assert!(matches!(
+            vault.unseal_record(&sealed),
+            Err(VaultError::DecryptFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn length_prefixed_aad_prevents_delimiter_boundary_collisions() {
+        let a = aad_for("a.user_a", AuthRole::UserA, "X-Test");
+        let b = aad_for("a", AuthRole::UserA, "user_a.X-Test");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn store_role_secret_rejects_crlf_nul_and_invalid_header_names() {
+        let mut vault = CredentialVault::generate_ephemeral();
+        assert!(matches!(
+            vault.store_role_secret("c1", AuthRole::UserA, "", "Bearer ok"),
+            Err(VaultError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            vault.store_role_secret("c2", AuthRole::UserA, "X-Bad\r\nInjected", "Bearer ok"),
+            Err(VaultError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            vault.store_role_secret("c3", AuthRole::UserA, "Bad Header:Name", "Bearer ok"),
+            Err(VaultError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            vault.store_role_secret(
+                "c4",
+                AuthRole::UserA,
+                "Authorization",
+                "Bearer ok\r\nX-Evil: 1"
+            ),
+            Err(VaultError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            vault.store_role_secret("c5", AuthRole::UserA, "Authorization", "Bearer ok\0null"),
+            Err(VaultError::InvalidInput(_))
+        ));
+    }
 }

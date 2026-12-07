@@ -2,6 +2,7 @@
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
+pub mod attack_chain;
 pub mod autonomous;
 pub mod fingerprint;
 pub mod guardrails;
@@ -20,20 +21,40 @@ pub use acp::{
     AcpFrame, AcpProvider, AcpSession, build_prompt_frame, build_steering_frame,
     evaluate_acp_permission, redact_acp_payload,
 };
+pub use attack_chain::{
+    AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
+    MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
+    SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
+};
 pub use autonomous::{
-    AgentLoopError, AgentMessage, AutonomousConfig, AutonomousRunSummary, HttpLlmBackend,
-    LlmBackend, LlmTurnResponse, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema,
-    agent_tool_schemas, run_autonomous_loop, run_autonomous_loop_with_vault,
+    AgentLoopError, AgentMessage, AutonomousAgent, AutonomousConfig, AutonomousContext,
+    AutonomousRunOptions, AutonomousRunSummary, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome,
+    DEFAULT_REMOTE_MCP_TIMEOUT_SECS, HttpLlmBackend, LlmBackend, LlmTurnResponse,
+    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
+    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
+    RemoteMcpToolPin, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema, agent_tool_schemas,
+    compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
+    run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
 };
 pub use fingerprint::compute_finding_fingerprint;
-pub use guardrails::AntiPollDetector;
-pub use ingest::{ScanFormat, ScanIngestionReport, ingest_scan_output};
+pub use guardrails::{
+    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
+};
+pub use ingest::{
+    MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
+};
 pub use knowledge::{KnowledgeEntry, search_knowledge};
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use planner::{AssessmentReport, run_two_phase_assessment};
-pub use pool::{BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry};
-pub use side_question::{SideQuestionResponse, answer_side_question, build_side_question_snapshot};
+pub use pool::{
+    AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
+    MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
+};
+pub use side_question::{
+    PooledSideQuestionResponse, SideQuestionResponse, answer_side_question,
+    answer_side_question_with_pool, build_side_question_snapshot,
+};
 pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};

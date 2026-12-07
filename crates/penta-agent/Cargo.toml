@@ -23,6 +23,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 penta-lab = { path = "../penta-lab" }
