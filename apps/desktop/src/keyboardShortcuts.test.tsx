@@ -4,8 +4,13 @@ import {
   CommandPalette,
   createShowKeyboardShortcutsAction,
   executePaletteAction,
+  InterceptWarningCue,
+  KEYBOARD_FLOW_SHORTCUT_DOCS,
   type PaletteAction,
+  QUICK_PANE_SHORTCUT_MAP,
+  resolveGlobalWorkbenchShortcut,
   SHOW_KEYBOARD_SHORTCUTS_ACTION_ID,
+  WORKBENCH_KEYBOARD_SHORTCUTS,
 } from "./components/CommandPalette";
 import {
   DEFAULT_KEYBOARD_SHORTCUTS,
@@ -16,6 +21,7 @@ import {
   SHORTCUT_CATEGORIES,
   shouldDismissShortcutsModal,
 } from "./components/KeyboardShortcutsModal";
+import { isEditableShortcutTarget, resolveTrafficKeyboardAction } from "./components/TrafficPane";
 
 describe("Issue #173 — KeyboardShortcutsModal pure helpers", () => {
   it("DEFAULT_KEYBOARD_SHORTCUTS covers all 5 Penta shortcut categories and core actions", () => {
@@ -306,5 +312,331 @@ describe("Issue #173 — CommandPalette Show Keyboard Shortcuts integration", ()
     expect(() => executePaletteAction(noopAction, noopClose)).not.toThrow();
     expect(noopClose).toHaveBeenCalledTimes(1);
     expect(executePaletteAction(undefined, noopClose)).toBe(false);
+  });
+});
+
+function hexRelativeLuminance(hex: string): number {
+  const clean = hex.trim().replace(/^#/, "");
+  const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
+  const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
+  const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
+  const linearize = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+}
+
+function wcagContrastRatio(hexA: string, hexB: string): number {
+  const l1 = hexRelativeLuminance(hexA);
+  const l2 = hexRelativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+describe("S1-4 — Keyboard-First Flow & Zero Shortcut Collisions", () => {
+  const historyCtx = {
+    section: "history" as const,
+    hasActiveFilter: false,
+    columnsMenuOpen: false,
+    isFilterInputFocused: false,
+    hasSelection: true,
+  };
+
+  it("navigates with J/K and arrows outside inputs, and strictly ignores them inside editable elements", () => {
+    const nonEditable = { tagName: "DIV", isContentEditable: false };
+    expect(resolveTrafficKeyboardAction({ key: "j", target: nonEditable }, historyCtx)).toEqual({
+      kind: "nav_next",
+    });
+    expect(resolveTrafficKeyboardAction({ key: "k", target: nonEditable }, historyCtx)).toEqual({
+      kind: "nav_prev",
+    });
+    expect(
+      resolveTrafficKeyboardAction({ key: "ArrowDown", target: nonEditable }, historyCtx),
+    ).toEqual({ kind: "nav_next" });
+    expect(
+      resolveTrafficKeyboardAction({ key: "ArrowUp", target: nonEditable }, historyCtx),
+    ).toEqual({ kind: "nav_prev" });
+
+    const editableTargets = [
+      { tagName: "INPUT" },
+      { tagName: "input" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+      {
+        tagName: "DIV",
+        getAttribute: (name: string) => (name === "contenteditable" ? "true" : null),
+      },
+      {
+        tagName: "SPAN",
+        closest: (selector: string) => (selector.includes("contenteditable") ? {} : null),
+      },
+    ];
+
+    for (const target of editableTargets) {
+      expect(isEditableShortcutTarget(target)).toBe(true);
+      expect(resolveTrafficKeyboardAction({ key: "j", target }, historyCtx)).toEqual({
+        kind: "none",
+      });
+      expect(resolveTrafficKeyboardAction({ key: "k", target }, historyCtx)).toEqual({
+        kind: "none",
+      });
+      expect(resolveTrafficKeyboardAction({ key: "ArrowDown", target }, historyCtx)).toEqual({
+        kind: "none",
+      });
+      expect(resolveTrafficKeyboardAction({ key: "ArrowUp", target }, historyCtx)).toEqual({
+        kind: "none",
+      });
+    }
+  });
+
+  it("handles Cmd/Ctrl+R Send to Repeater, Cmd/Ctrl+Enter execute, Cmd/Ctrl+F filter focus, and Esc clear/dismiss", () => {
+    expect(resolveTrafficKeyboardAction({ key: "r", metaKey: true }, historyCtx)).toEqual({
+      kind: "send_to_repeater",
+    });
+    expect(resolveTrafficKeyboardAction({ key: "R", ctrlKey: true }, historyCtx)).toEqual({
+      kind: "send_to_repeater",
+    });
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "r", metaKey: true },
+        { ...historyCtx, hasSelection: false },
+      ),
+    ).toEqual({ kind: "none" });
+
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Enter", metaKey: true },
+        {
+          section: "repeater",
+          hasActiveFilter: false,
+          hasSelection: false,
+          canExecuteRepeater: true,
+        },
+      ),
+    ).toEqual({ kind: "execute_repeater" });
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Enter", ctrlKey: true },
+        {
+          section: "repeater",
+          hasActiveFilter: false,
+          hasSelection: false,
+          canExecuteRepeater: false,
+        },
+      ),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Enter", metaKey: true },
+        {
+          section: "intercept",
+          hasActiveFilter: false,
+          hasSelection: false,
+          canExecuteIntercept: true,
+        },
+      ),
+    ).toEqual({ kind: "execute_intercept" });
+
+    expect(resolveTrafficKeyboardAction({ key: "f", metaKey: true }, historyCtx)).toEqual({
+      kind: "focus_filter",
+    });
+    expect(resolveTrafficKeyboardAction({ key: "f", ctrlKey: true }, historyCtx)).toEqual({
+      kind: "focus_filter",
+    });
+
+    // Esc closes columns menu first, then clears active filter
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Escape" },
+        { ...historyCtx, hasActiveFilter: true, columnsMenuOpen: true },
+      ),
+    ).toEqual({ kind: "close_columns_menu" });
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Escape" },
+        { ...historyCtx, hasActiveFilter: true, columnsMenuOpen: false },
+      ),
+    ).toEqual({ kind: "clear_filter" });
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Escape", target: { tagName: "INPUT" } },
+        { ...historyCtx, hasActiveFilter: true, isFilterInputFocused: true },
+      ),
+    ).toEqual({ kind: "clear_filter" });
+
+    // Esc dismisses global overlays only when one is open (leaving TrafficPane Esc free otherwise)
+    expect(
+      resolveGlobalWorkbenchShortcut(
+        { key: "Escape" },
+        { hasActiveTab: true, hasOpenOverlay: true },
+      ),
+    ).toEqual({ kind: "dismiss_overlay" });
+    expect(
+      resolveGlobalWorkbenchShortcut(
+        { key: "Escape" },
+        { hasActiveTab: true, hasOpenOverlay: false },
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("enforces ZERO collisions between Cmd+K / Cmd+J / Cmd+B / Cmd+1..8 and traffic shortcuts", () => {
+    const globalChords: Array<{
+      event: { key: string; metaKey: boolean };
+      expectedKind: string;
+    }> = [
+      { event: { key: "k", metaKey: true }, expectedKind: "toggle_palette" },
+      { event: { key: "j", metaKey: true }, expectedKind: "focus_terminal" },
+      { event: { key: "b", metaKey: true }, expectedKind: "toggle_tools_sidebar" },
+      ...Object.keys(QUICK_PANE_SHORTCUT_MAP).map((digit) => ({
+        event: { key: digit, metaKey: true },
+        expectedKind: "open_pane",
+      })),
+    ];
+
+    for (const { event, expectedKind } of globalChords) {
+      const globalAction = resolveGlobalWorkbenchShortcut(event, { hasActiveTab: true });
+      expect(globalAction.kind, `global shortcut for Cmd+${event.key}`).toBe(expectedKind);
+
+      for (const section of ["history", "intercept", "repeater"] as const) {
+        const trafficAction = resolveTrafficKeyboardAction(event, {
+          section,
+          hasActiveFilter: true,
+          hasSelection: true,
+          canExecuteRepeater: true,
+          canExecuteIntercept: true,
+        });
+        expect(
+          trafficAction.kind,
+          `Cmd+${event.key} must never collide in TrafficPane(${section})`,
+        ).toBe("none");
+      }
+    }
+
+    // Traffic shortcuts must never trigger global workbench shortcuts
+    const trafficOnlyChords = [
+      { key: "j" },
+      { key: "k" },
+      { key: "r", metaKey: true },
+      { key: "f", metaKey: true },
+      { key: "Enter", metaKey: true },
+    ];
+    for (const event of trafficOnlyChords) {
+      expect(
+        resolveGlobalWorkbenchShortcut(event, { hasActiveTab: true, hasOpenOverlay: false }).kind,
+      ).toBe("none");
+    }
+  });
+
+  it("surfaces S1-4 keyboard flow shortcuts in WORKBENCH_KEYBOARD_SHORTCUTS and KeyboardShortcutsModal", () => {
+    expect(KEYBOARD_FLOW_SHORTCUT_DOCS.length).toBeGreaterThanOrEqual(7);
+    const ids = new Set(WORKBENCH_KEYBOARD_SHORTCUTS.map((s) => s.id));
+    expect(ids.has("terminal-focus-persistent")).toBe(true);
+    expect(ids.has("workbench-toggle-sidebar")).toBe(true);
+    expect(ids.has("proxy-history-nav-next")).toBe(true);
+    expect(ids.has("proxy-history-nav-prev")).toBe(true);
+    expect(ids.has("proxy-send-to-repeater")).toBe(true);
+    expect(ids.has("proxy-history-filter-focus")).toBe(true);
+
+    const html = renderToStaticMarkup(
+      <KeyboardShortcutsModal open shortcuts={WORKBENCH_KEYBOARD_SHORTCUTS} onClose={() => {}} />,
+    );
+    expect(html).toContain("Send Selected to Repeater");
+    expect(html).toContain("Next Traffic Row");
+    expect(html).toContain("Focus Persistent Terminal");
+    expect(html).toContain("Toggle Tools Sidebar");
+  });
+});
+
+describe("S1-4 — Global Amber Intercept Warning Cue & WCAG AA Contrast", () => {
+  it("renders nothing when intercept is OFF and 0 requests are held", () => {
+    const html = renderToStaticMarkup(
+      <InterceptWarningCue
+        interceptEnabled={false}
+        heldCount={0}
+        onJumpToIntercept={() => {}}
+        onToggleIntercept={() => {}}
+      />,
+    );
+    expect(html).toBe("");
+  });
+
+  it("renders persistent INTERCEPT ON cue with live held count and quick jump + Off toggle", () => {
+    const activeHtml = renderToStaticMarkup(
+      <InterceptWarningCue
+        interceptEnabled
+        heldCount={4}
+        onJumpToIntercept={() => {}}
+        onToggleIntercept={() => {}}
+      />,
+    );
+    expect(activeHtml).toContain("tern-intercept-cue");
+    expect(activeHtml).toContain('role="status"');
+    expect(activeHtml).toContain('data-intercept-active="true"');
+    expect(activeHtml).toContain("INTERCEPT ON");
+    expect(activeHtml).toContain("4 held");
+    expect(activeHtml).toContain('aria-label="Turn intercept off"');
+
+    const pausedWithHeldHtml = renderToStaticMarkup(
+      <InterceptWarningCue
+        interceptEnabled={false}
+        heldCount={2}
+        onJumpToIntercept={() => {}}
+        onToggleIntercept={() => {}}
+      />,
+    );
+    expect(pausedWithHeldHtml).toContain('data-intercept-active="false"');
+    expect(pausedWithHeldHtml).toContain("INTERCEPT HELD");
+    expect(pausedWithHeldHtml).toContain("2 held");
+    expect(pausedWithHeldHtml).toContain('aria-label="Turn intercept on"');
+  });
+
+  it("enforces WCAG AA (>= 4.5:1) contrast ratios for amber intercept tokens in both dark and light themes", async () => {
+    const fsSpec: string = "node:fs";
+    const fsMod: unknown = await import(fsSpec);
+    const hasReadFileSync = (
+      mod: unknown,
+    ): mod is { readFileSync: (path: URL, enc: "utf8") => string } =>
+      typeof mod === "object" &&
+      mod !== null &&
+      typeof (mod as { readFileSync?: unknown }).readFileSync === "function";
+    expect(hasReadFileSync(fsMod)).toBe(true);
+    if (!hasReadFileSync(fsMod)) {
+      return;
+    }
+    const tokensCss = fsMod.readFileSync(new URL("./tokens.css", import.meta.url), "utf8");
+    const lightSplit = tokensCss.indexOf(':root[data-theme="light"]');
+    expect(lightSplit).toBeGreaterThan(0);
+
+    const darkBlock = tokensCss.slice(0, lightSplit);
+    const lightBlock = tokensCss.slice(lightSplit);
+
+    const extractToken = (css: string, name: string): string => {
+      const m = new RegExp(`${name}\\s*:\\s*(#[0-9a-fA-F]{6})`).exec(css);
+      expect(m?.[1], `expected hex token ${name}`).toBeTruthy();
+      return m?.[1] ?? "#000000";
+    };
+
+    for (const [label, block] of [
+      ["dark", darkBlock],
+      ["light", lightBlock],
+    ] as const) {
+      const bg = extractToken(block, "--intercept-amber-bg");
+      const bgHover = extractToken(block, "--intercept-amber-bg-hover");
+      const fg = extractToken(block, "--intercept-amber-fg");
+      const pillBg = extractToken(block, "--intercept-amber-pill-bg");
+      const pillFg = extractToken(block, "--intercept-amber-pill-fg");
+
+      expect(wcagContrastRatio(fg, bg), `${label} amber cue text contrast`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(
+        wcagContrastRatio(fg, bgHover),
+        `${label} amber cue hover text contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        wcagContrastRatio(pillFg, pillBg),
+        `${label} amber held-count pill contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

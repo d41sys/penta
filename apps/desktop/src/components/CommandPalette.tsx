@@ -7,9 +7,12 @@ import {
   useRef,
   useState,
 } from "react";
+import type { PaneKind } from "../lib/types";
 import { useFlipIndicator } from "../lib/useFlipSlide";
-import { InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
+import { DEFAULT_KEYBOARD_SHORTCUTS, type KeyboardShortcutItem } from "./KeyboardShortcutsModal";
+import { InfoCircleIcon, MagnifierIcon, ShieldWarningIcon } from "./PentaIcons";
 import { RuneKeybind } from "./RunePrimitives";
+import { isEditableShortcutTarget } from "./TrafficPane";
 
 export interface PaletteAction {
   id: string;
@@ -50,6 +53,225 @@ export const SHOW_KEYBOARD_SHORTCUTS_KEYWORDS = [
   "hotkeys",
   "?",
 ] as const;
+
+export interface WorkbenchShortcutDoc {
+  readonly id: string;
+  readonly keys: readonly string[];
+  readonly shortcutBadge: string;
+  readonly label: string;
+  readonly description: string;
+  readonly category: "workbench" | "proxy" | "terminal";
+}
+
+export const KEYBOARD_FLOW_SHORTCUT_DOCS: readonly WorkbenchShortcutDoc[] = [
+  {
+    id: "terminal-focus-persistent",
+    category: "terminal",
+    keys: ["Cmd/Ctrl", "J"],
+    shortcutBadge: "⌘J",
+    label: "Focus Persistent Terminal",
+    description: "Focus the active terminal pane or open a shell without leaving your workflow.",
+  },
+  {
+    id: "workbench-toggle-sidebar",
+    category: "workbench",
+    keys: ["Cmd/Ctrl", "B"],
+    shortcutBadge: "⌘B",
+    label: "Toggle Tools Sidebar",
+    description: "Open or focus the Tools & Guides sidebar pane.",
+  },
+  {
+    id: "proxy-history-nav-next",
+    category: "proxy",
+    keys: ["J", "↓"],
+    shortcutBadge: "J",
+    label: "Next Traffic Row",
+    description: "Step down through HTTP History rows (ignored while typing in inputs).",
+  },
+  {
+    id: "proxy-history-nav-prev",
+    category: "proxy",
+    keys: ["K", "↑"],
+    shortcutBadge: "K",
+    label: "Previous Traffic Row",
+    description: "Step up through HTTP History rows (ignored while typing in inputs).",
+  },
+  {
+    id: "proxy-send-to-repeater",
+    category: "proxy",
+    keys: ["Cmd/Ctrl", "R"],
+    shortcutBadge: "⌘R",
+    label: "Send Selected to Repeater",
+    description: "Send the selected HTTP History exchange to Repeater without reloading.",
+  },
+  {
+    id: "proxy-history-filter-focus",
+    category: "proxy",
+    keys: ["Cmd/Ctrl", "F"],
+    shortcutBadge: "⌘F",
+    label: "Focus Traffic Filter",
+    description: "Focus and select the HTTP History FTS5 / HTTPQL search filter.",
+  },
+  {
+    id: "workbench-clear-or-dismiss",
+    category: "workbench",
+    keys: ["Esc"],
+    shortcutBadge: "Esc",
+    label: "Clear Filter / Dismiss Overlay",
+    description: "Clear active HTTP History filters or close open menus and modals.",
+  },
+];
+
+export const QUICK_PANE_SHORTCUT_MAP: Readonly<Record<string, PaneKind>> = {
+  "1": "history",
+  "2": "intercept",
+  "3": "repeater",
+  "4": "findings",
+  "5": "graph",
+  "6": "agent",
+  "7": "tools",
+  "8": "notes",
+  ",": "settings",
+};
+
+export const WORKBENCH_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = (() => {
+  const existingIds = new Set(DEFAULT_KEYBOARD_SHORTCUTS.map((s) => s.id));
+  const extra: KeyboardShortcutItem[] = KEYBOARD_FLOW_SHORTCUT_DOCS.filter(
+    (doc) => !existingIds.has(doc.id),
+  ).map((doc) => ({
+    id: doc.id,
+    category: doc.category,
+    keys: doc.keys,
+    label: doc.label,
+    description: doc.description,
+  }));
+  return [...DEFAULT_KEYBOARD_SHORTCUTS, ...extra];
+})();
+
+export type GlobalWorkbenchShortcutAction =
+  | { readonly kind: "none" }
+  | { readonly kind: "toggle_palette" }
+  | { readonly kind: "focus_terminal" }
+  | { readonly kind: "toggle_tools_sidebar" }
+  | { readonly kind: "new_terminal_tab" }
+  | { readonly kind: "split_terminal"; readonly direction: "horizontal" | "vertical" }
+  | { readonly kind: "close_focused_pane" }
+  | { readonly kind: "open_pane"; readonly paneKind: PaneKind }
+  | { readonly kind: "open_shortcuts" }
+  | { readonly kind: "dismiss_overlay" };
+
+export function resolveGlobalWorkbenchShortcut(
+  event: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    target?: unknown;
+  },
+  context: {
+    hasActiveTab: boolean;
+    hasOpenOverlay?: boolean;
+  },
+): GlobalWorkbenchShortcutAction {
+  const hasPrimaryMod = Boolean(event.metaKey || event.ctrlKey);
+  const hasAlt = Boolean(event.altKey);
+
+  if (!hasPrimaryMod && !hasAlt) {
+    if (event.key === "Escape" && context.hasOpenOverlay) {
+      return { kind: "dismiss_overlay" };
+    }
+    if (event.key === "?" && !isEditableShortcutTarget(event.target)) {
+      return { kind: "open_shortcuts" };
+    }
+    return { kind: "none" };
+  }
+
+  if (!hasPrimaryMod || hasAlt) {
+    return { kind: "none" };
+  }
+
+  const key = event.key.toLowerCase();
+  if (key === "k" && !event.shiftKey) {
+    return { kind: "toggle_palette" };
+  }
+  if (key === "j" && !event.shiftKey) {
+    return { kind: "focus_terminal" };
+  }
+  if (key === "b" && !event.shiftKey) {
+    return { kind: "toggle_tools_sidebar" };
+  }
+  if (key === "t" && !event.shiftKey) {
+    return { kind: "new_terminal_tab" };
+  }
+  if (key === "d") {
+    return { kind: "split_terminal", direction: event.shiftKey ? "vertical" : "horizontal" };
+  }
+  if (key === "w" && !event.shiftKey && context.hasActiveTab) {
+    return { kind: "close_focused_pane" };
+  }
+  if (!event.shiftKey && Object.hasOwn(QUICK_PANE_SHORTCUT_MAP, event.key)) {
+    const paneKind = QUICK_PANE_SHORTCUT_MAP[event.key];
+    if (paneKind) {
+      return { kind: "open_pane", paneKind };
+    }
+  }
+  return { kind: "none" };
+}
+
+export interface InterceptWarningCueProps {
+  interceptEnabled: boolean;
+  heldCount: number;
+  onJumpToIntercept: () => void;
+  onToggleIntercept: (enabled: boolean) => void;
+}
+
+export function InterceptWarningCue({
+  interceptEnabled,
+  heldCount,
+  onJumpToIntercept,
+  onToggleIntercept,
+}: InterceptWarningCueProps) {
+  if (!interceptEnabled && heldCount <= 0) {
+    return null;
+  }
+  const safeCount = Math.max(0, Math.floor(heldCount));
+  const statusLabel = interceptEnabled ? "INTERCEPT ON" : "INTERCEPT HELD";
+  return (
+    <div
+      className="tern-intercept-cue"
+      role="status"
+      aria-live="polite"
+      data-intercept-active={interceptEnabled ? "true" : "false"}
+    >
+      <button
+        type="button"
+        className="tern-intercept-cue-jump"
+        aria-label={`${statusLabel} — ${safeCount} held. Jump to Intercept queue`}
+        title={
+          interceptEnabled
+            ? `Proxy intercept is ON (${safeCount} held). Click to open Intercept queue (⌘2).`
+            : `${safeCount} intercepted request(s) still held. Click to open Intercept queue (⌘2).`
+        }
+        onClick={onJumpToIntercept}
+      >
+        <span className="tern-intercept-cue-dot" aria-hidden="true" />
+        <ShieldWarningIcon size={13} aria-hidden="true" />
+        <span>{statusLabel}</span>
+        <span className="tern-intercept-cue-count mono">{safeCount} held</span>
+      </button>
+      <button
+        type="button"
+        className="tern-intercept-cue-toggle"
+        aria-label={interceptEnabled ? "Turn intercept off" : "Turn intercept on"}
+        title={interceptEnabled ? "Disable live proxy intercept" : "Enable live proxy intercept"}
+        onClick={() => onToggleIntercept(!interceptEnabled)}
+      >
+        {interceptEnabled ? "Off" : "Resume"}
+      </button>
+    </div>
+  );
+}
 
 export function createShowKeyboardShortcutsAction(onOpenShortcuts?: () => void): PaletteAction {
   return {
@@ -470,6 +692,26 @@ export function CommandPalette({
               <RuneKeybind shortcut="Esc" variant="ghost" />
               <span>Close</span>
             </span>
+            {onOpenShortcuts && (
+              <button
+                type="button"
+                className="wb-palette-hint"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  color: "inherit",
+                  cursor: "pointer",
+                }}
+                onClick={() => {
+                  onClose();
+                  onOpenShortcuts();
+                }}
+              >
+                <RuneKeybind shortcut="?" variant="ghost" />
+                <span>Shortcuts</span>
+              </button>
+            )}
           </div>
           <span className="mono">Penta Command</span>
         </div>

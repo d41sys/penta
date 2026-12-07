@@ -68,6 +68,324 @@ interface Props {
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
   locale?: UiLocale;
+  initialColumnsMenuOpen?: boolean;
+  initialTagFilter?: RequestTagFilter;
+}
+
+export type TrafficColumnId = "tag" | "method" | "status" | "host" | "path" | "size" | "time";
+
+export interface TrafficColumnDef {
+  readonly id: TrafficColumnId;
+  readonly label: string;
+  readonly gridTrack: string;
+  readonly defaultVisible: boolean;
+}
+
+export const TRAFFIC_COLUMNS: readonly TrafficColumnDef[] = [
+  { id: "tag", label: "Tag", gridTrack: "28px", defaultVisible: true },
+  { id: "method", label: "Method", gridTrack: "60px", defaultVisible: true },
+  { id: "status", label: "Status", gridTrack: "54px", defaultVisible: true },
+  { id: "host", label: "Host", gridTrack: "minmax(110px, 0.45fr)", defaultVisible: true },
+  { id: "path", label: "Path", gridTrack: "minmax(160px, 1fr)", defaultVisible: true },
+  { id: "size", label: "Size", gridTrack: "72px", defaultVisible: true },
+  { id: "time", label: "Time", gridTrack: "68px", defaultVisible: false },
+];
+
+export type TrafficColumnVisibility = Record<TrafficColumnId, boolean>;
+
+export const DEFAULT_TRAFFIC_COLUMN_VISIBILITY: Readonly<TrafficColumnVisibility> = {
+  tag: true,
+  method: true,
+  status: true,
+  host: true,
+  path: true,
+  size: true,
+  time: false,
+};
+
+export const TRAFFIC_COLUMNS_STORAGE_KEY = "penta-traffic-columns-v1";
+export const REQUEST_COLOR_TAGS_STORAGE_KEY = "penta-traffic-color-tags-v1";
+export const MAX_PERSISTED_COLOR_TAGS = 2_000;
+
+export type RequestColorTag = "none" | "red" | "amber" | "green" | "blue" | "purple";
+export type ActiveRequestColorTag = Exclude<RequestColorTag, "none">;
+export type RequestTagFilter = "all" | "tagged" | ActiveRequestColorTag;
+
+export const REQUEST_COLOR_TAGS: ReadonlyArray<{
+  readonly value: RequestColorTag;
+  readonly label: string;
+}> = [
+  { value: "none", label: "None" },
+  { value: "red", label: "Red" },
+  { value: "amber", label: "Amber" },
+  { value: "green", label: "Green" },
+  { value: "blue", label: "Blue" },
+  { value: "purple", label: "Purple" },
+];
+
+export const ACTIVE_REQUEST_COLOR_TAGS: readonly ActiveRequestColorTag[] = [
+  "red",
+  "amber",
+  "green",
+  "blue",
+  "purple",
+];
+
+export function isActiveRequestColorTag(value: unknown): value is ActiveRequestColorTag {
+  return (
+    value === "red" ||
+    value === "amber" ||
+    value === "green" ||
+    value === "blue" ||
+    value === "purple"
+  );
+}
+
+function getSafeLocalStorage(): Storage | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function loadTrafficColumnVisibility(
+  storage?: Pick<Storage, "getItem"> | null,
+): TrafficColumnVisibility {
+  const defaults: TrafficColumnVisibility = { ...DEFAULT_TRAFFIC_COLUMN_VISIBILITY };
+  const store = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!store) {
+    return defaults;
+  }
+  try {
+    const raw = store.getItem(TRAFFIC_COLUMNS_STORAGE_KEY);
+    if (!raw) {
+      return defaults;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return defaults;
+    }
+    const rec = parsed as Record<string, unknown>;
+    const out: TrafficColumnVisibility = { ...defaults };
+    for (const col of TRAFFIC_COLUMNS) {
+      if (Object.hasOwn(rec, col.id) && typeof rec[col.id] === "boolean") {
+        out[col.id] = rec[col.id] as boolean;
+      }
+    }
+    return out;
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveTrafficColumnVisibility(
+  visibility: TrafficColumnVisibility,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  const store = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!store) {
+    return;
+  }
+  const clean: TrafficColumnVisibility = {
+    tag: Boolean(visibility.tag),
+    method: Boolean(visibility.method),
+    status: Boolean(visibility.status),
+    host: Boolean(visibility.host),
+    path: Boolean(visibility.path),
+    size: Boolean(visibility.size),
+    time: Boolean(visibility.time),
+  };
+  try {
+    store.setItem(TRAFFIC_COLUMNS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+export function buildTrafficGridTemplate(visibility: TrafficColumnVisibility): string {
+  const tracks = ["52px"];
+  for (const col of TRAFFIC_COLUMNS) {
+    if (visibility[col.id]) {
+      tracks.push(col.gridTrack);
+    }
+  }
+  return tracks.join(" ");
+}
+
+export function computeExchangeResponseBytes(
+  item: Pick<TrafficExchangeItem, "responseRaw">,
+): number {
+  if (!item.responseRaw) {
+    return 0;
+  }
+  return new TextEncoder().encode(item.responseRaw).length;
+}
+
+export function formatTrafficBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function extractExchangeTimingLabel(responseRaw: string): string {
+  if (!responseRaw) {
+    return "—";
+  }
+  const respTimeMatch = /x-response-time\s*:\s*([^\r\n",}]+)/i.exec(responseRaw);
+  if (respTimeMatch?.[1]) {
+    return respTimeMatch[1].trim();
+  }
+  const serverTimingMatch = /server-timing\s*:[^\r\n]*?dur=([0-9]+(?:\.[0-9]+)?)/i.exec(
+    responseRaw,
+  );
+  if (serverTimingMatch?.[1]) {
+    return `${Math.round(Number(serverTimingMatch[1]))} ms`;
+  }
+  return "—";
+}
+
+export function loadRequestColorTags(
+  storage?: Pick<Storage, "getItem"> | null,
+  maxEntries: number = MAX_PERSISTED_COLOR_TAGS,
+): Record<number, ActiveRequestColorTag> {
+  const store = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!store) {
+    return {};
+  }
+  const boundedMax = Number.isFinite(maxEntries)
+    ? Math.max(1, Math.floor(maxEntries))
+    : MAX_PERSISTED_COLOR_TAGS;
+  try {
+    const raw = store.getItem(REQUEST_COLOR_TAGS_STORAGE_KEY);
+    if (!raw) {
+      return {};
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return {};
+    }
+    const pairs: Array<[number, ActiveRequestColorTag]> = [];
+    if (
+      !Array.isArray(parsed) &&
+      Object.hasOwn(parsed, "entries") &&
+      Array.isArray((parsed as { entries: unknown }).entries)
+    ) {
+      for (const entry of (parsed as { entries: unknown[] }).entries) {
+        if (!Array.isArray(entry) || entry.length < 2) {
+          continue;
+        }
+        const id = Number(entry[0]);
+        const tag = entry[1];
+        if (Number.isInteger(id) && id > 0 && isActiveRequestColorTag(tag)) {
+          pairs.push([id, tag]);
+        }
+      }
+    } else if (!Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const id = Number(k);
+        if (Number.isInteger(id) && id > 0 && isActiveRequestColorTag(v)) {
+          pairs.push([id, v]);
+        }
+      }
+    }
+    const trimmed = pairs.slice(-boundedMax);
+    const result: Record<number, ActiveRequestColorTag> = {};
+    for (const [id, tag] of trimmed) {
+      result[id] = tag;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function setRequestColorTagInMap(
+  current: Readonly<Record<number, ActiveRequestColorTag>>,
+  trafficId: number,
+  tag: RequestColorTag,
+  maxEntries: number = MAX_PERSISTED_COLOR_TAGS,
+): Record<number, ActiveRequestColorTag> {
+  if (!Number.isInteger(trafficId) || trafficId <= 0) {
+    return { ...current };
+  }
+  const boundedMax = Number.isFinite(maxEntries)
+    ? Math.max(1, Math.floor(maxEntries))
+    : MAX_PERSISTED_COLOR_TAGS;
+  const ordered = new Map<number, ActiveRequestColorTag>();
+  for (const [k, v] of Object.entries(current)) {
+    const id = Number(k);
+    if (Number.isInteger(id) && id > 0 && isActiveRequestColorTag(v)) {
+      ordered.set(id, v);
+    }
+  }
+  ordered.delete(trafficId);
+  if (tag !== "none") {
+    ordered.set(trafficId, tag);
+  }
+  while (ordered.size > boundedMax) {
+    const oldestKey = ordered.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    ordered.delete(oldestKey);
+  }
+  const out: Record<number, ActiveRequestColorTag> = {};
+  for (const [id, v] of ordered.entries()) {
+    out[id] = v;
+  }
+  return out;
+}
+
+export function saveRequestColorTags(
+  tags: Readonly<Record<number, ActiveRequestColorTag>>,
+  storage?: Pick<Storage, "setItem"> | null,
+  maxEntries: number = MAX_PERSISTED_COLOR_TAGS,
+): void {
+  const store = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!store) {
+    return;
+  }
+  const boundedMax = Number.isFinite(maxEntries)
+    ? Math.max(1, Math.floor(maxEntries))
+    : MAX_PERSISTED_COLOR_TAGS;
+  const entries: Array<[number, ActiveRequestColorTag]> = [];
+  for (const [k, v] of Object.entries(tags)) {
+    const id = Number(k);
+    if (Number.isInteger(id) && id > 0 && isActiveRequestColorTag(v)) {
+      entries.push([id, v]);
+    }
+  }
+  const bounded = entries.slice(-boundedMax);
+  try {
+    store.setItem(REQUEST_COLOR_TAGS_STORAGE_KEY, JSON.stringify({ entries: bounded }));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+export function filterExchangesByColorTag(
+  exchanges: readonly TrafficExchangeItem[],
+  tags: Readonly<Record<number, ActiveRequestColorTag>>,
+  filter: RequestTagFilter,
+): TrafficExchangeItem[] {
+  if (filter === "all") {
+    return [...exchanges];
+  }
+  if (filter === "tagged") {
+    return exchanges.filter((e) => Boolean(tags[e.id]));
+  }
+  return exchanges.filter((e) => tags[e.id] === filter);
 }
 
 export type AnnotationColor = "accent" | "danger" | "warn" | "ok" | "info";
@@ -261,6 +579,39 @@ export function formatHexDump(input: string, maxBytes: number = MAX_HEX_DUMP_BYT
   return { lines, totalBytes, displayedBytes, truncated };
 }
 
+export interface ShortcutTargetLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => unknown;
+}
+
+export function isEditableShortcutTarget(target: unknown): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  const el = target as ShortcutTargetLike;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  if (typeof el.getAttribute === "function") {
+    const ce = el.getAttribute("contenteditable");
+    if (ce !== null && ce.toLowerCase() !== "false") {
+      return true;
+    }
+  }
+  if (typeof el.closest === "function") {
+    return Boolean(
+      el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'),
+    );
+  }
+  return false;
+}
+
 export function resolveHistoryFilterShortcut(
   event: { key: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean },
   hasFilterQuery: boolean,
@@ -272,6 +623,95 @@ export function resolveHistoryFilterShortcut(
     return "clear_filter";
   }
   return "none";
+}
+
+export type TrafficKeyboardAction =
+  | { readonly kind: "none" }
+  | { readonly kind: "focus_filter" }
+  | { readonly kind: "clear_filter" }
+  | { readonly kind: "close_columns_menu" }
+  | { readonly kind: "nav_next" }
+  | { readonly kind: "nav_prev" }
+  | { readonly kind: "send_to_repeater" }
+  | { readonly kind: "execute_repeater" }
+  | { readonly kind: "execute_intercept" };
+
+export function resolveTrafficKeyboardAction(
+  event: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    target?: unknown;
+  },
+  context: {
+    section: "history" | "intercept" | "repeater";
+    hasActiveFilter: boolean;
+    columnsMenuOpen?: boolean;
+    isFilterInputFocused?: boolean;
+    hasSelection: boolean;
+    canExecuteRepeater?: boolean;
+    canExecuteIntercept?: boolean;
+  },
+): TrafficKeyboardAction {
+  const isEditable = isEditableShortcutTarget(event.target);
+  const hasPrimaryMod = Boolean(event.metaKey || event.ctrlKey);
+  const hasAnyMod = hasPrimaryMod || Boolean(event.altKey);
+  const lower = event.key.toLowerCase();
+
+  if (context.section === "history") {
+    if (hasPrimaryMod && !event.altKey && !event.shiftKey && lower === "f") {
+      return { kind: "focus_filter" };
+    }
+    if (!hasAnyMod && event.key === "Escape") {
+      if (context.columnsMenuOpen) {
+        return { kind: "close_columns_menu" };
+      }
+      if (context.hasActiveFilter && (!isEditable || context.isFilterInputFocused)) {
+        return { kind: "clear_filter" };
+      }
+      return { kind: "none" };
+    }
+    if (hasPrimaryMod && !event.altKey && !event.shiftKey && lower === "r") {
+      return context.hasSelection ? { kind: "send_to_repeater" } : { kind: "none" };
+    }
+    if (!hasAnyMod && !event.shiftKey && !isEditable && context.hasSelection) {
+      if (lower === "j" || event.key === "ArrowDown") {
+        return { kind: "nav_next" };
+      }
+      if (lower === "k" || event.key === "ArrowUp") {
+        return { kind: "nav_prev" };
+      }
+    }
+    return { kind: "none" };
+  }
+
+  if (context.section === "repeater") {
+    if (
+      hasPrimaryMod &&
+      !event.altKey &&
+      event.key === "Enter" &&
+      context.canExecuteRepeater !== false
+    ) {
+      return { kind: "execute_repeater" };
+    }
+    return { kind: "none" };
+  }
+
+  if (context.section === "intercept") {
+    if (
+      hasPrimaryMod &&
+      !event.altKey &&
+      event.key === "Enter" &&
+      context.canExecuteIntercept === true
+    ) {
+      return { kind: "execute_intercept" };
+    }
+    return { kind: "none" };
+  }
+
+  return { kind: "none" };
 }
 
 export interface JsonRoleFieldChange {
@@ -842,6 +1282,8 @@ export function TrafficPane({
   onDeleteRewriteRule,
   onRefreshTraffic,
   locale = "en",
+  initialColumnsMenuOpen = false,
+  initialTagFilter = "all",
 }: Props) {
   const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
     "queue",
@@ -887,6 +1329,14 @@ export function TrafficPane({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusChip, setStatusChip] = useState<StatusChip>("all");
   const [hideStatic, setHideStatic] = useState(false);
+  const [tagFilter, setTagFilter] = useState<RequestTagFilter>(initialTagFilter);
+  const [columnVisibility, setColumnVisibility] = useState<TrafficColumnVisibility>(() =>
+    loadTrafficColumnVisibility(),
+  );
+  const [columnsMenuOpen, setColumnsMenuOpen] = useState(initialColumnsMenuOpen);
+  const [requestColorTags, setRequestColorTags] = useState<Record<number, ActiveRequestColorTag>>(
+    () => loadRequestColorTags(),
+  );
   const [ftsIds, setFtsIds] = useState<Set<number> | null>(null);
   const [selectedId, setSelectedId] = useState<number>(0);
   const [hoveredHttpId, setHoveredHttpId] = useState<number | null>(null);
@@ -1016,6 +1466,9 @@ export function TrafficPane({
     if (hideStatic) {
       base = base.filter((e) => !RE_STATIC_ASSET.test(e.path));
     }
+    if (tagFilter !== "all") {
+      base = filterExchangesByColorTag(base, requestColorTags, tagFilter);
+    }
     if (ftsIds) {
       base = base.filter((e) => ftsIds.has(e.id));
     } else {
@@ -1046,10 +1499,11 @@ export function TrafficPane({
       );
     }
     return base;
-  }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic]);
+  }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic, tagFilter, requestColorTags]);
 
   const parentRef = useRef<HTMLDivElement | null>(null);
   const historyFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const columnsPickerRef = useRef<HTMLDivElement | null>(null);
   const historyInnerRef = useRef<HTMLDivElement | null>(null);
   const historyRowSliderRef = useRef<HTMLSpanElement | null>(null);
   const historyRowHoverRef = useRef<HTMLSpanElement | null>(null);
@@ -1218,65 +1672,143 @@ export function TrafficPane({
   );
   useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body", "session"], 22, 210);
 
+  const executeRepeaterRef = useRef<() => void>(() => {});
+  const executeInterceptRef = useRef<() => void>(() => {});
+
   useEffect(() => {
-    if (section !== "history") {
+    if (!columnsMenuOpen) {
       return;
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isEditableTarget =
-        target !== null &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-
-      const filterShortcut = resolveHistoryFilterShortcut(e, searchQuery.length > 0);
-      if (filterShortcut === "focus_filter") {
-        e.preventDefault();
-        historyFilterInputRef.current?.focus();
-        historyFilterInputRef.current?.select();
+    const onOutsideMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && columnsPickerRef.current?.contains(target)) {
         return;
       }
+      setColumnsMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onOutsideMouseDown);
+    return () => window.removeEventListener("mousedown", onOutsideMouseDown);
+  }, [columnsMenuOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (
-        filterShortcut === "clear_filter" &&
-        (!isEditableTarget || target === historyFilterInputRef.current)
+        section === "history" &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "r"
       ) {
         e.preventDefault();
-        searchSeqRef.current += 1;
-        setSearchQuery("");
-        setFtsIds(null);
-        return;
       }
+      const action = resolveTrafficKeyboardAction(e, {
+        section,
+        hasActiveFilter: searchQuery.length > 0 || tagFilter !== "all",
+        columnsMenuOpen,
+        isFilterInputFocused: e.target === historyFilterInputRef.current,
+        hasSelection: Boolean(selected && filtered.length > 0),
+        canExecuteRepeater: !repBusy,
+        canExecuteIntercept: interceptTab === "queue" && pendingIntercepts.length > 0,
+      });
 
-      if (isEditableTarget || filtered.length === 0) {
-        return;
-      }
-      const idx = filtered.findIndex((item) => item.id === selected?.id);
-      if (e.key === "j" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
-        if (next) {
-          setSelectedId(next.id);
+      switch (action.kind) {
+        case "none":
+          return;
+        case "focus_filter":
+          e.preventDefault();
+          historyFilterInputRef.current?.focus();
+          historyFilterInputRef.current?.select();
+          return;
+        case "close_columns_menu":
+          e.preventDefault();
+          setColumnsMenuOpen(false);
+          return;
+        case "clear_filter":
+          e.preventDefault();
+          searchSeqRef.current += 1;
+          setSearchQuery("");
+          setFtsIds(null);
+          setTagFilter("all");
+          return;
+        case "nav_next": {
+          e.preventDefault();
+          const idx = filtered.findIndex((item) => item.id === selected?.id);
+          const nextIdx = Math.min(filtered.length - 1, idx + 1);
+          const next = filtered[nextIdx];
+          if (next) {
+            setSelectedId(next.id);
+            virtualizer.scrollToIndex(nextIdx, { align: "auto" });
+          }
+          return;
         }
-      } else if (e.key === "k" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = filtered[Math.max(0, idx - 1)];
-        if (prev) {
-          setSelectedId(prev.id);
+        case "nav_prev": {
+          e.preventDefault();
+          const idx = filtered.findIndex((item) => item.id === selected?.id);
+          const prevIdx = Math.max(0, idx - 1);
+          const prev = filtered[prevIdx];
+          if (prev) {
+            setSelectedId(prev.id);
+            virtualizer.scrollToIndex(prevIdx, { align: "auto" });
+          }
+          return;
         }
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r" && selected) {
-        e.preventDefault();
-        const parsed = parseRawHttp(selected.requestRaw);
-        onOpenInRepeater(
-          selected.method,
-          buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-        );
+        case "send_to_repeater":
+          if (selected) {
+            e.preventDefault();
+            const parsed = parseRawHttp(selected.requestRaw);
+            onOpenInRepeater(
+              selected.method,
+              buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+            );
+          }
+          return;
+        case "execute_repeater":
+          e.preventDefault();
+          executeRepeaterRef.current();
+          return;
+        case "execute_intercept":
+          e.preventDefault();
+          executeInterceptRef.current();
+          return;
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [section, filtered, selected, onOpenInRepeater, searchQuery]);
+  }, [
+    section,
+    filtered,
+    selected,
+    onOpenInRepeater,
+    searchQuery,
+    tagFilter,
+    columnsMenuOpen,
+    repBusy,
+    interceptTab,
+    pendingIntercepts.length,
+    virtualizer,
+  ]);
+
+  const handleToggleColumn = (columnId: TrafficColumnId) => {
+    setColumnVisibility((prev) => {
+      const next: TrafficColumnVisibility = { ...prev, [columnId]: !prev[columnId] };
+      saveTrafficColumnVisibility(next);
+      return next;
+    });
+  };
+
+  const handleResetColumns = () => {
+    const reset: TrafficColumnVisibility = { ...DEFAULT_TRAFFIC_COLUMN_VISIBILITY };
+    setColumnVisibility(reset);
+    saveTrafficColumnVisibility(reset);
+  };
+
+  const handleAssignRequestColorTag = (trafficId: number, tag: RequestColorTag) => {
+    setRequestColorTags((prev) => {
+      const next = setRequestColorTagInMap(prev, trafficId, tag);
+      saveRequestColorTags(next);
+      return next;
+    });
+  };
 
   const handleFtsSearch = async (query: string) => {
     setSearchQuery(query);
@@ -1392,6 +1924,25 @@ export function TrafficPane({
     }
   };
 
+  executeRepeaterRef.current = () => {
+    void handleSendRepeater();
+  };
+
+  executeInterceptRef.current = () => {
+    const firstHeld = pendingIntercepts[0];
+    if (!firstHeld) {
+      return;
+    }
+    const curPath = editPaths[firstHeld.id] ?? firstHeld.path;
+    const curBody = editBodies[firstHeld.id] ?? firstHeld.body_utf8;
+    onResolveIntercept(firstHeld.id, {
+      action: "modify",
+      path: curPath,
+      headers: firstHeld.headers,
+      body_utf8: curBody,
+    });
+  };
+
   const handleQuickProbe = async () => {
     if (repBusy) {
       return;
@@ -1422,6 +1973,25 @@ export function TrafficPane({
     }
   };
 
+  executeRepeaterRef.current = () => {
+    void handleSendRepeater();
+  };
+
+  executeInterceptRef.current = () => {
+    const firstHeld = pendingIntercepts[0];
+    if (!firstHeld) {
+      return;
+    }
+    const curPath = editPaths[firstHeld.id] ?? firstHeld.path;
+    const curBody = editBodies[firstHeld.id] ?? firstHeld.body_utf8;
+    onResolveIntercept(firstHeld.id, {
+      action: "modify",
+      path: curPath,
+      headers: firstHeld.headers,
+      body_utf8: curBody,
+    });
+  };
+
   const handleRoleDiff = async () => {
     if (repBusy) {
       return;
@@ -1449,6 +2019,25 @@ export function TrafficPane({
     } finally {
       setRepAction(null);
     }
+  };
+
+  executeRepeaterRef.current = () => {
+    void handleSendRepeater();
+  };
+
+  executeInterceptRef.current = () => {
+    const firstHeld = pendingIntercepts[0];
+    if (!firstHeld) {
+      return;
+    }
+    const curPath = editPaths[firstHeld.id] ?? firstHeld.path;
+    const curBody = editBodies[firstHeld.id] ?? firstHeld.body_utf8;
+    onResolveIntercept(firstHeld.id, {
+      action: "modify",
+      path: curPath,
+      headers: firstHeld.headers,
+      body_utf8: curBody,
+    });
   };
 
   const handleExportHar = async () => {
@@ -1702,6 +2291,83 @@ export function TrafficPane({
               >
                 {tr(locale, "traffic.hideStatic")}
               </button>
+              <fieldset className="wb-tag-swatch-group" aria-label="Filter by request color tag">
+                <button
+                  type="button"
+                  className={`pro-chip ${tagFilter === "all" ? "active" : ""}`}
+                  aria-pressed={tagFilter === "all"}
+                  onClick={() => setTagFilter("all")}
+                >
+                  All tags
+                </button>
+                <button
+                  type="button"
+                  className={`pro-chip ${tagFilter === "tagged" ? "active" : ""}`}
+                  aria-pressed={tagFilter === "tagged"}
+                  onClick={() => setTagFilter(tagFilter === "tagged" ? "all" : "tagged")}
+                >
+                  Tagged
+                </button>
+                {ACTIVE_REQUEST_COLOR_TAGS.map((color) => (
+                  <button
+                    key={color}
+                    type="button"
+                    className="wb-tag-swatch"
+                    aria-label={`Filter ${color} tagged requests`}
+                    aria-pressed={tagFilter === color}
+                    title={`Filter ${color} tags`}
+                    onClick={() => setTagFilter(tagFilter === color ? "all" : color)}
+                  >
+                    <span className={`wb-tag-dot tag-${color}`} aria-hidden="true" />
+                  </button>
+                ))}
+              </fieldset>
+              <div ref={columnsPickerRef} className="wb-col-picker-wrap">
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  aria-haspopup="menu"
+                  aria-expanded={columnsMenuOpen}
+                  aria-label="Toggle traffic columns"
+                  onClick={() => setColumnsMenuOpen((o) => !o)}
+                >
+                  Columns ({TRAFFIC_COLUMNS.filter((col) => columnVisibility[col.id]).length}/
+                  {TRAFFIC_COLUMNS.length})
+                </button>
+                {columnsMenuOpen && (
+                  <div role="menu" aria-label="Traffic history columns" className="wb-col-popover">
+                    <div className="wb-col-popover-head">
+                      <span>Visible columns</span>
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                        style={{ height: 20, padding: "0 4px" }}
+                        onClick={handleResetColumns}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                    {TRAFFIC_COLUMNS.map((col) => {
+                      const checked = columnVisibility[col.id];
+                      return (
+                        <button
+                          key={col.id}
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={checked}
+                          className="wb-col-option"
+                          onClick={() => handleToggleColumn(col.id)}
+                        >
+                          <span>{col.label}</span>
+                          <span className="wb-col-check" aria-hidden="true">
+                            {checked ? <CheckIcon size={10} /> : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           <div className="wb-toolbar-group" style={{ width: "100%", flexWrap: "wrap", rowGap: 6 }}>
@@ -1896,11 +2562,18 @@ export function TrafficPane({
         ) : (
           <div className="wb-split-v">
             <div className="wb-pane wb-pane-bottom-border">
-              <div className="wb-http-head">
+              <div
+                className="wb-http-head"
+                style={{ gridTemplateColumns: buildTrafficGridTemplate(columnVisibility) }}
+              >
                 <span>#</span>
-                <span>Method</span>
-                <span>Status</span>
-                <span>Host &amp; Path</span>
+                {columnVisibility.tag && <span>Tag</span>}
+                {columnVisibility.method && <span>Method</span>}
+                {columnVisibility.status && <span>Status</span>}
+                {columnVisibility.host && <span>Host</span>}
+                {columnVisibility.path && <span>Path</span>}
+                {columnVisibility.size && <span style={{ textAlign: "right" }}>Size</span>}
+                {columnVisibility.time && <span style={{ textAlign: "right" }}>Time</span>}
               </div>
               <div ref={parentRef} className="wb-scroll">
                 <div
@@ -1923,6 +2596,7 @@ export function TrafficPane({
                       return null;
                     }
                     const active = item.id === selected?.id;
+                    const rowTag: RequestColorTag = requestColorTags[item.id] ?? "none";
                     return (
                       <button
                         key={item.id}
@@ -1936,24 +2610,49 @@ export function TrafficPane({
                         type="button"
                         role="option"
                         aria-selected={active}
-                        className={`wb-http-row ${active ? "selected" : ""}`}
-                        style={{ height: `${row.size}px`, transform: `translateY(${row.start}px)` }}
+                        data-color-tag={rowTag}
+                        className={`wb-http-row ${active ? "selected" : ""} ${rowTag !== "none" ? `has-color-tag tag-${rowTag}` : ""}`}
+                        style={{
+                          height: `${row.size}px`,
+                          transform: `translateY(${row.start}px)`,
+                          gridTemplateColumns: buildTrafficGridTemplate(columnVisibility),
+                        }}
                         onMouseEnter={() => setHoveredHttpId(item.id)}
                         onClick={() => setSelectedId(item.id)}
                       >
                         <span style={{ color: "var(--ink-muted)" }}>#{item.id}</span>
-                        <span className={methodClass(item.method)}>{item.method}</span>
-                        <span className={statusClass(item.statusCode)}>{item.statusCode}</span>
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {item.host}
-                          {item.path}
-                        </span>
+                        {columnVisibility.tag && (
+                          <span
+                            className={`wb-tag-dot ${rowTag !== "none" ? `tag-${rowTag}` : "empty"}`}
+                            title={rowTag === "none" ? "No color tag" : `Tag: ${rowTag}`}
+                          />
+                        )}
+                        {columnVisibility.method && (
+                          <span className={methodClass(item.method)}>{item.method}</span>
+                        )}
+                        {columnVisibility.status && (
+                          <span className={statusClass(item.statusCode)}>{item.statusCode}</span>
+                        )}
+                        {columnVisibility.host && (
+                          <span className="wb-http-cell-ellipsis wb-http-cell-sensitive">
+                            {item.host}
+                          </span>
+                        )}
+                        {columnVisibility.path && (
+                          <span className="wb-http-cell-ellipsis wb-http-cell-sensitive">
+                            {item.path}
+                          </span>
+                        )}
+                        {columnVisibility.size && (
+                          <span className="wb-http-cell-num">
+                            {formatTrafficBytes(computeExchangeResponseBytes(item))}
+                          </span>
+                        )}
+                        {columnVisibility.time && (
+                          <span className="wb-http-cell-num">
+                            {extractExchangeTimingLabel(item.responseRaw)}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -1973,6 +2672,32 @@ export function TrafficPane({
                       gap: "var(--space-xs)",
                     }}
                   >
+                    <fieldset
+                      className="wb-tag-swatch-group"
+                      aria-label={`Assign color tag to request #${selected.id}`}
+                    >
+                      {REQUEST_COLOR_TAGS.map((opt) => {
+                        const activeTag: RequestColorTag = requestColorTags[selected.id] ?? "none";
+                        const pressed = activeTag === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className="wb-tag-swatch"
+                            aria-label={`Tag request #${selected.id} ${opt.label}`}
+                            aria-pressed={pressed}
+                            title={`Tag: ${opt.label}`}
+                            onClick={() => handleAssignRequestColorTag(selected.id, opt.value)}
+                          >
+                            {opt.value === "none" ? (
+                              <CloseIcon size={10} aria-hidden="true" />
+                            ) : (
+                              <span className={`wb-tag-dot tag-${opt.value}`} aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </fieldset>
                     <ProSelect
                       ariaLabel={tr(locale, "traffic.colorTag")}
                       value={annColor}
@@ -2820,12 +3545,6 @@ export function TrafficPane({
             className="pro-request-input"
             value={repUrl}
             onChange={(e) => updateActiveRep({ url: e.target.value })}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
-                e.preventDefault();
-                void handleSendRepeater();
-              }
-            }}
           />
         </div>
 
@@ -3207,12 +3926,6 @@ export function TrafficPane({
                   style={{ flex: 1 }}
                   value={repBody}
                   onChange={(e) => updateActiveRep({ body: e.target.value })}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
-                      e.preventDefault();
-                      void handleSendRepeater();
-                    }
-                  }}
                   placeholder='{"amount": 100}'
                 />
               </div>

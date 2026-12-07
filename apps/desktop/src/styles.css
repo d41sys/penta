@@ -2838,7 +2838,8 @@
 /* Privacy Blur mode for red-team demos/recordings (unblurs on hover/focus) */
 :root[data-privacy="on"] .tern-session-badge span,
 :root[data-privacy="on"] .pro-request-input,
-:root[data-privacy="on"] .wb-http-row span:last-child {
+:root[data-privacy="on"] .wb-http-row span:last-child,
+:root[data-privacy="on"] .wb-http-row .wb-http-cell-sensitive {
   filter: blur(5px);
   transition: filter var(--dur-micro) var(--ease-out);
 }
@@ -2846,7 +2847,8 @@
 :root[data-privacy="on"] .tern-session-badge:hover span,
 :root[data-privacy="on"] .pro-request-input:hover,
 :root[data-privacy="on"] .pro-request-input:focus,
-:root[data-privacy="on"] .wb-http-row:hover span:last-child {
+:root[data-privacy="on"] .wb-http-row:hover span:last-child,
+:root[data-privacy="on"] .wb-http-row:hover .wb-http-cell-sensitive {
   filter: none;
 }
 
@@ -3701,4 +3703,295 @@
   font-size: var(--text-2xs);
   color: var(--accent);
   word-break: break-all;
+}
+
+/* ── Global Amber Intercept Warning Cue (S1-4, WCAG AA/AAA) ───────── */
+.tern-tabbar.intercept-live {
+  box-shadow: inset 0 2px 0 var(--intercept-amber-border);
+}
+
+.tern-intercept-cue {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--intercept-amber-bg);
+  border: 1px solid var(--intercept-amber-border);
+  color: var(--intercept-amber-fg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tern-intercept-cue-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 var(--space-xs);
+  border: none;
+  background: transparent;
+  color: var(--intercept-amber-fg);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.tern-intercept-cue-jump:hover {
+  background: var(--intercept-amber-bg-hover);
+}
+
+.tern-intercept-cue-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--intercept-amber-dot);
+  flex-shrink: 0;
+  animation: interceptCuePulse 1.6s ease-in-out infinite;
+}
+
+.tern-intercept-cue[data-intercept-active="false"] .tern-intercept-cue-dot {
+  animation: none;
+  opacity: 0.7;
+}
+
+@keyframes interceptCuePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tern-intercept-cue-dot {
+    animation: none;
+  }
+}
+
+.tern-intercept-cue-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--intercept-amber-pill-bg);
+  color: var(--intercept-amber-pill-fg);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tern-intercept-cue-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 8px;
+  border: none;
+  border-left: 1px solid var(--intercept-amber-border);
+  background: transparent;
+  color: var(--intercept-amber-fg);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.tern-intercept-cue-toggle:hover {
+  background: var(--intercept-amber-bg-hover);
+}
+
+/* ── Traffic History Columns Popover & Color Tags (S1-4) ──────────── */
+.wb-col-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.wb-col-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: var(--z-modal);
+  min-width: 188px;
+  padding: var(--space-2xs);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wb-col-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px var(--space-xs);
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 2px;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.wb-col-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  height: 28px;
+  padding: 0 var(--space-xs);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.wb-col-option:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+}
+
+.wb-col-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--cta-fg);
+  flex-shrink: 0;
+}
+
+.wb-col-option[aria-checked="true"] .wb-col-check {
+  background: var(--cta-bg);
+  border-color: var(--cta-bg);
+}
+
+.wb-http-cell-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-http-cell-num {
+  text-align: right;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wb-tag-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.wb-tag-dot.empty {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+}
+
+.wb-tag-dot.tag-red {
+  background: var(--tag-red);
+}
+
+.wb-tag-dot.tag-amber {
+  background: var(--tag-amber);
+}
+
+.wb-tag-dot.tag-green {
+  background: var(--tag-green);
+}
+
+.wb-tag-dot.tag-blue {
+  background: var(--tag-blue);
+}
+
+.wb-tag-dot.tag-purple {
+  background: var(--tag-purple);
+}
+
+.tern-table-wrap .wb-http-row.tag-red {
+  background: var(--tag-red-bg);
+  box-shadow: inset 3px 0 0 var(--tag-red);
+}
+
+.tern-table-wrap .wb-http-row.tag-amber {
+  background: var(--tag-amber-bg);
+  box-shadow: inset 3px 0 0 var(--tag-amber);
+}
+
+.tern-table-wrap .wb-http-row.tag-green {
+  background: var(--tag-green-bg);
+  box-shadow: inset 3px 0 0 var(--tag-green);
+}
+
+.tern-table-wrap .wb-http-row.tag-blue {
+  background: var(--tag-blue-bg);
+  box-shadow: inset 3px 0 0 var(--tag-blue);
+}
+
+.tern-table-wrap .wb-http-row.tag-purple {
+  background: var(--tag-purple-bg);
+  box-shadow: inset 3px 0 0 var(--tag-purple);
+}
+
+.wb-tag-swatch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.wb-tag-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--layer-02);
+  color: var(--ink-secondary);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out);
+}
+
+.wb-tag-swatch:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-hover);
+}
+
+.wb-tag-swatch[aria-pressed="true"] {
+  border-color: var(--ink-bright);
+  background: var(--bg-active);
+  color: var(--ink-bright);
 }
