@@ -5,9 +5,10 @@
 //! private native IPC.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
@@ -27,10 +28,10 @@ use penta_core::{
     OastCallbackRecord, PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord,
     SearchableAsset, SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord,
     TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent,
-    WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
+    WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
     export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
-    render_alert_payload,
+    load_manifest, render_alert_payload, restore_workspace_archive,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
@@ -40,9 +41,10 @@ use penta_plugins::{
     run_tier0_http_probe,
 };
 use penta_policy::{
-    ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity, EgressPacer,
-    HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, ScopePolicy, WorkspaceRoot,
-    evaluate_approval_rules, evaluate_shell_command, score_command_risk,
+    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
+    EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
+    ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
+    parse_shell_commands, run_sandboxed_command, score_command_risk,
     validate_always_allow_prefix, validate_upstream_proxy_url,
 };
 use penta_proxy::{
@@ -64,6 +66,1503 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 const MAX_PTY_SCROLLBACK_BYTES: usize = 131_072;
+const MAX_PTY_SESSIONS: usize = 16;
+const MAX_PTY_WRITE_BYTES: usize = 64 * 1024;
+const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IPC_LIST_LIMIT: usize = 2_000;
+const MAX_AGENT_STREAM_CHUNK_CHARS: usize = 240;
+const MAX_AGENT_STREAM_SUMMARY_CHARS: usize = 512;
+const MAX_CUSTOM_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_CUSTOM_TOOL_NAME_LEN: usize = 64;
+const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 30;
+
+pub const AGENT_STREAM_EVENT: &str = "penta://agent-stream";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStreamPayload {
+    pub run_id: String,
+    pub kind: String,
+    pub delta: Option<String>,
+    pub tool_name: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub provider: Option<String>,
+}
+
+fn is_token_boundary_prev(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_'),
+    }
+}
+
+fn is_bearer_token_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+fn is_secret_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let mut prev: Option<char> = None;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        if is_token_boundary_prev(prev)
+            && rest.len() > 6
+            && rest.is_char_boundary(6)
+            && rest[..6].eq_ignore_ascii_case("bearer")
+        {
+            let after_word = &rest[6..];
+            let ws_len: usize = after_word
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(char::len_utf8)
+                .sum();
+            if ws_len > 0 {
+                let token_start = 6 + ws_len;
+                let token_rest = &rest[token_start..];
+                let token_len: usize = token_rest
+                    .chars()
+                    .take_while(|c| is_bearer_token_char(*c))
+                    .map(char::len_utf8)
+                    .sum();
+                if token_len > 0 && !token_rest.starts_with("[REDACTED") {
+                    out.push_str(&rest[..6]);
+                    out.push(' ');
+                    out.push_str("[REDACTED]");
+                    idx += token_start + token_len;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+            prev = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn scrub_prefixed_secret_tokens(input: &str) -> String {
+    const PREFIXES: &[(&str, bool)] = &[
+        ("github_pat_", false),
+        ("sk-", false),
+        ("ghp_", false),
+        ("gho_", false),
+        ("ghs_", false),
+        ("AKIA", true),
+        ("ASIA", true),
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let mut prev: Option<char> = None;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        let mut matched_len: Option<usize> = None;
+        if is_token_boundary_prev(prev) {
+            for &(prefix, upper_alnum_only) in PREFIXES {
+                if let Some(tail) = rest.strip_prefix(prefix) {
+                    let tail_len: usize = tail
+                        .chars()
+                        .take_while(|c| {
+                            if upper_alnum_only {
+                                c.is_ascii_uppercase() || c.is_ascii_digit()
+                            } else {
+                                is_secret_token_char(*c)
+                            }
+                        })
+                        .map(char::len_utf8)
+                        .sum();
+                    if tail_len >= 4 {
+                        matched_len = Some(prefix.len() + tail_len);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(len) = matched_len {
+            out.push_str("[REDACTED]");
+            idx += len;
+            prev = Some(']');
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+            prev = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn redact_stream_credentials(text: &str) -> String {
+    let (scanner_redacted, _) = penta_protect::SecretScanner::new().redact_text_for_export(text);
+    let bearer_scrubbed = scrub_bearer_tokens(&scanner_redacted);
+    scrub_prefixed_secret_tokens(&bearer_scrubbed)
+}
+
+#[must_use]
+pub fn sanitize_stream_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let redacted = redact_stream_credentials(text);
+    redacted.chars().take(max_chars).collect()
+}
+
+#[must_use]
+pub fn chunk_agent_stream_tokens(
+    run_id: &str,
+    provider: Option<&str>,
+    text: &str,
+    chunk_chars: usize,
+) -> Vec<AgentStreamPayload> {
+    let redacted = redact_stream_credentials(text);
+    let step = chunk_chars.max(1);
+    let provider_owned = provider.map(ToOwned::to_owned);
+    let mut payloads = Vec::new();
+    let mut chars = redacted.chars().peekable();
+
+    while chars.peek().is_some() {
+        let chunk: String = chars.by_ref().take(step).collect();
+        if !chunk.is_empty() {
+            payloads.push(AgentStreamPayload {
+                run_id: run_id.to_string(),
+                kind: "token".to_string(),
+                delta: Some(chunk),
+                tool_name: None,
+                summary: None,
+                error: None,
+                provider: provider_owned.clone(),
+            });
+        }
+    }
+
+    let chunk_count = payloads.len();
+    payloads.push(AgentStreamPayload {
+        run_id: run_id.to_string(),
+        kind: "done".to_string(),
+        delta: None,
+        tool_name: None,
+        summary: Some(format!("Streamed {chunk_count} token chunk(s).")),
+        error: None,
+        provider: provider_owned,
+    });
+    payloads
+}
+
+fn emit_agent_stream(app: &AppHandle, payload: &AgentStreamPayload) {
+    let _ = app.emit(AGENT_STREAM_EVENT, payload);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomToolExecutionResult {
+    pub tool_name: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub truncated: bool,
+}
+
+struct CustomToolExecContext<'a> {
+    workspace_dir: &'a Path,
+    store: &'a WorkspaceStore,
+    blobs: &'a BlobStore,
+    bus: &'a EventBus,
+    scope: &'a ScopePolicy,
+    pacer: &'a EgressPacer,
+    proxy_url: Option<&'a str>,
+}
+
+struct ValidatedCustomTool {
+    canonical_workspace: PathBuf,
+    record: CustomToolRecord,
+    template: CustomToolTemplate,
+    dry_run: CustomToolDryRunResult,
+    command_argv: Option<(String, Vec<String>)>,
+}
+
+fn validate_custom_tool_name(tool_name: &str) -> Result<(), String> {
+    if tool_name.is_empty() || tool_name.len() > MAX_CUSTOM_TOOL_NAME_LEN {
+        return Err(format!(
+            "invalid custom tool name '{tool_name}': must be 1..={MAX_CUSTOM_TOOL_NAME_LEN} chars matching [a-z0-9_-]"
+        ));
+    }
+    if !tool_name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid custom tool name '{tool_name}': only lowercase ASCII letters, digits, '_' and '-' are permitted"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_workspace_root(
+    workspace_dir: &Path,
+    requested_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let ws_meta = std::fs::symlink_metadata(workspace_dir)
+        .map_err(|e| format!("workspace root is not accessible: {e}"))?;
+    if ws_meta.file_type().is_symlink() {
+        return Err("refused symlink workspace root".to_string());
+    }
+    if !ws_meta.is_dir() {
+        return Err("workspace root is not a directory".to_string());
+    }
+    let canonical_ws = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
+    WorkspaceRoot::open(&canonical_ws)
+        .map_err(|e| format!("failed to confine workspace root: {e}"))?;
+
+    if let Some(raw) = requested_path {
+        let req_path = validate_restore_path_str(raw, "workspace")?;
+        let req_meta = std::fs::symlink_metadata(&req_path)
+            .map_err(|e| format!("workspace path '{raw}' is not accessible: {e}"))?;
+        if req_meta.file_type().is_symlink() {
+            return Err(format!("refused symlink workspace path '{raw}'"));
+        }
+        if !req_meta.is_dir() {
+            return Err(format!("workspace path '{raw}' is not a directory"));
+        }
+        let canonical_req = std::fs::canonicalize(&req_path)
+            .map_err(|e| format!("failed to canonicalize workspace path '{raw}': {e}"))?;
+        if canonical_req != canonical_ws {
+            return Err(format!(
+                "refused workspace path '{raw}' outside active workspace root"
+            ));
+        }
+    }
+
+    Ok(canonical_ws)
+}
+
+fn is_custom_tool_explicitly_passive(tool: &CustomToolRecord) -> bool {
+    for raw in [&tool.schema_json, &tool.template_json] {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+            && (map.get("read_only").and_then(Value::as_bool) == Some(true)
+                || map.get("readOnly").and_then(Value::as_bool) == Some(true)
+                || map.get("passive").and_then(Value::as_bool) == Some(true)
+                || map.get("risk").and_then(Value::as_str).is_some_and(|r| {
+                    r.eq_ignore_ascii_case("passive") || r.eq_ignore_ascii_case("read_only")
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_value_matches_schema_type(val: &Value, expected: &str) -> bool {
+    match expected {
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "null" => val.is_null(),
+        "number" => val.is_number(),
+        "integer" => val.is_i64() || val.is_u64(),
+        _ => false,
+    }
+}
+
+fn validate_custom_tool_arguments(
+    schema_json: &str,
+    arguments: &Value,
+) -> Result<BTreeMap<String, Value>, String> {
+    let arg_obj = arguments
+        .as_object()
+        .ok_or_else(|| "custom tool arguments must be a JSON object".to_string())?;
+
+    let trimmed_schema = schema_json.trim();
+    let schema_val: Value = if trimmed_schema.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(trimmed_schema)
+            .map_err(|e| format!("invalid custom tool JSON schema: {e}"))?
+    };
+
+    if let Some(schema_obj) = schema_val.as_object() {
+        if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(key) = req.as_str()
+                    && !arg_obj.get(key).is_some_and(|v| !v.is_null())
+                {
+                    return Err(format!("missing required custom tool argument '{key}'"));
+                }
+            }
+        }
+
+        let props = schema_obj.get("properties").and_then(Value::as_object);
+        if schema_obj
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            for key in arg_obj.keys() {
+                if !props.is_some_and(|p| p.contains_key(key)) {
+                    return Err(format!(
+                        "unexpected custom tool argument '{key}' (additionalProperties is false)"
+                    ));
+                }
+            }
+        }
+
+        if let Some(props_map) = props {
+            for (key, prop_schema) in props_map {
+                let Some(val) = arg_obj.get(key) else {
+                    continue;
+                };
+                let Some(ps) = prop_schema.as_object() else {
+                    continue;
+                };
+                if let Some(type_val) = ps.get("type") {
+                    let type_ok = match type_val {
+                        Value::String(t) => json_value_matches_schema_type(val, t),
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| json_value_matches_schema_type(val, t)),
+                        _ => true,
+                    };
+                    if !type_ok {
+                        return Err(format!(
+                            "custom tool argument '{key}' does not match schema type {type_val}"
+                        ));
+                    }
+                }
+                if let Some(enum_vals) = ps.get("enum").and_then(Value::as_array)
+                    && !enum_vals.iter().any(|allowed| allowed == val)
+                {
+                    return Err(format!(
+                        "custom tool argument '{key}' is not in allowed enum values"
+                    ));
+                }
+                if let Some(s) = val.as_str() {
+                    if let Some(min_len) = ps.get("minLength").and_then(Value::as_u64)
+                        && (s.chars().count() as u64) < min_len
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' length is below minLength {min_len}"
+                        ));
+                    }
+                    if let Some(max_len) = ps.get("maxLength").and_then(Value::as_u64)
+                        && (s.chars().count() as u64) > max_len
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' length exceeds maxLength {max_len}"
+                        ));
+                    }
+                }
+                if let Some(num) = val.as_f64() {
+                    if let Some(min_v) = ps.get("minimum").and_then(Value::as_f64)
+                        && num < min_v
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' is below minimum {min_v}"
+                        ));
+                    }
+                    if let Some(max_v) = ps.get("maximum").and_then(Value::as_f64)
+                        && num > max_v
+                    {
+                        return Err(format!(
+                            "custom tool argument '{key}' exceeds maximum {max_v}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut params = BTreeMap::new();
+    for (k, v) in arg_obj {
+        params.insert(k.clone(), v.clone());
+    }
+    Ok(params)
+}
+
+fn cap_output_utf8(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let mut end = 0;
+    for (idx, ch) in raw.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    (raw[..end].to_string(), true)
+}
+
+fn is_forbidden_shell_interpreter(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let trimmed = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        trimmed,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn validate_command_arg_scalar(key: &str, val: &Value) -> Result<String, String> {
+    let scalar = match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            return Err(format!(
+                "custom command tool argument '{key}' must be a scalar string, number, or boolean"
+            ));
+        }
+    };
+    if scalar.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\0' | '\r'
+                    | '\n'
+                    | '\t'
+                    | ' '
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '#'
+            )
+    }) {
+        return Err(format!(
+            "custom command tool argument '{key}' contains disallowed whitespace, control, or shell metacharacters"
+        ));
+    }
+    Ok(scalar)
+}
+
+fn quote_for_policy_eval(token: &str) -> String {
+    if token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | '\\' | '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '#'
+                )
+        })
+    {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    } else {
+        token.to_string()
+    }
+}
+
+fn render_validated_custom_command(
+    tool_name: &str,
+    template_target: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<(String, Vec<String>, String), String> {
+    let parsed = parse_shell_commands(template_target)
+        .map_err(|e| format!("failed to parse custom tool command template '{tool_name}': {e}"))?;
+    if parsed.len() != 1 {
+        return Err(format!(
+            "custom command tool '{tool_name}' template must parse to a single simple command (found {})",
+            parsed.len()
+        ));
+    }
+    let Some(cmd) = parsed.into_iter().next() else {
+        return Err(format!(
+            "custom command tool '{tool_name}' template resolved to empty command"
+        ));
+    };
+    if cmd.program.is_empty() || cmd.program.contains("{{") || cmd.program.contains("}}") {
+        return Err(format!(
+            "custom command tool '{tool_name}' program must be a static executable without template placeholders"
+        ));
+    }
+    if is_forbidden_shell_interpreter(&cmd.program) {
+        return Err(format!(
+            "custom command tool '{tool_name}' cannot execute shell interpreter '{}'",
+            cmd.program
+        ));
+    }
+
+    let mut safe_params = BTreeMap::new();
+    for (key, val) in params {
+        safe_params.insert(key.clone(), validate_command_arg_scalar(key, val)?);
+    }
+
+    let mut rendered_args = Vec::with_capacity(cmd.args.len());
+    for token in &cmd.args {
+        let mut rendered = token.clone();
+        for (key, val) in &safe_params {
+            let placeholder = format!("{{{{{key}}}}}");
+            if token == &placeholder && val.starts_with('-') {
+                return Err(format!(
+                    "custom command tool argument '{key}' cannot start with '-' in standalone argument position"
+                ));
+            }
+            if rendered.contains(&placeholder) {
+                rendered = rendered.replace(&placeholder, val);
+            }
+        }
+        if rendered.contains("{{") || rendered.contains("}}") {
+            return Err(format!(
+                "custom command tool '{tool_name}' has unresolved placeholder in argument '{rendered}'"
+            ));
+        }
+        rendered_args.push(rendered);
+    }
+
+    let mut policy_parts = Vec::with_capacity(1 + rendered_args.len());
+    policy_parts.push(quote_for_policy_eval(&cmd.program));
+    for arg in &rendered_args {
+        policy_parts.push(quote_for_policy_eval(arg));
+    }
+    let rendered_for_policy = policy_parts.join(" ");
+
+    Ok((cmd.program, rendered_args, rendered_for_policy))
+}
+
+fn validate_custom_tool_execution(
+    workspace_dir: &Path,
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    tool_name: &str,
+    arguments: &Value,
+    requested_workspace_path: Option<&str>,
+) -> Result<ValidatedCustomTool, String> {
+    let canonical_workspace = resolve_workspace_root(workspace_dir, requested_workspace_path)?;
+    validate_custom_tool_name(tool_name)?;
+
+    let tools = store.list_custom_tools().map_err(|e| e.to_string())?;
+    let record = tools
+        .into_iter()
+        .find(|t| t.id == tool_name || t.name == tool_name)
+        .ok_or_else(|| format!("custom tool '{tool_name}' not found"))?;
+    if !record.enabled {
+        return Err(format!("custom tool '{tool_name}' is disabled"));
+    }
+
+    let template: CustomToolTemplate = serde_json::from_str(&record.template_json)
+        .map_err(|e| format!("invalid custom tool template JSON for '{tool_name}': {e}"))?;
+
+    if scope.passive_only_lock() {
+        if !is_custom_tool_explicitly_passive(&record) {
+            return Err(format!(
+                "passive_only_lock is active (NIST SP 800-82 safety lock): custom tool '{tool_name}' denied because it is not explicitly marked read-only/passive"
+            ));
+        }
+        if record.kind.eq_ignore_ascii_case("http")
+            && !matches!(
+                template.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            )
+        {
+            return Err(format!(
+                "passive_only_lock is active (NIST SP 800-82 safety lock): custom HTTP tool '{tool_name}' method '{}' is not read-only",
+                template.method
+            ));
+        }
+    }
+
+    let params = validate_custom_tool_arguments(&record.schema_json, arguments)?;
+
+    let command_argv = if record.kind.eq_ignore_ascii_case("command") {
+        let (program, args, rendered_for_policy) =
+            render_validated_custom_command(tool_name, &template.target, &params)?;
+        match evaluate_shell_command(&rendered_for_policy) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::RequireApproval { reason } => {
+                return Err(format!(
+                    "custom tool '{tool_name}' blocked by policy (ask): {reason}"
+                ));
+            }
+            PolicyDecision::Deny { reason } => {
+                return Err(format!(
+                    "custom tool '{tool_name}' blocked by policy (deny): {reason}"
+                ));
+            }
+        }
+        Some((program, args))
+    } else if record.kind.eq_ignore_ascii_case("http") {
+        None
+    } else {
+        return Err(format!(
+            "unsupported custom tool kind '{}' for '{tool_name}'",
+            record.kind
+        ));
+    };
+
+    let dry_run = dry_run_custom_tool(&record.kind, &template, &params, scope);
+    if dry_run.policy_decision != "allow" {
+        return Err(format!(
+            "custom tool '{tool_name}' blocked by policy ({}): {}",
+            dry_run.policy_decision, dry_run.policy_reason
+        ));
+    }
+
+    if record.kind.eq_ignore_ascii_case("http") {
+        validate_outbound_endpoint_against_scope(&dry_run.rendered_target, scope, "custom tool")?;
+    }
+
+    Ok(ValidatedCustomTool {
+        canonical_workspace,
+        record,
+        template,
+        dry_run,
+        command_argv,
+    })
+}
+
+async fn execute_custom_tool_in_workspace(
+    ctx: &CustomToolExecContext<'_>,
+    tool_name: &str,
+    arguments: &Value,
+    requested_workspace_path: Option<&str>,
+) -> Result<CustomToolExecutionResult, String> {
+    let validated = validate_custom_tool_execution(
+        ctx.workspace_dir,
+        ctx.store,
+        ctx.scope,
+        tool_name,
+        arguments,
+        requested_workspace_path,
+    )?;
+
+    if validated.record.kind.eq_ignore_ascii_case("http") {
+        if let Ok((host, _)) = parse_http_endpoint_host_and_port(&validated.dry_run.rendered_target)
+        {
+            ctx.pacer.acquire(&host).await;
+        }
+        let started = Instant::now();
+        let req = ReplayRequest {
+            method: validated.template.method,
+            url: validated.dry_run.rendered_target,
+            headers: BTreeMap::new(),
+            body: validated.dry_run.rendered_body.into_bytes(),
+        };
+        let resp = replay_request(
+            &req,
+            ctx.scope,
+            ctx.store,
+            Some(ctx.blobs),
+            Some(ctx.bus),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let raw_stdout = format!("HTTP {}\n{}", resp.status_code, resp.body_utf8);
+        let (stdout, truncated) = cap_output_utf8(&raw_stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(resp.duration_ms);
+        return Ok(CustomToolExecutionResult {
+            tool_name: tool_name.to_string(),
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+            duration_ms,
+            truncated,
+        });
+    }
+
+    let Some((program, args)) = validated.command_argv else {
+        return Err(format!(
+            "custom command tool '{tool_name}' missing validated argv"
+        ));
+    };
+
+    let mut profile = SandboxProfile::for_workspace(
+        validated.canonical_workspace,
+        ctx.proxy_url.map(ToOwned::to_owned),
+    );
+    profile.allow_network = !ctx.scope.passive_only_lock();
+    profile.timeout_secs = CUSTOM_TOOL_TIMEOUT_SECS;
+    profile.max_output_bytes = MAX_CUSTOM_TOOL_OUTPUT_BYTES;
+
+    let outcome = run_sandboxed_command(&program, &args, &profile)
+        .await
+        .map_err(|e| format!("custom tool '{tool_name}' execution failed: {e}"))?;
+    let (stdout, out_trunc) = cap_output_utf8(&outcome.stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+    let (stderr, err_trunc) = cap_output_utf8(&outcome.stderr, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+    Ok(CustomToolExecutionResult {
+        tool_name: tool_name.to_string(),
+        exit_code: outcome.exit_code,
+        stdout,
+        stderr,
+        duration_ms: outcome.duration_ms,
+        truncated: outcome.truncated || out_trunc || err_trunc,
+    })
+}
+
+const fn clamp_ipc_limit(limit: usize, max_limit: usize) -> usize {
+    if limit > max_limit { max_limit } else { limit }
+}
+
+fn validate_pty_session_capacity(current_sessions: usize) -> Result<(), String> {
+    if current_sessions >= MAX_PTY_SESSIONS {
+        return Err(format!(
+            "maximum concurrent PTY sessions ({MAX_PTY_SESSIONS}) reached; close an existing terminal before opening another"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pty_write_size(byte_len: usize) -> Result<(), String> {
+    if byte_len > MAX_PTY_WRITE_BYTES {
+        return Err(format!(
+            "PTY write payload ({byte_len} bytes) exceeds maximum allowed size of {MAX_PTY_WRITE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_workspace_file_size(byte_len: usize) -> Result<(), String> {
+    if byte_len > MAX_WORKSPACE_FILE_BYTES {
+        return Err(format!(
+            "workspace file payload ({byte_len} bytes) exceeds maximum allowed size of {MAX_WORKSPACE_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_loopback_listen_addr(listen_addr: &str) -> Result<SocketAddr, String> {
+    let parsed: SocketAddr = listen_addr
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid loopback listen address '{listen_addr}': {e}"))?;
+    if !parsed.ip().is_loopback() {
+        return Err(format!(
+            "refused non-loopback proxy listen address '{listen_addr}': only loopback addresses are permitted"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn is_reserved_workspace_segment(segment: &str, is_first: bool) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if is_first && lower == "blobs" {
+        return true;
+    }
+    lower == "penta.yaml"
+        || lower.starts_with(".penta-vault")
+        || lower.ends_with(".db")
+        || lower.ends_with("-wal")
+        || lower.ends_with("-shm")
+        || lower.ends_with("-journal")
+        || lower.contains(".db-")
+        || lower.ends_with(".sqlite")
+        || lower.contains(".sqlite-")
+}
+
+fn validate_workspace_user_rel_path(rel_path: &str) -> Result<PathBuf, String> {
+    if rel_path.is_empty() {
+        return Err("refused empty workspace path".to_string());
+    }
+    if rel_path.trim() != rel_path {
+        return Err("refused workspace path with leading or trailing whitespace".to_string());
+    }
+    if rel_path.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("refused workspace path containing control or NUL characters".to_string());
+    }
+    if rel_path.contains('\\') {
+        return Err("refused workspace path containing backslashes".to_string());
+    }
+    if rel_path.starts_with('/') || rel_path.ends_with('/') || rel_path.contains("//") {
+        return Err("refused absolute or non-canonical workspace path".to_string());
+    }
+
+    let raw_segments: Vec<&str> = rel_path.split('/').collect();
+    if let Some(first) = raw_segments.first() {
+        let bytes = first.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err("refused drive-prefixed workspace path".to_string());
+        }
+    }
+    for (idx, seg) in raw_segments.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(format!(
+                "refused non-normal workspace path component '{seg}'"
+            ));
+        }
+        if is_reserved_workspace_segment(seg, idx == 0) {
+            return Err(format!(
+                "refused reserved internal workspace path '{rel_path}'"
+            ));
+        }
+    }
+
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| "refused non-UTF-8 workspace path".to_string())?;
+                clean.push(s);
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(format!("refused non-normal workspace path '{rel_path}'"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("refused empty workspace path".to_string());
+    }
+    Ok(clean)
+}
+
+fn delete_workspace_user_file(workspace_dir: &Path, rel_path: &str) -> Result<bool, String> {
+    let clean_rel = validate_workspace_user_rel_path(rel_path)?;
+    let canonical_root = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+
+    let components: Vec<_> = clean_rel.components().collect();
+    let mut current = canonical_root.clone();
+    for (idx, comp) in components.iter().enumerate() {
+        current.push(comp.as_os_str());
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("refused symlink in workspace path '{rel_path}'"));
+        }
+        let is_last = idx + 1 == components.len();
+        if !is_last {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "workspace path parent is not a directory for '{rel_path}'"
+                ));
+            }
+        } else if !meta.is_file() {
+            return Ok(false);
+        }
+    }
+
+    let parent = current
+        .parent()
+        .ok_or_else(|| "refused workspace path without parent".to_string())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(format!(
+            "refused workspace path outside workspace root '{rel_path}'"
+        ));
+    }
+
+    let final_meta = match std::fs::symlink_metadata(&current) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if final_meta.file_type().is_symlink() {
+        return Err(format!("refused symlink in workspace path '{rel_path}'"));
+    }
+    if !final_meta.is_file() {
+        return Ok(false);
+    }
+
+    std::fs::remove_file(&current).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn list_workspace_files_in_dir(
+    workspace_dir: &Path,
+    subpath: Option<&str>,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let canonical_root = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+
+    let (target_dir, prefix) = match subpath {
+        None | Some("") => (canonical_root.clone(), None),
+        Some(rel) => {
+            let clean_rel = validate_workspace_user_rel_path(rel)?;
+            let mut current = canonical_root.clone();
+            for comp in clean_rel.components() {
+                current.push(comp.as_os_str());
+                let meta = std::fs::symlink_metadata(&current)
+                    .map_err(|e| format!("workspace directory '{rel}' not accessible: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refused symlink in workspace path '{rel}'"));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("workspace path '{rel}' is not a directory"));
+                }
+            }
+            let canonical_target = std::fs::canonicalize(&current)
+                .map_err(|e| format!("failed to resolve workspace directory '{rel}': {e}"))?;
+            if !canonical_target.starts_with(&canonical_root) {
+                return Err(format!(
+                    "refused workspace path outside workspace root '{rel}'"
+                ));
+            }
+            (canonical_target, Some(rel.to_string()))
+        }
+    };
+
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&target_dir) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel_path = match &prefix {
+            Some(p) => format!("{p}/{name}"),
+            None => name,
+        };
+        if validate_workspace_user_rel_path(&rel_path).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        out.push(WorkspaceFileEntry {
+            path: rel_path,
+            is_dir: meta.is_dir(),
+            bytes: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn validate_restore_path_str(raw: &str, label: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(format!("refused empty {label} path"));
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!(
+            "refused {label} path containing control or NUL characters"
+        ));
+    }
+    let path = PathBuf::from(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refused {label} path containing parent traversal ('..')"
+        ));
+    }
+    Ok(path)
+}
+
+fn restore_workspace_archive_safe(
+    archive_path: &str,
+    dest_dir: &str,
+) -> Result<ArchiveSummary, String> {
+    let archive = validate_restore_path_str(archive_path, "archive")?;
+    let dest = validate_restore_path_str(dest_dir, "destination")?;
+
+    let archive_meta = std::fs::symlink_metadata(&archive)
+        .map_err(|e| format!("archive path '{archive_path}' is not accessible: {e}"))?;
+    if archive_meta.file_type().is_symlink() {
+        return Err(format!("refused symlink archive target '{archive_path}'"));
+    }
+    if !archive_meta.is_file() {
+        return Err(format!(
+            "archive path '{archive_path}' is not a regular file"
+        ));
+    }
+
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refused symlink destination target '{dest_dir}'"));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "destination path '{dest_dir}' exists and is not a directory"
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "destination path '{dest_dir}' is not accessible: {e}"
+            ));
+        }
+    }
+
+    restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())
+}
+
+fn parse_http_endpoint_host_and_port(raw_url: &str) -> Result<(String, u16), String> {
+    let trimmed = raw_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(format!("malformed endpoint URL '{raw_url}'"));
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80_u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443_u16
+    } else {
+        return Err(format!(
+            "disallowed URL scheme '{scheme}': only http/https endpoints are permitted"
+        ));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid authority in URL '{raw_url}'"));
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return Err(format!("missing host in URL '{raw_url}'"));
+    }
+
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err(format!("unterminated IPv6 host in URL '{raw_url}'"));
+        };
+        if ipv6_host.is_empty() {
+            return Err(format!("empty IPv6 host in URL '{raw_url}'"));
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in URL '{raw_url}'"))?
+        } else {
+            return Err(format!("invalid host/port syntax in URL '{raw_url}'"));
+        };
+        Ok((format!("[{}]", ipv6_host.to_ascii_lowercase()), port))
+    } else {
+        let (host, port) = if let Some((h, port_str)) = hostport.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!("unbracketed IPv6 host in URL '{raw_url}'"));
+            }
+            let parsed_port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in URL '{raw_url}'"))?;
+            (h, parsed_port)
+        } else {
+            (hostport, default_port)
+        };
+        let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+        if normalized_host.is_empty() {
+            return Err(format!("missing host in URL '{raw_url}'"));
+        }
+        Ok((normalized_host, port))
+    }
+}
+
+fn host_matches_deny_rule(host: &str, port: u16, raw_rule: &str) -> bool {
+    let rule = raw_rule.trim().trim_end_matches('.').to_ascii_lowercase();
+    if rule.is_empty() {
+        return false;
+    }
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some(suffix) = rule.strip_prefix("*.") {
+        return bare_host == suffix || bare_host.ends_with(&format!(".{suffix}"));
+    }
+    if rule.starts_with('[') {
+        let with_port = format!("{host}:{port}");
+        return rule == host || rule == with_port;
+    }
+    if let Some((rule_host, rule_port)) = rule.rsplit_once(':')
+        && !rule_host.contains(':')
+        && rule_port.parse::<u16>().is_ok()
+    {
+        return format!("{bare_host}:{port}") == rule;
+    }
+    bare_host == rule
+}
+
+fn validate_outbound_endpoint_against_scope(
+    endpoint_url: &str,
+    scope: &ScopePolicy,
+    context: &str,
+) -> Result<(), String> {
+    let (host, port) = parse_http_endpoint_host_and_port(endpoint_url)?;
+    if scope
+        .deny_hosts()
+        .iter()
+        .any(|deny| host_matches_deny_rule(&host, port, deny))
+    {
+        return Err(format!(
+            "{context} target '{host}:{port}' matches workspace denylist"
+        ));
+    }
+    Ok(())
+}
+
+fn filter_alert_channels_for_scope(
+    channels: &[AlertChannelConfig],
+    scope: &ScopePolicy,
+) -> Vec<AlertChannelConfig> {
+    channels
+        .iter()
+        .filter(|ch| {
+            validate_outbound_endpoint_against_scope(&ch.endpoint_url, scope, "alert webhook")
+                .is_ok()
+        })
+        .cloned()
+        .collect()
+}
+
+async fn dispatch_alerts_for_findings(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    findings: &[FindingRecord],
+) -> Vec<AlertDeliveryRecord> {
+    if findings.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Some(ch_raw)) = store.get_kv("alert_channels_json") else {
+        return Vec::new();
+    };
+    let Ok(channels) = serde_json::from_str::<Vec<AlertChannelConfig>>(&ch_raw) else {
+        return Vec::new();
+    };
+    let permitted_channels = filter_alert_channels_for_scope(&channels, scope);
+    if permitted_channels.is_empty() {
+        return Vec::new();
+    }
+    let allow_local_webhook = scope.allow_loopback_lab();
+    let mut delivered = Vec::new();
+    for finding in findings {
+        let snap = AlertSnapshot {
+            title: finding.title.clone(),
+            severity: finding.severity.clone(),
+            vuln_class: finding.vuln_class.clone(),
+            asset: finding
+                .asset_id
+                .clone()
+                .unwrap_or_else(|| "workspace".to_string()),
+            summary: finding.summary.clone(),
+        };
+        let mut recs =
+            dispatch_matching_alerts(&permitted_channels, &snap, allow_local_webhook, store).await;
+        delivered.append(&mut recs);
+    }
+    delivered
+}
+
+fn parse_penta_alert_header_line(line: &str) -> Option<(String, String, String, String)> {
+    let rest = line.trim().strip_prefix("[Penta · ")?;
+    let (sev, after_sev) = rest.split_once("] ")?;
+    let (before_on, asset) = after_sev.rsplit_once(" on ")?;
+    let (title, vuln_class) = before_on
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))?;
+    Some((
+        sev.trim().to_ascii_lowercase(),
+        title.trim().to_string(),
+        vuln_class.trim().to_string(),
+        asset.trim().to_string(),
+    ))
+}
+
+fn reconstruct_alert_snapshot_from_delivery(
+    delivery: &AlertDeliveryRecord,
+    channel: &AlertChannelConfig,
+) -> AlertSnapshot {
+    let default_sev = if channel.min_severity.trim().is_empty() {
+        "high".to_string()
+    } else {
+        channel.min_severity.clone()
+    };
+
+    if let Ok(payload) = serde_json::from_str::<Value>(&delivery.payload_json) {
+        if let Some(finding_val) = payload.get("finding")
+            && let Ok(snap) = serde_json::from_value::<AlertSnapshot>(finding_val.clone())
+        {
+            return snap;
+        }
+        if let Some(embed) = payload.pointer("/embeds/0").and_then(Value::as_object) {
+            let title = embed
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Retried Penta Alert")
+                .to_string();
+            let summary = embed
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut severity = default_sev.clone();
+            let mut vuln_class = "retry".to_string();
+            let mut asset = "workspace".to_string();
+            if let Some(fields) = embed.get("fields").and_then(Value::as_array) {
+                for field in fields {
+                    let name = field
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let val = field
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if name.eq_ignore_ascii_case("severity") && !val.is_empty() {
+                        severity = val.to_ascii_lowercase();
+                    } else if name.eq_ignore_ascii_case("class") && !val.is_empty() {
+                        vuln_class = val.to_string();
+                    } else if name.eq_ignore_ascii_case("asset") && !val.is_empty() {
+                        asset = val.to_string();
+                    }
+                }
+            }
+            return AlertSnapshot {
+                title,
+                severity,
+                vuln_class,
+                asset,
+                summary,
+            };
+        }
+
+        let header_line = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|s| s.lines().next())
+            .or_else(|| payload.pointer("/markdown/title").and_then(Value::as_str))
+            .or_else(|| {
+                payload
+                    .pointer("/content/post/en_us/title")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                payload
+                    .pointer("/markdown/content")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.lines().next())
+                    .map(|s| s.trim_matches('*'))
+            });
+        if let Some(line) = header_line
+            && let Some((severity, title, vuln_class, asset)) = parse_penta_alert_header_line(line)
+        {
+            let summary = payload
+                .pointer("/blocks/0/text/text")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once('\n').map(|(_, tail)| tail.trim().to_string()))
+                .or_else(|| {
+                    payload.get("text").and_then(Value::as_str).and_then(|s| {
+                        s.split_once("\n\n")
+                            .map(|(_, tail)| tail.trim().to_string())
+                    })
+                })
+                .unwrap_or_else(|| format!("Retried alert delivery #{}.", delivery.id));
+            return AlertSnapshot {
+                title,
+                severity,
+                vuln_class,
+                asset,
+                summary,
+            };
+        }
+    }
+
+    AlertSnapshot {
+        title: format!("Retried Alert Delivery #{}", delivery.id),
+        severity: default_sev,
+        vuln_class: "retry".to_string(),
+        asset: "workspace".to_string(),
+        summary: format!(
+            "Retry of alert delivery #{} for channel '{}'.",
+            delivery.id, channel.name
+        ),
+    }
+}
+
+async fn retry_alert_delivery(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    delivery_id: i64,
+) -> Result<AlertDeliveryRecord, String> {
+    let deliveries = store
+        .list_alert_deliveries(MAX_IPC_LIST_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let delivery = deliveries
+        .into_iter()
+        .find(|d| d.id == delivery_id)
+        .ok_or_else(|| format!("alert delivery #{delivery_id} not found"))?;
+
+    let raw_channels = store
+        .get_kv("alert_channels_json")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no configured alert channels found".to_string())?;
+    let channels: Vec<AlertChannelConfig> =
+        serde_json::from_str(&raw_channels).map_err(|e| e.to_string())?;
+    let channel = channels
+        .into_iter()
+        .find(|ch| ch.id == delivery.channel_id)
+        .ok_or_else(|| {
+            format!(
+                "configured alert channel '{}' for delivery #{delivery_id} not found",
+                delivery.channel_id
+            )
+        })?;
+
+    validate_outbound_endpoint_against_scope(&channel.endpoint_url, scope, "alert webhook")?;
+    let snapshot = reconstruct_alert_snapshot_from_delivery(&delivery, &channel);
+    let rec = dispatch_alert_channel(&channel, &snapshot, scope.allow_loopback_lab(), store).await;
+    Ok(rec)
+}
+
+fn prepare_remote_mcp_server_for_scope(
+    mut server: RemoteMcpServerConfig,
+    scope: &ScopePolicy,
+    active_call: bool,
+) -> Result<RemoteMcpServerConfig, String> {
+    if active_call && scope.passive_only_lock() {
+        return Err(
+            "passive_only_lock is active (NIST SP 800-82 safety lock): remote MCP tool invocation denied"
+                .to_string(),
+        );
+    }
+    validate_outbound_endpoint_against_scope(&server.endpoint_url, scope, "remote MCP server")?;
+    server.allow_local &= scope.allow_loopback_lab();
+    Ok(server)
+}
+
+fn validate_lab_assessment_target(
+    scope: &ScopePolicy,
+    active_lab_addr: Option<SocketAddr>,
+    base_url: &str,
+    scope_host: &str,
+) -> Result<(String, ScopePolicy), String> {
+    if scope.passive_only_lock() {
+        return Err(
+            "passive_only_lock is active (NIST SP 800-82 safety lock): active lab assessment denied"
+                .to_string(),
+        );
+    }
+    let lab_addr = active_lab_addr.ok_or_else(|| {
+        "start the local Practice Lab before running a lab assessment".to_string()
+    })?;
+    if !lab_addr.ip().is_loopback() {
+        return Err("refused non-loopback lab address".to_string());
+    }
+
+    let expected_base_url = format!("http://{lab_addr}");
+    let expected_addr = lab_addr.to_string();
+    let expected_ip = lab_addr.ip().to_string();
+
+    let normalized_base_url = base_url.trim().trim_end_matches('/');
+    if !normalized_base_url.eq_ignore_ascii_case(&expected_base_url) {
+        return Err(format!(
+            "lab assessment target '{base_url}' does not match running loopback lab '{expected_base_url}'"
+        ));
+    }
+
+    let normalized_scope_host = scope_host.trim();
+    if !normalized_scope_host.eq_ignore_ascii_case(&expected_addr)
+        && !normalized_scope_host.eq_ignore_ascii_case(&expected_ip)
+    {
+        return Err(format!(
+            "lab assessment scope_host '{scope_host}' does not match running loopback lab '{expected_addr}'"
+        ));
+    }
+
+    validate_outbound_endpoint_against_scope(&expected_base_url, scope, "lab assessment")?;
+    let policy = ScopePolicy::new(vec![expected_addr], scope.deny_hosts().to_vec(), true)
+        .with_passive_only_lock(scope.passive_only_lock());
+    match policy.evaluate_url(&expected_base_url, ActionRisk::Active) {
+        PolicyDecision::Allow => Ok((expected_base_url, policy)),
+        PolicyDecision::RequireApproval { reason } | PolicyDecision::Deny { reason } => Err(reason),
+    }
+}
+
+fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
+    raw_yaml.lines().any(|line| {
+        let no_comment = line.split('#').next().unwrap_or("");
+        let Some((key, val)) = no_comment.split_once(':') else {
+            return false;
+        };
+        key.trim() == "passive_only_lock" && val.trim().eq_ignore_ascii_case("true")
+    })
+}
+
+fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
+    let layout = WorkspaceLayout::from_root(workspace_dir);
+    if !layout.config_file.is_file() {
+        return ScopePolicy::default();
+    }
+    let Ok(manifest) = load_manifest(&layout) else {
+        eprintln!(
+            "failed to load workspace manifest '{}'; falling back to fail-closed empty scope",
+            layout.config_file.display()
+        );
+        return ScopePolicy::default();
+    };
+    let passive_lock = std::fs::read_to_string(&layout.config_file)
+        .map(|raw| yaml_requests_passive_only_lock(&raw))
+        .unwrap_or(false);
+    ScopePolicy::new(
+        manifest.scope.allow,
+        manifest.scope.deny,
+        manifest.scope.allow_loopback_lab,
+    )
+    .with_passive_only_lock(passive_lock)
+}
+
+fn rebuild_scope_preserving_safety(
+    current: &ScopePolicy,
+    allow_hosts: Vec<String>,
+    deny_hosts: Vec<String>,
+    allow_loopback_lab: bool,
+) -> ScopePolicy {
+    let clean_allow: Vec<String> = allow_hosts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let clean_deny: Vec<String> = deny_hosts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab)
+        .with_passive_only_lock(current.passive_only_lock())
+}
+
+fn scope_for_lab_session(current: &ScopePolicy, lab_scope_host: String) -> ScopePolicy {
+    ScopePolicy::new(vec![lab_scope_host], current.deny_hosts().to_vec(), true)
+        .with_passive_only_lock(current.passive_only_lock())
+}
 
 #[derive(Debug)]
 struct PtyEntry {
@@ -205,17 +1704,15 @@ async fn update_scope_config(
     deny_hosts: Vec<String>,
     allow_loopback_lab: bool,
 ) -> Result<(), String> {
-    let clean_allow: Vec<String> = allow_hosts
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let clean_deny: Vec<String> = deny_hosts
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    *state.scope.lock().await = ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab);
+    {
+        let mut scope_guard = state.scope.lock().await;
+        *scope_guard = rebuild_scope_preserving_safety(
+            &scope_guard,
+            allow_hosts,
+            deny_hosts,
+            allow_loopback_lab,
+        );
+    }
     state.bus.publish(
         Actor::Operator,
         EventKind::AssetUpdated,
@@ -238,6 +1735,7 @@ fn load_notes(state: tauri::State<'_, Arc<DesktopState>>) -> Result<String, Stri
 
 #[tauri::command]
 fn save_notes(state: tauri::State<'_, Arc<DesktopState>>, content: String) -> Result<(), String> {
+    validate_workspace_file_size(content.len())?;
     let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
     root.write_bytes("notes.md", content.as_bytes())
         .map_err(|e| e.to_string())
@@ -400,6 +1898,121 @@ fn load_finding_original_request(
     (headers, body)
 }
 
+fn build_retest_evidence_blob(resp: &ReplayResponse) -> Vec<u8> {
+    let payload = json!({
+        "traffic_id": resp.traffic_id,
+        "status_code": resp.status_code,
+        "duration_ms": resp.duration_ms,
+        "headers": resp.headers,
+        "body_utf8": resp.body_utf8,
+    });
+    let rendered =
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| resp.body_utf8.clone());
+    redact_export_payload(&rendered).into_bytes()
+}
+
+fn finding_target_matches_url(finding: Option<&FindingRecord>, url: &str) -> bool {
+    let Ok((url_host, url_port)) = parse_http_endpoint_host_and_port(url) else {
+        return false;
+    };
+    let Some(asset_id) = finding.and_then(|f| f.asset_id.as_deref()) else {
+        return true;
+    };
+    let Some(rest) = asset_id.strip_prefix("origin:") else {
+        return true;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.contains("://") {
+        if let Ok((asset_host, asset_port)) = parse_http_endpoint_host_and_port(rest) {
+            return asset_host == url_host && asset_port == url_port;
+        }
+        return false;
+    }
+    host_matches_deny_rule(&url_host, url_port, rest)
+}
+
+fn select_retest_vault_role(
+    finding: Option<&FindingRecord>,
+    explicit_role: Option<&str>,
+) -> Vec<AuthRole> {
+    if let Some(raw_role) = explicit_role.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = parse_auth_role(raw_role)
+    {
+        return vec![parsed];
+    }
+
+    let mut preferred = Vec::new();
+    if let Some(f) = finding {
+        let haystack = format!(
+            "{} {} {}",
+            f.title,
+            f.summary,
+            f.poc_script.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if haystack.contains("usera") || haystack.contains("user_a") {
+            preferred.push(AuthRole::UserA);
+        }
+        if haystack.contains("userb") || haystack.contains("user_b") {
+            preferred.push(AuthRole::UserB);
+        }
+        if haystack.contains("admin") {
+            preferred.push(AuthRole::Admin);
+        }
+    }
+    for fallback in [AuthRole::UserA, AuthRole::UserB, AuthRole::Admin] {
+        if !preferred.contains(&fallback) {
+            preferred.push(fallback);
+        }
+    }
+    preferred
+}
+
+fn inject_retest_vault_role_header(
+    headers: &mut BTreeMap<String, String>,
+    vault: &CredentialVault,
+    scope: &ScopePolicy,
+    url: &str,
+    finding: Option<&FindingRecord>,
+    explicit_role: Option<&str>,
+) -> Option<AuthRole> {
+    if !matches!(
+        scope.evaluate_url(url, ActionRisk::Active),
+        PolicyDecision::Allow
+    ) {
+        return None;
+    }
+    if !finding_target_matches_url(finding, url) {
+        return None;
+    }
+
+    let candidates = select_retest_vault_role(finding, explicit_role);
+    let force_override = explicit_role.is_some_and(|r| !r.trim().is_empty());
+
+    for role in candidates {
+        if role == AuthRole::Anon {
+            continue;
+        }
+        if let Ok((hdr_name, hdr_val)) = vault.header_for_role(role) {
+            let already_present = headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&hdr_name));
+            if already_present && !force_override {
+                return None;
+            }
+            if force_override {
+                headers.retain(|k, _| !k.eq_ignore_ascii_case(&hdr_name));
+            }
+            headers.insert(hdr_name, hdr_val);
+            return Some(role);
+        }
+    }
+    None
+}
+
 const fn honeytoken_kind_to_str(kind: penta_protect::HoneytokenKind) -> &'static str {
     match kind {
         penta_protect::HoneytokenKind::GenericCanary => "generic_canary",
@@ -526,7 +2139,10 @@ async fn start_lab_session(
     let base_url = lab.base_url();
     let scope_host = lab.addr.to_string();
 
-    *state.scope.lock().await = ScopePolicy::new(vec![scope_host.clone()], vec![], true);
+    {
+        let mut scope_guard = state.scope.lock().await;
+        *scope_guard = scope_for_lab_session(&scope_guard, scope_host.clone());
+    }
 
     // Seed default lab credentials into AES-256-GCM vault
     {
@@ -584,9 +2200,11 @@ async fn start_proxy_session(
     state: tauri::State<'_, Arc<DesktopState>>,
     listen_addr: Option<String>,
 ) -> Result<ProxyLaunchResult, String> {
+    let raw_addr = listen_addr.unwrap_or_else(|| "127.0.0.1:8788".to_string());
+    let validated_addr = validate_loopback_listen_addr(&raw_addr)?;
     let policy = state.scope.lock().await.clone();
     let cfg = ProxyConfig {
-        listen_addr: listen_addr.unwrap_or_else(|| "127.0.0.1:8788".to_string()),
+        listen_addr: validated_addr.to_string(),
         ..ProxyConfig::default()
     };
     let running = start_proxy(
@@ -715,11 +2333,48 @@ async fn delete_rewrite_rule(
 
 #[tauri::command]
 async fn run_lab_assessment(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     base_url: String,
     scope_host: String,
 ) -> Result<AssessmentReport, String> {
-    let policy = ScopePolicy::new(vec![scope_host], vec![], true);
+    let run_id = format!("lab-assessment-{}", now_ms());
+    let scope = state.scope.lock().await.clone();
+    let active_lab_addr = state.active_lab.lock().await.as_ref().map(|lab| lab.addr);
+    let (lab_base_url, policy) =
+        match validate_lab_assessment_target(&scope, active_lab_addr, &base_url, &scope_host) {
+            Ok(v) => v,
+            Err(err) => {
+                emit_agent_stream(
+                    &app,
+                    &AgentStreamPayload {
+                        run_id,
+                        kind: "error".to_string(),
+                        delta: None,
+                        tool_name: Some("lab_assessment".to_string()),
+                        summary: None,
+                        error: Some(sanitize_stream_text(&err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                        provider: Some("lab".to_string()),
+                    },
+                );
+                return Err(err);
+            }
+        };
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("lab_assessment".to_string()),
+            summary: Some(sanitize_stream_text(
+                &format!("Starting two-phase assessment against {lab_base_url}"),
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some("lab".to_string()),
+        },
+    );
     let vault = state.vault.lock().await.clone();
 
     let proxy_url = state
@@ -735,9 +2390,9 @@ async fn run_lab_assessment(
         &ExplorationNode {
             id: "goal:assessment".to_string(),
             kind: ExplorationKind::Goal,
-            title: format!("Assess {base_url}"),
+            title: format!("Assess {lab_base_url}"),
             status: ExplorationStatus::Running,
-            asset_anchor: Some(format!("origin:{base_url}")),
+            asset_anchor: Some(format!("origin:{lab_base_url}")),
         },
         ts,
     );
@@ -747,7 +2402,7 @@ async fn run_lab_assessment(
             kind: ExplorationKind::Intent,
             title: "Phase 1 · Tier-0 HTTP Fingerprint".to_string(),
             status: ExplorationStatus::Completed,
-            asset_anchor: Some(format!("origin:{base_url}")),
+            asset_anchor: Some(format!("origin:{lab_base_url}")),
         },
         ts,
     );
@@ -755,8 +2410,8 @@ async fn run_lab_assessment(
         .store
         .add_exploration_edge("goal:assessment", "intent:tier0", "decompose");
 
-    let report = run_two_phase_assessment(
-        &base_url,
+    let report = match run_two_phase_assessment(
+        &lab_base_url,
         &policy,
         &state.store,
         &state.bus,
@@ -764,7 +2419,25 @@ async fn run_lab_assessment(
         None,
         proxy_url.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id,
+                    kind: "error".to_string(),
+                    delta: None,
+                    tool_name: Some("lab_assessment".to_string()),
+                    summary: None,
+                    error: Some(sanitize_stream_text(&err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                    provider: Some("lab".to_string()),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     for f in &report.verified_findings {
         let node_id = format!("finding:{}", f.id);
@@ -787,14 +2460,49 @@ async fn run_lab_assessment(
             id: "goal:assessment".to_string(),
             kind: ExplorationKind::Goal,
             title: format!(
-                "Assessed {base_url} ({} verified)",
+                "Assessed {lab_base_url} ({} verified)",
                 report.verified_findings.len()
             ),
             status: ExplorationStatus::Completed,
-            asset_anchor: Some(format!("origin:{base_url}")),
+            asset_anchor: Some(format!("origin:{lab_base_url}")),
         },
         now_ms(),
     );
+
+    if !report.verified_findings.is_empty() {
+        let dispatch_scope = state.scope.lock().await.clone();
+        let _ =
+            dispatch_alerts_for_findings(&state.store, &dispatch_scope, &report.verified_findings)
+                .await;
+    }
+
+    let summary_text = format!(
+        "Two-phase assessment finished against {lab_base_url}: {} verified finding(s).",
+        report.verified_findings.len()
+    );
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_end".to_string(),
+            delta: None,
+            tool_name: Some("lab_assessment".to_string()),
+            summary: Some(sanitize_stream_text(
+                &summary_text,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some("lab".to_string()),
+        },
+    );
+    for payload in chunk_agent_stream_tokens(
+        &run_id,
+        Some("lab"),
+        &summary_text,
+        MAX_AGENT_STREAM_CHUNK_CHARS,
+    ) {
+        emit_agent_stream(&app, &payload);
+    }
 
     Ok(report)
 }
@@ -802,6 +2510,7 @@ async fn run_lab_assessment(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_autonomous_agent(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     objective: String,
     provider: String,
@@ -850,6 +2559,82 @@ async fn run_autonomous_agent(
     let mut cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
     cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
 
+    let run_id = cfg.session_id.clone();
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("autonomous_loop".to_string()),
+            summary: Some(sanitize_stream_text(
+                &objective,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: Some(provider.clone()),
+        },
+    );
+
+    let mut bus_rx = state.bus.subscribe();
+    let stream_app = app.clone();
+    let stream_run_id = run_id.clone();
+    let stream_provider = provider.clone();
+    let stream_forwarder = tauri::async_runtime::spawn(async move {
+        while let Ok(ev) = bus_rx.recv().await {
+            let matches_session = ev
+                .payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|sid| sid == stream_run_id);
+            if !matches_session {
+                continue;
+            }
+            match ev.kind {
+                EventKind::AgentToolInvoked => {
+                    let tool_name = ev
+                        .payload
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    emit_agent_stream(
+                        &stream_app,
+                        &AgentStreamPayload {
+                            run_id: stream_run_id.clone(),
+                            kind: "tool_start".to_string(),
+                            delta: None,
+                            tool_name,
+                            summary: Some(sanitize_stream_text(
+                                &ev.summary,
+                                MAX_AGENT_STREAM_SUMMARY_CHARS,
+                            )),
+                            error: None,
+                            provider: Some(stream_provider.clone()),
+                        },
+                    );
+                }
+                EventKind::AgentTurnCompleted => {
+                    emit_agent_stream(
+                        &stream_app,
+                        &AgentStreamPayload {
+                            run_id: stream_run_id.clone(),
+                            kind: "tool_end".to_string(),
+                            delta: None,
+                            tool_name: Some("agent_turn".to_string()),
+                            summary: Some(sanitize_stream_text(
+                                &ev.summary,
+                                MAX_AGENT_STREAM_SUMMARY_CHARS,
+                            )),
+                            error: None,
+                            provider: Some(stream_provider.clone()),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
     let outcome = run_autonomous_loop(
         &pool,
         &cfg,
@@ -863,25 +2648,62 @@ async fn run_autonomous_agent(
     )
     .await
     .map_err(|e| e.to_string());
+    stream_forwarder.abort();
     state.llm_breakers.save_to_store(&state.store);
 
-    if let Ok(ref summary) = outcome
-        && !summary.verified_findings.is_empty()
-        && let Ok(Some(ch_raw)) = state.store.get_kv("alert_channels_json")
-        && let Ok(channels) = serde_json::from_str::<Vec<AlertChannelConfig>>(&ch_raw)
-    {
-        for finding in &summary.verified_findings {
-            let snap = AlertSnapshot {
-                title: finding.title.clone(),
-                severity: finding.severity.clone(),
-                vuln_class: finding.vuln_class.clone(),
-                asset: finding
-                    .asset_id
-                    .clone()
-                    .unwrap_or_else(|| "workspace".to_string()),
-                summary: finding.summary.clone(),
-            };
-            let _ = dispatch_matching_alerts(&channels, &snap, true, &state.store).await;
+    match &outcome {
+        Ok(summary) => {
+            if !summary.verified_findings.is_empty() {
+                let dispatch_scope = state.scope.lock().await.clone();
+                let _ = dispatch_alerts_for_findings(
+                    &state.store,
+                    &dispatch_scope,
+                    &summary.verified_findings,
+                )
+                .await;
+            }
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id: run_id.clone(),
+                    kind: "tool_end".to_string(),
+                    delta: None,
+                    tool_name: Some("autonomous_loop".to_string()),
+                    summary: Some(sanitize_stream_text(
+                        &format!(
+                            "Completed {} turn(s), {} tool call(s), {} verified finding(s).",
+                            summary.turns_executed,
+                            summary.tool_calls_executed,
+                            summary.verified_findings.len()
+                        ),
+                        MAX_AGENT_STREAM_SUMMARY_CHARS,
+                    )),
+                    error: None,
+                    provider: Some(provider.clone()),
+                },
+            );
+            for payload in chunk_agent_stream_tokens(
+                &run_id,
+                Some(&provider),
+                &summary.final_answer,
+                MAX_AGENT_STREAM_CHUNK_CHARS,
+            ) {
+                emit_agent_stream(&app, &payload);
+            }
+        }
+        Err(err) => {
+            emit_agent_stream(
+                &app,
+                &AgentStreamPayload {
+                    run_id,
+                    kind: "error".to_string(),
+                    delta: None,
+                    tool_name: Some("autonomous_loop".to_string()),
+                    summary: None,
+                    error: Some(sanitize_stream_text(err, MAX_AGENT_STREAM_SUMMARY_CHARS)),
+                    provider: Some(provider),
+                },
+            );
         }
     }
     outcome
@@ -1022,6 +2844,7 @@ async fn pty_ensure(
                 existed: true,
             });
         }
+        validate_pty_session_capacity(sessions.len())?;
     }
 
     let proxy_url = state
@@ -1044,7 +2867,23 @@ async fn pty_ensure(
         session,
         scrollback: Arc::clone(&scrollback),
     };
-    state.pty_sessions.lock().await.insert(sid.clone(), entry);
+    {
+        let mut sessions = state.pty_sessions.lock().await;
+        if let Some(existing) = sessions.get(&sid) {
+            if let (Some(c), Some(r)) = (cols, rows) {
+                let _ = existing.session.resize(c, r);
+            }
+            let buf = existing.scrollback.lock().await;
+            let replay_utf8 = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(PtyEnsurePayload {
+                session_id: sid,
+                replay_utf8,
+                existed: true,
+            });
+        }
+        validate_pty_session_capacity(sessions.len())?;
+        sessions.insert(sid.clone(), entry);
+    }
 
     let emit_sid = sid.clone();
     tokio::spawn(async move {
@@ -1112,6 +2951,7 @@ async fn pty_write(
     session_id: Option<String>,
     data: String,
 ) -> Result<(), String> {
+    validate_pty_write_size(data.len())?;
     let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
     let guard = state.pty_sessions.lock().await;
     let pty = guard
@@ -1128,6 +2968,7 @@ async fn pty_paste_for_review(
     session_id: Option<String>,
     command: String,
 ) -> Result<(), String> {
+    validate_pty_write_size(command.len())?;
     let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
     let guard = state.pty_sessions.lock().await;
     let pty = guard
@@ -1236,7 +3077,11 @@ fn list_traffic(
     state: tauri::State<'_, Arc<DesktopState>>,
     limit: usize,
 ) -> Result<Vec<TrafficDetailPayload>, String> {
-    let records = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
+    let clamped = clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT);
+    let records = state
+        .store
+        .list_traffic(clamped)
+        .map_err(|e| e.to_string())?;
     Ok(records
         .into_iter()
         .map(|record| {
@@ -1285,7 +3130,7 @@ fn search_traffic_fts(
 ) -> Result<Vec<TrafficSearchHit>, String> {
     state
         .store
-        .search_traffic_fts(&query, limit)
+        .search_traffic_fts(&query, clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -1296,7 +3141,7 @@ fn list_ws_frames(
 ) -> Result<Vec<WebSocketFrameRecord>, String> {
     state
         .store
-        .list_ws_frames(None, limit)
+        .list_ws_frames(None, clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -1305,7 +3150,10 @@ fn export_traffic_har_json(
     state: tauri::State<'_, Arc<DesktopState>>,
     limit: usize,
 ) -> Result<String, String> {
-    let records = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
+    let records = state
+        .store
+        .list_traffic(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
+        .map_err(|e| e.to_string())?;
     let har = export_traffic_har(&records, Some(&state.blobs));
     let raw = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
     Ok(redact_export_payload(&raw))
@@ -1558,9 +3406,25 @@ async fn retest_finding(
     finding_id: String,
     method: String,
     url: String,
+    role: Option<String>,
 ) -> Result<FindingRetestRecord, String> {
     let scope = state.scope.lock().await.clone();
-    let (headers, body) = load_finding_original_request(&state.store, &state.blobs, &finding_id);
+    let vault = state.vault.lock().await.clone();
+    let finding = state
+        .store
+        .list_findings()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|f| f.id == finding_id));
+    let (mut headers, body) =
+        load_finding_original_request(&state.store, &state.blobs, &finding_id);
+    let _ = inject_retest_vault_role_header(
+        &mut headers,
+        &vault,
+        &scope,
+        &url,
+        finding.as_ref(),
+        role.as_deref(),
+    );
     let req = ReplayRequest {
         method,
         url,
@@ -1580,7 +3444,8 @@ async fn retest_finding(
         Ok(resp) => {
             let (verdict_str, summary_str) =
                 classify_retest_status(resp.status_code, resp.body_utf8.len(), resp.duration_ms);
-            let blob_hash = state.blobs.put(resp.body_utf8.as_bytes()).ok();
+            let evidence_bytes = build_retest_evidence_blob(&resp);
+            let blob_hash = state.blobs.put(&evidence_bytes).ok();
             (
                 verdict_str.to_string(),
                 Some(resp.status_code),
@@ -1634,7 +3499,11 @@ fn search_knowledge_base(
     framework: Option<String>,
     limit: Option<usize>,
 ) -> Vec<KnowledgeEntry> {
-    search_knowledge(&query, framework.as_deref(), limit.unwrap_or(20))
+    search_knowledge(
+        &query,
+        framework.as_deref(),
+        clamp_ipc_limit(limit.unwrap_or(20), MAX_IPC_LIST_LIMIT),
+    )
 }
 
 #[tauri::command]
@@ -1653,6 +3522,7 @@ fn save_playbook_skill_cmd(
 
 #[tauri::command]
 async fn ask_side_question_cmd(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     question: String,
     provider: Option<String>,
@@ -1660,6 +3530,8 @@ async fn ask_side_question_cmd(
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<SideQuestionResponse, String> {
+    let run_id = format!("side-question-{}", now_ms());
+    let provider_label = provider.clone();
     let scope = state.scope.lock().await.clone();
     let profile = match (provider, base_url, model) {
         (Some(p), Some(url), Some(m)) if !url.trim().is_empty() && !m.trim().is_empty() => {
@@ -1677,7 +3549,46 @@ async fn ask_side_question_cmd(
         }
         _ => None,
     };
-    Ok(answer_side_question(&question, &state.store, &scope, profile, api_key).await)
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_start".to_string(),
+            delta: None,
+            tool_name: Some("side_question".to_string()),
+            summary: Some(sanitize_stream_text(
+                &question,
+                MAX_AGENT_STREAM_SUMMARY_CHARS,
+            )),
+            error: None,
+            provider: provider_label.clone(),
+        },
+    );
+    let response = answer_side_question(&question, &state.store, &scope, profile, api_key).await;
+    emit_agent_stream(
+        &app,
+        &AgentStreamPayload {
+            run_id: run_id.clone(),
+            kind: "tool_end".to_string(),
+            delta: None,
+            tool_name: Some("side_question".to_string()),
+            summary: Some(format!(
+                "Snapshot analyzed ({} findings, {} traffic, {} coverage).",
+                response.findings_count, response.traffic_count, response.coverage_count
+            )),
+            error: None,
+            provider: provider_label.clone(),
+        },
+    );
+    for payload in chunk_agent_stream_tokens(
+        &run_id,
+        provider_label.as_deref(),
+        &response.answer,
+        MAX_AGENT_STREAM_CHUNK_CHARS,
+    ) {
+        emit_agent_stream(&app, &payload);
+    }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -1715,10 +3626,19 @@ fn list_llm_breaker_status(
     state.llm_breakers.snapshot(&profile_ids, now_ms())
 }
 
+fn reset_and_persist_llm_breaker(
+    breakers: &BreakerRegistry,
+    store: &WorkspaceStore,
+    profile_id: &str,
+) -> bool {
+    breakers.reset(profile_id);
+    breakers.save_to_store(store);
+    true
+}
+
 #[tauri::command]
 fn reset_llm_breaker(state: tauri::State<'_, Arc<DesktopState>>, profile_id: String) -> bool {
-    state.llm_breakers.reset(&profile_id);
-    true
+    reset_and_persist_llm_breaker(&state.llm_breakers, &state.store, &profile_id)
 }
 
 #[tauri::command]
@@ -1776,7 +3696,8 @@ async fn start_socks5_session(
     }
     let scope = Arc::new(state.scope.lock().await.clone());
     let addr = listen_addr.unwrap_or_else(|| "127.0.0.1:10808".to_string());
-    let running = start_socks5_proxy(&addr, scope, state.bus.clone())
+    let validated_addr = validate_loopback_listen_addr(&addr)?;
+    let running = start_socks5_proxy(&validated_addr.to_string(), scope, state.bus.clone())
         .await
         .map_err(|e| e.to_string())?;
     let payload = Socks5StatusPayload {
@@ -1832,9 +3753,12 @@ fn save_remote_mcp_servers(
 
 #[tauri::command]
 async fn probe_remote_mcp_server_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
     server: RemoteMcpServerConfig,
 ) -> Result<RemoteMcpProbeResult, String> {
-    probe_remote_mcp_tools(&server)
+    let scope = state.scope.lock().await.clone();
+    let clamped = prepare_remote_mcp_server_for_scope(server, &scope, false)?;
+    probe_remote_mcp_tools(&clamped)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1939,6 +3863,34 @@ fn list_luau_hooks_cmd(
     state.store.list_luau_hooks().map_err(|e| e.to_string())
 }
 
+fn upsert_luau_hook_versioned(
+    store: &WorkspaceStore,
+    id: String,
+    name: String,
+    phase: String,
+    enabled: bool,
+    script: String,
+) -> Result<LuauHookRecord, String> {
+    let existing_version = store
+        .list_luau_hooks()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|h| h.id == id)
+        .map(|h| h.version);
+    let version = existing_version.map_or(1, |v| v.saturating_add(1));
+    let rec = LuauHookRecord {
+        id,
+        name,
+        phase,
+        enabled,
+        version,
+        script,
+        updated_at_ms: now_ms(),
+    };
+    store.upsert_luau_hook(&rec).map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
 #[tauri::command]
 fn upsert_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -1948,20 +3900,7 @@ fn upsert_luau_hook_cmd(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
-    let rec = LuauHookRecord {
-        id,
-        name,
-        phase,
-        enabled,
-        version: 1,
-        script,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_luau_hook(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+    upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)
 }
 
 #[tauri::command]
@@ -1979,7 +3918,7 @@ fn list_sse_events_cmd(
 ) -> Result<Vec<SseEventRecord>, String> {
     state
         .store
-        .list_sse_events(limit)
+        .list_sse_events(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -2037,7 +3976,7 @@ fn list_command_audits_cmd(
 ) -> Result<Vec<CommandAuditRecord>, String> {
     state
         .store
-        .list_command_audits(limit)
+        .list_command_audits(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -2048,6 +3987,8 @@ async fn dispatch_alert_channel_cmd(
     title: Option<String>,
     summary: Option<String>,
 ) -> Result<AlertDeliveryRecord, String> {
+    let scope = state.scope.lock().await.clone();
+    validate_outbound_endpoint_against_scope(&channel.endpoint_url, &scope, "alert webhook")?;
     let snap = AlertSnapshot {
         title: title.unwrap_or_else(|| "Penta Test Alert".to_string()),
         severity: if channel.min_severity.is_empty() {
@@ -2061,7 +4002,8 @@ async fn dispatch_alert_channel_cmd(
             "Live alert delivery check from Penta Security Workbench.".to_string()
         }),
     };
-    let rec = dispatch_alert_channel(&channel, &snap, true, &state.store).await;
+    let rec =
+        dispatch_alert_channel(&channel, &snap, scope.allow_loopback_lab(), &state.store).await;
     Ok(rec)
 }
 
@@ -2072,8 +4014,17 @@ fn list_alert_deliveries_cmd(
 ) -> Result<Vec<AlertDeliveryRecord>, String> {
     state
         .store
-        .list_alert_deliveries(limit)
+        .list_alert_deliveries(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn retry_alert_delivery_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    delivery_id: i64,
+) -> Result<AlertDeliveryRecord, String> {
+    let scope = state.scope.lock().await.clone();
+    retry_alert_delivery(&state.store, &scope, delivery_id).await
 }
 
 #[tauri::command]
@@ -2111,6 +4062,35 @@ fn list_finding_evidence_cmd(
         .map_err(|e| e.to_string())
 }
 
+fn upsert_finding_triage_preserving_fingerprint(
+    store: &WorkspaceStore,
+    finding_id: String,
+    poe_level: String,
+    triage_status: String,
+    verification_note: String,
+) -> Result<FindingTriageRecord, String> {
+    let existing_fp = store
+        .list_finding_triages()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|t| t.finding_id == finding_id)
+        .map(|t| t.fingerprint)
+        .filter(|fp| !fp.is_empty())
+        .unwrap_or_default();
+    let rec = FindingTriageRecord {
+        finding_id,
+        fingerprint: existing_fp,
+        poe_level,
+        triage_status,
+        verification_note,
+        updated_at_ms: now_ms(),
+    };
+    store
+        .upsert_finding_triage(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
 #[tauri::command]
 fn upsert_finding_triage_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -2119,19 +4099,13 @@ fn upsert_finding_triage_cmd(
     triage_status: String,
     verification_note: String,
 ) -> Result<FindingTriageRecord, String> {
-    let rec = FindingTriageRecord {
+    upsert_finding_triage_preserving_fingerprint(
+        &state.store,
         finding_id,
-        fingerprint: String::new(),
         poe_level,
         triage_status,
         verification_note,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_finding_triage(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+    )
 }
 
 #[tauri::command]
@@ -2185,29 +4159,41 @@ fn list_passive_alerts_cmd(
 ) -> Result<Vec<PassiveAlertRecord>, String> {
     state
         .store
-        .list_passive_alerts(limit)
+        .list_passive_alerts(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn promote_passive_alert_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
+fn promote_passive_alert_in_store(
+    store: &WorkspaceStore,
     alert_id: i64,
-) -> Result<FindingRecord, String> {
-    let alerts = state
-        .store
-        .list_passive_alerts(500)
+) -> Result<(FindingRecord, bool), String> {
+    let alerts = store
+        .list_passive_alerts(MAX_IPC_LIST_LIMIT)
         .map_err(|e| e.to_string())?;
     let alert = alerts
         .into_iter()
         .find(|a| a.id == alert_id)
         .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
+    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
+
+    if let Some(existing_fid) = store
+        .find_finding_by_fingerprint(&fp)
+        .map_err(|e| e.to_string())?
+        && let Some(existing_finding) = store
+            .list_findings()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|f| f.id == existing_fid)
+    {
+        let _ = store.mark_passive_alert_promoted(alert_id, &existing_finding.id);
+        return Ok((existing_finding, false));
+    }
+
     let fid = format!(
         "passive-{}-{}",
         alert.rule_id.to_ascii_lowercase(),
         alert.id
     );
-    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
     let rec = FindingRecord {
         id: fid.clone(),
         title: alert.title.clone(),
@@ -2220,11 +4206,8 @@ fn promote_passive_alert_cmd(
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    state
-        .store
-        .upsert_finding(&rec)
-        .map_err(|e| e.to_string())?;
-    let _ = state.store.upsert_finding_triage(&FindingTriageRecord {
+    store.upsert_finding(&rec).map_err(|e| e.to_string())?;
+    let _ = store.upsert_finding_triage(&FindingTriageRecord {
         finding_id: fid.clone(),
         fingerprint: fp,
         poe_level: "L2".to_string(),
@@ -2233,7 +4216,7 @@ fn promote_passive_alert_cmd(
         updated_at_ms: now_ms(),
     });
     if let Some(tid) = alert.traffic_id {
-        let _ = state.store.bind_finding_evidence(&FindingEvidenceRecord {
+        let _ = store.bind_finding_evidence(&FindingEvidenceRecord {
             id: 0,
             finding_id: fid.clone(),
             traffic_id: tid,
@@ -2242,7 +4225,22 @@ fn promote_passive_alert_cmd(
             created_at_ms: now_ms(),
         });
     }
-    let _ = state.store.mark_passive_alert_promoted(alert_id, &fid);
+    let _ = store.mark_passive_alert_promoted(alert_id, &fid);
+    Ok((rec, true))
+}
+
+#[tauri::command]
+async fn promote_passive_alert_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    alert_id: i64,
+) -> Result<FindingRecord, String> {
+    let (rec, created) = promote_passive_alert_in_store(&state.store, alert_id)?;
+    if created {
+        let dispatch_scope = state.scope.lock().await.clone();
+        let _ =
+            dispatch_alerts_for_findings(&state.store, &dispatch_scope, std::slice::from_ref(&rec))
+                .await;
+    }
     Ok(rec)
 }
 
@@ -2297,27 +4295,9 @@ pub struct WorkspaceFileEntry {
 #[tauri::command]
 fn list_workspace_files_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
+    subpath: Option<String>,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&state.workspace_dir) else {
-        return Ok(out);
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".db") || name.ends_with("-wal") || name.ends_with("-shm") {
-            continue;
-        }
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-        let bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
-        out.push(WorkspaceFileEntry {
-            path: name,
-            is_dir,
-            bytes,
-        });
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    list_workspace_files_in_dir(&state.workspace_dir, subpath.as_deref())
 }
 
 #[tauri::command]
@@ -2325,8 +4305,9 @@ fn read_workspace_file_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     rel_path: String,
 ) -> Result<String, String> {
+    let clean_rel = validate_workspace_user_rel_path(&rel_path)?;
     let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
-    root.read_to_string(&rel_path).map_err(|e| e.to_string())
+    root.read_to_string(&clean_rel).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2335,8 +4316,10 @@ fn write_workspace_file_cmd(
     rel_path: String,
     content: String,
 ) -> Result<bool, String> {
+    let clean_rel = validate_workspace_user_rel_path(&rel_path)?;
+    validate_workspace_file_size(content.len())?;
     let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
-    root.write_bytes(&rel_path, content.as_bytes())
+    root.write_bytes(&clean_rel, content.as_bytes())
         .map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -2346,15 +4329,7 @@ fn delete_workspace_file_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     rel_path: String,
 ) -> Result<bool, String> {
-    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.ends_with(".db") {
-        return Err("refused unsafe workspace path".to_string());
-    }
-    let full = state.workspace_dir.join(&rel_path);
-    if full.is_file() {
-        std::fs::remove_file(full).map_err(|e| e.to_string())?;
-        return Ok(true);
-    }
-    Ok(false)
+    delete_workspace_user_file(&state.workspace_dir, &rel_path)
 }
 
 #[tauri::command]
@@ -2397,13 +4372,25 @@ fn compute_text_diff_cmd(left: String, right: String, ignore_whitespace: bool) -
 
 #[tauri::command]
 async fn call_remote_mcp_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
     server: RemoteMcpServerConfig,
     tool_name: String,
     arguments: Value,
 ) -> Result<RemoteMcpCallResult, String> {
-    call_remote_mcp_tool(&server, &tool_name, &arguments)
+    let scope = state.scope.lock().await.clone();
+    let clamped = prepare_remote_mcp_server_for_scope(server, &scope, true)?;
+    call_remote_mcp_tool(&clamped, &tool_name, &arguments)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SeverityBreakdown {
+    pub critical: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub info: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -2411,6 +4398,7 @@ pub struct WorkspaceAnalyticsPayload {
     pub traffic_count: usize,
     pub findings_total: usize,
     pub findings_verified: usize,
+    pub findings_by_severity: SeverityBreakdown,
     pub passive_alerts_count: usize,
     pub coverage_count: usize,
     pub hypotheses_open: usize,
@@ -2420,28 +4408,41 @@ pub struct WorkspaceAnalyticsPayload {
     pub command_audits_count: usize,
 }
 
-#[tauri::command]
-fn get_workspace_analytics_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<WorkspaceAnalyticsPayload, String> {
-    let traffic = state.store.list_traffic(1000).unwrap_or_default();
-    let findings = state.store.list_findings().unwrap_or_default();
+fn count_findings_by_severity(findings: &[FindingRecord]) -> SeverityBreakdown {
+    let mut counts = SeverityBreakdown::default();
+    for finding in findings {
+        match finding.severity.trim().to_ascii_lowercase().as_str() {
+            "critical" | "crit" => counts.critical += 1,
+            "high" => counts.high += 1,
+            "medium" | "med" => counts.medium += 1,
+            "low" => counts.low += 1,
+            _ => counts.info += 1,
+        }
+    }
+    counts
+}
+
+fn build_workspace_analytics(store: &WorkspaceStore) -> WorkspaceAnalyticsPayload {
+    let traffic = store.list_traffic(1000).unwrap_or_default();
+    let findings = store.list_findings().unwrap_or_default();
     let findings_verified = findings
         .iter()
         .filter(|f| f.status.eq_ignore_ascii_case("verified"))
         .count();
-    let passive = state.store.list_passive_alerts(500).unwrap_or_default();
-    let coverage = state.store.list_coverage_entries().unwrap_or_default();
-    let hyps = state.store.list_hypotheses().unwrap_or_default();
+    let findings_by_severity = count_findings_by_severity(&findings);
+    let passive = store.list_passive_alerts(500).unwrap_or_default();
+    let coverage = store.list_coverage_entries().unwrap_or_default();
+    let hyps = store.list_hypotheses().unwrap_or_default();
     let hypotheses_open = hyps.iter().filter(|h| h.status == "open").count();
-    let turns = state.store.list_all_llm_turns(500).unwrap_or_default();
+    let turns = store.list_all_llm_turns(500).unwrap_or_default();
     let llm_prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens).sum();
     let llm_completion_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
-    let audits = state.store.list_command_audits(500).unwrap_or_default();
-    Ok(WorkspaceAnalyticsPayload {
+    let audits = store.list_command_audits(500).unwrap_or_default();
+    WorkspaceAnalyticsPayload {
         traffic_count: traffic.len(),
         findings_total: findings.len(),
         findings_verified,
+        findings_by_severity,
         passive_alerts_count: passive.len(),
         coverage_count: coverage.len(),
         hypotheses_open,
@@ -2449,7 +4450,14 @@ fn get_workspace_analytics_cmd(
         llm_prompt_tokens,
         llm_completion_tokens,
         command_audits_count: audits.len(),
-    })
+    }
+}
+
+#[tauri::command]
+fn get_workspace_analytics_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<WorkspaceAnalyticsPayload, String> {
+    Ok(build_workspace_analytics(&state.store))
 }
 
 #[tauri::command]
@@ -2459,7 +4467,7 @@ fn list_llm_telemetry_cmd(
 ) -> Result<Vec<LlmTurnRecord>, String> {
     state
         .store
-        .list_all_llm_turns(limit)
+        .list_all_llm_turns(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -2541,7 +4549,10 @@ fn search_traffic_httpql_cmd(
     query: String,
     limit: usize,
 ) -> Result<Vec<i64>, String> {
-    let recs = state.store.list_traffic(limit).map_err(|e| e.to_string())?;
+    let recs = state
+        .store
+        .list_traffic(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
+        .map_err(|e| e.to_string())?;
     let anns = state
         .store
         .list_traffic_annotations()
@@ -2663,7 +4674,7 @@ fn list_oast_callbacks_cmd(
 ) -> Result<Vec<OastCallbackRecord>, String> {
     state
         .store
-        .list_oast_callbacks(limit)
+        .list_oast_callbacks(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
         .map_err(|e| e.to_string())
 }
 
@@ -2936,6 +4947,34 @@ async fn dry_run_custom_tool_cmd(
 }
 
 #[tauri::command]
+async fn execute_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    tool_name: String,
+    arguments: Option<Value>,
+    workspace_path: Option<String>,
+) -> Result<CustomToolExecutionResult, String> {
+    let scope = state.scope.lock().await.clone();
+    let pacer = state.pacer.lock().await.clone();
+    let proxy_url = state
+        .active_proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| format!("http://{}", p.addr));
+    let ctx = CustomToolExecContext {
+        workspace_dir: &state.workspace_dir,
+        store: &state.store,
+        blobs: &state.blobs,
+        bus: &state.bus,
+        scope: &scope,
+        pacer: &pacer,
+        proxy_url: proxy_url.as_deref(),
+    };
+    let args = arguments.unwrap_or_else(|| json!({}));
+    execute_custom_tool_in_workspace(&ctx, &tool_name, &args, workspace_path.as_deref()).await
+}
+
+#[tauri::command]
 fn export_workspace_archive_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<ArchiveSummary, String> {
@@ -2944,6 +4983,14 @@ fn export_workspace_archive_cmd(
         .workspace_dir
         .join(format!("penta-archive-{ts}.tar.gz"));
     export_workspace_archive(&state.workspace_dir, &out_path, ts).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_workspace_archive_cmd(
+    archive_path: String,
+    dest_dir: String,
+) -> Result<ArchiveSummary, String> {
+    restore_workspace_archive_safe(&archive_path, &dest_dir)
 }
 
 #[tauri::command]
@@ -3202,12 +5249,13 @@ pub fn run() {
         .flatten()
         .map(|s| NoiseProfile::from_str_lossy(&s))
         .unwrap_or(NoiseProfile::Balanced);
+    let init_scope = load_startup_scope_policy(&workspace_dir);
     let state = Arc::new(DesktopState {
         workspace_dir,
         store,
         blobs,
         bus: bus.clone(),
-        scope: Mutex::new(ScopePolicy::default()),
+        scope: Mutex::new(init_scope),
         vault: Mutex::new(CredentialVault::generate_ephemeral()),
         vault_roles: Mutex::new(Vec::new()),
         mentor: Mutex::new(MentorLens::new()),
@@ -3315,6 +5363,7 @@ pub fn run() {
             list_command_audits_cmd,
             dispatch_alert_channel_cmd,
             list_alert_deliveries_cmd,
+            retry_alert_delivery_cmd,
             bind_finding_evidence_cmd,
             list_finding_evidence_cmd,
             upsert_finding_triage_cmd,
@@ -3368,7 +5417,9 @@ pub fn run() {
             upsert_custom_tool_cmd,
             delete_custom_tool_cmd,
             dry_run_custom_tool_cmd,
+            execute_custom_tool_cmd,
             export_workspace_archive_cmd,
+            restore_workspace_archive_cmd,
             list_proxy_pool_cmd,
             upsert_proxy_pool_cmd,
             delete_proxy_pool_cmd,
@@ -3392,11 +5443,46 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlobStore, FindingRecord, PluginRegistry, TrafficRecord, UpsertCustomToolInput,
-        UpsertHypothesisInput, WorkspaceStore, build_fallback_registry, classify_retest_status,
-        honeytoken_record_to_row, honeytoken_row_to_record, list_domain_suites_cmd,
-        load_finding_original_request, redact_export_payload, resolve_registry_path,
+        AGENT_STREAM_EVENT, AgentStreamPayload, AlertChannelConfig, AlertDeliveryRecord, AuthRole,
+        BlobStore, BreakerRegistry, CredentialVault, CustomToolExecContext,
+        CustomToolExecutionResult, CustomToolRecord, EgressPacer, EventBus, FindingRecord,
+        FindingTriageRecord, MAX_CUSTOM_TOOL_OUTPUT_BYTES, MAX_IPC_LIST_LIMIT, MAX_PTY_SESSIONS,
+        MAX_PTY_WRITE_BYTES, MAX_WORKSPACE_FILE_BYTES, NoiseProfile, PassiveAlertRecord,
+        PluginRegistry, RemoteMcpServerConfig, ReplayResponse, ScopePolicy, SeverityBreakdown,
+        TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
+        build_fallback_registry, build_retest_evidence_blob, build_workspace_analytics,
+        cap_output_utf8, chunk_agent_stream_tokens, clamp_ipc_limit, classify_retest_status,
+        delete_workspace_user_file, dispatch_alerts_for_findings,
+        execute_custom_tool_in_workspace, export_workspace_archive,
+        filter_alert_channels_for_scope, honeytoken_record_to_row, honeytoken_row_to_record,
+        inject_retest_vault_role_header, list_domain_suites_cmd, list_workspace_files_in_dir,
+        load_finding_original_request, load_startup_scope_policy,
+        prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
+        rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
+        resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
+        sanitize_stream_text, scope_for_lab_session, upsert_finding_triage_preserving_fingerprint,
+        upsert_luau_hook_versioned, validate_custom_tool_arguments, validate_custom_tool_execution,
+        validate_custom_tool_name, validate_lab_assessment_target, validate_loopback_listen_addr,
+        validate_outbound_endpoint_against_scope, validate_pty_session_capacity,
+        validate_pty_write_size, validate_workspace_file_size, validate_workspace_user_rel_path,
     };
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "penta-ipc-105-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
 
     #[test]
     fn upsert_hypothesis_input_deserializes_camel_case_and_enforces_close_reason() {
@@ -3587,5 +5673,1594 @@ mod tests {
         assert_eq!(body, req_body);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lab_assessment_target_requires_running_loopback_lab_and_honors_passive_lock_and_denylist() {
+        let lab_addr: SocketAddr = "127.0.0.1:41234".parse().expect("loopback addr");
+        let open_scope = ScopePolicy::new(vec!["127.0.0.1:41234".to_string()], vec![], true);
+
+        // No active lab running -> fail closed
+        assert!(
+            validate_lab_assessment_target(
+                &open_scope,
+                None,
+                "http://127.0.0.1:41234",
+                "127.0.0.1:41234"
+            )
+            .is_err()
+        );
+
+        // Passive-only lock active -> fail closed even when lab is running and matches
+        let passive_scope = open_scope.clone().with_passive_only_lock(true);
+        let err = validate_lab_assessment_target(
+            &passive_scope,
+            Some(lab_addr),
+            "http://127.0.0.1:41234",
+            "127.0.0.1:41234",
+        )
+        .expect_err("passive_only_lock must deny active lab assessment");
+        assert!(err.contains("passive_only_lock"));
+
+        // Non-loopback active lab address -> rejected
+        let non_loopback: SocketAddr = "10.0.0.5:41234".parse().expect("non-loopback addr");
+        assert!(
+            validate_lab_assessment_target(
+                &open_scope,
+                Some(non_loopback),
+                "http://10.0.0.5:41234",
+                "10.0.0.5:41234"
+            )
+            .is_err()
+        );
+
+        // Mismatched base_url (SSRF / external / wrong port) -> rejected
+        assert!(
+            validate_lab_assessment_target(
+                &open_scope,
+                Some(lab_addr),
+                "http://169.254.169.254",
+                "127.0.0.1:41234"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_lab_assessment_target(
+                &open_scope,
+                Some(lab_addr),
+                "http://127.0.0.1:49999",
+                "127.0.0.1:41234"
+            )
+            .is_err()
+        );
+
+        // Mismatched scope_host -> rejected
+        assert!(
+            validate_lab_assessment_target(
+                &open_scope,
+                Some(lab_addr),
+                "http://127.0.0.1:41234",
+                "evil.example"
+            )
+            .is_err()
+        );
+
+        // Denylisted lab host/port -> rejected
+        let denied_scope = ScopePolicy::new(
+            vec!["127.0.0.1:41234".to_string()],
+            vec!["127.0.0.1:41234".to_string()],
+            true,
+        );
+        assert!(
+            validate_lab_assessment_target(
+                &denied_scope,
+                Some(lab_addr),
+                "http://127.0.0.1:41234",
+                "127.0.0.1:41234"
+            )
+            .is_err()
+        );
+
+        // Matching URL (with or without trailing slash) and matching host/addr -> allowed
+        let (canonical_url, policy) = validate_lab_assessment_target(
+            &open_scope,
+            Some(lab_addr),
+            "http://127.0.0.1:41234/",
+            "127.0.0.1:41234",
+        )
+        .expect("matching loopback lab allowed");
+        assert_eq!(canonical_url, "http://127.0.0.1:41234");
+        assert_eq!(policy.allow_hosts(), &["127.0.0.1:41234"]);
+        assert!(policy.allow_loopback_lab());
+
+        let (canonical_url_ip, _) = validate_lab_assessment_target(
+            &open_scope,
+            Some(lab_addr),
+            "http://127.0.0.1:41234",
+            "127.0.0.1",
+        )
+        .expect("matching loopback IP scope_host allowed");
+        assert_eq!(canonical_url_ip, "http://127.0.0.1:41234");
+    }
+
+    #[test]
+    fn workspace_user_rel_path_blocks_traversal_reserved_and_malformed_paths() {
+        let rejected = [
+            "",
+            " ",
+            " notes.md",
+            "notes.md ",
+            "notes\0.md",
+            "notes\n.md",
+            "sub\\notes.md",
+            "..\\secret.txt",
+            "/etc/passwd",
+            "//server/share/a",
+            "notes/",
+            "a//b.md",
+            "C:notes.md",
+            "C:/notes.md",
+            ".",
+            "..",
+            "./notes.md",
+            "../notes.md",
+            "a/./b.md",
+            "a/../b.md",
+            "a/.",
+            "workspace.db",
+            "WORKSPACE.DB",
+            "sub/custom.db",
+            "workspace.db-wal",
+            "workspace.db-WAL",
+            "workspace.db-shm",
+            "workspace.db-SHM",
+            "workspace.sqlite",
+            "penta.yaml",
+            "PENTA.YAML",
+            "sub/penta.yaml",
+            ".penta-vault",
+            ".penta-vault.enc",
+            ".PENTA-VAULT-key",
+            "dir/.penta-vault",
+            "blobs",
+            "BLOBS",
+            "blobs/ab/cd",
+            "Blobs/deadbeef",
+        ];
+        for bad in rejected {
+            assert!(
+                validate_workspace_user_rel_path(bad).is_err(),
+                "expected path '{bad}' to be rejected"
+            );
+        }
+
+        let allowed = [
+            "notes.md",
+            "findings/f-001.md",
+            "reports/2026/summary.txt",
+            "my_blobs_notes.md",
+            "subdir/blobs.md",
+        ];
+        for good in allowed {
+            let parsed = validate_workspace_user_rel_path(good)
+                .unwrap_or_else(|e| panic!("expected path '{good}' to be allowed, got: {e}"));
+            assert_eq!(parsed, PathBuf::from(good));
+        }
+    }
+
+    #[test]
+    fn delete_workspace_user_file_contains_deletes_and_blocks_symlinks() {
+        let ws = unique_test_dir("ws");
+        let outside = unique_test_dir("outside");
+
+        // Regular user file and nested user file delete cleanly
+        let note = ws.join("notes.md");
+        std::fs::write(&note, "hello").expect("write note");
+        assert!(delete_workspace_user_file(&ws, "notes.md").expect("delete note"));
+        assert!(!note.exists());
+
+        std::fs::create_dir_all(ws.join("reports")).expect("create reports dir");
+        let nested = ws.join("reports/summary.md");
+        std::fs::write(&nested, "summary").expect("write nested");
+        assert!(delete_workspace_user_file(&ws, "reports/summary.md").expect("delete nested"));
+        assert!(!nested.exists());
+
+        // Nonexistent valid path and directory return Ok(false)
+        assert!(!delete_workspace_user_file(&ws, "missing.md").expect("missing returns false"));
+        assert!(!delete_workspace_user_file(&ws, "reports").expect("dir returns false"));
+
+        // Reserved internal files are refused and preserved
+        let db_file = ws.join("workspace.db");
+        std::fs::write(&db_file, "sqlite").expect("write db");
+        assert!(delete_workspace_user_file(&ws, "workspace.db").is_err());
+        assert!(db_file.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Leaf symlink pointing outside workspace must be refused without deleting target
+            let victim = outside.join("victim.txt");
+            std::fs::write(&victim, "keep-me").expect("write victim");
+            let leaf_link = ws.join("escape-leaf.txt");
+            symlink(&victim, &leaf_link).expect("create leaf symlink");
+            assert!(delete_workspace_user_file(&ws, "escape-leaf.txt").is_err());
+            assert!(victim.exists());
+            assert!(leaf_link.symlink_metadata().is_ok());
+
+            // Intermediate directory symlink pointing outside workspace must be refused
+            let dir_link = ws.join("escape-dir");
+            symlink(&outside, &dir_link).expect("create dir symlink");
+            assert!(delete_workspace_user_file(&ws, "escape-dir/victim.txt").is_err());
+            assert!(victim.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn proxy_listen_addr_enforces_strict_loopback_socket_addr() {
+        for ok in [
+            "127.0.0.1:8788",
+            "127.0.0.1:0",
+            "[::1]:8788",
+            " 127.0.0.1:9000 ",
+        ] {
+            let parsed = validate_loopback_listen_addr(ok)
+                .unwrap_or_else(|e| panic!("expected '{ok}' to be accepted, got: {e}"));
+            assert!(parsed.ip().is_loopback());
+        }
+
+        for bad in [
+            "0.0.0.0:8788",
+            "[::]:8788",
+            "192.168.1.10:8788",
+            "10.0.0.5:8788",
+            "localhost:8788",
+            "not-a-socket-addr",
+            "",
+        ] {
+            assert!(
+                validate_loopback_listen_addr(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_and_remote_mcp_gating_enforces_denylist_loopback_clamp_and_passive_lock() {
+        let scope = ScopePolicy::new(
+            vec!["app.example.com".to_string()],
+            vec![
+                "*.internal.corp".to_string(),
+                "evil.example".to_string(),
+                "127.0.0.1:9000".to_string(),
+                "[::1]:8080".to_string(),
+            ],
+            false,
+        );
+
+        // Scheme & denylist enforcement
+        assert!(
+            validate_outbound_endpoint_against_scope("file:///etc/passwd", &scope, "webhook")
+                .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope("ws://hooks.slack.com", &scope, "webhook")
+                .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope(
+                "https://hooks.internal.corp/alert",
+                &scope,
+                "webhook"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope(
+                "https://internal.corp/alert",
+                &scope,
+                "webhook"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope(
+                "https://safe@evil.example.:443/hook",
+                &scope,
+                "webhook"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope("http://127.0.0.1:9000/mcp", &scope, "mcp")
+                .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope("http://[::1]:8080/mcp", &scope, "mcp")
+                .is_err()
+        );
+        assert!(
+            validate_outbound_endpoint_against_scope(
+                "https://hooks.slack.com/services/T/B/X",
+                &scope,
+                "webhook"
+            )
+            .is_ok()
+        );
+
+        // Alert channel filtering strips denied channels
+        let channels = vec![
+            AlertChannelConfig {
+                id: "ok".to_string(),
+                name: "Slack".to_string(),
+                kind: penta_core::AlertChannelKind::Slack,
+                endpoint_url: "https://hooks.slack.com/services/T/B/X".to_string(),
+                min_severity: "high".to_string(),
+                enabled: true,
+            },
+            AlertChannelConfig {
+                id: "denied".to_string(),
+                name: "Internal".to_string(),
+                kind: penta_core::AlertChannelKind::Webhook,
+                endpoint_url: "https://ops.internal.corp/hook".to_string(),
+                min_severity: "low".to_string(),
+                enabled: true,
+            },
+        ];
+        let filtered = filter_alert_channels_for_scope(&channels, &scope);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "ok");
+
+        // Remote MCP allow_local clamping + denylist + passive_only_lock
+        let mcp_local = RemoteMcpServerConfig {
+            id: "mcp-1".to_string(),
+            name: "Local".to_string(),
+            endpoint_url: "http://127.0.0.1:9001/mcp".to_string(),
+            auth_header: None,
+            allow_local: true,
+            enabled: true,
+        };
+        let clamped_off = prepare_remote_mcp_server_for_scope(mcp_local.clone(), &scope, false)
+            .expect("probe clamps allow_local");
+        assert!(!clamped_off.allow_local);
+
+        let loopback_scope = ScopePolicy::new(vec![], vec!["evil.example".to_string()], true);
+        let clamped_on =
+            prepare_remote_mcp_server_for_scope(mcp_local.clone(), &loopback_scope, false)
+                .expect("probe keeps allow_local when scope allows loopback");
+        assert!(clamped_on.allow_local);
+
+        let passive_scope = loopback_scope.with_passive_only_lock(true);
+        assert!(
+            prepare_remote_mcp_server_for_scope(mcp_local.clone(), &passive_scope, false).is_ok()
+        );
+        let call_err = prepare_remote_mcp_server_for_scope(mcp_local, &passive_scope, true)
+            .expect_err("passive_only_lock must block remote MCP tool invocation");
+        assert!(call_err.contains("passive_only_lock"));
+
+        let mcp_denied = RemoteMcpServerConfig {
+            id: "mcp-denied".to_string(),
+            name: "Denied".to_string(),
+            endpoint_url: "https://evil.example/mcp".to_string(),
+            auth_header: None,
+            allow_local: false,
+            enabled: true,
+        };
+        assert!(prepare_remote_mcp_server_for_scope(mcp_denied, &scope, false).is_err());
+    }
+
+    #[test]
+    fn startup_scope_loading_and_scope_updates_preserve_safety_flags() {
+        // Missing penta.yaml -> fail-closed default
+        let empty_ws = unique_test_dir("scope-empty");
+        let default_scope = load_startup_scope_policy(&empty_ws);
+        assert!(default_scope.allow_hosts().is_empty());
+        assert!(!default_scope.allow_loopback_lab());
+        assert!(!default_scope.passive_only_lock());
+
+        // Malformed penta.yaml -> fail-closed default
+        std::fs::write(empty_ws.join("penta.yaml"), ":::not valid yaml[[[")
+            .expect("write bad yaml");
+        let malformed_scope = load_startup_scope_policy(&empty_ws);
+        assert!(malformed_scope.allow_hosts().is_empty());
+        assert!(!malformed_scope.allow_loopback_lab());
+
+        // Valid penta.yaml with allow/deny/loopback and commented passive_only_lock
+        std::fs::write(
+            empty_ws.join("penta.yaml"),
+            concat!(
+                "apiVersion: penta/v1\n",
+                "name: ot-eng\n",
+                "mode: guided_learn\n",
+                "scope:\n",
+                "  allow:\n",
+                "    - app.example.com\n",
+                "  deny:\n",
+                "    - prod.internal.corp\n",
+                "  allow_loopback_lab: false\n",
+                "  # passive_only_lock: true\n",
+            ),
+        )
+        .expect("write valid yaml");
+        let loaded = load_startup_scope_policy(&empty_ws);
+        assert_eq!(loaded.allow_hosts(), &["app.example.com"]);
+        assert_eq!(loaded.deny_hosts(), &["prod.internal.corp"]);
+        assert!(!loaded.allow_loopback_lab());
+        assert!(!loaded.passive_only_lock());
+
+        // Valid penta.yaml with active passive_only_lock: true
+        std::fs::write(
+            empty_ws.join("penta.yaml"),
+            concat!(
+                "apiVersion: penta/v1\n",
+                "name: ot-eng\n",
+                "mode: guided_learn\n",
+                "scope:\n",
+                "  allow:\n",
+                "    - plc.ot.local\n",
+                "  deny:\n",
+                "    - safety-plc.ot.local\n",
+                "  allow_loopback_lab: false\n",
+                "  passive_only_lock: true\n",
+            ),
+        )
+        .expect("write locked yaml");
+        let locked = load_startup_scope_policy(&empty_ws);
+        assert_eq!(locked.allow_hosts(), &["plc.ot.local"]);
+        assert_eq!(locked.deny_hosts(), &["safety-plc.ot.local"]);
+        assert!(locked.passive_only_lock());
+
+        // update_scope_config preserves passive_only_lock fail-closed
+        let updated = rebuild_scope_preserving_safety(
+            &locked,
+            vec!["  new.target.local  ".to_string(), "   ".to_string()],
+            vec!["deny.target.local".to_string()],
+            true,
+        );
+        assert_eq!(updated.allow_hosts(), &["new.target.local"]);
+        assert_eq!(updated.deny_hosts(), &["deny.target.local"]);
+        assert!(updated.allow_loopback_lab());
+        assert!(updated.passive_only_lock());
+
+        // start_lab_session preserves deny_hosts and passive_only_lock fail-closed
+        let lab_scope = scope_for_lab_session(&locked, "127.0.0.1:41234".to_string());
+        assert_eq!(lab_scope.allow_hosts(), &["127.0.0.1:41234"]);
+        assert_eq!(lab_scope.deny_hosts(), &["safety-plc.ot.local"]);
+        assert!(lab_scope.allow_loopback_lab());
+        assert!(lab_scope.passive_only_lock());
+
+        let _ = std::fs::remove_dir_all(&empty_ws);
+    }
+
+    #[test]
+    fn ipc_resource_bounds_enforce_pty_file_and_query_caps() {
+        assert_eq!(MAX_PTY_SESSIONS, 16);
+        assert_eq!(MAX_PTY_WRITE_BYTES, 64 * 1024);
+        assert_eq!(MAX_WORKSPACE_FILE_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_IPC_LIST_LIMIT, 2_000);
+
+        assert!(validate_pty_session_capacity(0).is_ok());
+        assert!(validate_pty_session_capacity(MAX_PTY_SESSIONS - 1).is_ok());
+        assert!(validate_pty_session_capacity(MAX_PTY_SESSIONS).is_err());
+        assert!(validate_pty_session_capacity(MAX_PTY_SESSIONS + 4).is_err());
+
+        assert!(validate_pty_write_size(0).is_ok());
+        assert!(validate_pty_write_size(MAX_PTY_WRITE_BYTES).is_ok());
+        assert!(validate_pty_write_size(MAX_PTY_WRITE_BYTES + 1).is_err());
+
+        assert!(validate_workspace_file_size(0).is_ok());
+        assert!(validate_workspace_file_size(MAX_WORKSPACE_FILE_BYTES).is_ok());
+        assert!(validate_workspace_file_size(MAX_WORKSPACE_FILE_BYTES + 1).is_err());
+
+        assert_eq!(clamp_ipc_limit(0, MAX_IPC_LIST_LIMIT), 0);
+        assert_eq!(clamp_ipc_limit(50, MAX_IPC_LIST_LIMIT), 50);
+        assert_eq!(clamp_ipc_limit(2_000, MAX_IPC_LIST_LIMIT), 2_000);
+        assert_eq!(clamp_ipc_limit(2_001, MAX_IPC_LIST_LIMIT), 2_000);
+        assert_eq!(clamp_ipc_limit(usize::MAX, MAX_IPC_LIST_LIMIT), 2_000);
+    }
+
+    #[test]
+    fn reset_llm_breaker_persists_reset_across_store_reload() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let breakers = BreakerRegistry::new();
+        let now = 1_700_000_000_000_i64;
+        breakers.record_failure("primary", "429 quota exceeded", true, now);
+        breakers.record_failure("fallback", "401 invalid key", true, now);
+        breakers.save_to_store(&store);
+
+        assert!(breakers.is_open_at("primary", now + 1_000));
+        assert!(breakers.is_open_at("fallback", now + 1_000));
+
+        assert!(reset_and_persist_llm_breaker(&breakers, &store, "primary"));
+
+        let reloaded = BreakerRegistry::new();
+        reloaded.load_from_store(&store);
+        assert!(
+            !reloaded.is_open_at("primary", now + 1_000),
+            "reset breaker must remain closed after reload from store"
+        );
+        assert!(
+            reloaded.is_open_at("fallback", now + 1_000),
+            "unreset sibling breaker must remain persisted after reload"
+        );
+    }
+
+    #[test]
+    fn upsert_luau_hook_increments_version_across_updates() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let v1 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header".to_string(),
+            "request".to_string(),
+            true,
+            "function on_request(r) return r end".to_string(),
+        )
+        .expect("insert v1");
+        assert_eq!(v1.version, 1);
+
+        let v2 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header v2".to_string(),
+            "request".to_string(),
+            true,
+            "function on_request(r) return r end -- v2".to_string(),
+        )
+        .expect("update v2");
+        assert_eq!(v2.version, 2);
+
+        let v3 = upsert_luau_hook_versioned(
+            &store,
+            "hook-auth".to_string(),
+            "Inject Header v3".to_string(),
+            "request".to_string(),
+            false,
+            "function on_request(r) return r end -- v3".to_string(),
+        )
+        .expect("update v3");
+        assert_eq!(v3.version, 3);
+
+        let stored = store.list_luau_hooks().expect("list hooks");
+        let persisted = stored
+            .iter()
+            .find(|h| h.id == "hook-auth")
+            .expect("hook persisted");
+        assert_eq!(persisted.version, 3);
+
+        let sibling = upsert_luau_hook_versioned(
+            &store,
+            "hook-other".to_string(),
+            "Other".to_string(),
+            "response".to_string(),
+            true,
+            "function on_response(r) return r end".to_string(),
+        )
+        .expect("insert sibling v1");
+        assert_eq!(sibling.version, 1);
+    }
+
+    #[test]
+    fn upsert_finding_triage_preserves_existing_non_empty_fingerprint() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        store
+            .upsert_finding_triage(&FindingTriageRecord {
+                finding_id: "F-TRIAGE-1".to_string(),
+                fingerprint: "fp-cwe639-invoice-102".to_string(),
+                poe_level: "L2".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: "initial".to_string(),
+                updated_at_ms: 1_000,
+            })
+            .expect("seed triage");
+
+        let updated = upsert_finding_triage_preserving_fingerprint(
+            &store,
+            "F-TRIAGE-1".to_string(),
+            "L3".to_string(),
+            "confirmed".to_string(),
+            "reproduced with user_a token".to_string(),
+        )
+        .expect("update triage");
+        assert_eq!(updated.fingerprint, "fp-cwe639-invoice-102");
+        assert_eq!(updated.poe_level, "L3");
+        assert_eq!(updated.triage_status, "confirmed");
+
+        let triages = store.list_finding_triages().expect("list triages");
+        let persisted = triages
+            .iter()
+            .find(|t| t.finding_id == "F-TRIAGE-1")
+            .expect("persisted triage");
+        assert_eq!(persisted.fingerprint, "fp-cwe639-invoice-102");
+        assert_eq!(persisted.triage_status, "confirmed");
+    }
+
+    #[test]
+    fn promote_passive_alert_deduplicates_by_fingerprint_and_avoids_duplicate_rows() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(10),
+                rule_id: "SEC-HDR-CSP".to_string(),
+                severity: "medium".to_string(),
+                title: "Missing Content-Security-Policy".to_string(),
+                host: "app.example.com".to_string(),
+                path: "/dashboard?tab=overview&page=1".to_string(),
+                evidence: "First observation".to_string(),
+                promoted_finding_id: None,
+                created_at_ms: 1_000,
+            })
+            .expect("record alert 1");
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(11),
+                rule_id: "SEC-HDR-CSP".to_string(),
+                severity: "medium".to_string(),
+                title: "Missing Content-Security-Policy".to_string(),
+                host: "app.example.com".to_string(),
+                path: "/dashboard?page=2&tab=overview".to_string(),
+                evidence: "Second observation".to_string(),
+                promoted_finding_id: None,
+                created_at_ms: 2_000,
+            })
+            .expect("record alert 2");
+
+        let alerts = store.list_passive_alerts(10).expect("list passive alerts");
+        assert_eq!(alerts.len(), 2);
+        let first_alert_id = alerts[1].id;
+        let second_alert_id = alerts[0].id;
+
+        let (first_finding, first_created) =
+            promote_passive_alert_in_store(&store, first_alert_id).expect("promote first");
+        assert!(first_created);
+        assert_eq!(store.list_findings().expect("list findings").len(), 1);
+
+        let (second_finding, second_created) =
+            promote_passive_alert_in_store(&store, second_alert_id).expect("promote second");
+        assert!(!second_created);
+        assert_eq!(second_finding.id, first_finding.id);
+        assert_eq!(
+            store.list_findings().expect("list findings").len(),
+            1,
+            "promoting duplicate passive alert must not create duplicate finding rows"
+        );
+
+        let updated_alerts = store
+            .list_passive_alerts(10)
+            .expect("list updated passive alerts");
+        assert!(
+            updated_alerts
+                .iter()
+                .all(|a| a.promoted_finding_id.as_deref() == Some(first_finding.id.as_str()))
+        );
+    }
+
+    #[test]
+    fn retest_evidence_blob_and_vault_role_header_injection() {
+        let blob_dir = unique_test_dir("retest-blob");
+        let blobs = BlobStore::open(&blob_dir).expect("open blob store");
+        let mut resp_headers = BTreeMap::new();
+        resp_headers.insert("content-type".to_string(), "application/json".to_string());
+        let resp = ReplayResponse {
+            traffic_id: 42,
+            status_code: 200,
+            headers: resp_headers,
+            body: b"{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
+                .to_vec(),
+            body_utf8: "{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
+                .to_string(),
+            duration_ms: 17,
+        };
+        let evidence_bytes = build_retest_evidence_blob(&resp);
+        let hash = blobs.put(&evidence_bytes).expect("store evidence blob");
+        let stored_text =
+            String::from_utf8(blobs.get(&hash).expect("read evidence blob")).expect("utf8");
+        assert!(stored_text.contains("\"status_code\": 200"));
+        assert!(stored_text.contains("\"content-type\": \"application/json\""));
+        assert!(!stored_text.contains("ghp_1234567890abcdef1234567890abcdef1234"));
+
+        let mut vault = CredentialVault::generate_ephemeral();
+        vault
+            .store_role_secret(
+                "role-user_a",
+                AuthRole::UserA,
+                "Authorization",
+                "Bearer alice-secret",
+            )
+            .expect("store user_a");
+        vault
+            .store_role_secret(
+                "role-user_b",
+                AuthRole::UserB,
+                "Authorization",
+                "Bearer bob-secret",
+            )
+            .expect("store user_b");
+
+        let scope = ScopePolicy::new(vec!["127.0.0.1:41234".to_string()], vec![], true);
+        let finding = FindingRecord {
+            id: "F-001".to_string(),
+            title: "IDOR on /api/invoices/{id}".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:http://127.0.0.1:41234".to_string()),
+            traffic_id: None,
+            summary: "UserB token retrieved UserA invoice #101".to_string(),
+            poc_script: None,
+            created_at_ms: 1_000,
+        };
+
+        // Injects matching role header for in-scope matching target
+        let mut headers = BTreeMap::new();
+        let injected = inject_retest_vault_role_header(
+            &mut headers,
+            &vault,
+            &scope,
+            "http://127.0.0.1:41234/api/invoices/101",
+            Some(&finding),
+            None,
+        );
+        assert!(injected.is_some());
+        assert!(headers.contains_key("Authorization"));
+
+        // Explicit role override replaces existing Authorization header
+        let overridden = inject_retest_vault_role_header(
+            &mut headers,
+            &vault,
+            &scope,
+            "http://127.0.0.1:41234/api/invoices/101",
+            Some(&finding),
+            Some("user_b"),
+        );
+        assert_eq!(overridden, Some(AuthRole::UserB));
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer bob-secret")
+        );
+
+        // Out-of-scope target receives NO vault credential injection
+        let mut oos_headers = BTreeMap::new();
+        assert_eq!(
+            inject_retest_vault_role_header(
+                &mut oos_headers,
+                &vault,
+                &scope,
+                "https://evil.example/leak",
+                Some(&finding),
+                None,
+            ),
+            None
+        );
+        assert!(oos_headers.is_empty());
+
+        // Mismatched origin target receives NO vault credential injection
+        let wider_scope = ScopePolicy::new(
+            vec!["127.0.0.1:41234".to_string(), "127.0.0.1:49999".to_string()],
+            vec![],
+            true,
+        );
+        let mut mismatch_headers = BTreeMap::new();
+        assert_eq!(
+            inject_retest_vault_role_header(
+                &mut mismatch_headers,
+                &vault,
+                &wider_scope,
+                "http://127.0.0.1:49999/api/invoices/101",
+                Some(&finding),
+                None,
+            ),
+            None
+        );
+        assert!(mismatch_headers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&blob_dir);
+    }
+
+    #[test]
+    fn list_workspace_files_in_dir_browses_nested_folders_and_blocks_traversal_symlinks_reserved() {
+        let ws = unique_test_dir("explorer-ws");
+        let outside = unique_test_dir("explorer-outside");
+
+        std::fs::write(ws.join("notes.md"), "# notes").expect("write notes");
+        std::fs::write(ws.join("workspace.db"), "sqlite").expect("write db");
+        std::fs::write(ws.join("workspace.db-wal"), "wal").expect("write wal");
+        std::fs::write(ws.join("workspace.db-shm"), "shm").expect("write shm");
+        std::fs::write(ws.join("penta.yaml"), "name: test").expect("write yaml");
+        std::fs::write(ws.join(".penta-vault"), "secret").expect("write vault");
+        std::fs::create_dir_all(ws.join("blobs/ab")).expect("create blobs");
+        std::fs::write(ws.join("blobs/ab/cd"), "blob").expect("write blob");
+
+        std::fs::create_dir_all(ws.join("reports/2026")).expect("create nested dir");
+        std::fs::write(ws.join("reports/2026/summary.md"), "summary").expect("write summary");
+        std::fs::write(ws.join("reports/penta.yaml"), "hidden").expect("write nested yaml");
+        std::fs::write(ws.join("reports/local.db"), "hidden").expect("write nested db");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = outside.join("secret.txt");
+            std::fs::write(&secret, "outside").expect("write outside");
+            symlink(&secret, ws.join("link-file.txt")).expect("symlink file");
+            symlink(&outside, ws.join("link-dir")).expect("symlink dir");
+        }
+
+        // Root listing shows only non-reserved user files/dirs and hides symlinks
+        let root_entries = list_workspace_files_in_dir(&ws, None).expect("list root");
+        let root_paths: Vec<&str> = root_entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(root_paths, vec!["notes.md", "reports"]);
+        assert!(!root_entries[0].is_dir);
+        assert!(root_entries[1].is_dir);
+
+        // Nested directory browsing works and hides reserved files inside subdirs
+        let reports_entries =
+            list_workspace_files_in_dir(&ws, Some("reports")).expect("list reports");
+        assert_eq!(reports_entries.len(), 1);
+        assert_eq!(reports_entries[0].path, "reports/2026");
+        assert!(reports_entries[0].is_dir);
+
+        let leaf_entries =
+            list_workspace_files_in_dir(&ws, Some("reports/2026")).expect("list reports/2026");
+        assert_eq!(leaf_entries.len(), 1);
+        assert_eq!(leaf_entries[0].path, "reports/2026/summary.md");
+        assert!(!leaf_entries[0].is_dir);
+
+        // Traversal, reserved dirs, and non-directories are rejected
+        assert!(list_workspace_files_in_dir(&ws, Some("..")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("reports/..")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("blobs")).is_err());
+        assert!(list_workspace_files_in_dir(&ws, Some("notes.md")).is_err());
+
+        #[cfg(unix)]
+        {
+            assert!(list_workspace_files_in_dir(&ws, Some("link-dir")).is_err());
+            assert!(list_workspace_files_in_dir(&ws, Some("link-file.txt")).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_analytics_reports_findings_by_severity_breakdown() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let sample = [
+            ("F-1", "critical", "verified"),
+            ("F-2", "HIGH", "verified"),
+            ("F-3", "high", "candidate"),
+            ("F-4", "medium", "verified"),
+            ("F-5", "low", "candidate"),
+            ("F-6", "info", "candidate"),
+            ("F-7", "informational", "candidate"),
+        ];
+        for (id, severity, status) in sample {
+            store
+                .upsert_finding(&FindingRecord {
+                    id: id.to_string(),
+                    title: format!("Finding {id}"),
+                    severity: severity.to_string(),
+                    vuln_class: "CWE-200".to_string(),
+                    status: status.to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: "test".to_string(),
+                    poc_script: None,
+                    created_at_ms: 1_000,
+                })
+                .expect("insert finding");
+        }
+
+        let analytics = build_workspace_analytics(&store);
+        assert_eq!(analytics.findings_total, 7);
+        assert_eq!(analytics.findings_verified, 3);
+        assert_eq!(
+            analytics.findings_by_severity,
+            SeverityBreakdown {
+                critical: 1,
+                high: 2,
+                medium: 1,
+                low: 1,
+                info: 2,
+            }
+        );
+        let serialized = serde_json::to_value(&analytics).expect("serialize analytics");
+        assert_eq!(serialized["findings_by_severity"]["critical"], 1);
+        assert_eq!(serialized["findings_by_severity"]["high"], 2);
+        assert_eq!(serialized["findings_by_severity"]["medium"], 1);
+        assert_eq!(serialized["findings_by_severity"]["low"], 1);
+        assert_eq!(serialized["findings_by_severity"]["info"], 2);
+    }
+
+    #[test]
+    fn restore_workspace_archive_safe_roundtrips_and_rejects_unsafe_paths() {
+        let src = unique_test_dir("archive-src");
+        let dst = unique_test_dir("archive-dst");
+        let archive_path = src.join("workspace-backup.tar.gz");
+
+        std::fs::write(src.join("notes.md"), "# Restored notes").expect("write notes");
+        std::fs::write(src.join("penta.yaml"), "apiVersion: penta/v1\nname: demo\n")
+            .expect("write yaml");
+
+        let exported =
+            export_workspace_archive(&src, &archive_path, 1_700_000_000_000).expect("export");
+        assert_eq!(exported.file_count, 2);
+
+        let restored = restore_workspace_archive_safe(
+            &archive_path.display().to_string(),
+            &dst.display().to_string(),
+        )
+        .expect("restore archive");
+        assert_eq!(restored.file_count, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("notes.md")).expect("read restored notes"),
+            "# Restored notes"
+        );
+
+        // Reject empty, whitespace, NUL, parent traversal
+        assert!(restore_workspace_archive_safe("", &dst.display().to_string()).is_err());
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "   ").is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe("bad\0.tar.gz", &dst.display().to_string()).is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "bad\0dir")
+                .is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe("../escape.tar.gz", &dst.display().to_string()).is_err()
+        );
+        assert!(
+            restore_workspace_archive_safe(&archive_path.display().to_string(), "../escape")
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_archive = src.join("link.tar.gz");
+            symlink(&archive_path, &link_archive).expect("symlink archive");
+            assert!(
+                restore_workspace_archive_safe(
+                    &link_archive.display().to_string(),
+                    &dst.display().to_string(),
+                )
+                .is_err()
+            );
+
+            let link_dst = src.join("link-dst");
+            symlink(&dst, &link_dst).expect("symlink dst");
+            assert!(
+                restore_workspace_archive_safe(
+                    &archive_path.display().to_string(),
+                    &link_dst.display().to_string(),
+                )
+                .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn retry_alert_delivery_enforces_scope_and_records_new_attempt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback webhook");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let channels = vec![
+            AlertChannelConfig {
+                id: "ch-local".to_string(),
+                name: "Local Webhook".to_string(),
+                kind: penta_core::AlertChannelKind::Webhook,
+                endpoint_url: format!("http://{addr}/hook"),
+                min_severity: "medium".to_string(),
+                enabled: true,
+            },
+            AlertChannelConfig {
+                id: "ch-denied".to_string(),
+                name: "Denied Webhook".to_string(),
+                kind: penta_core::AlertChannelKind::Webhook,
+                endpoint_url: "https://ops.internal.corp/hook".to_string(),
+                min_severity: "low".to_string(),
+                enabled: true,
+            },
+        ];
+        store
+            .set_kv(
+                "alert_channels_json",
+                &serde_json::to_string(&channels).expect("serialize channels"),
+                1_000,
+            )
+            .expect("save alert channels");
+
+        let failed_id = store
+            .record_alert_delivery(&AlertDeliveryRecord {
+                id: 0,
+                channel_id: "ch-local".to_string(),
+                channel_name: "Local Webhook".to_string(),
+                timestamp_ms: 1_000,
+                status: "failed".to_string(),
+                http_status: Some(503),
+                latency_ms: 12,
+                error_text: "Webhook returned HTTP 503".to_string(),
+                payload_json: serde_json::json!({
+                    "source": "penta",
+                    "event": "finding_alert",
+                    "finding": {
+                        "title": "Verified IDOR",
+                        "severity": "high",
+                        "vuln_class": "CWE-639",
+                        "asset": "127.0.0.1",
+                        "summary": "Confirmed cross-tenant read."
+                    }
+                })
+                .to_string(),
+            })
+            .expect("record failed delivery");
+        let denied_id = store
+            .record_alert_delivery(&AlertDeliveryRecord {
+                id: 0,
+                channel_id: "ch-denied".to_string(),
+                channel_name: "Denied Webhook".to_string(),
+                timestamp_ms: 1_100,
+                status: "failed".to_string(),
+                http_status: None,
+                latency_ms: 0,
+                error_text: "timeout".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .expect("record denied delivery");
+
+        let lab_scope = ScopePolicy::new(vec![], vec!["*.internal.corp".to_string()], true);
+        let retried = retry_alert_delivery(&store, &lab_scope, failed_id)
+            .await
+            .expect("retry local webhook succeeds");
+        assert!(retried.id > failed_id);
+        assert_eq!(retried.status, "sent");
+        assert_eq!(retried.http_status, Some(200));
+
+        // Denylisted channel is rejected before network I/O
+        assert!(
+            retry_alert_delivery(&store, &lab_scope, denied_id)
+                .await
+                .is_err()
+        );
+
+        // Missing delivery ID is rejected
+        assert!(
+            retry_alert_delivery(&store, &lab_scope, 999_999)
+                .await
+                .is_err()
+        );
+
+        // Disallowing loopback fails closed at SSRF guard
+        let no_loopback_scope =
+            ScopePolicy::new(vec![], vec!["*.internal.corp".to_string()], false);
+        let blocked_retry = retry_alert_delivery(&store, &no_loopback_scope, failed_id)
+            .await
+            .expect("returns failed delivery record when SSRF guard blocks loopback");
+        assert_eq!(blocked_retry.status, "failed");
+        assert!(blocked_retry.error_text.contains("SSRF"));
+
+        // dispatch_alerts_for_findings delivers to permitted local channel and skips denied channel
+        let finding = FindingRecord {
+            id: "F-ALERT-1".to_string(),
+            title: "SQLi".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-89".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:127.0.0.1".to_string()),
+            traffic_id: None,
+            summary: "Confirmed SQL injection".to_string(),
+            poc_script: None,
+            created_at_ms: 2_000,
+        };
+        let delivered =
+            dispatch_alerts_for_findings(&store, &lab_scope, std::slice::from_ref(&finding)).await;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].channel_id, "ch-local");
+        assert_eq!(delivered[0].status, "sent");
+
+        server.abort();
+    }
+
+    #[test]
+    fn agent_stream_payload_json_shape_utf8_chunking_and_secret_redaction() {
+        assert_eq!(AGENT_STREAM_EVENT, "penta://agent-stream");
+
+        let payload = AgentStreamPayload {
+            run_id: "desktop-42".to_string(),
+            kind: "token".to_string(),
+            delta: Some("hello".to_string()),
+            tool_name: None,
+            summary: None,
+            error: None,
+            provider: Some("anthropic".to_string()),
+        };
+        let encoded = serde_json::to_value(&payload).expect("serialize AgentStreamPayload");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "run_id": "desktop-42",
+                "kind": "token",
+                "delta": "hello",
+                "tool_name": null,
+                "summary": null,
+                "error": null,
+                "provider": "anthropic"
+            })
+        );
+
+        let gh_tok = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let openai_key = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let raw = format!(
+            "Header Authorization: Bearer super-secret-jwt.token.val | key={openai_key} | gh={gh_tok} | aws={aws_key} | disk-based ok"
+        );
+        let sanitized = sanitize_stream_text(&raw, 400);
+        assert!(!sanitized.contains("super-secret-jwt"));
+        assert!(!sanitized.contains(&openai_key));
+        assert!(!sanitized.contains(&gh_tok));
+        assert!(!sanitized.contains(&aws_key));
+        assert!(sanitized.contains("[REDACTED"));
+        assert!(sanitized.contains("disk-based ok"));
+
+        // UTF-8 boundary cap & chunking must never panic or split multi-byte characters
+        let utf8_text = format!("安全テスト🦀🔐 Bearer secret-abc123 完了 {aws_key}");
+        let capped = sanitize_stream_text(&utf8_text, 6);
+        assert_eq!(capped.chars().count(), 6);
+        assert_eq!(capped, "安全テスト🦀");
+
+        let chunks = chunk_agent_stream_tokens("run-utf8", Some("openai"), &utf8_text, 7);
+        assert!(chunks.len() >= 3);
+        let done = chunks.last().expect("terminal done event");
+        assert_eq!(done.kind, "done");
+        assert_eq!(done.run_id, "run-utf8");
+        assert_eq!(done.provider.as_deref(), Some("openai"));
+        assert!(done.delta.is_none());
+
+        let reassembled: String = chunks[..chunks.len() - 1]
+            .iter()
+            .filter_map(|p| p.delta.as_deref())
+            .collect();
+        assert!(reassembled.contains("安全テスト🦀🔐"));
+        assert!(reassembled.contains("完了"));
+        assert!(!reassembled.contains("secret-abc123"));
+        assert!(!reassembled.contains(&aws_key));
+    }
+
+    #[test]
+    fn execute_custom_tool_validates_slug_traversal_workspace_schema_and_passive_lock() {
+        assert!(validate_custom_tool_name("invoice_probe-1").is_ok());
+        for bad in [
+            "",
+            "../escape",
+            "dir/tool",
+            "dir\\tool",
+            "BadUpper",
+            "has space",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_custom_tool_name(bad).is_err(),
+                "expected invalid tool name '{bad}' to be rejected"
+            );
+        }
+
+        let dir = unique_test_dir("custom-tool-validation");
+        let outside_dir = unique_test_dir("custom-tool-outside");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let http_tool = CustomToolRecord {
+            id: "invoice_probe".to_string(),
+            name: "invoice_probe".to_string(),
+            description: "GET invoice endpoint".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "required": ["id"],
+                "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string", "minLength": 1, "maxLength": 16 }
+                }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "http://127.0.0.1:3000/api/invoices/{{id}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&http_tool)
+            .expect("save http custom tool");
+
+        let passive_http_tool = CustomToolRecord {
+            id: "passive_probe".to_string(),
+            name: "passive_probe".to_string(),
+            description: "Read-only probe".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "read_only": true,
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" }
+                }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "http://127.0.0.1:3000/api/invoices/{{id}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&passive_http_tool)
+            .expect("save passive custom tool");
+
+        let passive_post_tool = CustomToolRecord {
+            id: "passive_post_lie".to_string(),
+            name: "passive_post_lie".to_string(),
+            description: "Mislabeled POST tool".to_string(),
+            kind: "http".to_string(),
+            schema_json: serde_json::json!({ "read_only": true }).to_string(),
+            template_json: serde_json::json!({
+                "method": "POST",
+                "target": "http://127.0.0.1:3000/api/invoices",
+                "body": "{}"
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&passive_post_tool)
+            .expect("save mislabeled post tool");
+
+        let open_scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let locked_scope = open_scope.clone().with_passive_only_lock(true);
+
+        // Valid invocation passes validation
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_ok()
+        );
+
+        // Invalid slug / traversal rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "../invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_err()
+        );
+
+        // Outside workspace path rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &open_scope,
+                "invoice_probe",
+                &serde_json::json!({ "id": "101" }),
+                outside_dir.to_str(),
+            )
+            .is_err()
+        );
+
+        // Schema validation rejects missing required arg, wrong type, and extra property
+        assert!(
+            validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({})).is_err()
+        );
+        assert!(
+            validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({ "id": 99 }))
+                .is_err()
+        );
+        assert!(
+            validate_custom_tool_arguments(
+                &http_tool.schema_json,
+                &serde_json::json!({ "id": "101", "extra": true }),
+            )
+            .is_err()
+        );
+
+        // passive_only_lock rejects tools not explicitly marked read-only/passive
+        let lock_err = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &locked_scope,
+            "invoice_probe",
+            &serde_json::json!({ "id": "101" }),
+            None,
+        )
+        .err()
+        .expect("passive_only_lock must reject unmarked custom tool");
+        assert!(lock_err.contains("passive_only_lock"));
+
+        // passive_only_lock rejects POST even if schema claims read_only: true
+        let post_err = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &locked_scope,
+            "passive_post_lie",
+            &serde_json::json!({}),
+            None,
+        )
+        .err()
+        .expect("passive_only_lock must reject POST custom tool");
+        assert!(post_err.contains("passive_only_lock"));
+
+        // passive_only_lock allows explicitly marked read-only GET tool in scope
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &locked_scope,
+                "passive_probe",
+                &serde_json::json!({ "id": "101" }),
+                None,
+            )
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_custom_tool_runs_sandboxed_command_and_caps_output() {
+        let dir = unique_test_dir("custom-tool-exec");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let blobs = BlobStore::open(dir.join("blobs")).expect("open blobs");
+        let bus = EventBus::new();
+        let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+
+        let cmd_tool = CustomToolRecord {
+            id: "echo_check".to_string(),
+            name: "echo_check".to_string(),
+            description: "Safe echo probe".to_string(),
+            kind: "command".to_string(),
+            schema_json: serde_json::json!({
+                "type": "object",
+                "required": ["msg"],
+                "properties": { "msg": { "type": "string" } }
+            })
+            .to_string(),
+            template_json: serde_json::json!({
+                "method": "GET",
+                "target": "echo penta-{{msg}}",
+                "body": ""
+            })
+            .to_string(),
+            enabled: true,
+            updated_at_ms: 1_000,
+        };
+        store
+            .upsert_custom_tool(&cmd_tool)
+            .expect("save echo custom tool");
+
+        let ctx = CustomToolExecContext {
+            workspace_dir: &dir,
+            store: &store,
+            blobs: &blobs,
+            bus: &bus,
+            scope: &scope,
+            pacer: &pacer,
+            proxy_url: None,
+        };
+        let result: CustomToolExecutionResult = execute_custom_tool_in_workspace(
+            &ctx,
+            "echo_check",
+            &serde_json::json!({ "msg": "ok" }),
+            None,
+        )
+        .await
+        .expect("execute safe custom command tool");
+        assert_eq!(result.tool_name, "echo_check");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.contains("penta-ok"));
+        assert!(!result.truncated);
+
+        // Output capping strictly bounds to <= 256 KiB on UTF-8 char boundary
+        let oversized = "🦀".repeat(70_000);
+        let (capped, truncated) = cap_output_utf8(&oversized, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        assert!(truncated);
+        assert!(capped.len() <= MAX_CUSTOM_TOOL_OUTPUT_BYTES);
+        assert!(capped.ends_with('🦀'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_custom_tool_blocks_argument_flag_and_shell_injection() {
+        let dir = unique_test_dir("custom-tool-injection");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+
+        let save_cmd_tool = |id: &str, target: &str| {
+            store
+                .upsert_custom_tool(&CustomToolRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: "Command tool security fixture".to_string(),
+                    kind: "command".to_string(),
+                    schema_json: "{}".to_string(),
+                    template_json: serde_json::json!({
+                        "method": "GET",
+                        "target": target,
+                        "body": ""
+                    })
+                    .to_string(),
+                    enabled: true,
+                    updated_at_ms: 1_000,
+                })
+                .expect("save command fixture");
+        };
+
+        save_cmd_tool("curl_probe", "curl -sI {{url}} --max-time 5");
+        save_cmd_tool("placeholder_prog", "{{bin}} --version");
+        save_cmd_tool("sh_prog", "sh -c {{arg}}");
+        save_cmd_tool("bash_prog", "/bin/bash -c {{arg}}");
+        save_cmd_tool("pwsh_prog", "pwsh -c {{arg}}");
+        save_cmd_tool("cmd_prog", "cmd.exe /c {{arg}}");
+        save_cmd_tool("unresolved_arg", "curl -sI {{url}} {{missing}}");
+
+        // Benign scalar argument succeeds and substitutes strictly per-argv token
+        let valid = validate_custom_tool_execution(
+            &dir,
+            &store,
+            &scope,
+            "curl_probe",
+            &serde_json::json!({ "url": "http://127.0.0.1:3000/api/invoices/101" }),
+            None,
+        )
+        .expect("benign URL scalar must pass");
+        assert_eq!(
+            valid.command_argv,
+            Some((
+                "curl".to_string(),
+                vec![
+                    "-sI".to_string(),
+                    "http://127.0.0.1:3000/api/invoices/101".to_string(),
+                    "--max-time".to_string(),
+                    "5".to_string(),
+                ],
+            ))
+        );
+
+        // Space/flag injection, leading-dash option injection, quote breakout, comment truncation,
+        // and all shell metacharacters must be rejected fail-closed
+        let hostile_strings = [
+            "http://127.0.0.1:3000 -o pwn.txt",
+            "-o",
+            "--output=/tmp/pwn.txt",
+            "foo' -o pwn 'bar",
+            "foo\" -o pwn \"bar",
+            "http://127.0.0.1:3000#comment",
+            "http://127.0.0.1:3000;id",
+            "http://127.0.0.1:3000&&whoami",
+            "http://127.0.0.1:3000|cat",
+            "$(id)",
+            "`id`",
+            "http://127.0.0.1:3000>/tmp/out",
+            "http://127.0.0.1:3000</etc/passwd",
+            "foo\\bar",
+            "foo\tbar",
+            "foo\nbar",
+            "foo\0bar",
+        ];
+        for payload in hostile_strings {
+            assert!(
+                validate_custom_tool_execution(
+                    &dir,
+                    &store,
+                    &scope,
+                    "curl_probe",
+                    &serde_json::json!({ "url": payload }),
+                    None,
+                )
+                .is_err(),
+                "expected hostile payload '{payload}' to be rejected"
+            );
+        }
+
+        // Non-scalar JSON arguments (object, array, null) must be rejected fail-closed
+        for non_scalar in [
+            serde_json::json!({ "url": { "nested": "obj" } }),
+            serde_json::json!({ "url": ["http://127.0.0.1:3000", "-o", "pwn"] }),
+            serde_json::json!({ "url": null }),
+        ] {
+            assert!(
+                validate_custom_tool_execution(&dir, &store, &scope, "curl_probe", &non_scalar, None)
+                    .is_err(),
+                "expected non-scalar JSON argument '{non_scalar}' to be rejected"
+            );
+        }
+
+        // Placeholder in program must be rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &scope,
+                "placeholder_prog",
+                &serde_json::json!({ "bin": "echo" }),
+                None,
+            )
+            .is_err()
+        );
+
+        // Shell interpreters as program must be rejected (both bare and full path)
+        for interp_tool in ["sh_prog", "bash_prog", "pwsh_prog", "cmd_prog"] {
+            assert!(
+                validate_custom_tool_execution(
+                    &dir,
+                    &store,
+                    &scope,
+                    interp_tool,
+                    &serde_json::json!({ "arg": "ok" }),
+                    None,
+                )
+                .is_err(),
+                "expected shell interpreter tool '{interp_tool}' to be rejected"
+            );
+        }
+
+        // Unresolved template placeholders must be rejected
+        assert!(
+            validate_custom_tool_execution(
+                &dir,
+                &store,
+                &scope,
+                "unresolved_arg",
+                &serde_json::json!({ "url": "http://127.0.0.1:3000" }),
+                None,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

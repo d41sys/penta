@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invokeNative } from "../lib/ipc";
+import { invokeNative, listTraffic } from "../lib/ipc";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -10,6 +10,7 @@ import type {
   FindingTriageItem,
   PassiveAlertItem,
   TemplateEvalItem,
+  TrafficEntry,
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
@@ -30,6 +31,117 @@ interface Props {
   onOpenInRepeater: (method: string, url: string) => void;
   onStartLab: () => void;
   onRefreshFindings?: () => void;
+  trafficHistory?: TrafficEntry[];
+  initialView?: FindingsView;
+}
+
+export interface FormattedTrafficTemplateTest {
+  id: number;
+  method: string;
+  url: string;
+  statusCode: number;
+  headers: Record<string, string>;
+  bodyPreview: string;
+  requestSummary: string;
+}
+
+const MAX_TEMPLATE_BODY_PREVIEW_CHARS = 8_192;
+
+function parseHeadersRecord(rawJson: string): Record<string, string> | null {
+  const trimmed = rawJson.trim();
+  if (!trimmed.startsWith("{")) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.trim()) {
+        headers[k.trim()] = typeof v === "string" ? v : String(v);
+      }
+    }
+    return headers;
+  } catch {
+    return null;
+  }
+}
+
+export function formatTrafficEntryForTemplateTest(
+  entry: TrafficEntry,
+): FormattedTrafficTemplateTest {
+  const method = (entry.method || "GET").trim().toUpperCase() || "GET";
+  const rawHost = entry.host.trim();
+  const rawPath = entry.path.trim() || "/";
+  let url: string;
+  if (/^https?:\/\//i.test(rawPath)) {
+    url = rawPath;
+  } else if (/^https?:\/\//i.test(rawHost)) {
+    const base = rawHost.replace(/\/+$/, "");
+    url = `${base}${rawPath.startsWith("/") ? rawPath : `/${rawPath}`}`;
+  } else {
+    const scheme = rawHost.endsWith(":443") ? "https://" : "http://";
+    const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    url = rawHost ? `${scheme}${rawHost}${normalizedPath}` : normalizedPath;
+  }
+
+  const statusCode =
+    Number.isFinite(entry.statusCode) && entry.statusCode > 0 ? Math.trunc(entry.statusCode) : 200;
+
+  const normalizedResp = (entry.responseRaw || "").replace(/\r\n/g, "\n");
+  const splitIdx = normalizedResp.indexOf("\n\n");
+  const headSection = splitIdx >= 0 ? normalizedResp.slice(0, splitIdx) : normalizedResp;
+  const rawBody =
+    splitIdx >= 0
+      ? normalizedResp.slice(splitIdx + 2)
+      : /^HTTP\b/i.test(normalizedResp.trimStart())
+        ? ""
+        : normalizedResp;
+
+  let headers: Record<string, string> = {};
+  const fromJsonProp = entry.headersJson ? parseHeadersRecord(entry.headersJson) : null;
+  if (fromJsonProp) {
+    headers = fromJsonProp;
+  } else {
+    const headLines = headSection.split("\n");
+    const headerLines =
+      headLines.length > 0 && /^HTTP\b/i.test(headLines[0]?.trim() ?? "")
+        ? headLines.slice(1)
+        : headLines;
+    const joined = headerLines.join("\n").trim();
+    const fromInlineJson = parseHeadersRecord(joined);
+    if (fromInlineJson) {
+      headers = fromInlineJson;
+    } else {
+      for (const line of headerLines) {
+        const colon = line.indexOf(":");
+        if (colon > 0) {
+          const name = line.slice(0, colon).trim();
+          const value = line.slice(colon + 1).trim();
+          if (name) {
+            headers[name] = value;
+          }
+        }
+      }
+    }
+  }
+
+  const bodyPreview =
+    rawBody.length > MAX_TEMPLATE_BODY_PREVIEW_CHARS
+      ? rawBody.slice(0, MAX_TEMPLATE_BODY_PREVIEW_CHARS)
+      : rawBody;
+
+  return {
+    id: entry.id,
+    method,
+    url,
+    statusCode,
+    headers,
+    bodyPreview,
+    requestSummary: `${method} ${url} -> HTTP ${statusCode}`,
+  };
 }
 
 function extractRequestFromPoc(poc: string): { method: string; url: string } | null {
@@ -78,8 +190,10 @@ export function FindingsPane({
   onOpenInRepeater,
   onStartLab,
   onRefreshFindings,
+  trafficHistory,
+  initialView = "findings",
 }: Props) {
-  const [view, setView] = useState<FindingsView>("findings");
+  const [view, setView] = useState<FindingsView>(initialView);
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -96,7 +210,14 @@ export function FindingsPane({
   const [templates, setTemplates] = useState<AuditTemplateItem[]>([]);
   const [tplYaml, setTplYaml] = useState(DEFAULT_TEMPLATE_YAML);
   const [tplSampleBody, setTplSampleBody] = useState("HTTP 500: Werkzeug Debugger active");
+  const [tplStatusCode, setTplStatusCode] = useState<number>(500);
+  const [tplHeaders, setTplHeaders] = useState<Record<string, string>>({});
+  const [tplRequestSummary, setTplRequestSummary] = useState<string>("");
+  const [selectedTrafficId, setSelectedTrafficId] = useState<string>("");
+  const [fetchedTraffic, setFetchedTraffic] = useState<TrafficEntry[]>([]);
   const [tplEvalResult, setTplEvalResult] = useState<TemplateEvalItem | null>(null);
+
+  const availableTraffic = trafficHistory ?? fetchedTraffic;
 
   const [coverage, setCoverage] = useState<CoverageEntryItem[]>([]);
   const [covSurface, setCovSurface] = useState("");
@@ -221,8 +342,33 @@ export function FindingsPane({
           setTemplates(res);
         }
       });
+      if (trafficHistory === undefined) {
+        void listTraffic(100).then((rows) => {
+          if (rows) {
+            setFetchedTraffic(rows);
+          }
+        });
+      }
     }
-  }, [view]);
+  }, [view, trafficHistory]);
+
+  const handleSelectTrafficForTemplate = (trafficIdStr: string) => {
+    setSelectedTrafficId(trafficIdStr);
+    if (!trafficIdStr) {
+      setTplRequestSummary("");
+      return;
+    }
+    const entry = availableTraffic.find((item) => String(item.id) === trafficIdStr);
+    if (!entry) {
+      return;
+    }
+    const formatted = formatTrafficEntryForTemplateTest(entry);
+    setTplStatusCode(formatted.statusCode);
+    setTplHeaders(formatted.headers);
+    setTplSampleBody(formatted.bodyPreview);
+    setTplRequestSummary(formatted.requestSummary);
+    setTplEvalResult(null);
+  };
 
   const handleRetestSelected = async () => {
     if (!selected || retestBusy) {
@@ -613,8 +759,8 @@ export function FindingsPane({
                     try {
                       const res = await invokeNative<TemplateEvalItem>("test_audit_template_cmd", {
                         yamlText: tplYaml,
-                        statusCode: 500,
-                        respHeaders: {},
+                        statusCode: tplStatusCode,
+                        respHeaders: tplHeaders,
                         respBody: tplSampleBody,
                       });
                       setTplEvalResult(
@@ -673,6 +819,35 @@ export function FindingsPane({
                 onChange={(e) => setTplYaml(e.target.value)}
               />
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                <select
+                  aria-label="Select recorded traffic entry for template test"
+                  className="wb-input mono"
+                  value={selectedTrafficId}
+                  disabled={availableTraffic.length === 0}
+                  onChange={(e) => handleSelectTrafficForTemplate(e.target.value)}
+                >
+                  {availableTraffic.length === 0 ? (
+                    <option value="">No recorded traffic history available</option>
+                  ) : (
+                    <>
+                      <option value="">Select recorded traffic entry…</option>
+                      {availableTraffic.map((entry) => (
+                        <option key={entry.id} value={String(entry.id)}>
+                          #{entry.id} {entry.method} {entry.host}
+                          {entry.path} ({entry.statusCode})
+                        </option>
+                      ))}
+                    </>
+                  )}
+                </select>
+                {tplRequestSummary && (
+                  <div
+                    className="mono"
+                    style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                  >
+                    {tplRequestSummary} · {Object.keys(tplHeaders).length} header(s)
+                  </div>
+                )}
                 <textarea
                   aria-label="Sample HTTP response body for template test"
                   className="wb-textarea mono"
