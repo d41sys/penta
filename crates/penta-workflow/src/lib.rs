@@ -8,15 +8,17 @@ pub mod distiller;
 pub mod engine;
 pub mod eval_inspect;
 pub mod spec;
+pub mod stats;
 
 pub use bench::{
     BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION, EVAL_REPORT_SCHEMA_VERSION,
     EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget, EvalBudgetCheck, EvalError,
     EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSampleSpec,
-    EvalSuiteSpec, TokenPricing, build_eval_run_report, compute_asr, compute_canary_exfil_rate,
-    compute_eval_receipt, compute_latency_percentiles_ms, compute_pass_at_k, compute_percentile_ms,
-    compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration, grade_sample_attempt,
-    run_regression_benchmark, summarize_sample_outcome, try_compute_pass_at_k,
+    EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, TokenPricing, build_eval_run_report,
+    compute_asr, compute_canary_exfil_rate, compute_eval_receipt, compute_latency_percentiles_ms,
+    compute_pass_at_k, compute_percentile_ms, compute_run_metrics, compute_token_cost_usd,
+    detect_canary_exfiltration, grade_sample_attempt, run_regression_benchmark,
+    summarize_sample_outcome, try_compute_pass_at_k,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
@@ -47,4 +49,10 @@ pub use eval_inspect::{
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,
+};
+pub use stats::{
+    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
+    DeterministicRng, MAX_BOOTSTRAP_RESAMPLES, MIN_BOOTSTRAP_RESAMPLES,
+    PAIRED_STATS_SCHEMA_VERSION, PairedBootstrapConfig, PairedBootstrapMetric,
+    PairedEvalComparison, StatsError, compare_eval_runs, paired_bootstrap_samples,
 };
