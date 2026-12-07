@@ -17,6 +17,7 @@ pub mod notify;
 pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
+pub mod triage;
 pub mod wasm_re;
 pub mod workspace;
 
@@ -104,6 +105,16 @@ pub use store::{
     RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
     StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
     TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+};
+pub use triage::{
+    EpssScore, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM, MAX_CWE_IDS_PER_ITEM,
+    MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES, MAX_REFERENCE_URLS_PER_ITEM,
+    PriorityTier, SlaAssessment, SlaPolicy, SlaStatus, TriageError, TriageFinding, TriagePriority,
+    TriageQueueEntry, TriageSeverity, build_triage_queue, compute_triage_priority,
+    detect_intake_source, escape_html, evaluate_sla_staleness, export_triage_queue_csv,
+    export_triage_queue_html, export_triage_queue_markdown, parse_bugcrowd_json,
+    parse_hackerone_json, parse_intake_json, parse_sarif_json, sanitize_csv_cell,
+    sanitize_markdown_cell, sort_triage_queue, validate_epss_value, validate_safe_reference_url,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
