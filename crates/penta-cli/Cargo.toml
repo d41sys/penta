@@ -22,6 +22,7 @@ penta-proxy = { path = "../penta-proxy" }
 penta-workflow = { path = "../penta-workflow" }
 serde_json.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

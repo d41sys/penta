@@ -1,39 +1,58 @@
 //! Native cross-OS `penta` CLI entry point.
 
+pub mod doctor;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use doctor::{
+    DoctorOptions, SeverityThreshold, evaluate_severity_gate, load_findings_for_gate,
+    run_doctor_diagnostics, validate_workspace_and_sqlite,
+};
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
-    ReplayLlmBackend, run_autonomous_loop, run_two_phase_assessment,
+    ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
+    run_two_phase_assessment,
 };
 use penta_core::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
-    FindingRetestInput, WorkspaceLayout, WorkspaceStore, enrich_findings_with_retests,
-    export_executive_report_html, export_finding_markdown_redacted, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
-    export_traffic_har_redacted, import_traffic_har, init_workspace, load_manifest,
-    redact_enriched_findings,
+    FindingRetestInput, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
+    enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
+    init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
-use penta_plugins::{JsonRpcRequest, PluginRegistry, handle_mcp_server_request};
+use penta_plugins::{JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request};
 use penta_policy::ScopePolicy;
+use penta_protect::keychain::EncryptedFileKeySealer;
 use penta_protect::{
-    CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa, SecretScanner,
-    map_secret_blast_radius,
+    AccessBundle, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
+    ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
+    verify_audit_entries,
 };
 use penta_proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, start_proxy};
 use penta_workflow::{
     WorkflowRunContext, WorkflowSpec, analyze_cbom_path, builtin_workflows, find_builtin_workflow,
-    probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
+    load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
+
+const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WORKFLOW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HAR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_INGEST_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,6 +74,9 @@ enum Commands {
         /// Allowed scope host(s) (repeatable; empty fails closed).
         #[arg(long = "scope")]
         scopes: Vec<String>,
+        /// Persist a hard NIST SP 800-82 passive-only safety lock in `penta.yaml`.
+        #[arg(long = "passive-only", default_value_t = false)]
+        passive_only: bool,
     },
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
@@ -99,6 +121,9 @@ enum Commands {
         /// Disable automatic secret & PII redaction gate (redacted by default).
         #[arg(long, default_value_t = false)]
         no_redact: bool,
+        /// Optional CI severity gate: exit with code 2 when any open finding meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: Option<SeverityThreshold>,
     },
     /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
     Retest {
@@ -184,6 +209,54 @@ enum Commands {
     Suite {
         #[command(subcommand)]
         action: SuiteCommands,
+    },
+    /// Manage workspace storage hygiene: purge captured traffic and garbage-collect unreferenced blobs.
+    Storage {
+        #[command(subcommand)]
+        action: StorageCommands,
+    },
+    /// Export, verify, and restore portable BLAKE3-verified `.tar.gz` workspace archives.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveCommands,
+    },
+    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`) into the workspace ledger.
+    Ingest {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, value_enum)]
+        format: IngestFormat,
+        #[arg(long)]
+        input: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run offline, read-only workspace and toolchain diagnostics (zero subprocesses).
+    Doctor {
+        /// Target workspace directory path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Optional plugin bundles directory to inspect (defaults to `<workspace>/plugins`).
+        #[arg(long = "plugins-dir")]
+        plugins_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Evaluate workspace findings against a CI severity threshold (exit 0=pass, 2=breached, 1=error).
+    Gate {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Fail with exit code 2 when any evaluated finding meets or exceeds this severity.
+        #[arg(long = "fail-on", value_enum)]
+        fail_on: SeverityThreshold,
+        /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
+        #[arg(long, default_value_t = false)]
+        include_resolved: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Print CLI version.
     Version,
@@ -271,6 +344,103 @@ enum ProtectCommands {
         #[arg(long, default_value_t = 24)]
         ttl_hours: u64,
     },
+    /// Manage AES-256-GCM encrypted workspace Vault secrets and verify hash-chained audit logs.
+    Vault {
+        /// Read the passphrase for `<workspace>/.penta-vault.key.enc` from this environment
+        /// variable (uses `EncryptedFileKeySealer` for headless/CI runs instead of OS Keychain).
+        #[arg(long = "keyfile-passphrase-env", global = true)]
+        keyfile_passphrase_env: Option<String>,
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultCommands {
+    /// Encrypt and store a secret in the workspace Vault (prefer --value-env; never echoes plaintext).
+    Put {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        /// Read secret plaintext from this environment variable (recommended for secret hygiene).
+        #[arg(long = "value-env")]
+        value_env: Option<String>,
+        /// Direct secret plaintext (prefer --value-env in shared shells).
+        #[arg(long)]
+        value: Option<String>,
+        /// Allowed destination host(s) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Allowed HTTP method(s) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-method")]
+        allow_methods: Vec<String>,
+        /// Allowed URL path prefix(es) for zero-leak proxy injection (repeatable).
+        #[arg(long = "allow-path")]
+        allow_paths: Vec<String>,
+        /// Optional maximum injection count before automatic fail-closed lock.
+        #[arg(long = "max-uses")]
+        max_uses: Option<u64>,
+    },
+    /// Rotate an existing secret to a new version while preserving its AccessBundle.
+    Rotate {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        /// Read rotated secret plaintext from this environment variable (recommended).
+        #[arg(long = "value-env")]
+        value_env: Option<String>,
+        /// Direct rotated secret plaintext (prefer --value-env).
+        #[arg(long)]
+        value: Option<String>,
+    },
+    /// Roll back an existing secret to a previously stored version number.
+    Rollback {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        version: u32,
+    },
+    /// Immediately revoke an existing secret so future broker injections fail closed.
+    Revoke {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: String,
+        #[arg(long, default_value = "")]
+        folder: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// List Vault secret metadata only (NEVER prints ciphertext or plaintext).
+    List {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        env: Option<String>,
+    },
+    /// Verify a BLAKE3 hash-chained protection audit log JSON array (exits non-zero on tamper).
+    AuditVerify {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -302,6 +472,9 @@ enum WorkflowCommands {
         /// Explicitly approved node IDs for ApprovalGate / intrusive steps (repeatable).
         #[arg(long = "approve")]
         approved_nodes: Vec<String>,
+        /// Resume a previously checkpointed workflow run ID from SQLite WAL.
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Bench,
@@ -343,6 +516,83 @@ enum SuiteCommands {
         #[arg(long, default_value = "registry/registry.json")]
         registry: PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum StorageCommands {
+    /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire workspace.
+    Purge {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Purge only traffic matching this exact host (mutually exclusive with --all).
+        #[arg(long)]
+        host: Option<String>,
+        /// Purge all captured traffic records in the workspace (mutually exclusive with --host).
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compact SQLite storage (FTS5 optimize + VACUUM) and garbage-collect unreferenced BLAKE3 blobs.
+    Gc {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchiveCommands {
+    /// Export a workspace into a BLAKE3-verified `.tar.gz` archive (0o600 on Unix, refuses symlink targets).
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify a `.tar.gz` workspace archive's manifest, paths, and BLAKE3 checksums without leaving unpacked files on disk.
+    Verify {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Restore a verified `.tar.gz` workspace archive into a destination directory (refuses symlink destinations).
+    Restore {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        dest: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum IngestFormat {
+    Nmap,
+    Nuclei,
+    Httpx,
+    Ffuf,
+}
+
+impl From<IngestFormat> for ScanFormat {
+    fn from(value: IngestFormat) -> Self {
+        match value {
+            IngestFormat::Nmap => Self::NmapXml,
+            IngestFormat::Nuclei => Self::NucleiJsonl,
+            IngestFormat::Httpx => Self::HttpxJson,
+            IngestFormat::Ffuf => Self::FfufJson,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -395,21 +645,510 @@ impl ExportRedactor for CliExportRedactor {
     }
 }
 
+fn is_rfc9110_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     for raw in raw_headers {
+        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(format!(
+                "invalid --header {raw:?}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
+            ));
+        }
         let Some((name, value)) = raw.split_once(':') else {
             return Err(format!(
-                "invalid --header '{raw}': expected 'Name: Value' format"
+                "invalid --header {raw:?}: expected 'Name: Value' format"
             ));
         };
-        let key = name.trim();
-        if key.is_empty() {
-            return Err(format!("invalid --header '{raw}': header name is empty"));
+        if name.trim().is_empty() {
+            return Err(format!("invalid --header {raw:?}: header name is empty"));
         }
-        map.insert(key.to_string(), value.trim().to_string());
+        if !name.bytes().all(is_rfc9110_tchar) {
+            return Err(format!(
+                "invalid --header {raw:?}: header name '{name}' contains invalid RFC 9110 §5.6.2 token character(s)"
+            ));
+        }
+        map.insert(
+            name.to_string(),
+            value.trim_matches([' ', '\t']).to_string(),
+        );
     }
     Ok(map)
+}
+
+fn validate_loopback_listen_addr(raw: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw.parse().map_err(|e| {
+        format!("invalid --listen address '{raw}': expected <ip>:<port> socket address ({e})")
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback --listen address '{addr}': proxy must bind to a loopback interface (e.g., 127.0.0.1:8788 or [::1]:8788)"
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write to symlink output path '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to write to directory output path '{}'",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect output path '{}': {err}",
+                path.display()
+            ));
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open output path '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "failed to set 0o600 permissions on '{}': {e}",
+                    path.display()
+                )
+            })?;
+    }
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write output path '{}': {e}", path.display()))?;
+    file.flush()
+        .map_err(|e| format!("failed to flush output path '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect metadata for '{}': {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "refusing to read directory '{}' as a file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+
+    let capacity = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
+    ScopePolicy::new(
+        manifest.scope.allow.clone(),
+        manifest.scope.deny.clone(),
+        manifest.scope.allow_loopback_lab,
+    )
+    .with_passive_only_lock(manifest.scope.passive_only_lock)
+}
+
+fn canonical_vault_key(env: &str, folder: &str, name: &str) -> String {
+    let clean_env = env.trim().to_ascii_lowercase();
+    let clean_folder = folder.trim().trim_matches('/').to_ascii_lowercase();
+    let clean_name = name.trim().to_ascii_lowercase();
+    if clean_folder.is_empty() {
+        format!("{clean_env}/{clean_name}")
+    } else {
+        format!("{clean_env}/{clean_folder}/{clean_name}")
+    }
+}
+
+fn resolve_vault_workspace_id(layout: &WorkspaceLayout) -> String {
+    if let Ok(manifest) = load_manifest(layout)
+        && !manifest.name.trim().is_empty()
+    {
+        return manifest.name;
+    }
+    layout
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+fn open_workspace_vault(
+    layout: &WorkspaceLayout,
+    store: &WorkspaceStore,
+    keyfile_passphrase_env: Option<&str>,
+) -> Result<SecretVault, String> {
+    let workspace_id = resolve_vault_workspace_id(layout);
+    if let Some(env_var) = keyfile_passphrase_env {
+        let key_path = layout.root.join(".penta-vault.key.enc");
+        let sealer =
+            EncryptedFileKeySealer::from_env(&key_path, env_var).map_err(|e| e.to_string())?;
+        SecretVault::load_or_create_with_sealer(&workspace_id, &sealer, store)
+            .map_err(|e| e.to_string())
+    } else {
+        SecretVault::load_or_create_with_os_keychain(&workspace_id, store)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn resolve_cli_secret_value(
+    value_env: Option<&str>,
+    value: Option<String>,
+) -> Result<Zeroizing<String>, String> {
+    let value = value.map(Zeroizing::new);
+    match (value_env, value) {
+        (Some(_), Some(_)) => Err("specify either --value-env or --value, not both".to_string()),
+        (Some(env_var), None) => {
+            let val = Zeroizing::new(std::env::var(env_var).map_err(|_| {
+                format!("secret environment variable '{env_var}' is not set or not valid UTF-8")
+            })?);
+            if val.is_empty() {
+                return Err(format!("secret environment variable '{env_var}' is empty"));
+            }
+            Ok(val)
+        }
+        (None, Some(val)) => {
+            if val.is_empty() {
+                return Err("--value must not be empty".to_string());
+            }
+            Ok(val)
+        }
+        (None, None) => Err("either --value-env <ENV_VAR> or --value <VALUE> is required".into()),
+    }
+}
+
+fn masked_active_fingerprint(vault: &SecretVault, canonical_key: &str) -> String {
+    vault
+        .get_record(canonical_key)
+        .and_then(|rec| {
+            rec.versions
+                .iter()
+                .find(|v| v.version == rec.active_version)
+                .map(|v| {
+                    let prefix: String = v.fingerprint_blake3.chars().take(12).collect();
+                    format!("blake3:{prefix}...")
+                })
+        })
+        .unwrap_or_else(|| "blake3:unknown".to_string())
+}
+
+fn execute_vault_cmd(
+    keyfile_passphrase_env: Option<&str>,
+    action: VaultCommands,
+) -> Result<(), String> {
+    match action {
+        VaultCommands::Put {
+            workspace,
+            env,
+            folder,
+            name,
+            value_env,
+            value,
+            allow_hosts,
+            allow_methods,
+            allow_paths,
+            max_uses,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let plaintext: Zeroizing<String> =
+                resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let mut bundle = AccessBundle::for_http(allow_hosts, allow_methods, allow_paths);
+            bundle.max_uses = max_uses;
+            let summary = vault
+                .put_secret(&env, &folder, &name, plaintext.as_str(), bundle)
+                .map_err(|e| e.to_string())?;
+            drop(plaintext);
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "put",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+                "allowed_hosts": summary.allowed_hosts,
+                "allowed_methods": summary.allowed_methods,
+                "max_uses": max_uses,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Rotate {
+            workspace,
+            env,
+            folder,
+            name,
+            value_env,
+            value,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let existing_bundle = vault
+                .get_record(&key)
+                .ok_or_else(|| format!("secret '{key}' not found in workspace vault"))?
+                .bundle
+                .clone();
+            let plaintext: Zeroizing<String> =
+                resolve_cli_secret_value(value_env.as_deref(), value)?;
+            let summary = vault
+                .put_secret(&env, &folder, &name, plaintext.as_str(), existing_bundle)
+                .map_err(|e| e.to_string())?;
+            drop(plaintext);
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "rotate",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Rollback {
+            workspace,
+            env,
+            folder,
+            name,
+            version,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let summary = vault
+                .rollback_secret(&key, version)
+                .map_err(|e| e.to_string())?;
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let fingerprint = masked_active_fingerprint(&vault, &summary.canonical_key);
+            let out = serde_json::json!({
+                "action": "rollback",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "fingerprint": fingerprint,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::Revoke {
+            workspace,
+            env,
+            folder,
+            name,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let key = canonical_vault_key(&env, &folder, &name);
+            let summary = vault.revoke_secret(&key).map_err(|e| e.to_string())?;
+            vault.save_to_store(&store).map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "action": "revoke",
+                "key": summary.canonical_key,
+                "version": summary.active_version,
+                "version_count": summary.version_count,
+                "handle": format!("{{{{vault:{}}}}}", summary.canonical_key),
+                "revoked": summary.revoked,
+            });
+            let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::List { workspace, env } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            let items: Vec<Value> = vault
+                .list_metadata(env.as_deref())
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "key": m.canonical_key,
+                        "env": m.env,
+                        "folder": m.folder,
+                        "name": m.name,
+                        "active_version": m.active_version,
+                        "version_count": m.version_count,
+                        "revoked": m.revoked,
+                        "use_count": m.use_count,
+                        "allowed_hosts": m.allowed_hosts,
+                        "allowed_methods": m.allowed_methods,
+                        "allowed_mcp_tools": m.allowed_mcp_tools,
+                        "handle": format!("{{{{vault:{}}}}}", m.canonical_key),
+                    })
+                })
+                .collect();
+            let text = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        VaultCommands::AuditVerify { workspace, file } => {
+            if !workspace.exists() {
+                return Err(format!(
+                    "workspace directory '{}' does not exist",
+                    workspace.display()
+                ));
+            }
+            let raw = read_bounded_utf8_file(&file, MAX_AUDIT_FILE_BYTES)
+                .map_err(|e| format!("failed to read audit log '{}': {e}", file.display()))?;
+            let entries: Vec<ProtectionAuditEntry> = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "invalid protection audit log JSON in '{}': {e}",
+                    file.display()
+                )
+            })?;
+            if verify_audit_entries(&entries) {
+                let out = serde_json::json!({
+                    "verified": true,
+                    "entry_count": entries.len(),
+                    "file": file.display().to_string(),
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+                Ok(())
+            } else {
+                Err(format!(
+                    "audit log integrity verification failed for '{}' ({} entries): tampering or hash chain break detected",
+                    file.display(),
+                    entries.len()
+                ))
+            }
+        }
+    }
 }
 
 fn now_epoch_ms() -> i64 {
@@ -417,6 +1156,395 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct EphemeralTempDir {
+    path: PathBuf,
+}
+
+impl EphemeralTempDir {
+    fn create(prefix: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("penta-{prefix}-{pid}-{nanos}-{seq}"));
+            match create_private_dir_exclusive(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create ephemeral verification directory '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique ephemeral verification directory".to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn ensure_not_symlink_output_path(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write archive to symlink output path '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to write archive to directory output path '{}'",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to inspect archive output path '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn ensure_not_symlink_restore_dest(dest: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to restore archive into symlink destination '{}'",
+                    dest.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "refusing to restore archive into non-directory path '{}'",
+                    dest.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect restore destination '{}': {err}",
+            dest.display()
+        )),
+    }
+}
+
+fn ensure_archive_file_readable(archive: &Path) -> Result<(), String> {
+    let meta = fs::metadata(archive)
+        .map_err(|e| format!("failed to inspect archive '{}': {e}", archive.display()))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "refusing to read directory '{}' as an archive",
+            archive.display()
+        ));
+    }
+    Ok(())
+}
+
+fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
+    match action {
+        StorageCommands::Purge {
+            workspace,
+            host,
+            all,
+            json: as_json,
+        } => {
+            let scope = match (host.as_deref(), all) {
+                (Some(_), true) => {
+                    return Err("specify either --host <HOST> or --all, not both".to_string());
+                }
+                (None, false) => {
+                    return Err("either --host <HOST> or --all is required".to_string());
+                }
+                (Some(raw_host), false) => {
+                    let trimmed = raw_host.trim();
+                    if trimmed.is_empty() {
+                        return Err("--host must not be empty".to_string());
+                    }
+                    Some(trimmed.to_string())
+                }
+                (None, true) => None,
+            };
+
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let (deleted_traffic, scope_label) = match scope {
+                Some(target_host) => {
+                    let deleted = store
+                        .purge_traffic_by_host(&target_host)
+                        .map_err(|e| e.to_string())?;
+                    (deleted, format!("host:{target_host}"))
+                }
+                None => {
+                    let deleted = store.purge_all_traffic().map_err(|e| e.to_string())?;
+                    (deleted, "all".to_string())
+                }
+            };
+
+            if as_json {
+                let out = serde_json::json!({
+                    "deleted_traffic": deleted_traffic,
+                    "scope": scope_label,
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Purged {deleted_traffic} traffic record(s) (scope={scope_label}) from {}",
+                    layout.root.display()
+                );
+            }
+            Ok(())
+        }
+        StorageCommands::Gc {
+            workspace,
+            json: as_json,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let referenced = store.referenced_blob_hashes().map_err(|e| e.to_string())?;
+            let blob_gc = blobs
+                .gc_unreferenced(&referenced)
+                .map_err(|e| e.to_string())?;
+            let db_bytes_before = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
+            store.compact_storage().map_err(|e| e.to_string())?;
+            let db_bytes_after = fs::metadata(&layout.db_file).map(|m| m.len()).unwrap_or(0);
+            let db_bytes_reclaimed = db_bytes_before.saturating_sub(db_bytes_after);
+
+            if as_json {
+                let out = serde_json::json!({
+                    "blobs_removed": blob_gc.files_removed,
+                    "blob_bytes_freed": blob_gc.bytes_freed,
+                    "blobs_retained": blob_gc.files_retained,
+                    "blob_bytes_retained": blob_gc.bytes_retained,
+                    "referenced_blob_count": referenced.len(),
+                    "db_compacted": true,
+                    "db_bytes_before": db_bytes_before,
+                    "db_bytes_after": db_bytes_after,
+                    "db_bytes_reclaimed": db_bytes_reclaimed,
+                });
+                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Storage GC complete for {}: removed {} unreferenced blob(s) ({} bytes freed, {} retained); compacted SQLite DB ({} -> {} bytes, {} bytes reclaimed)",
+                    layout.root.display(),
+                    blob_gc.files_removed,
+                    blob_gc.bytes_freed,
+                    blob_gc.files_retained,
+                    db_bytes_before,
+                    db_bytes_after,
+                    db_bytes_reclaimed
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
+    match action {
+        ArchiveCommands::Export {
+            workspace,
+            out,
+            json: as_json,
+        } => {
+            if !workspace.is_dir() {
+                return Err(format!(
+                    "workspace directory '{}' does not exist or is not a directory",
+                    workspace.display()
+                ));
+            }
+            let existed_before = ensure_not_symlink_output_path(&out)?;
+            let export_target = match out.parent() {
+                Some(parent) if parent.as_os_str().is_empty() => Path::new(".").join(&out),
+                _ => out.clone(),
+            };
+            if let Some(parent) = export_target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create parent directory for archive '{}': {e}",
+                        out.display()
+                    )
+                })?;
+            }
+            write_private_no_symlink(&export_target, &[])?;
+
+            let summary = match export_workspace_archive(&workspace, &export_target, now_epoch_ms())
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if !existed_before {
+                        let _ = fs::remove_file(&export_target);
+                    }
+                    return Err(err.to_string());
+                }
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&export_target, fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        format!(
+                            "failed to set 0o600 permissions on archive '{}': {e}",
+                            out.display()
+                        )
+                    },
+                )?;
+            }
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "exported": true,
+                    "archive_path": out.display().to_string(),
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Exported workspace archive to {} ({} file(s), {} bytes, blake3:{})",
+                    out.display(),
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+        ArchiveCommands::Verify {
+            archive,
+            json: as_json,
+        } => {
+            ensure_archive_file_readable(&archive)?;
+            let ephemeral = EphemeralTempDir::create("archive-verify")?;
+            let summary =
+                restore_workspace_archive(&archive, ephemeral.path()).map_err(|e| e.to_string())?;
+            drop(ephemeral);
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "verified": true,
+                    "archive_path": summary.archive_path,
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Archive OK: {} ({} file(s), {} bytes, blake3:{})",
+                    summary.archive_path,
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+        ArchiveCommands::Restore {
+            archive,
+            dest,
+            json: as_json,
+        } => {
+            ensure_archive_file_readable(&archive)?;
+            ensure_not_symlink_restore_dest(&dest)?;
+            let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "restored": true,
+                    "archive_path": summary.archive_path,
+                    "dest": dest.display().to_string(),
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                    "archive_blake3": summary.archive_blake3,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Restored archive {} to {} ({} file(s), {} bytes, blake3:{})",
+                    summary.archive_path,
+                    dest.display(),
+                    summary.file_count,
+                    summary.total_bytes,
+                    summary.archive_blake3
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn execute_ingest_cmd(
+    workspace: &Path,
+    format: IngestFormat,
+    input: &Path,
+    as_json: bool,
+) -> Result<(), String> {
+    let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let report = ingest_scan_output(format.into(), &raw, &store)?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "Ingested {} scan from {}: {} asset(s), {} finding(s) ({} deduplicated), {} coverage entry(ies)",
+            report.format,
+            input.display(),
+            report.assets_added,
+            report.findings_added,
+            report.findings_deduplicated,
+            report.coverage_added
+        );
+    }
+    Ok(())
 }
 
 fn render_workspace_export(
@@ -516,23 +1644,36 @@ pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) 
     out
 }
 
-async fn execute(cli: Cli) -> Result<(), String> {
-    match cli.command {
+async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
+    let result: Result<(), String> = match cli.command {
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Commands::Init { dir, scopes } => {
+        Commands::Init {
+            dir,
+            scopes,
+            passive_only,
+        } => {
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
-            let layout = init_workspace(&dir, name, &scopes).map_err(|e| e.to_string())?;
+            let layout = penta_core::workspace::init_workspace_with_passive_lock(
+                &dir,
+                name,
+                &scopes,
+                passive_only,
+            )
+            .map_err(|e| e.to_string())?;
             let _store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             println!("Initialized Penta workspace at {}", layout.root.display());
             println!("  config: {}", layout.config_file.display());
             println!("  db:     {}", layout.db_file.display());
             println!("  notes:  {}", layout.notes_file.display());
+            if passive_only {
+                println!("  safety: passive_only_lock=true (NIST SP 800-82)");
+            }
             Ok(())
         }
         Commands::Lab { action } => match action {
@@ -564,19 +1705,16 @@ async fn execute(cli: Cli) -> Result<(), String> {
             lab,
         } => run_assessment_cmd(&workspace, target.as_deref(), lab).await,
         Commands::Proxy { workspace, listen } => {
+            let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
+            let policy = scope_policy_from_manifest(&manifest);
             let running = start_proxy(
                 ProxyConfig {
-                    listen_addr: listen,
+                    listen_addr: listen_addr.to_string(),
                     ..ProxyConfig::default()
                 },
                 policy,
@@ -632,7 +1770,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
             format,
             out,
             no_redact,
+            fail_on,
         } => {
+            validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
@@ -645,7 +1785,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Vec::new(),
             )?;
             if let Some(out_path) = out {
-                fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
+                write_private_no_symlink(&out_path, rendered.as_bytes())?;
                 if redacted_count > 0 {
                     println!(
                         "Exported report to {} ({redacted_count} secret/PII item(s) auto-redacted)",
@@ -656,6 +1796,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 }
             } else {
                 println!("{rendered}");
+            }
+            if let Some(threshold) = fail_on {
+                let findings = store.list_findings().map_err(|e| e.to_string())?;
+                let gate = evaluate_severity_gate(&findings, threshold, false);
+                if gate.breached {
+                    return Ok(ExitCode::from(2));
+                }
             }
             Ok(())
         }
@@ -729,22 +1876,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
             headers,
             body,
         } => {
+            let hdr_map = parse_cli_headers(&headers)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
-            let mut hdr_map = BTreeMap::new();
-            for h in headers {
-                if let Some((k, v)) = h.split_once(':') {
-                    hdr_map.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
+            let policy = scope_policy_from_manifest(&manifest);
             let req = ReplayRequest {
                 method,
                 url,
@@ -764,7 +1902,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
-            let raw = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let raw = read_bounded_utf8_file(&file, MAX_HAR_FILE_BYTES)?;
             let imported =
                 import_traffic_har(&raw, &store, Some(&blobs)).map_err(|e| e.to_string())?;
             println!(
@@ -810,11 +1948,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = CredentialVault::generate_ephemeral();
-            let policy = ScopePolicy::new(
-                manifest.scope.allow,
-                manifest.scope.deny,
-                manifest.scope.allow_loopback_lab,
-            );
+            let policy = scope_policy_from_manifest(&manifest);
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
 
@@ -912,10 +2046,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
             ProtectCommands::Redact { file, out } => {
-                let raw = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+                let raw = read_bounded_utf8_file(&file, MAX_REDACT_FILE_BYTES)?;
                 let (redacted, count) = SecretScanner::new().redact_text_for_export(&raw);
                 if let Some(out_path) = out {
-                    fs::write(&out_path, &redacted).map_err(|e| e.to_string())?;
+                    write_private_no_symlink(&out_path, redacted.as_bytes())?;
                     println!(
                         "Wrote redacted file to {} ({count} secret/PII item(s) scrubbed)",
                         out_path.display()
@@ -973,6 +2107,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 println!("{text}");
                 Ok(())
             }
+            ProtectCommands::Vault {
+                keyfile_passphrase_env,
+                action,
+            } => execute_vault_cmd(keyfile_passphrase_env.as_deref(), action),
         },
         Commands::Workflow { action } => match action {
             WorkflowCommands::List => {
@@ -1006,13 +2144,17 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 target,
                 repo,
                 approved_nodes,
+                resume,
             } => {
                 let spec = if let Some(builtin) = find_builtin_workflow(&workflow) {
                     builtin
                 } else {
-                    let raw = fs::read_to_string(&workflow).map_err(|e| {
-                        format!("workflow '{workflow}' not found in built-ins or disk: {e}")
-                    })?;
+                    let raw = read_bounded_utf8_file(Path::new(&workflow), MAX_WORKFLOW_FILE_BYTES)
+                        .map_err(|e| {
+                            format!(
+                                "workflow '{workflow}' not found in built-ins or could not be read from disk: {e}"
+                            )
+                        })?;
                     WorkflowSpec::from_yaml(&raw).map_err(|e| e.to_string())?
                 };
                 let layout = WorkspaceLayout::from_root(&workspace);
@@ -1021,11 +2163,23 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let blobs = BlobStore::open(&layout.blobs_dir).ok();
                 let bus = EventBus::new();
                 let vault = CredentialVault::generate_ephemeral();
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
+                let prior_state = if let Some(ref run_id) = resume {
+                    let prior = load_workflow_checkpoint(&store, run_id)
+                        .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
+                        .ok_or_else(|| {
+                            format!("workflow run checkpoint '{run_id}' not found in workspace")
+                        })?;
+                    if prior.workflow_id != spec.id {
+                        return Err(format!(
+                            "workflow checkpoint '{run_id}' belongs to workflow '{}', not '{}'",
+                            prior.workflow_id, spec.id
+                        ));
+                    }
+                    Some(prior)
+                } else {
+                    None
+                };
                 let ctx = WorkflowRunContext {
                     target_url: target,
                     source_repo_dir: repo,
@@ -1044,13 +2198,14 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     &bus,
                     &vault,
                     None,
-                    None,
+                    prior_state,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
                 println!(
-                    "Workflow '{}' finished with status {:?} (routes={}, secrets={}, verified_findings={}, cleanup={})",
+                    "Workflow '{}' (run_id={}) finished with status {:?} (routes={}, secrets={}, verified_findings={}, cleanup={})",
                     state.workflow_id,
+                    state.run_id,
                     state.status,
                     state.discovered_routes,
                     state.secret_hits_count,
@@ -1090,11 +2245,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::open(&layout.blobs_dir).ok();
                 let bus = EventBus::new();
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -1117,11 +2268,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let policy = ScopePolicy::new(
-                    manifest.scope.allow,
-                    manifest.scope.deny,
-                    manifest.scope.allow_loopback_lab,
-                );
+                let policy = scope_policy_from_manifest(&manifest);
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1157,6 +2304,63 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Storage { action } => execute_storage_cmd(action),
+        Commands::Archive { action } => execute_archive_cmd(action),
+        Commands::Ingest {
+            workspace,
+            format,
+            input,
+            json: as_json,
+        } => execute_ingest_cmd(&workspace, format, &input, as_json),
+        Commands::Doctor {
+            workspace,
+            plugins_dir,
+            json: as_json,
+        } => {
+            let report = run_doctor_diagnostics(&DoctorOptions {
+                workspace_dir: workspace,
+                plugins_dir,
+                path_env: std::env::var_os("PATH"),
+            });
+            if as_json {
+                let text =
+                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                print!("{}", report.render_table());
+            }
+            let code = u8::try_from(report.exit_code()).unwrap_or(1);
+            return Ok(ExitCode::from(code));
+        }
+        Commands::Gate {
+            workspace,
+            fail_on,
+            include_resolved,
+            json: as_json,
+        } => {
+            let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
+            let report = evaluate_severity_gate(&findings, fail_on, include_resolved);
+            if as_json {
+                let text =
+                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!("{}", report.render_summary());
+            }
+            let code = u8::try_from(report.exit_code).unwrap_or(2);
+            return Ok(ExitCode::from(code));
+        }
+    };
+    result.map(|()| ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+async fn execute(cli: Cli) -> Result<(), String> {
+    let code = execute_with_exit(cli).await?;
+    if code == ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("command exited with non-zero status ({code:?})"))
     }
 }
 
@@ -1176,6 +2380,15 @@ async fn run_assessment_cmd(
         init_workspace(workspace, name, &seed).map_err(|e| e.to_string())?
     };
 
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let base_policy = scope_policy_from_manifest(&manifest);
+    if base_policy.passive_only_lock() {
+        return Err(
+            "passive_only_lock is active (NIST SP 800-82 safety lock): active two-phase assessment (`penta run`) is denied"
+                .to_string(),
+        );
+    }
+
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     let bus = EventBus::new();
     let mut vault = CredentialVault::generate_ephemeral();
@@ -1183,7 +2396,8 @@ async fn run_assessment_cmd(
     let (base_url, policy, running_lab) = if lab_mode {
         let lab = start_practice_lab(0).await.map_err(|e| e.to_string())?;
         let url = lab.base_url();
-        let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
+        let pol = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true)
+            .with_passive_only_lock(base_policy.passive_only_lock());
         vault
             .store_role_secret(
                 "alice",
@@ -1197,13 +2411,7 @@ async fn run_assessment_cmd(
         let url = target
             .ok_or_else(|| "either --target <url> or --lab must be specified".to_string())?
             .to_string();
-        let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        let pol = ScopePolicy::new(
-            manifest.scope.allow,
-            manifest.scope.deny,
-            manifest.scope.allow_loopback_lab,
-        );
-        (url, pol, None)
+        (url, base_policy, None)
     };
 
     let report =
@@ -1231,30 +2439,133 @@ async fn run_assessment_cmd(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut read_any = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if !read_any {
+                return Ok(BoundedLine::Eof);
+            }
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+
+        read_any = true;
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk = &available[..newline_pos];
+            let to_consume = newline_pos + 1;
+            if !oversized {
+                if buf.len().saturating_add(line_chunk.len()) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                    buf.shrink_to_fit();
+                } else {
+                    buf.extend_from_slice(line_chunk);
+                }
+            }
+            reader.consume(to_consume);
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+
+        let chunk_len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+fn json_rpc_error_response(id: Value, code: i64, message: impl Into<String>) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(serde_json::json!({
+            "code": code,
+            "message": message.into(),
+        })),
+    }
+}
+
+fn serve_mcp_stream<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    store: &WorkspaceStore,
+) -> Result<(), String> {
+    loop {
+        let resp =
+            match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES).map_err(|e| e.to_string())? {
+                BoundedLine::Eof => break,
+                BoundedLine::Oversized => json_rpc_error_response(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: frame exceeds {MCP_MAX_LINE_BYTES} byte limit"),
+                ),
+                BoundedLine::Line(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+                    Err(err) => {
+                        json_rpc_error_response(Value::Null, -32700, format!("Parse error: {err}"))
+                    }
+                    Ok(line) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<JsonRpcRequest>(line) {
+                            Ok(req) => handle_mcp_server_request(&req, store),
+                            Err(err) => json_rpc_error_response(
+                                Value::Null,
+                                -32700,
+                                format!("Parse error: {err}"),
+                            ),
+                        }
+                    }
+                },
+            };
+        let serialized = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
+        writeln!(writer, "{serialized}").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: JsonRpcRequest = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        let resp = handle_mcp_server_request(&req, &store);
-        let serialized = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
-        writeln!(stdout, "{serialized}").map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let stdout = io::stdout();
+    serve_mcp_stream(stdin.lock(), stdout.lock(), &store)
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match execute(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+    match execute_with_exit(cli).await {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
@@ -1467,6 +2778,190 @@ mod tests {
             other => panic!("unexpected parsed command: {other:?}"),
         }
         assert!(parse_cli_headers(&["MalformedHeader".to_string()]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cli_headers_enforces_rfc9110_tokens_and_rejects_crlf_nul()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid = parse_cli_headers(&[
+            "Authorization: Bearer tok:123".to_string(),
+            "X-Token_!#$%&'*+-.^_`|~9: \t val \t ".to_string(),
+            "X-Empty:".to_string(),
+        ])
+        .map_err(io::Error::other)?;
+        assert_eq!(
+            valid.get("Authorization").map(String::as_str),
+            Some("Bearer tok:123")
+        );
+        assert_eq!(
+            valid.get("X-Token_!#$%&'*+-.^_`|~9").map(String::as_str),
+            Some("val")
+        );
+        assert_eq!(valid.get("X-Empty").map(String::as_str), Some(""));
+
+        let invalid_cases = [
+            "MissingColon",
+            ": empty-name",
+            "   : whitespace-name",
+            "Bad Name: space-in-name",
+            "X-Space : trailing-space-in-name",
+            "X-Bad@Name: delimiter",
+            "X-Bad(Name): paren",
+            "X-Test: val\r\nInjected: 1",
+            "X-Test: val\n",
+            "X-Test: val\r",
+            "X-Test\r: val",
+            "X-Test\n: val",
+            "X-Test: val\0null",
+            "X-Test\0: val",
+        ];
+        for raw in invalid_cases {
+            assert!(
+                parse_cli_headers(&[raw.to_string()]).is_err(),
+                "expected parse_cli_headers to reject {raw:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_loopback_listen_addr_enforces_loopback_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let v4 = validate_loopback_listen_addr("127.0.0.1:8788").map_err(io::Error::other)?;
+        assert!(v4.ip().is_loopback());
+        let v6 = validate_loopback_listen_addr("[::1]:8788").map_err(io::Error::other)?;
+        assert!(v6.ip().is_loopback());
+
+        for bad in [
+            "0.0.0.0:8788",
+            "[::]:8788",
+            "192.0.2.10:8788",
+            "localhost:8788",
+            "not-a-socket",
+        ] {
+            assert!(
+                validate_loopback_listen_addr(bad).is_err(),
+                "expected validate_loopback_listen_addr to reject {bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_mcp_stream_handles_parse_error_oversized_frame_and_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{not-valid-json\n");
+        input.extend_from_slice(b"   \n");
+        input.extend_from_slice(&vec![b'a'; MCP_MAX_LINE_BYTES + 256]);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}"#);
+        input.push(b'\n');
+        // Oversized line at EOF without trailing newline
+        input.extend_from_slice(&vec![b'b'; MCP_MAX_LINE_BYTES + 1]);
+
+        let reader = io::BufReader::new(io::Cursor::new(input));
+        let mut output = Vec::new();
+        serve_mcp_stream(reader, &mut output, &store).map_err(io::Error::other)?;
+
+        let out_str = String::from_utf8(output)?;
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "expected 4 JSON-RPC responses, got: {lines:?}"
+        );
+
+        let r0: Value = serde_json::from_str(lines[0])?;
+        assert_eq!(r0["jsonrpc"], "2.0");
+        assert!(r0["id"].is_null());
+        assert_eq!(r0["error"]["code"], -32700);
+
+        let r1: Value = serde_json::from_str(lines[1])?;
+        assert_eq!(r1["jsonrpc"], "2.0");
+        assert!(r1["id"].is_null());
+        assert_eq!(r1["error"]["code"], -32600);
+
+        let r2: Value = serde_json::from_str(lines[2])?;
+        assert_eq!(r2["jsonrpc"], "2.0");
+        assert_eq!(r2["id"], 42);
+        assert!(r2["error"].is_null());
+        let tools_json = serde_json::to_string(&r2["result"])?;
+        assert!(tools_json.contains("list_assets"));
+
+        let r3: Value = serde_json::from_str(lines[3])?;
+        assert_eq!(r3["jsonrpc"], "2.0");
+        assert!(r3["id"].is_null());
+        assert_eq!(r3["error"]["code"], -32600);
+        Ok(())
+    }
+
+    #[test]
+    fn write_private_no_symlink_and_read_bounded_utf8_file_enforce_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "penta-cli-fs-bounds-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        let regular = dir.join("private-report.md");
+        write_private_no_symlink(&regular, b"confidential-report").map_err(io::Error::other)?;
+        assert_eq!(
+            read_bounded_utf8_file(&regular, 64).map_err(io::Error::other)?,
+            "confidential-report"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&regular)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Overwriting an existing looser-permission file must tighten it to 0o600
+            fs::set_permissions(&regular, fs::Permissions::from_mode(0o644))?;
+            write_private_no_symlink(&regular, b"updated-secret").map_err(io::Error::other)?;
+            let tightened = fs::metadata(&regular)?.permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+
+            // Existing symlink pointing to victim file must be refused
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"do-not-overwrite")?;
+            let link = dir.join("out-link.md");
+            std::os::unix::fs::symlink(&victim, &link)?;
+            let err = write_private_no_symlink(&link, b"overwrite-attempt");
+            assert!(err.is_err(), "expected symlink write to fail");
+            assert_eq!(fs::read_to_string(&victim)?, "do-not-overwrite");
+
+            // Dangling symlink must also be refused
+            let dangling = dir.join("dangling-link.md");
+            std::os::unix::fs::symlink(dir.join("nonexistent-target.txt"), &dangling)?;
+            assert!(
+                write_private_no_symlink(&dangling, b"overwrite-attempt").is_err(),
+                "expected dangling symlink write to fail"
+            );
+        }
+
+        // Bounded UTF-8 file read enforces exact limit and rejects oversized/invalid UTF-8
+        let exact = dir.join("exact-64.txt");
+        let payload = "A".repeat(64);
+        fs::write(&exact, &payload)?;
+        assert_eq!(
+            read_bounded_utf8_file(&exact, 64).map_err(io::Error::other)?,
+            payload
+        );
+        assert!(read_bounded_utf8_file(&exact, 63).is_err());
+
+        let invalid_utf8 = dir.join("invalid-utf8.bin");
+        fs::write(&invalid_utf8, [0xff_u8, 0xfe, 0xfd])?;
+        assert!(read_bounded_utf8_file(&invalid_utf8, 64).is_err());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

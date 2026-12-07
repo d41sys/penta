@@ -1,0 +1,760 @@
+//! End-to-end CLI integration tests for Wave 4 NIST operator controls (#88):
+//! 1. NIST SP 800-82 Rev. 3: `penta init --passive-only` persists `passive_only_lock: true`
+//!    in `penta.yaml` and blocks active `workflow race` & mutating `replay` while permitting
+//!    passive `GET` replay.
+//! 2. NIST SP 800-207 / CSF 2.0 PR.DS: `penta protect vault put -> list -> rotate -> rollback -> revoke`
+//!    persists across CLI invocations via `EncryptedFileKeySealer` with ZERO plaintext secret
+//!    echoed on stdout or stderr.
+//! 3. NIST CSF 2.0 DE.AE: `penta protect vault audit-verify` passes on intact BLAKE3 hash chains
+//!    and exits non-zero on tampered JSON.
+//! 4. NIST SP 800-115: `penta workflow run --resume <run_id>` resumes from SQLite checkpoints
+//!    and rejects unknown or workflow-mismatched `run_id`s.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use penta_core::{WorkspaceLayout, WorkspaceStore, load_manifest};
+use penta_lab::start_practice_lab;
+use penta_protect::keychain::EncryptedFileKeySealer;
+use penta_protect::{AuditDecision, ProtectionAuditLog, SecretVault};
+use penta_workflow::{NodeExecutionStatus, WorkflowRunStatus, load_workflow_checkpoint};
+use serde_json::Value;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "penta-opctl-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
+}
+
+fn run_penta(args: &[&str], envs: &[(&str, &str)]) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta"));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    Ok(cmd.output()?)
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+async fn run_penta_async(
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_penta"));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    Ok(cmd.output().await?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_passive_only_persists_manifest_and_blocks_active_race_and_mutating_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let lab = start_practice_lab(0).await?;
+    let ws_dir = unique_temp_dir("passive-lock");
+    let ws = path_str(&ws_dir);
+    let scope_host = lab.addr.to_string();
+
+    let init_out = run_penta_async(
+        &["init", &ws, "--scope", &scope_host, "--passive-only"],
+        &[],
+    )
+    .await?;
+    assert!(
+        init_out.status.success(),
+        "penta init --passive-only failed: {}",
+        stderr_str(&init_out)
+    );
+
+    let layout = WorkspaceLayout::from_root(&ws_dir);
+    let raw_yaml = fs::read_to_string(&layout.config_file)?;
+    assert!(
+        raw_yaml.contains("passive_only_lock: true"),
+        "expected passive_only_lock: true in penta.yaml, got:\n{raw_yaml}"
+    );
+    let manifest = load_manifest(&layout)?;
+    assert!(manifest.scope.passive_only_lock);
+
+    let target_url = format!("{}/", lab.base_url());
+
+    // 1. Active `workflow race` (POST and GET) must be blocked by workspace passive_only_lock
+    let race_post = run_penta_async(
+        &[
+            "workflow",
+            "race",
+            "--workspace",
+            &ws,
+            "--method",
+            "POST",
+            "--url",
+            &target_url,
+            "--count",
+            "3",
+        ],
+        &[],
+    )
+    .await?;
+    assert!(
+        !race_post.status.success(),
+        "expected workflow race POST to fail under passive_only_lock"
+    );
+    assert!(
+        stderr_str(&race_post).contains("passive_only_lock"),
+        "expected passive_only_lock denial reason, got: {}",
+        stderr_str(&race_post)
+    );
+
+    let race_get = run_penta_async(
+        &[
+            "workflow",
+            "race",
+            "--workspace",
+            &ws,
+            "--method",
+            "GET",
+            "--url",
+            &target_url,
+            "--count",
+            "3",
+        ],
+        &[],
+    )
+    .await?;
+    assert!(
+        !race_get.status.success(),
+        "expected workflow race GET to fail under passive_only_lock"
+    );
+    assert!(
+        stderr_str(&race_get).contains("passive_only_lock"),
+        "expected passive_only_lock denial reason on race GET, got: {}",
+        stderr_str(&race_get)
+    );
+
+    // 2. Mutating `replay --method POST` must be blocked by workspace passive_only_lock
+    let replay_post = run_penta_async(
+        &[
+            "replay",
+            "--workspace",
+            &ws,
+            "--method",
+            "POST",
+            "--url",
+            &target_url,
+            "--body",
+            "mutation=1",
+        ],
+        &[],
+    )
+    .await?;
+    assert!(
+        !replay_post.status.success(),
+        "expected mutating replay POST to fail under passive_only_lock"
+    );
+    assert!(
+        stderr_str(&replay_post).contains("passive_only_lock"),
+        "expected passive_only_lock denial reason on replay POST, got: {}",
+        stderr_str(&replay_post)
+    );
+
+    // 3. Passive `replay --method GET` against the same scoped lab target must succeed
+    let replay_get = run_penta_async(
+        &[
+            "replay",
+            "--workspace",
+            &ws,
+            "--method",
+            "GET",
+            "--url",
+            &target_url,
+        ],
+        &[],
+    )
+    .await?;
+    assert!(
+        replay_get.status.success(),
+        "expected passive GET replay to succeed, stderr: {}",
+        stderr_str(&replay_get)
+    );
+    assert!(stdout_str(&replay_get).contains("HTTP 200"));
+
+    lab.shutdown();
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}
+
+#[test]
+fn protect_vault_put_list_rotate_rollback_revoke_persists_with_zero_plaintext_echo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_dir = unique_temp_dir("vault-cli");
+    let ws = path_str(&ws_dir);
+    let pass_env = "PENTA_TEST_KEYFILE_PASS";
+    let pass_val = "ci-headless-vault-passphrase-99";
+    let val_env = "PENTA_TEST_SECRET_VAL";
+    let secret_v1 = "sk_live_v1_never_echo_this_plaintext_987654";
+    let secret_v2 = "sk_live_v2_rotated_never_echo_plaintext_123456";
+
+    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"], &[])?;
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        stderr_str(&init_out)
+    );
+
+    // 1. PUT v1
+    let put_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "put",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+            "--env",
+            "staging",
+            "--name",
+            "api_token",
+            "--value-env",
+            val_env,
+            "--allow-host",
+            "api.example.com",
+            "--allow-method",
+            "GET",
+            "--allow-method",
+            "POST",
+            "--allow-path",
+            "/v1/",
+            "--max-uses",
+            "5",
+        ],
+        &[(pass_env, pass_val), (val_env, secret_v1)],
+    )?;
+    assert!(
+        put_out.status.success(),
+        "vault put failed: {}",
+        stderr_str(&put_out)
+    );
+    let put_stdout = stdout_str(&put_out);
+    let put_stderr = stderr_str(&put_out);
+    assert!(
+        !put_stdout.contains(secret_v1),
+        "plaintext leaked on stdout"
+    );
+    assert!(
+        !put_stderr.contains(secret_v1),
+        "plaintext leaked on stderr"
+    );
+    assert!(
+        !put_stdout.contains(pass_val),
+        "passphrase leaked on stdout"
+    );
+
+    let put_json: Value = serde_json::from_str(&put_stdout)?;
+    assert_eq!(put_json["key"], "staging/api_token");
+    assert_eq!(put_json["version"], 1);
+    assert_eq!(put_json["handle"], "{{vault:staging/api_token}}");
+    let fp_v1 = put_json["fingerprint"]
+        .as_str()
+        .ok_or("missing fingerprint")?
+        .to_string();
+    assert!(fp_v1.starts_with("blake3:"));
+
+    let keyfile = ws_dir.join(".penta-vault.key.enc");
+    assert!(keyfile.exists(), "expected sealed keyfile on disk");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&keyfile)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. LIST in a separate CLI process
+    let list_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "list",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+        ],
+        &[(pass_env, pass_val)],
+    )?;
+    assert!(
+        list_out.status.success(),
+        "vault list failed: {}",
+        stderr_str(&list_out)
+    );
+    let list_stdout = stdout_str(&list_out);
+    assert!(!list_stdout.contains(secret_v1));
+    let list_json: Value = serde_json::from_str(&list_stdout)?;
+    let arr = list_json.as_array().ok_or("expected JSON array")?;
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["key"], "staging/api_token");
+    assert_eq!(arr[0]["active_version"], 1);
+    assert_eq!(arr[0]["version_count"], 1);
+    assert_eq!(arr[0]["revoked"], false);
+    assert_eq!(arr[0]["use_count"], 0);
+    assert_eq!(arr[0]["allowed_hosts"][0], "api.example.com");
+
+    // 3. ROTATE to v2
+    let rot_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "rotate",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+            "--env",
+            "staging",
+            "--name",
+            "api_token",
+            "--value-env",
+            val_env,
+        ],
+        &[(pass_env, pass_val), (val_env, secret_v2)],
+    )?;
+    assert!(
+        rot_out.status.success(),
+        "vault rotate failed: {}",
+        stderr_str(&rot_out)
+    );
+    let rot_stdout = stdout_str(&rot_out);
+    assert!(!rot_stdout.contains(secret_v1));
+    assert!(!rot_stdout.contains(secret_v2));
+    let rot_json: Value = serde_json::from_str(&rot_stdout)?;
+    assert_eq!(rot_json["version"], 2);
+    assert_eq!(rot_json["version_count"], 2);
+    assert_ne!(rot_json["fingerprint"].as_str(), Some(fp_v1.as_str()));
+
+    // Verify encrypted persistence in SQLite unseals to v2 and preserves AccessBundle
+    let layout = WorkspaceLayout::from_root(&ws_dir);
+    let manifest = load_manifest(&layout)?;
+    let store = WorkspaceStore::open(&layout.db_file)?;
+    let sealer = EncryptedFileKeySealer::new(&keyfile, pass_val.to_string().into())?;
+    let loaded_v2 = SecretVault::load_or_create_with_sealer(&manifest.name, &sealer, &store)?;
+    assert_eq!(
+        loaded_v2.unseal_active("staging/api_token")?.as_str(),
+        secret_v2
+    );
+    let rec_v2 = loaded_v2
+        .get_record("staging/api_token")
+        .ok_or("record missing")?;
+    assert_eq!(rec_v2.bundle.allowed_hosts, vec!["api.example.com"]);
+    assert_eq!(rec_v2.bundle.max_uses, Some(5));
+
+    // 4. ROLLBACK to v1
+    let rb_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "rollback",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+            "--env",
+            "staging",
+            "--name",
+            "api_token",
+            "--version",
+            "1",
+        ],
+        &[(pass_env, pass_val)],
+    )?;
+    assert!(
+        rb_out.status.success(),
+        "vault rollback failed: {}",
+        stderr_str(&rb_out)
+    );
+    let rb_stdout = stdout_str(&rb_out);
+    assert!(!rb_stdout.contains(secret_v1));
+    assert!(!rb_stdout.contains(secret_v2));
+    let rb_json: Value = serde_json::from_str(&rb_stdout)?;
+    assert_eq!(rb_json["version"], 1);
+    assert_eq!(rb_json["version_count"], 2);
+    assert_eq!(rb_json["fingerprint"].as_str(), Some(fp_v1.as_str()));
+
+    let loaded_rb = SecretVault::load_or_create_with_sealer(&manifest.name, &sealer, &store)?;
+    assert_eq!(
+        loaded_rb.unseal_active("staging/api_token")?.as_str(),
+        secret_v1
+    );
+
+    // 5. REVOKE and confirm persistence via LIST
+    let rev_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "revoke",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+            "--env",
+            "staging",
+            "--name",
+            "api_token",
+        ],
+        &[(pass_env, pass_val)],
+    )?;
+    assert!(
+        rev_out.status.success(),
+        "vault revoke failed: {}",
+        stderr_str(&rev_out)
+    );
+    let rev_json: Value = serde_json::from_str(&stdout_str(&rev_out))?;
+    assert_eq!(rev_json["revoked"], true);
+
+    let list_after = run_penta(
+        &[
+            "protect",
+            "vault",
+            "list",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+        ],
+        &[(pass_env, pass_val)],
+    )?;
+    assert!(list_after.status.success());
+    let list_after_stdout = stdout_str(&list_after);
+    assert!(!list_after_stdout.contains(secret_v1));
+    assert!(!list_after_stdout.contains(secret_v2));
+    let list_after_json: Value = serde_json::from_str(&list_after_stdout)?;
+    assert_eq!(list_after_json[0]["revoked"], true);
+    assert_eq!(list_after_json[0]["active_version"], 1);
+    assert_eq!(list_after_json[0]["version_count"], 2);
+
+    // 6. Wrong passphrase must fail closed
+    let bad_pass = run_penta(
+        &[
+            "protect",
+            "vault",
+            "list",
+            "--workspace",
+            &ws,
+            "--keyfile-passphrase-env",
+            pass_env,
+        ],
+        &[(pass_env, "wrong-passphrase")],
+    )?;
+    assert!(
+        !bad_pass.status.success(),
+        "wrong passphrase must fail decryption"
+    );
+
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}
+
+#[test]
+fn protect_vault_audit_verify_passes_intact_and_fails_on_tampered_chain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_dir = unique_temp_dir("audit-verify");
+    let ws = path_str(&ws_dir);
+    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"], &[])?;
+    assert!(init_out.status.success());
+
+    let log = ProtectionAuditLog::new();
+    log.record(
+        "operator",
+        "vault_put",
+        "staging/api_token",
+        AuditDecision::Allowed,
+        "stored v1",
+    );
+    log.record(
+        "operator",
+        "vault_rotate",
+        "staging/api_token",
+        AuditDecision::Rotated,
+        "rotated to v2",
+    );
+    log.record(
+        "agent",
+        "vault_inject",
+        "staging/api_token",
+        AuditDecision::Blocked,
+        "host mismatch",
+    );
+
+    let valid_path = ws_dir.join("audit-valid.json");
+    let mut entries = log.snapshot();
+    fs::write(&valid_path, serde_json::to_string_pretty(&entries)?)?;
+
+    let valid_str = path_str(&valid_path);
+    let ok_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "audit-verify",
+            "--workspace",
+            &ws,
+            "--file",
+            &valid_str,
+        ],
+        &[],
+    )?;
+    assert!(
+        ok_out.status.success(),
+        "valid audit chain should verify: {}",
+        stderr_str(&ok_out)
+    );
+    let ok_json: Value = serde_json::from_str(&stdout_str(&ok_out))?;
+    assert_eq!(ok_json["verified"], true);
+    assert_eq!(ok_json["entry_count"], 3);
+
+    // Tamper with a middle entry and verify CLI exits non-zero
+    entries[1].detail = "silently forged detail".to_string();
+    let tampered_path = ws_dir.join("audit-tampered.json");
+    fs::write(&tampered_path, serde_json::to_string_pretty(&entries)?)?;
+    let tampered_str = path_str(&tampered_path);
+
+    let bad_out = run_penta(
+        &[
+            "protect",
+            "vault",
+            "audit-verify",
+            "--workspace",
+            &ws,
+            "--file",
+            &tampered_str,
+        ],
+        &[],
+    )?;
+    assert!(
+        !bad_out.status.success(),
+        "tampered audit chain must exit non-zero"
+    );
+    assert!(
+        stderr_str(&bad_out).contains("tampering"),
+        "expected tampering error, got: {}",
+        stderr_str(&bad_out)
+    );
+
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}
+
+#[test]
+fn workflow_run_resume_continues_from_sqlite_checkpoint_and_rejects_bad_run_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_dir = unique_temp_dir("wf-resume");
+    let ws = path_str(&ws_dir);
+    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"], &[])?;
+    assert!(init_out.status.success());
+
+    let resumable_yaml = r#"
+apiVersion: penta/workflow/v1
+id: cli-resume-test
+name: CLI Resume Checkpoint Test
+suite: app-web
+mode: hybrid
+standards:
+  - NIST SP 800-115
+summary: Pauses at approval gate and resumes from SQLite checkpoint
+safety:
+  passive_only_lock: false
+  max_risk: active
+  max_agent_turns: 4
+  require_cleanup: true
+cleanup_hook: revoke_test_leases
+nodes:
+  - id: lock
+    kind: policy_lock
+    title: Lock Scope
+    risk: passive
+    next: [gate]
+  - id: gate
+    kind: approval_gate
+    title: Operator Approval Gate
+    risk: passive
+    next: [export]
+  - id: export
+    kind: export_report
+    title: Export Redacted Report
+    risk: passive
+    next: []
+"#;
+    let other_yaml = r#"
+apiVersion: penta/workflow/v1
+id: cli-other-workflow
+name: Other Workflow
+suite: app-web
+mode: deterministic
+standards:
+  - NIST SP 800-115
+summary: Different workflow ID for mismatch check
+safety:
+  passive_only_lock: false
+  max_risk: passive
+  max_agent_turns: 1
+  require_cleanup: true
+cleanup_hook: noop
+nodes:
+  - id: lock
+    kind: policy_lock
+    title: Lock Scope
+    risk: passive
+    next: []
+"#;
+
+    let wf_path = ws_dir.join("resumable.yaml");
+    let other_path = ws_dir.join("other.yaml");
+    fs::write(&wf_path, resumable_yaml)?;
+    fs::write(&other_path, other_yaml)?;
+    let wf_str = path_str(&wf_path);
+    let other_str = path_str(&other_path);
+
+    // 1. First run pauses at ApprovalGate and checkpoints to SQLite
+    let run1 = run_penta(
+        &["workflow", "run", "--workspace", &ws, "--workflow", &wf_str],
+        &[],
+    )?;
+    assert!(
+        run1.status.success(),
+        "initial workflow run failed: {}",
+        stderr_str(&run1)
+    );
+    let run1_stdout = stdout_str(&run1);
+    assert!(
+        run1_stdout.contains("WaitingApproval"),
+        "expected WaitingApproval in stdout: {run1_stdout}"
+    );
+    let run_id = run1_stdout
+        .split("run_id=")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .ok_or("missing run_id in workflow run output")?
+        .to_string();
+
+    let layout = WorkspaceLayout::from_root(&ws_dir);
+    let store = WorkspaceStore::open(&layout.db_file)?;
+    let ckpt1 = load_workflow_checkpoint(&store, &run_id)?
+        .ok_or("expected persisted checkpoint in SQLite")?;
+    assert_eq!(ckpt1.status, WorkflowRunStatus::WaitingApproval);
+    assert_eq!(ckpt1.pending_approval_node.as_deref(), Some("gate"));
+    assert_eq!(
+        ckpt1.node_records.get("lock").map(|r| r.status),
+        Some(NodeExecutionStatus::Completed)
+    );
+
+    // 2. Reject unknown run_id
+    let bad_unknown = run_penta(
+        &[
+            "workflow",
+            "run",
+            "--workspace",
+            &ws,
+            "--workflow",
+            &wf_str,
+            "--resume",
+            "wf-nonexistent-999",
+        ],
+        &[],
+    )?;
+    assert!(
+        !bad_unknown.status.success(),
+        "unknown --resume run_id must fail"
+    );
+    assert!(
+        stderr_str(&bad_unknown).contains("not found"),
+        "expected not found error, got: {}",
+        stderr_str(&bad_unknown)
+    );
+
+    // 3. Reject mismatched workflow_id
+    let bad_mismatch = run_penta(
+        &[
+            "workflow",
+            "run",
+            "--workspace",
+            &ws,
+            "--workflow",
+            &other_str,
+            "--resume",
+            &run_id,
+        ],
+        &[],
+    )?;
+    assert!(
+        !bad_mismatch.status.success(),
+        "mismatched workflow_id on --resume must fail"
+    );
+    assert!(
+        stderr_str(&bad_mismatch).contains("belongs to workflow"),
+        "expected workflow mismatch error, got: {}",
+        stderr_str(&bad_mismatch)
+    );
+
+    // 4. Resume with --resume <run_id> --approve gate -> completes cleanly
+    let run2 = run_penta(
+        &[
+            "workflow",
+            "run",
+            "--workspace",
+            &ws,
+            "--workflow",
+            &wf_str,
+            "--resume",
+            &run_id,
+            "--approve",
+            "gate",
+        ],
+        &[],
+    )?;
+    assert!(
+        run2.status.success(),
+        "resumed workflow run failed: {}",
+        stderr_str(&run2)
+    );
+    let run2_stdout = stdout_str(&run2);
+    assert!(run2_stdout.contains(&format!("run_id={run_id}")));
+    assert!(run2_stdout.contains("Completed"));
+    assert!(run2_stdout.contains("cleanup=true"));
+
+    let ckpt2 = load_workflow_checkpoint(&store, &run_id)?
+        .ok_or("expected updated checkpoint in SQLite")?;
+    assert_eq!(ckpt2.run_id, run_id);
+    assert_eq!(ckpt2.status, WorkflowRunStatus::Completed);
+    assert!(ckpt2.cleanup_executed);
+    assert_eq!(
+        ckpt2.node_records.get("gate").map(|r| r.status),
+        Some(NodeExecutionStatus::Completed)
+    );
+    assert_eq!(
+        ckpt2.node_records.get("export").map(|r| r.status),
+        Some(NodeExecutionStatus::Completed)
+    );
+
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}
