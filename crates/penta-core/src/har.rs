@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::blobs::BlobStore;
+use crate::export::ExportRedactor;
 use crate::store::{StoreError, TrafficRecord, WorkspaceStore};
 
 #[derive(Debug, Error)]
@@ -123,6 +124,127 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
             "entries": entries,
         }
     })
+}
+
+/// Export recorded traffic exchanges into HAR 1.2 JSON and pass every URL, header, request body,
+/// and response body (including decoding, scrubbing, and re-encoding `"encoding": "base64"` bodies)
+/// through the supplied [`ExportRedactor`].
+#[must_use]
+pub fn export_traffic_har_redacted<R: ExportRedactor + ?Sized>(
+    records: &[TrafficRecord],
+    blobs: Option<&BlobStore>,
+    redactor: &R,
+) -> (Value, usize) {
+    let mut har = export_traffic_har(records, blobs);
+    let count = redact_har_value(&mut har, redactor);
+    (har, count)
+}
+
+/// Scrub secrets and PII in-place across a HAR 1.2 JSON document, including decoding,
+/// scrubbing, and re-encoding `"encoding": "base64"` response bodies so secrets inside
+/// binary or base64-encoded payloads never leak.
+pub fn redact_har_value<R: ExportRedactor + ?Sized>(har: &mut Value, redactor: &R) -> usize {
+    let mut total = 0usize;
+    let Some(entries) = har
+        .get_mut("log")
+        .and_then(|log| log.get_mut("entries"))
+        .and_then(Value::as_array_mut)
+    else {
+        return 0;
+    };
+
+    for entry in entries {
+        if let Some(req) = entry.get_mut("request").and_then(Value::as_object_mut) {
+            if let Some(url) = req.get_mut("url")
+                && let Some(s) = url.as_str()
+            {
+                let (next, c) = redactor.redact(s);
+                *url = json!(next);
+                total += c;
+            }
+            total += redact_har_header_array(req.get_mut("headers"), redactor);
+            let mut updated_req_len = None;
+            if let Some(post) = req.get_mut("postData").and_then(Value::as_object_mut)
+                && let Some(text) = post.get_mut("text")
+                && let Some(s) = text.as_str()
+            {
+                let (next, c) = redactor.redact(s);
+                updated_req_len = Some(next.len());
+                *text = json!(next);
+                total += c;
+            }
+            if let Some(len) = updated_req_len {
+                req.insert("bodySize".to_string(), json!(len));
+            }
+        }
+
+        if let Some(resp) = entry.get_mut("response").and_then(Value::as_object_mut) {
+            total += redact_har_header_array(resp.get_mut("headers"), redactor);
+            if let Some(redir) = resp.get_mut("redirectURL")
+                && let Some(s) = redir.as_str()
+            {
+                let (next, c) = redactor.redact(s);
+                *redir = json!(next);
+                total += c;
+            }
+            let mut updated_resp_len = None;
+            if let Some(content) = resp.get_mut("content").and_then(Value::as_object_mut) {
+                let is_base64 = content
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("base64"));
+                if let Some(text_val) = content.get("text").and_then(Value::as_str) {
+                    if is_base64 {
+                        if let Ok(decoded) = STANDARD.decode(text_val) {
+                            let (scrubbed_bytes, c) = redactor.redact_bytes(&decoded);
+                            let reencoded = STANDARD.encode(&scrubbed_bytes);
+                            updated_resp_len = Some(scrubbed_bytes.len());
+                            content.insert("text".to_string(), json!(reencoded));
+                            content.insert("size".to_string(), json!(scrubbed_bytes.len()));
+                            total += c;
+                        } else {
+                            let (next, c) = redactor.redact(text_val);
+                            updated_resp_len = Some(next.len());
+                            content.insert("text".to_string(), json!(next));
+                            content.insert("size".to_string(), json!(next.len()));
+                            total += c;
+                        }
+                    } else {
+                        let (next, c) = redactor.redact(text_val);
+                        updated_resp_len = Some(next.len());
+                        content.insert("text".to_string(), json!(next));
+                        content.insert("size".to_string(), json!(next.len()));
+                        total += c;
+                    }
+                }
+            }
+            if let Some(len) = updated_resp_len {
+                resp.insert("bodySize".to_string(), json!(len));
+            }
+        }
+    }
+
+    total
+}
+
+fn redact_har_header_array<R: ExportRedactor + ?Sized>(
+    headers: Option<&mut Value>,
+    redactor: &R,
+) -> usize {
+    let mut total = 0usize;
+    let Some(arr) = headers.and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    for hdr in arr {
+        if let Some(val) = hdr.get_mut("value")
+            && let Some(s) = val.as_str()
+        {
+            let (next, c) = redactor.redact(s);
+            *val = json!(next);
+            total += c;
+        }
+    }
+    total
 }
 
 /// Import a W3C HAR 1.2 document into a workspace SQLite ledger, BLAKE3 blob store, and FTS5 index.
@@ -293,4 +415,95 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::ExportRedactionGate;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn har_redaction_scrubs_headers_urls_plaintext_and_base64_binary_bodies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-har-redact-{nanos}"));
+        let blobs = BlobStore::open(&dir)?;
+
+        let vault_secret = "vlt_super/secret+token=42";
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let ssn = format!("{}-{}-{}", "123", "45", "6789");
+        let pan = format!("4111{}", "111111111111");
+        let bearer = "live_har_bearer_token_99887766";
+
+        // Non-UTF-8 binary payload containing raw secrets -> triggers `"encoding": "base64"` in HAR 1.2
+        let mut binary_resp = vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE, 0x00];
+        binary_resp.extend_from_slice(
+            format!("secret={vault_secret} aws={aws_key} pan={pan} ssn={ssn}").as_bytes(),
+        );
+        binary_resp.extend_from_slice(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let req_hash = blobs.put(format!("token={vault_secret}&card={pan}").as_bytes())?;
+        let resp_hash = blobs.put(&binary_resp)?;
+
+        let record = TrafficRecord {
+            id: 1,
+            timestamp_ms: 1_700_000_000_000,
+            method: "POST".to_string(),
+            host: "api.lab.local:443".to_string(),
+            path: format!("/upload?api_key={aws_key}"),
+            status_code: 200,
+            request_blob_hash: Some(req_hash),
+            response_blob_hash: Some(resp_hash),
+            request_headers_json: serde_json::to_string(&json!({
+                "Authorization": format!("Bearer {bearer}"),
+                "Content-Type": "application/x-www-form-urlencoded"
+            }))?,
+            response_headers_json: serde_json::to_string(&json!({
+                "X-Leaked-Key": aws_key,
+                "Content-Type": "application/octet-stream"
+            }))?,
+        };
+
+        let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);
+        let (har, count) = export_traffic_har_redacted(&[record], Some(&blobs), &gate);
+        assert!(count >= 6);
+
+        let serialized = serde_json::to_string_pretty(&har)?;
+        for secret in [
+            vault_secret,
+            aws_key.as_str(),
+            ssn.as_str(),
+            pan.as_str(),
+            bearer,
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "raw secret '{secret}' leaked into serialized HAR"
+            );
+        }
+
+        // Decode base64 HAR response body and prove secrets were scrubbed BEFORE re-encoding
+        let content = &har["log"]["entries"][0]["response"]["content"];
+        assert_eq!(content["encoding"], "base64");
+        let b64_text = content["text"].as_str().ok_or("missing base64 text")?;
+        let decoded = STANDARD.decode(b64_text)?;
+        // Binary header & trailer preserved
+        assert!(decoded.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE, 0x00]));
+        assert!(decoded.ends_with(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]));
+        let lossy = String::from_utf8_lossy(&decoded);
+        assert!(!lossy.contains(vault_secret));
+        assert!(!lossy.contains(&aws_key));
+        assert!(!lossy.contains(&pan));
+        assert!(!lossy.contains(&ssn));
+        assert!(lossy.contains("[REDACTED:VAULT-SECRET]"));
+        assert!(lossy.contains("[REDACTED:SEC-AWS-ACCESS-KEY]"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

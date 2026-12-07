@@ -6,14 +6,20 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use clap::{Parser, Subcommand, ValueEnum};
 use penta_agent::{
     AuthRole, AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
     ReplayLlmBackend, run_autonomous_loop, run_two_phase_assessment,
 };
 use penta_core::{
-    AssetGraph, BlobStore, EventBus, FindingRecord, WorkspaceLayout, WorkspaceStore,
-    export_finding_markdown, export_traffic_har, import_traffic_har, init_workspace, load_manifest,
+    AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
+    FindingRetestInput, WorkspaceLayout, WorkspaceStore, enrich_findings_with_retests,
+    export_executive_report_html, export_finding_markdown_redacted, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, import_traffic_har, init_workspace, load_manifest,
+    redact_enriched_findings,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{JsonRpcRequest, PluginRegistry, handle_mcp_server_request};
@@ -82,7 +88,7 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
-    /// Export verified workspace findings (md, sarif) or captured traffic (har).
+    /// Export deduplicated workspace findings (md, sarif, html, json, csv) or captured traffic (har).
     Export {
         #[arg(long)]
         workspace: PathBuf,
@@ -93,6 +99,22 @@ enum Commands {
         /// Disable automatic secret & PII redaction gate (redacted by default).
         #[arg(long, default_value_t = false)]
         no_redact: bool,
+    },
+    /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
+    Retest {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        finding: String,
+        #[arg(long, default_value = "inconclusive")]
+        verdict: String,
+        #[arg(long)]
+        status_code: Option<u16>,
+        #[arg(long)]
+        notes: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Full-text search (SQLite FTS5) over captured workspace HTTP traffic.
     Search {
@@ -307,6 +329,8 @@ enum WorkflowCommands {
         url: String,
         #[arg(long, default_value_t = 5)]
         count: usize,
+        #[arg(long = "header")]
+        headers: Vec<String>,
         #[arg(long)]
         body: Option<String>,
     },
@@ -325,7 +349,139 @@ enum SuiteCommands {
 enum ExportFormat {
     Md,
     Sarif,
+    Html,
+    Json,
+    Csv,
     Har,
+}
+
+/// Unified CLI export redactor combining `penta_core::ExportRedactionGate` (known vault secrets
+/// in raw/URL-encoded/Base64 forms + built-in patterns + binary byte-run scrubbing) with
+/// `penta_protect::SecretScanner`'s full detector suite.
+#[derive(Debug)]
+struct CliExportRedactor {
+    gate: ExportRedactionGate,
+    scanner: SecretScanner,
+}
+
+impl CliExportRedactor {
+    fn new(known_secrets: Vec<String>) -> Self {
+        Self {
+            gate: ExportRedactionGate::with_known_secrets(known_secrets),
+            scanner: SecretScanner::new(),
+        }
+    }
+}
+
+impl ExportRedactor for CliExportRedactor {
+    fn redact(&self, input: &str) -> (String, usize) {
+        let (step1, c1) = self.gate.redact(input);
+        let (step2, c2) = self.scanner.redact_text_for_export(&step1);
+        (step2, c1 + c2)
+    }
+
+    fn redact_bytes(&self, input: &[u8]) -> (Vec<u8>, usize) {
+        if let Ok(text) = std::str::from_utf8(input) {
+            let (out, c) = self.redact(text);
+            return (out.into_bytes(), c);
+        }
+        let (step1, c1) = self.gate.redact_bytes(input);
+        // Also run scanner over UTF-8 fallback only if bytes became valid UTF-8
+        if let Ok(text) = std::str::from_utf8(&step1) {
+            let (step2, c2) = self.scanner.redact_text_for_export(text);
+            return (step2.into_bytes(), c1 + c2);
+        }
+        (step1, c1)
+    }
+}
+
+fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for raw in raw_headers {
+        let Some((name, value)) = raw.split_once(':') else {
+            return Err(format!(
+                "invalid --header '{raw}': expected 'Name: Value' format"
+            ));
+        };
+        let key = name.trim();
+        if key.is_empty() {
+            return Err(format!("invalid --header '{raw}': header name is empty"));
+        }
+        map.insert(key.to_string(), value.trim().to_string());
+    }
+    Ok(map)
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn render_workspace_export(
+    layout: &WorkspaceLayout,
+    manifest_name: &str,
+    store: &WorkspaceStore,
+    format: ExportFormat,
+    no_redact: bool,
+    known_secrets: Vec<String>,
+) -> Result<(String, usize), String> {
+    let redactor = CliExportRedactor::new(known_secrets);
+    match format {
+        ExportFormat::Har => {
+            let blobs = BlobStore::open(&layout.blobs_dir).ok();
+            let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
+            let (har, count) = if no_redact {
+                (export_traffic_har(&traffic, blobs.as_ref()), 0)
+            } else {
+                export_traffic_har_redacted(&traffic, blobs.as_ref(), &redactor)
+            };
+            let rendered = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
+            Ok((rendered, count))
+        }
+        ExportFormat::Md
+        | ExportFormat::Sarif
+        | ExportFormat::Html
+        | ExportFormat::Json
+        | ExportFormat::Csv => {
+            let findings = store.list_findings().map_err(|e| e.to_string())?;
+            let triages = store.list_finding_triages().map_err(|e| e.to_string())?;
+            let evidence = store
+                .list_finding_evidence(None)
+                .map_err(|e| e.to_string())?;
+            let retests = store
+                .list_finding_retests(None)
+                .map_err(|e| e.to_string())?;
+            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
+
+            let (items, pre_count) = if no_redact {
+                (enriched, 0)
+            } else {
+                redact_enriched_findings(&enriched, &redactor)
+            };
+
+            let raw_rendered = match format {
+                ExportFormat::Md => export_findings_markdown(&items),
+                ExportFormat::Sarif => export_findings_sarif(&items),
+                ExportFormat::Html => {
+                    let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
+                    let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
+                    export_executive_report_html(manifest_name, &items, &coverage, &passive)
+                }
+                ExportFormat::Json => export_findings_json(&items),
+                ExportFormat::Csv => export_findings_csv(&items),
+                ExportFormat::Har => String::new(),
+            };
+
+            if no_redact {
+                Ok((raw_rendered, 0))
+            } else {
+                let (final_rendered, post_count) = redactor.redact(&raw_rendered);
+                Ok((final_rendered, pre_count + post_count))
+            }
+        }
+    }
 }
 
 /// Render verified findings into strict GitHub-compatible SARIF 2.1.0 JSON for CI/CD code scanning.
@@ -480,28 +636,14 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let raw_rendered = match format {
-                ExportFormat::Md => {
-                    let findings = store.list_findings().map_err(|e| e.to_string())?;
-                    render_markdown_report(&manifest.name, &findings)
-                }
-                ExportFormat::Sarif => {
-                    let findings = store.list_findings().map_err(|e| e.to_string())?;
-                    serde_json::to_string_pretty(&render_sarif(&findings))
-                        .map_err(|e| e.to_string())?
-                }
-                ExportFormat::Har => {
-                    let blobs = BlobStore::open(&layout.blobs_dir).ok();
-                    let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
-                    let har = export_traffic_har(&traffic, blobs.as_ref());
-                    serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?
-                }
-            };
-            let (rendered, redacted_count) = if no_redact {
-                (raw_rendered, 0)
-            } else {
-                SecretScanner::new().redact_text_for_export(&raw_rendered)
-            };
+            let (rendered, redacted_count) = render_workspace_export(
+                &layout,
+                &manifest.name,
+                &store,
+                format,
+                no_redact,
+                Vec::new(),
+            )?;
             if let Some(out_path) = out {
                 fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
                 if redacted_count > 0 {
@@ -514,6 +656,45 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 }
             } else {
                 println!("{rendered}");
+            }
+            Ok(())
+        }
+        Commands::Retest {
+            workspace,
+            finding,
+            verdict,
+            status_code,
+            notes,
+            json: as_json,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let bus = EventBus::new();
+            let outcome = store
+                .record_finding_retest_with_events(
+                    &FindingRetestInput {
+                        finding_id: &finding,
+                        timestamp_ms: now_epoch_ms(),
+                        verdict: &verdict,
+                        status_code,
+                        summary: notes.as_deref().unwrap_or(""),
+                        evidence_blob_hash: None,
+                    },
+                    Some(&bus),
+                )
+                .map_err(|e| e.to_string())?;
+            if as_json {
+                let text = serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Recorded retest #{} for {} [verdict={}] status: {} -> {}",
+                    outcome.retest_id,
+                    outcome.finding_id,
+                    outcome.verdict,
+                    outcome.previous_status,
+                    outcome.new_status
+                );
             }
             Ok(())
         }
@@ -901,6 +1082,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 method,
                 url,
                 count,
+                headers,
                 body,
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
@@ -913,10 +1095,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     manifest.scope.deny,
                     manifest.scope.allow_loopback_lab,
                 );
+                let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
                     url,
-                    headers: BTreeMap::new(),
+                    headers: hdr_map,
                     body: body.unwrap_or_default().into_bytes(),
                 };
                 let report =
@@ -1025,8 +1208,9 @@ async fn run_assessment_cmd(
 
     let report =
         run_two_phase_assessment(&base_url, &policy, &store, &bus, &vault, None, None).await?;
+    let export_redactor = CliExportRedactor::new(Vec::new());
     for finding in &report.verified_findings {
-        let _ = export_finding_markdown(&layout, finding);
+        let _ = export_finding_markdown_redacted(&layout, finding, &export_redactor);
     }
 
     println!("Assessment complete against {}", report.target_url);
@@ -1110,5 +1294,181 @@ mod tests {
                 .as_str()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-cli-e2e-{nanos}"));
+        let layout = init_workspace(&dir, "cli-e2e", &["127.0.0.1:3000".to_string()])?;
+        let store = WorkspaceStore::open(&layout.db_file)?;
+        let blobs = BlobStore::open(&layout.blobs_dir)?;
+
+        let vault_secret = "vlt_cli_secret/abc+def=123";
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let pan = format!("4111{}", "111111111111");
+        let ssn = format!("{}-{}-{}", "123", "45", "6789");
+        let iban = format!("DE89{}", "370400440532013000");
+
+        // Seed two duplicate findings (different vuln_class aliases + URL normalization) with secrets/PII
+        store.upsert_finding(&FindingRecord {
+            id: "F-DUP-1".to_string(),
+            title: "SQLi in Orders".to_string(),
+            severity: "medium".to_string(),
+            vuln_class: "sqli".to_string(),
+            status: "candidate".to_string(),
+            asset_id: Some("http://shop.lab.local:80/api/orders/10?b=2&a=1".to_string()),
+            traffic_id: None,
+            summary: format!("Leaked {vault_secret} and {aws_key}"),
+            poc_script: None,
+            created_at_ms: 1000,
+        })?;
+        store.upsert_finding(&FindingRecord {
+            id: "F-DUP-2".to_string(),
+            title: "SQLi in Orders (Verified)".to_string(),
+            severity: "critical".to_string(),
+            vuln_class: "CWE-89".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("https://shop.lab.local:443/api//orders/999/?a=9&b=0".to_string()),
+            traffic_id: None,
+            summary: format!("Confirmed with PAN {pan}, SSN {ssn}, IBAN {iban}"),
+            poc_script: None,
+            created_at_ms: 1001,
+        })?;
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        // 1. CLI `penta retest` transitions status verified -> fixed -> verified and rejects invalid verdicts
+        let cli_fixed = Cli::try_parse_from([
+            "penta",
+            "retest",
+            "--workspace",
+            &dir_str,
+            "--finding",
+            "F-DUP-2",
+            "--verdict",
+            "fixed",
+            "--status-code",
+            "400",
+            "--notes",
+            "Parameterized query verified",
+            "--json",
+        ])?;
+        execute(cli_fixed).await.map_err(io::Error::other)?;
+        assert_eq!(
+            store.get_finding("F-DUP-2")?.map(|f| f.status),
+            Some("fixed".to_string())
+        );
+
+        let cli_bad = Cli::try_parse_from([
+            "penta",
+            "retest",
+            "--workspace",
+            &dir_str,
+            "--finding",
+            "F-DUP-2",
+            "--verdict",
+            "unknown-verdict",
+        ])?;
+        assert!(execute(cli_bad).await.is_err());
+
+        // 2. Seed binary HAR response body containing secrets
+        let mut bin_resp = vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00];
+        bin_resp.extend_from_slice(format!("secret={vault_secret} aws={aws_key}").as_bytes());
+        let resp_hash = blobs.put(&bin_resp)?;
+        store.record_traffic(&penta_core::TrafficRecord {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000,
+            method: "GET".to_string(),
+            host: "shop.lab.local:443".to_string(),
+            path: "/api/orders/999".to_string(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: Some(resp_hash),
+            request_headers_json: "{}".to_string(),
+            response_headers_json: r#"{"content-type":"application/octet-stream"}"#.to_string(),
+        })?;
+
+        // 3. Export ALL 6 formats through the redaction gate and assert zero leakage + deduplication
+        for fmt in [
+            ExportFormat::Md,
+            ExportFormat::Sarif,
+            ExportFormat::Html,
+            ExportFormat::Json,
+            ExportFormat::Csv,
+            ExportFormat::Har,
+        ] {
+            let (out, count) = render_workspace_export(
+                &layout,
+                "cli-e2e",
+                &store,
+                fmt,
+                false,
+                vec![vault_secret.to_string()],
+            )
+            .map_err(io::Error::other)?;
+            assert!(count > 0, "expected redactions for {fmt:?}");
+            for secret in [
+                vault_secret,
+                aws_key.as_str(),
+                pan.as_str(),
+                ssn.as_str(),
+                iban.as_str(),
+            ] {
+                assert!(!out.contains(secret), "secret '{secret}' leaked in {fmt:?}");
+            }
+            if matches!(fmt, ExportFormat::Md | ExportFormat::Html) {
+                assert!(
+                    out.contains("parameterized prepared statements"),
+                    "Living Remediation missing in {fmt:?}"
+                );
+                assert!(
+                    out.contains("Parameterized query verified"),
+                    "Retest history missing in {fmt:?}"
+                );
+            }
+            if matches!(fmt, ExportFormat::Json) {
+                let val: Value = serde_json::from_str(&out)?;
+                assert_eq!(val["count"], 1, "JSON export must deduplicate");
+            }
+            if matches!(fmt, ExportFormat::Csv) {
+                assert_eq!(out.lines().count(), 2, "CSV export must deduplicate");
+            }
+        }
+
+        // 4. Verify `penta workflow race` parses repeatable `--header` flags
+        let parsed_race = Cli::try_parse_from([
+            "penta",
+            "workflow",
+            "race",
+            "--workspace",
+            &dir_str,
+            "--url",
+            "http://127.0.0.1:3000/api/redeem",
+            "--header",
+            "Authorization: Bearer tok",
+            "--header",
+            "X-Test: 1",
+        ])?;
+        match parsed_race.command {
+            Commands::Workflow {
+                action: WorkflowCommands::Race { headers, .. },
+            } => {
+                let map = parse_cli_headers(&headers).map_err(io::Error::other)?;
+                assert_eq!(
+                    map.get("Authorization").map(String::as_str),
+                    Some("Bearer tok")
+                );
+                assert_eq!(map.get("X-Test").map(String::as_str), Some("1"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+        assert!(parse_cli_headers(&["MalformedHeader".to_string()]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

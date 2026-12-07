@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::events::OperatingMode;
+use crate::export::{ExportRedactor, lookup_living_remediation};
 use crate::store::FindingRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,28 @@ pub fn export_finding_markdown(
     layout: &WorkspaceLayout,
     finding: &FindingRecord,
 ) -> io::Result<PathBuf> {
+    let (path, content) = render_finding_markdown_file(layout, finding);
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
+/// Export a single finding to `findings/<slug>.md`, passing all rendered text through
+/// the provided [`ExportRedactor`] so secrets and PII never land on disk.
+pub fn export_finding_markdown_redacted<R: ExportRedactor + ?Sized>(
+    layout: &WorkspaceLayout,
+    finding: &FindingRecord,
+    redactor: &R,
+) -> io::Result<(PathBuf, usize)> {
+    let (path, raw_content) = render_finding_markdown_file(layout, finding);
+    let (redacted, count) = redactor.redact(&raw_content);
+    fs::write(&path, redacted)?;
+    Ok((path, count))
+}
+
+fn render_finding_markdown_file(
+    layout: &WorkspaceLayout,
+    finding: &FindingRecord,
+) -> (PathBuf, String) {
     let slug: String = finding
         .id
         .chars()
@@ -125,8 +148,9 @@ pub fn export_finding_markdown(
         .as_deref()
         .map(|s| format!("\n## Replayable Proof-of-Concept\n\n```bash\n{s}\n```\n"))
         .unwrap_or_default();
+    let rem = lookup_living_remediation(&finding.vuln_class);
     let content = format!(
-        "# {} — {}\n\n- **Severity:** {}\n- **Class:** {}\n- **Status:** {}\n- **Asset Anchor:** {}\n- **Traffic Receipt ID:** {}\n\n## Summary\n\n{}\n{}",
+        "# {} — {}\n\n- **Severity:** {}\n- **Class:** {}\n- **Status:** {}\n- **Asset Anchor:** {}\n- **Traffic Receipt ID:** {}\n\n## Summary\n\n{}\n{}\n## Remediation ({})\n\n{}\n\n- **Verification:** {}\n- **Standards:** {}\n",
         finding.id,
         finding.title,
         finding.severity,
@@ -137,8 +161,57 @@ pub fn export_finding_markdown(
             .traffic_id
             .map_or_else(|| "none".to_string(), |id| format!("#{id}")),
         finding.summary,
-        poc_block
+        poc_block,
+        rem.vuln_class,
+        rem.remediation,
+        rem.verification_step,
+        rem.standard_refs.join(", "),
     );
-    fs::write(&path, content)?;
-    Ok(path)
+    (path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::ExportRedactionGate;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn export_finding_markdown_redacted_scrubs_secrets_and_pii_before_writing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-ws-md-{nanos}"));
+        let layout = init_workspace(&dir, "redact-lab", &["127.0.0.1:3000".to_string()])?;
+
+        let vault_secret = "vlt_finding/secret=777";
+        let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let finding = FindingRecord {
+            id: "F-REDACT".to_string(),
+            title: "Leaked Secrets".to_string(),
+            severity: "critical".to_string(),
+            vuln_class: "CWE-798".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("endpoint:/api/debug".to_string()),
+            traffic_id: Some(3),
+            summary: format!("Found secret {vault_secret} and key {aws_key}"),
+            poc_script: Some(format!(
+                "curl -H 'Authorization: Bearer {vault_secret}' http://127.0.0.1/debug"
+            )),
+            created_at_ms: 1000,
+        };
+
+        let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);
+        let (path, count) = export_finding_markdown_redacted(&layout, &finding, &gate)?;
+        assert!(count >= 2);
+        let disk = fs::read_to_string(&path)?;
+        assert!(!disk.contains(vault_secret));
+        assert!(!disk.contains(&aws_key));
+        assert!(disk.contains("Remediation (CWE-798)"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
