@@ -4,6 +4,7 @@ pub mod apk_axml;
 pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
+pub mod code_review;
 pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
@@ -39,6 +40,15 @@ pub use binary_diff::{
     SectionDiff, diff_binary_reports,
 };
 pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use code_review::{
+    CodeReviewAnnotationInput, CodeReviewAnnotationRecord, CodeReviewCoverageSummary,
+    CodeReviewDiff, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus, ConfinedRepo,
+    DiffHunk, DiffLine, DiffLineKind, FileChangeKind, FileDiff, HotspotCategory, HotspotScore,
+    MAX_DIFF_BYTES, MAX_DIFF_FILES, MAX_DIFF_HUNKS_PER_FILE, MAX_DIFF_LINES_PER_HUNK,
+    MAX_GIT_REF_LEN, MAX_HOTSPOTS_PER_FILE, MAX_REPO_FILE_BYTES, MAX_REPO_LIST_FILES,
+    MAX_REPO_WALK_DEPTH, SecurityHotspot, parse_unified_diff, rank_diff_hotspots,
+    rank_file_diff_hotspots, scan_text_hotspots, validate_confined_relative_path, validate_git_ref,
+};
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
     MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
@@ -184,7 +194,8 @@ mod tests {
                 "0007_protect_and_workflow",
                 "0008_kms_and_pam",
                 "0009_referential_integrity",
-                "0010_telemetry_and_binary_triage"
+                "0010_telemetry_and_binary_triage",
+                "0011_code_review_ledger"
             ]
         );
 

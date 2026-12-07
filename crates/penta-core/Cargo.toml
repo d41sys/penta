@@ -9,6 +9,7 @@ description = "Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bu
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+cap-std.workspace = true
 cvss.workspace = true
 flate2.workspace = true
 petgraph.workspace = true
