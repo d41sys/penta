@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use penta_core::{
     CodeReviewAnnotationInput, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus,
-    ConfinedRepo, DiffLineKind, FileChangeKind, FindingRecord, HotspotCategory, MAX_DIFF_BYTES,
-    StoreError, WorkspaceStore, parse_unified_diff, rank_diff_hotspots, validate_git_ref,
+    ConfinedRepo, DiffLineKind, FileChangeKind, FindingRecord, HotspotCategory,
+    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+    MAX_DIFF_BYTES, StoreError, WorkspaceStore, parse_unified_diff, rank_diff_hotspots,
+    validate_git_ref,
 };
 use rusqlite::{Connection, params};
 
@@ -730,5 +732,126 @@ fn live_fixture_git_repo_ingests_diff_ranks_hotspots_and_persists_across_reopen(
     assert_eq!(summary.total_annotations, 1);
 
     let _ = fs::remove_dir_all(&base_dir);
+    Ok(())
+}
+
+#[test]
+fn code_review_annotation_enforces_body_and_category_caps_and_sanitization()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, 16 * 1024);
+    assert_eq!(MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, 128);
+
+    let store = WorkspaceStore::open_in_memory()?;
+
+    let valid_body_at_cap = "b".repeat(MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES);
+    let valid_category_at_cap = "c".repeat(MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES);
+    let saved = store.add_code_review_annotation(
+        &CodeReviewAnnotationInput {
+            id: Some("ann-boundary-ascii".to_string()),
+            file_path: "src/auth.rs".to_string(),
+            line_start: 1,
+            line_end: 2,
+            severity: "high".to_string(),
+            category: valid_category_at_cap.clone(),
+            body: valid_body_at_cap.clone(),
+            linked_finding_id: None,
+        },
+        1_700_000_001_000,
+    )?;
+    assert_eq!(saved.body.len(), MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES);
+    assert_eq!(saved.body, valid_body_at_cap);
+    assert_eq!(
+        saved.category.len(),
+        MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES
+    );
+    assert_eq!(saved.category, valid_category_at_cap);
+
+    let utf8_category_at_cap = "é".repeat(MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES / 2);
+    assert_eq!(
+        utf8_category_at_cap.len(),
+        MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES
+    );
+    let saved_utf8 = store.add_code_review_annotation(
+        &CodeReviewAnnotationInput {
+            id: Some("ann-boundary-utf8".to_string()),
+            file_path: "src/auth.rs".to_string(),
+            line_start: 3,
+            line_end: 3,
+            severity: "medium".to_string(),
+            category: utf8_category_at_cap.clone(),
+            body: "multiline\nannotation body\twith tabs".to_string(),
+            linked_finding_id: None,
+        },
+        1_700_000_001_001,
+    )?;
+    assert_eq!(saved_utf8.category, utf8_category_at_cap);
+
+    // Oversized body (> 16 KiB) and empty/whitespace-only body must fail cleanly.
+    for bad_body in [
+        "b".repeat(MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES + 1),
+        format!(" {}", "b".repeat(MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES)),
+        String::new(),
+        "   \n\t  ".to_string(),
+    ] {
+        assert!(
+            matches!(
+                store.add_code_review_annotation(
+                    &CodeReviewAnnotationInput {
+                        id: None,
+                        file_path: "src/auth.rs".to_string(),
+                        line_start: 5,
+                        line_end: 5,
+                        severity: "high".to_string(),
+                        category: "sql_sink".to_string(),
+                        body: bad_body,
+                        linked_finding_id: None,
+                    },
+                    1_700_000_001_002,
+                ),
+                Err(StoreError::InvalidInput(_))
+            ),
+            "expected InvalidInput for invalid annotation body"
+        );
+    }
+
+    // Oversized category (> 128 B), empty/whitespace-only category, and control chars must fail cleanly.
+    let mut bad_categories = vec![
+        "c".repeat(MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES + 1),
+        format!("{utf8_category_at_cap}a"),
+        String::new(),
+        "   ".to_string(),
+        "sql_sink\0".to_string(),
+        "sql_sink\n".to_string(),
+        "sql\rsink".to_string(),
+        "sql\tsink".to_string(),
+        "\x1b[31msql_sink".to_string(),
+        "sql\x7fsink".to_string(),
+    ];
+    for bad_category in bad_categories.drain(..) {
+        assert!(
+            matches!(
+                store.add_code_review_annotation(
+                    &CodeReviewAnnotationInput {
+                        id: None,
+                        file_path: "src/auth.rs".to_string(),
+                        line_start: 6,
+                        line_end: 6,
+                        severity: "high".to_string(),
+                        category: bad_category.clone(),
+                        body: "valid annotation body".to_string(),
+                        linked_finding_id: None,
+                    },
+                    1_700_000_001_003,
+                ),
+                Err(StoreError::InvalidInput(_))
+            ),
+            "expected InvalidInput for invalid category {bad_category:?}"
+        );
+    }
+
+    let persisted = store.list_code_review_annotations(Some("src/auth.rs"), 50)?;
+    assert_eq!(persisted.len(), 2);
+    assert_eq!(persisted[0].id, "ann-boundary-ascii");
+    assert_eq!(persisted[1].id, "ann-boundary-utf8");
     Ok(())
 }
