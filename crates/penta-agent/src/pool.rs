@@ -99,6 +99,7 @@ fn classify_llm_error(err: &LlmError) -> FailureClass {
             _ => classify_error_message(&req_err.to_string()),
         },
         LlmError::InvalidResponse(msg) => classify_error_message(msg),
+        LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
     }
 }
 
@@ -965,7 +966,7 @@ impl LlmPool {
             last_provider = provider_name.clone();
             last_model = entry.model.clone();
 
-            let backend = HttpLlmBackend::new(
+            let backend = HttpLlmBackend::with_client(
                 ModelProfile {
                     id: entry.id.clone(),
                     provider: entry.provider,
@@ -973,6 +974,7 @@ impl LlmPool {
                     model: entry.model.clone(),
                 },
                 entry.api_key.clone(),
+                self.client.clone(),
             );
 
             match backend.complete(messages, tools).await {
@@ -991,9 +993,21 @@ impl LlmPool {
                 }
                 Err(err) => {
                     let err_str = err.to_string();
-                    let immediate = is_immediate_trip_error(&err);
-                    self.breakers
-                        .record_failure(&entry.id, &err_str, immediate, now_ms());
+                    match classify_llm_error(&err) {
+                        FailureClass::AuthOrQuota => {
+                            self.breakers
+                                .record_failure(&entry.id, &err_str, true, now_ms());
+                        }
+                        FailureClass::RateLimited => {
+                            self.breakers
+                                .record_rate_limit(&entry.id, &err_str, None, now_ms());
+                        }
+                        FailureClass::Transient => {
+                            let immediate = is_immediate_trip_error(&err);
+                            self.breakers
+                                .record_failure(&entry.id, &err_str, immediate, now_ms());
+                        }
+                    }
 
                     if !is_retryable_failover_error(&err) {
                         let telemetry = PoolTurnTelemetry {

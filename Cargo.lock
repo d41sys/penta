@@ -2469,6 +2469,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

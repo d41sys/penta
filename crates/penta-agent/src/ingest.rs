@@ -497,7 +497,7 @@ fn ingest_nuclei_jsonl(
         let rec = FindingRecord {
             id: fid.clone(),
             title: name,
-            severity,
+            severity: severity.to_string(),
             vuln_class: canonical_class,
             status: "candidate".to_string(),
             asset_id: Some(asset_id),

@@ -3197,7 +3197,7 @@ mod tests {
                 arguments: json!({
                     "surface": format!("/api/ep/{idx}"),
                     "risk_area": "IDOR",
-                    "outcome": "tested",
+                    "outcome": "no_issue_found",
                 }),
             };
             let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None).await;

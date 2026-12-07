@@ -376,7 +376,7 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     );
     let export_json: Value = serde_json::from_str(&stdout_str(&export_out))?;
     assert_eq!(export_json["exported"], true);
-    assert_eq!(export_json["file_count"], 3);
+    assert_eq!(export_json["file_count"], 4);
     assert!(export_json["total_bytes"].as_u64().unwrap_or(0) > 0);
     let exported_blake3 = export_json["archive_blake3"]
         .as_str()

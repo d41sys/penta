@@ -245,9 +245,10 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
             .ok()
     });
     entered.notified().await;
+    let normalized_host = upstream_addr.ip().to_string();
     let active_during = leases.active_leases();
     assert_eq!(active_during.len(), 1);
-    assert_eq!(active_during[0].host, host_key);
+    assert_eq!(active_during[0].host, normalized_host);
 
     release_server.notify_one();
     let resp_429 = inflight.await?.ok_or("in-flight proxy request failed")?;

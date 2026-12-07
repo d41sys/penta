@@ -199,13 +199,12 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
 
     // 2. Injecting an Active node into hardware-ot-purple is BLOCKED, marks downstream Skipped, and runs cleanup
     let mut mutated_ot = ot.clone();
-    if let Some(verify) = mutated_ot
+    let mutated_node = mutated_ot
         .nodes
         .iter_mut()
-        .find(|n| n.id == "stage5_verify_poc")
-    {
-        verify.risk = ActionRisk::Active;
-    }
+        .find(|n| n.id == "stage2_purple_coverage_diff")
+        .ok_or("expected stage2_purple_coverage_diff node in hardware-ot-purple")?;
+    mutated_node.risk = ActionRisk::Active;
     let blocked = run_workflow(
         &mutated_ot,
         &WorkflowRunContext::default(),
@@ -223,7 +222,7 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
     assert_eq!(
         blocked
             .node_records
-            .get("stage7_export_redacted")
+            .get("stage7_export_purple_matrix")
             .map(|r| r.status),
         Some(NodeExecutionStatus::Skipped)
     );

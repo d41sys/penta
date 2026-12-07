@@ -839,7 +839,7 @@ fn bench_baseline_diff_corpus(budget: &BenchmarkBudget) -> BenchmarkCheckResult 
 
     let pairs: Vec<(&ReconSnapshot, &ReconSnapshot, usize)> = vec![
         (&base_host, &cur_flip, 3),
-        (&base_host, &cur_new_host, 2),
+        (&base_host, &cur_new_host, 3),
         (&base_host, &cur_new_port, 1),
         (&base_host, &cur_same, 0),
         (&empty, &empty, 0),

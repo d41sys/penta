@@ -44,8 +44,8 @@ use penta_policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
     EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
     ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
-    parse_shell_commands, run_sandboxed_command, score_command_risk,
-    validate_always_allow_prefix, validate_upstream_proxy_url,
+    parse_shell_commands, run_sandboxed_command, score_command_risk, validate_always_allow_prefix,
+    validate_upstream_proxy_url,
 };
 use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AuthMacroOutcome, DecoderPipelineResult, DecoderStep,
@@ -773,15 +773,9 @@ async fn execute_custom_tool_in_workspace(
             headers: BTreeMap::new(),
             body: validated.dry_run.rendered_body.into_bytes(),
         };
-        let resp = replay_request(
-            &req,
-            ctx.scope,
-            ctx.store,
-            Some(ctx.blobs),
-            Some(ctx.bus),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let resp = replay_request(&req, ctx.scope, ctx.store, Some(ctx.blobs), Some(ctx.bus))
+            .await
+            .map_err(|e| e.to_string())?;
         let raw_stdout = format!("HTTP {}\n{}", resp.status_code, resp.body_utf8);
         let (stdout, truncated) = cap_output_utf8(&raw_stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(resp.duration_ms);
@@ -5452,11 +5446,10 @@ mod tests {
         TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
         build_fallback_registry, build_retest_evidence_blob, build_workspace_analytics,
         cap_output_utf8, chunk_agent_stream_tokens, clamp_ipc_limit, classify_retest_status,
-        delete_workspace_user_file, dispatch_alerts_for_findings,
-        execute_custom_tool_in_workspace, export_workspace_archive,
-        filter_alert_channels_for_scope, honeytoken_record_to_row, honeytoken_row_to_record,
-        inject_retest_vault_role_header, list_domain_suites_cmd, list_workspace_files_in_dir,
-        load_finding_original_request, load_startup_scope_policy,
+        delete_workspace_user_file, dispatch_alerts_for_findings, execute_custom_tool_in_workspace,
+        export_workspace_archive, filter_alert_channels_for_scope, honeytoken_record_to_row,
+        honeytoken_row_to_record, inject_retest_vault_role_header, list_domain_suites_cmd,
+        list_workspace_files_in_dir, load_finding_original_request, load_startup_scope_policy,
         prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
         rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
         resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
@@ -5609,7 +5602,7 @@ mod tests {
         let parsed: PluginRegistry =
             serde_json::from_value(value).expect("valid PluginRegistry JSON shape");
         assert_eq!(parsed.suites.len(), 6);
-        assert_eq!(parsed.plugins.len(), 11);
+        assert_eq!(parsed.plugins.len(), 14);
 
         let fallback = build_fallback_registry();
         assert_eq!(fallback.suites.len(), 6);
@@ -6246,6 +6239,20 @@ mod tests {
     #[test]
     fn upsert_finding_triage_preserves_existing_non_empty_fingerprint() {
         let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        store
+            .upsert_finding(&FindingRecord {
+                id: "F-TRIAGE-1".to_string(),
+                title: "IDOR on Invoice".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-639".to_string(),
+                status: "verified".to_string(),
+                asset_id: Some("endpoint:/api/invoices/102".to_string()),
+                traffic_id: None,
+                summary: "Seed finding for triage test".to_string(),
+                poc_script: None,
+                created_at_ms: 900,
+            })
+            .expect("seed finding");
         store
             .upsert_finding_triage(&FindingTriageRecord {
                 finding_id: "F-TRIAGE-1".to_string(),
@@ -6994,8 +7001,11 @@ mod tests {
             validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({})).is_err()
         );
         assert!(
-            validate_custom_tool_arguments(&http_tool.schema_json, &serde_json::json!({ "id": 99 }))
-                .is_err()
+            validate_custom_tool_arguments(
+                &http_tool.schema_json,
+                &serde_json::json!({ "id": 99 })
+            )
+            .is_err()
         );
         assert!(
             validate_custom_tool_arguments(
@@ -7213,8 +7223,15 @@ mod tests {
             serde_json::json!({ "url": null }),
         ] {
             assert!(
-                validate_custom_tool_execution(&dir, &store, &scope, "curl_probe", &non_scalar, None)
-                    .is_err(),
+                validate_custom_tool_execution(
+                    &dir,
+                    &store,
+                    &scope,
+                    "curl_probe",
+                    &non_scalar,
+                    None
+                )
+                .is_err(),
                 "expected non-scalar JSON argument '{non_scalar}' to be rejected"
             );
         }

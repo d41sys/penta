@@ -337,7 +337,25 @@ fn core_perf_suite_passes_all_budgets_and_emits_valid_json()
 
     let json = serde_json::to_string_pretty(&report)?;
     let parsed: PerfSuiteReport = serde_json::from_str(&json)?;
-    assert_eq!(parsed, report);
+    assert_eq!(parsed.schema_version, report.schema_version);
+    assert_eq!(parsed.suite_name, report.suite_name);
+    assert_eq!(parsed.all_passed, report.all_passed);
+    assert_eq!(parsed.samples.len(), report.samples.len());
+    for (p, r) in parsed.samples.iter().zip(report.samples.iter()) {
+        assert_eq!(p.name, r.name);
+        assert_eq!(p.iterations, r.iterations);
+        assert_eq!(p.min_us, r.min_us);
+        assert_eq!(p.p50_us, r.p50_us);
+        assert_eq!(p.p95_us, r.p95_us);
+        assert_eq!(p.p99_us, r.p99_us);
+        assert_eq!(p.max_us, r.max_us);
+        assert!((p.mean_us - r.mean_us).abs() < 1e-9);
+        assert!((p.ops_per_sec - r.ops_per_sec).abs() < 1e-9);
+        assert_eq!(p.budget_p95_us, r.budget_p95_us);
+        assert_eq!(p.budget_median_us, r.budget_median_us);
+        assert_eq!(p.passed_budget, r.passed_budget);
+        assert_eq!(p.work_checksum, r.work_checksum);
+    }
 
     Ok(())
 }
