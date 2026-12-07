@@ -2478,6 +2478,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "cap-std",
  "cvss",
  "flate2",
  "petgraph",
