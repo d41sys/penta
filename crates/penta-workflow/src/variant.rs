@@ -1663,14 +1663,14 @@ fn extract_spring_routes(file_path: &str, content: &str, out: &mut Vec<SourceRou
                     .unwrap_or("");
                 let extracted_path = extract_spring_mapping_path(args);
 
-                if ann == "@RequestMapping" && !seen_class_decl {
-                    // Check if the next non-annotation line declares a class
-                    if next_decl_is_class(&lines, idx + 1) {
-                        if let Some(p) = extracted_path {
-                            class_prefix = p;
-                        }
-                        continue;
+                if ann == "@RequestMapping"
+                    && !seen_class_decl
+                    && next_decl_is_class(&lines, idx + 1)
+                {
+                    if let Some(p) = extracted_path {
+                        class_prefix = p;
                     }
+                    continue;
                 }
 
                 let method = default_method
