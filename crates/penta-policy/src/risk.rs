@@ -49,18 +49,12 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
             ));
         }
         for c in &cmds {
-            let bin = c.program.to_ascii_lowercase();
-            if matches!(
-                bin.as_str(),
-                "bash" | "sh" | "zsh" | "python" | "python3" | "perl" | "ruby" | "node" | "eval"
-            ) {
+            let bin = command_basename(&c.program);
+            if is_dynamic_interpreter(&bin) {
                 score = score.saturating_add(25);
                 reasons.push(format!("Dynamic script interpreter invoked: {bin}"));
             }
-            if matches!(
-                bin.as_str(),
-                "sudo" | "su" | "doas" | "chmod" | "chown" | "systemctl" | "docker" | "kubectl"
-            ) {
+            if is_privileged_utility(&bin) {
                 score = score.saturating_add(30);
                 reasons.push(format!("Privileged/system utility invoked: {bin}"));
             }
@@ -119,6 +113,55 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
     }
 }
 
+fn command_basename(program: &str) -> String {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn is_dynamic_interpreter(bin: &str) -> bool {
+    if matches!(
+        bin,
+        "bash"
+            | "sh"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "pwsh"
+            | "powershell"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "lua"
+            | "eval"
+            | "awk"
+            | "gawk"
+            | "mawk"
+    ) {
+        return true;
+    }
+    ["python", "ruby", "perl", "php", "lua"]
+        .iter()
+        .any(|family| {
+            bin.strip_prefix(family)
+                .is_some_and(|rest| !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit())
+        })
+}
+
+fn is_privileged_utility(bin: &str) -> bool {
+    matches!(
+        bin,
+        "sudo" | "su" | "doas" | "chmod" | "chown" | "systemctl" | "docker" | "podman" | "kubectl"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetMatchKind {
@@ -154,13 +197,10 @@ pub fn evaluate_asset_intercept_rules(
     host: &str,
     resolved_ip: Option<IpAddr>,
 ) -> Option<(AssetInterceptAction, String)> {
-    let norm_host = host
-        .trim()
-        .split(':')
-        .next()
-        .unwrap_or(host)
-        .to_ascii_lowercase();
-    let parsed_host_ip = resolved_ip.or_else(|| norm_host.parse::<IpAddr>().ok());
+    let norm_host = normalize_host_or_ip(host);
+    let parsed_host_ip = resolved_ip
+        .or_else(|| norm_host.parse::<IpAddr>().ok())
+        .map(canonicalize_ip);
 
     let mut matched: Option<(AssetInterceptAction, String)> = None;
     for rule in rules {
@@ -172,12 +212,35 @@ pub fn evaluate_asset_intercept_rules(
             continue;
         }
         let is_match = match rule.match_kind {
-            AssetMatchKind::Host => norm_host == pat,
-            AssetMatchKind::DomainSuffix => {
-                let suffix = pat.trim_start_matches('.');
-                norm_host == suffix || norm_host.ends_with(&format!(".{suffix}"))
+            AssetMatchKind::Host => {
+                let norm_pat = normalize_host_or_ip(&pat);
+                if norm_pat.is_empty() {
+                    false
+                } else if norm_host == norm_pat {
+                    true
+                } else if let (Some(target_ip), Ok(rule_ip)) =
+                    (parsed_host_ip, norm_pat.parse::<IpAddr>())
+                {
+                    target_ip == canonicalize_ip(rule_ip)
+                } else {
+                    false
+                }
             }
-            AssetMatchKind::Ip => parsed_host_ip.is_some_and(|ip| ip.to_string() == pat),
+            AssetMatchKind::DomainSuffix => {
+                let suffix = pat.trim_matches('.');
+                if suffix.is_empty() {
+                    false
+                } else {
+                    norm_host == suffix || norm_host.ends_with(&format!(".{suffix}"))
+                }
+            }
+            AssetMatchKind::Ip => {
+                let ip_pat = pat.trim_start_matches('[').trim_end_matches(']');
+                match (parsed_host_ip, ip_pat.parse::<IpAddr>()) {
+                    (Some(target_ip), Ok(rule_ip)) => target_ip == canonicalize_ip(rule_ip),
+                    _ => false,
+                }
+            }
             AssetMatchKind::Cidr => parsed_host_ip.is_some_and(|ip| ip_in_cidr(ip, &pat)),
         };
         if is_match {
@@ -188,6 +251,33 @@ pub fn evaluate_asset_intercept_rules(
         }
     }
     matched
+}
+
+/// Strip optional `:port` (safely handling bracketed `[::1]:8080` and bare IPv6 `fd00::1`),
+/// trim trailing DNS root dots, and lowercase.
+fn normalize_host_or_ip(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some((inside, _rest)) = after_open.split_once(']')
+    {
+        return inside.trim().to_ascii_lowercase();
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let without_port = if trimmed.matches(':').count() == 1 {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    without_port.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
 }
 
 fn action_rank(a: AssetInterceptAction) -> u8 {
@@ -205,9 +295,18 @@ fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
     let Ok(prefix) = prefix_str.parse::<u32>() else {
         return false;
     };
-    match (ip, net_str.parse::<IpAddr>()) {
-        (IpAddr::V4(addr), Ok(IpAddr::V4(net))) if prefix <= 32 => ipv4_match(addr, net, prefix),
-        (IpAddr::V6(addr), Ok(IpAddr::V6(net))) if prefix <= 128 => ipv6_match(addr, net, prefix),
+    let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (IpAddr::V4(addr), IpAddr::V4(net)) if prefix <= 32 => ipv4_match(addr, net, prefix),
+        (IpAddr::V6(addr), IpAddr::V6(net)) if prefix <= 128 => ipv6_match(addr, net, prefix),
+        (IpAddr::V6(addr), IpAddr::V4(net)) if prefix <= 32 => addr
+            .to_ipv4_mapped()
+            .is_some_and(|v4| ipv4_match(v4, net, prefix)),
+        (IpAddr::V4(addr), IpAddr::V6(net)) if prefix <= 128 => {
+            ipv6_match(addr.to_ipv6_mapped(), net, prefix)
+        }
         _ => false,
     }
 }
@@ -253,16 +352,20 @@ impl StatefulLeaseRegistry {
         Self::default()
     }
 
-    /// Acquire or renew a host mutation lease for `owner`. Returns `false` if held by another owner.
+    /// Acquire or renew a host mutation lease for `owner`. Returns `false` if held by another
+    /// owner or if `ttl` overflows `Instant`.
     pub fn acquire(&self, host: &str, owner: &str, ttl: Duration) -> bool {
-        let key = host.trim().to_ascii_lowercase();
+        let key = normalize_host_or_ip(host);
         let now = Instant::now();
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return false;
+        };
         let mut guard = self
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, entry| entry.expires_at > now);
         if let Some(existing) = guard.get(&key)
-            && existing.expires_at > now
             && existing.owner != owner
         {
             return false;
@@ -271,14 +374,14 @@ impl StatefulLeaseRegistry {
             key,
             LeaseEntry {
                 owner: owner.to_string(),
-                expires_at: now + ttl,
+                expires_at,
             },
         );
         true
     }
 
     pub fn release(&self, host: &str, owner: &str) {
-        let key = host.trim().to_ascii_lowercase();
+        let key = normalize_host_or_ip(host);
         let mut guard = self
             .leases
             .lock()
@@ -291,13 +394,13 @@ impl StatefulLeaseRegistry {
     #[must_use]
     pub fn active_leases(&self) -> Vec<LeaseSnapshot> {
         let now = Instant::now();
-        let guard = self
+        let mut guard = self
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, entry| entry.expires_at > now);
         guard
             .iter()
-            .filter(|(_, e)| e.expires_at > now)
             .map(|(host, e)| LeaseSnapshot {
                 host: host.clone(),
                 owner: e.owner.clone(),
@@ -363,5 +466,139 @@ mod tests {
         assert!(!reg.acquire("api.lab.local", "worker-2", Duration::from_secs(30)));
         reg.release("api.lab.local", "worker-1");
         assert!(reg.acquire("api.lab.local", "worker-2", Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn ipv6_host_ip_cidr_and_ipv4_mapped_ipv6_cannot_bypass_block_rules() {
+        let rules = vec![
+            AssetInterceptRule {
+                id: "v6-host".to_string(),
+                name: "Block Loopback V6 Host".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::Host,
+                pattern: "::1".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+            AssetInterceptRule {
+                id: "v6-ip".to_string(),
+                name: "Block Expanded V6 IP".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::Ip,
+                pattern: "2001:0db8:0000:0000:0000:0000:0000:0001".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+            AssetInterceptRule {
+                id: "v6-cidr".to_string(),
+                name: "Block ULA CIDR".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::Cidr,
+                pattern: "fd00::/8".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+            AssetInterceptRule {
+                id: "v4-cidr".to_string(),
+                name: "Block Internal V4".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::Cidr,
+                pattern: "10.20.0.0/16".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+            AssetInterceptRule {
+                id: "bad-dot".to_string(),
+                name: "Empty Suffix".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::DomainSuffix,
+                pattern: ".".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+            AssetInterceptRule {
+                id: "fqdn".to_string(),
+                name: "Block Trailing Dot Suffix".to_string(),
+                enabled: true,
+                match_kind: AssetMatchKind::DomainSuffix,
+                pattern: "corp.internal.".to_string(),
+                action: AssetInterceptAction::Block,
+            },
+        ];
+
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "[::1]:8080", None),
+            Some((
+                AssetInterceptAction::Block,
+                "Block Loopback V6 Host".to_string()
+            ))
+        );
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "fd00::1", None),
+            Some((AssetInterceptAction::Block, "Block ULA CIDR".to_string()))
+        );
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "[2001:db8::1]:443", None),
+            Some((
+                AssetInterceptAction::Block,
+                "Block Expanded V6 IP".to_string()
+            ))
+        );
+        // IPv4-mapped IPv6 ::ffff:10.20.5.9 must still match 10.20.0.0/16
+        let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0a14, 0x0509));
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "dualstack.example", Some(mapped)),
+            Some((AssetInterceptAction::Block, "Block Internal V4".to_string()))
+        );
+        // Trailing-dot FQDN matches suffix and "." never matches arbitrary hosts
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "api.corp.internal.:443", None),
+            Some((
+                AssetInterceptAction::Block,
+                "Block Trailing Dot Suffix".to_string()
+            ))
+        );
+        assert_eq!(
+            evaluate_asset_intercept_rules(&rules, "public.example.org", None),
+            None
+        );
+    }
+
+    #[test]
+    fn score_command_risk_extracts_basenames_for_absolute_paths() {
+        let py = score_command_risk("/usr/bin/python3 -c 'print(1)'");
+        assert!(
+            py.reasons
+                .iter()
+                .any(|r| r.contains("Dynamic script interpreter")),
+            "expected absolute python3 path to be scored: {py:?}"
+        );
+        assert!(py.score >= 30);
+
+        let bash = score_command_risk("/bin/bash -c 'echo ok'");
+        assert!(
+            bash.reasons
+                .iter()
+                .any(|r| r.contains("Dynamic script interpreter")),
+            "expected /bin/bash to be scored: {bash:?}"
+        );
+
+        let sudo = score_command_risk("/usr/bin/sudo id");
+        assert!(
+            sudo.reasons
+                .iter()
+                .any(|r| r.contains("Privileged/system utility")),
+            "expected /usr/bin/sudo to be scored: {sudo:?}"
+        );
+    }
+
+    #[test]
+    fn lease_registry_handles_overflow_ttl_and_prunes_expired_leases() {
+        let reg = StatefulLeaseRegistry::new();
+        assert!(
+            !reg.acquire("api.lab.local", "w1", Duration::MAX),
+            "overflowing TTL must return false cleanly without panicking"
+        );
+        assert!(reg.acquire("expired.lab.local", "w1", Duration::from_millis(5)));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(reg.active_leases().is_empty());
+        // Expired lease is pruned on next acquire too
+        assert!(reg.acquire("expired.lab.local", "w2", Duration::from_secs(10)));
+        assert_eq!(reg.active_leases().len(), 1);
     }
 }

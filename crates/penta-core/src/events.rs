@@ -1,11 +1,15 @@
 //! Typed asynchronous Event Bus connecting terminal, proxy, plugins, LLM, and Mentor Lens.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
+
+/// Default maximum number of events retained in the in-memory ring buffer.
+pub const DEFAULT_HISTORY_CAPACITY: usize = 4_096;
 
 /// Operating modes supported inside a Penta workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,11 +77,18 @@ pub struct WorkspaceEvent {
     pub payload: Value,
 }
 
-/// In-process async broadcast Event Bus with an in-memory ring snapshot.
+#[derive(Debug)]
+struct EventHistory {
+    next_id: u64,
+    capacity: usize,
+    entries: VecDeque<WorkspaceEvent>,
+}
+
+/// In-process async broadcast Event Bus with a bounded in-memory ring buffer snapshot.
 #[derive(Debug, Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<WorkspaceEvent>,
-    history: Arc<Mutex<Vec<WorkspaceEvent>>>,
+    history: Arc<Mutex<EventHistory>>,
 }
 
 impl Default for EventBus {
@@ -89,10 +100,19 @@ impl Default for EventBus {
 impl EventBus {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY)
+    }
+
+    #[must_use]
+    pub fn with_history_capacity(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(512);
         Self {
             tx,
-            history: Arc::new(Mutex::new(Vec::new())),
+            history: Arc::new(Mutex::new(EventHistory {
+                next_id: 1,
+                capacity,
+                entries: VecDeque::with_capacity(capacity.min(DEFAULT_HISTORY_CAPACITY)),
+            })),
         }
     }
 
@@ -116,7 +136,8 @@ impl EventBus {
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = (guard.len() as u64) + 1;
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -129,7 +150,12 @@ impl EventBus {
             summary: summary.into(),
             payload,
         };
-        guard.push(event.clone());
+        if guard.capacity > 0 {
+            while guard.entries.len() >= guard.capacity {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back(event.clone());
+        }
         drop(guard);
         let _ = self.tx.send(event.clone());
         event
@@ -145,6 +171,65 @@ impl EventBus {
         self.history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .entries
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_ring_buffer_bounds_memory_and_preserves_monotonic_ids() {
+        let bus = EventBus::with_history_capacity(4);
+        for idx in 1..=10_u64 {
+            let ev = bus.publish(
+                Actor::System,
+                EventKind::AssetDiscovered,
+                format!("event-{idx}"),
+            );
+            assert_eq!(ev.id, idx);
+        }
+
+        let snap = bus.snapshot();
+        assert_eq!(snap.len(), 4);
+        let ids: Vec<u64> = snap.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![7, 8, 9, 10]);
+
+        let next = bus.publish(Actor::Operator, EventKind::FindingVerified, "event-11");
+        assert_eq!(next.id, 11);
+        let snap2 = bus.snapshot();
+        let ids2: Vec<u64> = snap2.iter().map(|e| e.id).collect();
+        assert_eq!(ids2, vec![8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn zero_capacity_ring_keeps_empty_snapshot_and_monotonic_ids() {
+        let bus = EventBus::with_history_capacity(0);
+        let e1 = bus.publish(Actor::Agent, EventKind::AgentToolInvoked, "t1");
+        let e2 = bus.publish(Actor::Agent, EventKind::AgentTurnCompleted, "t2");
+        assert_eq!(e1.id, 1);
+        assert_eq!(e2.id, 2);
+        assert!(bus.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscribers_receive_broadcast_events_with_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let sent = bus.publish_with_payload(
+            Actor::Plugin,
+            EventKind::PluginExecuted,
+            "ran nuclei",
+            serde_json::json!({ "findings": 2 }),
+        );
+        let recv = rx.recv().await?;
+        assert_eq!(recv, sent);
+        assert_eq!(recv.payload["findings"], 2);
+        Ok(())
     }
 }
