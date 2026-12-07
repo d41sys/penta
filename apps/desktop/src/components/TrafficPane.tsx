@@ -68,6 +68,7 @@ interface Props {
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
   locale?: UiLocale;
+  isActive?: boolean;
   initialColumnsMenuOpen?: boolean;
   initialTagFilter?: RequestTagFilter;
 }
@@ -643,10 +644,12 @@ export function resolveTrafficKeyboardAction(
     ctrlKey?: boolean;
     altKey?: boolean;
     shiftKey?: boolean;
+    defaultPrevented?: boolean;
     target?: unknown;
   },
   context: {
     section: "history" | "intercept" | "repeater";
+    isActive?: boolean;
     hasActiveFilter: boolean;
     columnsMenuOpen?: boolean;
     isFilterInputFocused?: boolean;
@@ -655,6 +658,9 @@ export function resolveTrafficKeyboardAction(
     canExecuteIntercept?: boolean;
   },
 ): TrafficKeyboardAction {
+  if (context.isActive === false || event.defaultPrevented) {
+    return { kind: "none" };
+  }
   const isEditable = isEditableShortcutTarget(event.target);
   const hasPrimaryMod = Boolean(event.metaKey || event.ctrlKey);
   const hasAnyMod = hasPrimaryMod || Boolean(event.altKey);
@@ -712,6 +718,97 @@ export function resolveTrafficKeyboardAction(
   }
 
   return { kind: "none" };
+}
+
+export interface TrafficKeyboardBindingConfig {
+  isActive: boolean;
+  section: "history" | "intercept" | "repeater";
+  hasActiveFilter: boolean;
+  columnsMenuOpen: boolean;
+  isFilterInputFocused: (target: EventTarget | null) => boolean;
+  hasSelection: boolean;
+  canExecuteRepeater: boolean;
+  canExecuteIntercept: boolean;
+  onFocusFilter: () => void;
+  onCloseColumnsMenu: () => void;
+  onClearFilter: () => void;
+  onNavNext: () => void;
+  onNavPrev: () => void;
+  onSendToRepeater: () => void;
+  onExecuteRepeater: () => void;
+  onExecuteIntercept: () => void;
+}
+
+export function bindTrafficKeyboardShortcuts(
+  target: Pick<Window, "addEventListener" | "removeEventListener">,
+  config: TrafficKeyboardBindingConfig,
+): () => void {
+  if (!config.isActive) {
+    return () => {};
+  }
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!config.isActive || e.defaultPrevented) {
+      return;
+    }
+    const action = resolveTrafficKeyboardAction(e, {
+      section: config.section,
+      isActive: config.isActive,
+      hasActiveFilter: config.hasActiveFilter,
+      columnsMenuOpen: config.columnsMenuOpen,
+      isFilterInputFocused: config.isFilterInputFocused(e.target),
+      hasSelection: config.hasSelection,
+      canExecuteRepeater: config.canExecuteRepeater,
+      canExecuteIntercept: config.canExecuteIntercept,
+    });
+    if (
+      config.section === "history" &&
+      (e.metaKey || e.ctrlKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === "r"
+    ) {
+      e.preventDefault();
+    }
+
+    switch (action.kind) {
+      case "none":
+        return;
+      case "focus_filter":
+        e.preventDefault();
+        config.onFocusFilter();
+        return;
+      case "close_columns_menu":
+        e.preventDefault();
+        config.onCloseColumnsMenu();
+        return;
+      case "clear_filter":
+        e.preventDefault();
+        config.onClearFilter();
+        return;
+      case "nav_next":
+        e.preventDefault();
+        config.onNavNext();
+        return;
+      case "nav_prev":
+        e.preventDefault();
+        config.onNavPrev();
+        return;
+      case "send_to_repeater":
+        e.preventDefault();
+        config.onSendToRepeater();
+        return;
+      case "execute_repeater":
+        e.preventDefault();
+        config.onExecuteRepeater();
+        return;
+      case "execute_intercept":
+        e.preventDefault();
+        config.onExecuteIntercept();
+        return;
+    }
+  };
+  target.addEventListener("keydown", onKeyDown);
+  return () => target.removeEventListener("keydown", onKeyDown);
 }
 
 export interface JsonRoleFieldChange {
@@ -1282,6 +1379,7 @@ export function TrafficPane({
   onDeleteRewriteRule,
   onRefreshTraffic,
   locale = "en",
+  isActive = true,
   initialColumnsMenuOpen = false,
   initialTagFilter = "all",
 }: Props) {
@@ -1691,90 +1789,58 @@ export function TrafficPane({
   }, [columnsMenuOpen]);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        section === "history" &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === "r"
-      ) {
-        e.preventDefault();
-      }
-      const action = resolveTrafficKeyboardAction(e, {
-        section,
-        hasActiveFilter: searchQuery.length > 0 || tagFilter !== "all",
-        columnsMenuOpen,
-        isFilterInputFocused: e.target === historyFilterInputRef.current,
-        hasSelection: Boolean(selected && filtered.length > 0),
-        canExecuteRepeater: !repBusy,
-        canExecuteIntercept: interceptTab === "queue" && pendingIntercepts.length > 0,
-      });
-
-      switch (action.kind) {
-        case "none":
-          return;
-        case "focus_filter":
-          e.preventDefault();
-          historyFilterInputRef.current?.focus();
-          historyFilterInputRef.current?.select();
-          return;
-        case "close_columns_menu":
-          e.preventDefault();
-          setColumnsMenuOpen(false);
-          return;
-        case "clear_filter":
-          e.preventDefault();
-          searchSeqRef.current += 1;
-          setSearchQuery("");
-          setFtsIds(null);
-          setTagFilter("all");
-          return;
-        case "nav_next": {
-          e.preventDefault();
-          const idx = filtered.findIndex((item) => item.id === selected?.id);
-          const nextIdx = Math.min(filtered.length - 1, idx + 1);
-          const next = filtered[nextIdx];
-          if (next) {
-            setSelectedId(next.id);
-            virtualizer.scrollToIndex(nextIdx, { align: "auto" });
-          }
-          return;
+    return bindTrafficKeyboardShortcuts(window, {
+      isActive,
+      section,
+      hasActiveFilter: searchQuery.length > 0 || tagFilter !== "all",
+      columnsMenuOpen,
+      isFilterInputFocused: (target) => target === historyFilterInputRef.current,
+      hasSelection: Boolean(selected && filtered.length > 0),
+      canExecuteRepeater: !repBusy,
+      canExecuteIntercept: interceptTab === "queue" && pendingIntercepts.length > 0,
+      onFocusFilter: () => {
+        historyFilterInputRef.current?.focus();
+        historyFilterInputRef.current?.select();
+      },
+      onCloseColumnsMenu: () => setColumnsMenuOpen(false),
+      onClearFilter: () => {
+        searchSeqRef.current += 1;
+        setSearchQuery("");
+        setFtsIds(null);
+        setTagFilter("all");
+      },
+      onNavNext: () => {
+        const idx = filtered.findIndex((item) => item.id === selected?.id);
+        const nextIdx = Math.min(filtered.length - 1, idx + 1);
+        const next = filtered[nextIdx];
+        if (next) {
+          setSelectedId(next.id);
+          virtualizer.scrollToIndex(nextIdx, { align: "auto" });
         }
-        case "nav_prev": {
-          e.preventDefault();
-          const idx = filtered.findIndex((item) => item.id === selected?.id);
-          const prevIdx = Math.max(0, idx - 1);
-          const prev = filtered[prevIdx];
-          if (prev) {
-            setSelectedId(prev.id);
-            virtualizer.scrollToIndex(prevIdx, { align: "auto" });
-          }
-          return;
+      },
+      onNavPrev: () => {
+        const idx = filtered.findIndex((item) => item.id === selected?.id);
+        const prevIdx = Math.max(0, idx - 1);
+        const prev = filtered[prevIdx];
+        if (prev) {
+          setSelectedId(prev.id);
+          virtualizer.scrollToIndex(prevIdx, { align: "auto" });
         }
-        case "send_to_repeater":
-          if (selected) {
-            e.preventDefault();
-            const parsed = parseRawHttp(selected.requestRaw);
-            onOpenInRepeater(
-              selected.method,
-              buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-            );
-          }
-          return;
-        case "execute_repeater":
-          e.preventDefault();
-          executeRepeaterRef.current();
-          return;
-        case "execute_intercept":
-          e.preventDefault();
-          executeInterceptRef.current();
-          return;
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+      },
+      onSendToRepeater: () => {
+        if (selected) {
+          const parsed = parseRawHttp(selected.requestRaw);
+          onOpenInRepeater(
+            selected.method,
+            buildExchangeUrl(selected, parsed.headers, parsed.startLine),
+          );
+        }
+      },
+      onExecuteRepeater: () => executeRepeaterRef.current(),
+      onExecuteIntercept: () => executeInterceptRef.current(),
+    });
   }, [
+    isActive,
     section,
     filtered,
     selected,
@@ -1973,25 +2039,6 @@ export function TrafficPane({
     }
   };
 
-  executeRepeaterRef.current = () => {
-    void handleSendRepeater();
-  };
-
-  executeInterceptRef.current = () => {
-    const firstHeld = pendingIntercepts[0];
-    if (!firstHeld) {
-      return;
-    }
-    const curPath = editPaths[firstHeld.id] ?? firstHeld.path;
-    const curBody = editBodies[firstHeld.id] ?? firstHeld.body_utf8;
-    onResolveIntercept(firstHeld.id, {
-      action: "modify",
-      path: curPath,
-      headers: firstHeld.headers,
-      body_utf8: curBody,
-    });
-  };
-
   const handleRoleDiff = async () => {
     if (repBusy) {
       return;
@@ -2019,25 +2066,6 @@ export function TrafficPane({
     } finally {
       setRepAction(null);
     }
-  };
-
-  executeRepeaterRef.current = () => {
-    void handleSendRepeater();
-  };
-
-  executeInterceptRef.current = () => {
-    const firstHeld = pendingIntercepts[0];
-    if (!firstHeld) {
-      return;
-    }
-    const curPath = editPaths[firstHeld.id] ?? firstHeld.path;
-    const curBody = editBodies[firstHeld.id] ?? firstHeld.body_utf8;
-    onResolveIntercept(firstHeld.id, {
-      action: "modify",
-      path: curPath,
-      headers: firstHeld.headers,
-      body_utf8: curBody,
-    });
   };
 
   const handleExportHar = async () => {

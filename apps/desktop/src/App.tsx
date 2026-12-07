@@ -1180,6 +1180,10 @@ export function App() {
   const defaultTargetUrl =
     labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
 
+  const hasOpenOverlay = Boolean(
+    contextMenu || addMenuOpen || notifOpen || shortcutsOpen || paletteOpen || approval,
+  );
+
   const renderLeaf = (pane: LeafPane, isTabActive: boolean, focused: boolean) => {
     switch (pane.kind) {
       case "terminal":
@@ -1189,6 +1193,7 @@ export function App() {
       case "repeater":
         return (
           <TrafficPane
+            isActive={isTabActive && focused && !hasOpenOverlay}
             section={pane.kind}
             exchanges={exchanges}
             pendingIntercepts={pendingIntercepts}

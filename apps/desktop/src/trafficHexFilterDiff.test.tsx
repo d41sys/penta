@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  bindTrafficKeyboardShortcuts,
   buildTrafficGridTemplate,
   computeExchangeResponseBytes,
   computeJsonRoleFieldDiff,
@@ -21,6 +22,7 @@ import {
   REQUEST_COLOR_TAGS,
   REQUEST_COLOR_TAGS_STORAGE_KEY,
   resolveHistoryFilterShortcut,
+  resolveTrafficKeyboardAction,
   saveRequestColorTags,
   saveTrafficColumnVisibility,
   setRequestColorTagInMap,
@@ -595,5 +597,249 @@ describe("S1-4 — Toggleable Traffic Columns & Persisted Request Color Tags (ca
     );
     expect(remountHtml).toContain(`#${firstId}`);
     expect(remountHtml).toContain('aria-label="Filter purple tagged requests" aria-pressed="true"');
+  });
+});
+
+function createFakeKeyWindow() {
+  const listeners = new Set<EventListenerOrEventListenerObject>();
+  const target: Pick<Window, "addEventListener" | "removeEventListener"> = {
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+      if (type === "keydown") {
+        listeners.add(listener);
+      }
+    },
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+      if (type === "keydown") {
+        listeners.delete(listener);
+      }
+    },
+  };
+  const dispatchKeyDown = (init: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    defaultPrevented?: boolean;
+    target?: unknown;
+  }) => {
+    let prevented = Boolean(init.defaultPrevented);
+    const preventDefault = vi.fn(() => {
+      prevented = true;
+    });
+    const event = {
+      key: init.key,
+      metaKey: Boolean(init.metaKey),
+      ctrlKey: Boolean(init.ctrlKey),
+      altKey: Boolean(init.altKey),
+      shiftKey: Boolean(init.shiftKey),
+      target: init.target ?? { tagName: "DIV", isContentEditable: false },
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault,
+    } as unknown as KeyboardEvent;
+    for (const listener of [...listeners]) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+    return { preventDefault, defaultPrevented: prevented };
+  };
+  return {
+    target,
+    dispatchKeyDown,
+    listenerCount: () => listeners.size,
+  };
+}
+
+describe("S1-4 — TrafficPane Active-Pane & Overlay Shortcut Gating", () => {
+  const baseProps = {
+    exchanges: LAB_SAMPLE_TRAFFIC,
+    pendingIntercepts: [],
+    rewriteRules: [],
+    wsFrames: [],
+    interceptEnabled: false,
+    defaultTargetUrl: "http://127.0.0.1:3000",
+    spinnerStyle: "orbit" as const,
+    repeaterSeed: null,
+    onConsumeRepeaterSeed: () => {},
+    onOpenInRepeater: () => {},
+    onToggleIntercept: () => {},
+    onResolveIntercept: () => {},
+    onUpsertRewriteRule: () => {},
+    onDeleteRewriteRule: () => {},
+    onRefreshTraffic: () => {},
+  };
+
+  it("skips window keydown binding and fires zero shortcuts when TrafficPane is inactive (isActive={false})", () => {
+    for (const section of ["history", "repeater", "intercept"] as const) {
+      const html = renderToStaticMarkup(
+        <TrafficPane {...baseProps} section={section} isActive={false} />,
+      );
+      expect(html.length).toBeGreaterThan(0);
+
+      const fakeWin = createFakeKeyWindow();
+      const callbacks = {
+        onFocusFilter: vi.fn(),
+        onCloseColumnsMenu: vi.fn(),
+        onClearFilter: vi.fn(),
+        onNavNext: vi.fn(),
+        onNavPrev: vi.fn(),
+        onSendToRepeater: vi.fn(),
+        onExecuteRepeater: vi.fn(),
+        onExecuteIntercept: vi.fn(),
+      };
+
+      const cleanup = bindTrafficKeyboardShortcuts(fakeWin.target, {
+        isActive: false,
+        section,
+        hasActiveFilter: true,
+        columnsMenuOpen: false,
+        isFilterInputFocused: () => false,
+        hasSelection: true,
+        canExecuteRepeater: true,
+        canExecuteIntercept: true,
+        ...callbacks,
+      });
+
+      expect(fakeWin.listenerCount()).toBe(0);
+
+      const chords = [
+        { key: "Enter", metaKey: true },
+        { key: "r", metaKey: true },
+        { key: "f", metaKey: true },
+        { key: "j" },
+        { key: "k" },
+        { key: "Escape" },
+      ];
+
+      for (const chord of chords) {
+        const result = fakeWin.dispatchKeyDown(chord);
+        expect(result.preventDefault).not.toHaveBeenCalled();
+        expect(
+          resolveTrafficKeyboardAction(chord, {
+            section,
+            isActive: false,
+            hasActiveFilter: true,
+            columnsMenuOpen: false,
+            isFilterInputFocused: false,
+            hasSelection: true,
+            canExecuteRepeater: true,
+            canExecuteIntercept: true,
+          }),
+        ).toEqual({ kind: "none" });
+      }
+
+      for (const fn of Object.values(callbacks)) {
+        expect(fn).not.toHaveBeenCalled();
+      }
+      cleanup();
+    }
+  });
+
+  it("ignores defaultPrevented Esc from an app overlay to preserve search and tag filters, while active unprevented shortcuts fire normally", () => {
+    const fakeWin = createFakeKeyWindow();
+    let activeSearchQuery = "invoice";
+    let activeTagFilter: "all" | "red" = "red";
+
+    const callbacks = {
+      onFocusFilter: vi.fn(),
+      onCloseColumnsMenu: vi.fn(),
+      onClearFilter: vi.fn(() => {
+        activeSearchQuery = "";
+        activeTagFilter = "all";
+      }),
+      onNavNext: vi.fn(),
+      onNavPrev: vi.fn(),
+      onSendToRepeater: vi.fn(),
+      onExecuteRepeater: vi.fn(),
+      onExecuteIntercept: vi.fn(),
+    };
+
+    const cleanupHistory = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "history",
+      hasActiveFilter: true,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: true,
+      canExecuteRepeater: false,
+      canExecuteIntercept: false,
+      ...callbacks,
+    });
+
+    expect(fakeWin.listenerCount()).toBe(1);
+
+    // Overlay already handled Esc and called preventDefault() -> filters must remain intact
+    const handledEsc = fakeWin.dispatchKeyDown({ key: "Escape", defaultPrevented: true });
+    expect(handledEsc.preventDefault).not.toHaveBeenCalled();
+    expect(callbacks.onClearFilter).not.toHaveBeenCalled();
+    expect(activeSearchQuery).toBe("invoice");
+    expect(activeTagFilter).toBe("red");
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Escape", defaultPrevented: true },
+        { section: "history", isActive: true, hasActiveFilter: true, hasSelection: true },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Unprevented shortcuts on active history pane execute as expected
+    fakeWin.dispatchKeyDown({ key: "j" });
+    fakeWin.dispatchKeyDown({ key: "k" });
+    fakeWin.dispatchKeyDown({ key: "f", metaKey: true });
+    fakeWin.dispatchKeyDown({ key: "r", metaKey: true });
+    expect(callbacks.onNavNext).toHaveBeenCalledTimes(1);
+    expect(callbacks.onNavPrev).toHaveBeenCalledTimes(1);
+    expect(callbacks.onFocusFilter).toHaveBeenCalledTimes(1);
+    expect(callbacks.onSendToRepeater).toHaveBeenCalledTimes(1);
+
+    // Unprevented Esc clears active search and tag filters
+    const plainEsc = fakeWin.dispatchKeyDown({ key: "Escape", defaultPrevented: false });
+    expect(plainEsc.preventDefault).toHaveBeenCalledTimes(1);
+    expect(callbacks.onClearFilter).toHaveBeenCalledTimes(1);
+    expect(activeSearchQuery).toBe("");
+    expect(activeTagFilter).toBe("all");
+
+    cleanupHistory();
+    expect(fakeWin.listenerCount()).toBe(0);
+
+    // Active repeater and intercept panes fire Cmd+Enter only when active and unprevented
+    const cleanupRepeater = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "repeater",
+      hasActiveFilter: false,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: false,
+      canExecuteRepeater: true,
+      canExecuteIntercept: false,
+      ...callbacks,
+    });
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true, defaultPrevented: true });
+    expect(callbacks.onExecuteRepeater).not.toHaveBeenCalled();
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true });
+    expect(callbacks.onExecuteRepeater).toHaveBeenCalledTimes(1);
+    cleanupRepeater();
+
+    const cleanupIntercept = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "intercept",
+      hasActiveFilter: false,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: false,
+      canExecuteRepeater: false,
+      canExecuteIntercept: true,
+      ...callbacks,
+    });
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true, defaultPrevented: true });
+    expect(callbacks.onExecuteIntercept).not.toHaveBeenCalled();
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true });
+    expect(callbacks.onExecuteIntercept).toHaveBeenCalledTimes(1);
+    cleanupIntercept();
+    expect(fakeWin.listenerCount()).toBe(0);
   });
 });
