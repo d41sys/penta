@@ -262,6 +262,19 @@
       "suggest_tech": ["pe", "elf", "dotnet"],
       "manifest_path": "examples/plugins/capa/plugin.yaml",
       "ephemeral_supported": true
+    },
+    {
+      "id": "playwright",
+      "name": "playwright",
+      "version": "1.50.1",
+      "summary": "Pre-proxied Chromium browser via Playwright with workspace CA SPKI pin for SPA and auth capture.",
+      "suite": "app-web",
+      "tier": 2,
+      "risk": "active",
+      "capabilities": ["browser-intercept", "spa-crawl", "mobile-emulation"],
+      "suggest_tech": ["react", "nextjs", "vue", "angular", "spa"],
+      "manifest_path": "examples/plugins/playwright/plugin.yaml",
+      "ephemeral_supported": true
     }
   ]
 }

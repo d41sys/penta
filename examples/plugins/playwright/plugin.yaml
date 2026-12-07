@@ -1,0 +1,101 @@
+apiVersion: penta/v1
+id: playwright
+name: playwright
+version: 1.50.1
+summary: Pre-proxied Chromium browser via Playwright with workspace CA SPKI pin for SPA and auth capture.
+suite: app-web
+license: Apache-2.0
+
+capabilities:
+  - browser-intercept
+  - spa-crawl
+  - mobile-emulation
+
+suggest_when:
+  tech:
+    - react
+    - nextjs
+    - vue
+    - angular
+    - spa
+  asset_types:
+    - web_app
+    - spa_route
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    # Pin verified OCI image digest before enabling remote pull
+    image: ghcr.io/penta-plugins/playwright@sha256:0000000000000000000000000000000000000000000000000000000000000006
+    entrypoint: ["playwright-chromium"]
+
+actions:
+  - name: launch_proxied
+    description: Launch an isolated Chromium browser pre-proxied through Penta with a pinned workspace CA SPKI hash.
+    risk: active
+    args_template:
+      - "--proxy-server={{proxy_server}}"
+      - "--ignore-certificate-errors-spki-list={{ca_spki_pin}}"
+      - "--user-data-dir={{user_data_dir}}"
+      - "--no-first-run"
+      - "--no-default-browser-check"
+      - "--disable-background-networking"
+      - "--disable-component-update"
+      - "--disable-sync"
+      - "--disable-extensions"
+      - "{{target_url}}"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      proxy_server:
+        type: string
+        required: true
+      ca_spki_pin:
+        type: string
+        required: true
+      user_data_dir:
+        type: string
+        required: true
+    output:
+      format: jsonl
+      ingest_as: spa_route
+
+  - name: crawl_spa
+    description: Drive headless Chromium through a scoped SPA to harvest client-side routes and API requests via Penta proxy.
+    risk: active
+    args_template:
+      - "--headless=new"
+      - "--proxy-server={{proxy_server}}"
+      - "--ignore-certificate-errors-spki-list={{ca_spki_pin}}"
+      - "--user-data-dir={{user_data_dir}}"
+      - "--no-first-run"
+      - "--no-default-browser-check"
+      - "--disable-background-networking"
+      - "--disable-extensions"
+      - "{{target_url}}"
+    params:
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      proxy_server:
+        type: string
+        required: true
+      ca_spki_pin:
+        type: string
+        required: true
+      user_data_dir:
+        type: string
+        required: true
+    output:
+      format: jsonl
+      ingest_as: spa_route
+
+guide: GUIDE.md
