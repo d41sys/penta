@@ -6,15 +6,18 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::{Actor, EventBus, EventKind, WorkspaceEvent};
+use crate::fingerprint::compute_finding_fingerprint;
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
 };
+use crate::notify::severity_rank;
+use crate::static_re::{EvidenceKind, StaticTriageReport};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -511,10 +514,90 @@ CREATE TABLE IF NOT EXISTS pam_elevations (
 );
 "#;
 
+const MIGRATION_0009_NAME: &str = "0009_referential_integrity";
+const MIGRATION_0009_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_findings_after_delete_cleanup
+AFTER DELETE ON findings
+BEGIN
+    DELETE FROM finding_retests WHERE finding_id = OLD.id;
+    DELETE FROM finding_evidence WHERE finding_id = OLD.id;
+    DELETE FROM finding_triage WHERE finding_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_traffic_exchanges_after_delete_cleanup
+AFTER DELETE ON traffic_exchanges
+BEGIN
+    DELETE FROM traffic_annotations WHERE traffic_id = OLD.id;
+END;
+"#;
+
+const MIGRATION_0010_NAME: &str = "0010_telemetry_and_binary_triage";
+const MIGRATION_0010_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llm_telemetry (
+    id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+    prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+    completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+    failover_from TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+    status TEXT NOT NULL,
+    error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_telemetry_created_at
+    ON llm_telemetry(created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS binary_triage_reports (
+    id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    blake3 TEXT NOT NULL,
+    format TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    overall_entropy REAL NOT NULL,
+    anomaly_count INTEGER NOT NULL DEFAULT 0,
+    llm_injection_count INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL,
+    yara_rule TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_binary_triage_reports_created_at
+    ON binary_triage_reports(created_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_finding_triage_fingerprint
+    ON finding_triage(fingerprint);
+"#;
+
+/// Maximum input byte length accepted for an FTS5 search query before truncation (CWE-400).
+pub const MAX_FTS_QUERY_BYTES: usize = 1_024;
+/// Maximum whitespace-separated tokens accepted for an FTS5 search query (CWE-400).
+pub const MAX_FTS_QUERY_TOKENS: usize = 32;
+/// Hard upper bound for SQL `LIMIT` clauses across store listing/search queries (OWASP API4).
+pub const MAX_QUERY_LIMIT: usize = 10_000;
+const MAX_QUERY_LIMIT_I64: i64 = 10_000;
+/// Hard upper bound for `list_llm_telemetry` query results.
+pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
+/// Hard upper bound for `list_binary_triage_reports` query results.
+pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
+
+const BLOB_REFERENCE_QUERIES: [&str; 5] = [
+    "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
+    "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
+    "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
+    "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
+    "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
+];
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("migration checksum mismatch for '{name}'")]
@@ -523,6 +606,12 @@ pub enum StoreError {
     InvalidRetestVerdict(String),
     #[error("finding '{0}' not found")]
     FindingNotFound(String),
+    #[error("traffic exchange '{0}' not found")]
+    TrafficNotFound(i64),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("invalid hypothesis transition: {0}")]
+    InvalidHypothesisTransition(String),
 }
 
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
@@ -740,8 +829,14 @@ pub struct WorkspaceStore {
 
 impl WorkspaceStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        ensure_private_db_file(path)?;
         let conn = Connection::open(path)?;
-        Self::configure_and_migrate(conn)
+        let store = Self::configure_and_migrate(conn)?;
+        #[cfg(unix)]
+        restrict_db_file_permissions(path)?;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -749,11 +844,12 @@ impl WorkspaceStore {
         Self::configure_and_migrate(conn)
     }
 
-    fn configure_and_migrate(conn: Connection) -> Result<Self, StoreError> {
+    fn configure_and_migrate(mut conn: Connection) -> Result<Self, StoreError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
 
@@ -765,18 +861,30 @@ impl WorkspaceStore {
             );",
         )?;
 
-        apply_migration(&conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
-        apply_migration(&conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
-        apply_migration(&conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
-        apply_migration(&conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
-        apply_migration(&conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
-        apply_migration(&conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
-        apply_migration(&conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
-        apply_migration(&conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0009_NAME, MIGRATION_0009_SQL)?;
+        apply_migration(&mut conn, MIGRATION_0010_NAME, MIGRATION_0010_SQL)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Return whether SQLite `PRAGMA secure_delete` is active on this workspace connection.
+    pub fn secure_delete_enabled(&self) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled: i64 = conn.query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+        Ok(enabled != 0)
     }
 
     pub fn applied_migrations(&self) -> Result<Vec<String>, StoreError> {
@@ -954,18 +1062,20 @@ impl WorkspaceStore {
         self.record_traffic_with_fts(record, "", "")
     }
 
-    /// Persist a traffic exchange AND index its headers, URL, and text bodies into SQLite FTS5.
+    /// Persist a traffic exchange AND index its headers, URL, and text bodies into SQLite FTS5
+    /// atomically inside a single transaction.
     pub fn record_traffic_with_fts(
         &self,
         record: &TrafficRecord,
         req_body_text: &str,
         resp_body_text: &str,
     ) -> Result<i64, StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO traffic_exchanges
                 (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -981,10 +1091,10 @@ impl WorkspaceStore {
                 record.response_headers_json,
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
         let req_excerpt = truncate_fts_body(req_body_text, 65_536);
         let resp_excerpt = truncate_fts_body(resp_body_text, 65_536);
-        conn.execute(
+        tx.execute(
             "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -998,6 +1108,7 @@ impl WorkspaceStore {
                 resp_excerpt,
             ],
         )?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -1043,6 +1154,9 @@ impl WorkspaceStore {
             return Ok(Vec::new());
         }
         let sanitized = sanitize_fts5_query(trimmed);
+        if sanitized.is_empty() {
+            return Ok(Vec::new());
+        }
         let conn = self
             .conn
             .lock()
@@ -1057,27 +1171,24 @@ impl WorkspaceStore {
              ORDER BY rank, t.id DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(
-            params![sanitized, i64::try_from(limit).unwrap_or(100)],
-            |row| {
-                let status_i64: i64 = row.get(5)?;
-                Ok(TrafficSearchHit {
-                    record: TrafficRecord {
-                        id: row.get(0)?,
-                        timestamp_ms: row.get(1)?,
-                        method: row.get(2)?,
-                        host: row.get(3)?,
-                        path: row.get(4)?,
-                        status_code: u16::try_from(status_i64).unwrap_or(0),
-                        request_blob_hash: row.get(6)?,
-                        response_blob_hash: row.get(7)?,
-                        request_headers_json: row.get(8)?,
-                        response_headers_json: row.get(9)?,
-                    },
-                    matched_excerpt: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                })
-            },
-        )?;
+        let rows = stmt.query_map(params![sanitized, clamp_query_limit(limit)], |row| {
+            let status_i64: i64 = row.get(5)?;
+            Ok(TrafficSearchHit {
+                record: TrafficRecord {
+                    id: row.get(0)?,
+                    timestamp_ms: row.get(1)?,
+                    method: row.get(2)?,
+                    host: row.get(3)?,
+                    path: row.get(4)?,
+                    status_code: u16::try_from(status_i64).unwrap_or(0),
+                    request_blob_hash: row.get(6)?,
+                    response_blob_hash: row.get(7)?,
+                    request_headers_json: row.get(8)?,
+                    response_headers_json: row.get(9)?,
+                },
+                matched_excerpt: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            })
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1114,7 +1225,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(200);
+        let lim = clamp_query_limit(limit);
         let mut out = Vec::new();
         if let Some(tid) = traffic_id {
             let mut stmt = conn.prepare(
@@ -1304,7 +1415,9 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    /// Verify every BLAKE3 blob hash referenced by `traffic_exchanges` exists and passes hash verification.
+    /// Verify every BLAKE3 blob hash referenced across all 4 evidence tables (`traffic_exchanges`,
+    /// `poc_replays`, `websocket_frames`, `finding_retests`) exists and passes hash verification,
+    /// and run SQLite `PRAGMA quick_check` and `PRAGMA foreign_key_check`.
     pub fn verify_workspace_integrity(
         &self,
         blobs: &crate::blobs::BlobStore,
@@ -1313,25 +1426,46 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt =
-            conn.prepare("SELECT request_blob_hash, response_blob_hash FROM traffic_exchanges")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        })?;
         let mut checked = 0_usize;
         let mut missing_or_corrupt = Vec::new();
-        for row in rows {
-            let (req_h, resp_h) = row?;
-            for hash in req_h.into_iter().chain(resp_h) {
+
+        for sql in BLOB_REFERENCE_QUERIES {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let hash = row?;
                 checked += 1;
                 if blobs.get(&hash).is_err() {
                     missing_or_corrupt.push(hash);
                 }
             }
         }
+
+        let mut qc_stmt = conn.prepare("PRAGMA quick_check")?;
+        let qc_rows = qc_stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in qc_rows {
+            let status = row?;
+            if !status.eq_ignore_ascii_case("ok") {
+                missing_or_corrupt.push(format!("sqlite:quick_check:{status}"));
+            }
+        }
+
+        let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let fk_rows = fk_stmt.query_map([], |row| {
+            let table: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            let fkid: i64 = row.get(3)?;
+            Ok((table, rowid, parent, fkid))
+        })?;
+        for row in fk_rows {
+            let (table, rowid, parent, fkid) = row?;
+            let rowid_str = rowid.map_or_else(|| "null".to_string(), |v| v.to_string());
+            missing_or_corrupt.push(format!(
+                "sqlite:foreign_key_check:{table}:{rowid_str}:{parent}:{fkid}"
+            ));
+        }
+
         Ok(IntegrityReport {
             checked_blobs: checked,
             missing_or_corrupt,
@@ -1347,7 +1481,7 @@ impl WorkspaceStore {
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(200)], |row| {
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], |row| {
             let status_i64: i64 = row.get(5)?;
             Ok(TrafficRecord {
                 id: row.get(0)?,
@@ -1399,6 +1533,178 @@ impl WorkspaceStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically deduplicate and persist a finding inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Computes the canonical deduplication fingerprint from `(vuln_class, asset_id, endpoint)`
+    /// via [`compute_finding_fingerprint`] and delegates to
+    /// [`Self::upsert_finding_dedup_with_fingerprint`].
+    ///
+    /// Returns `(finding_id, was_deduplicated)`.
+    pub fn upsert_finding_dedup(
+        &self,
+        finding: &FindingRecord,
+    ) -> Result<(String, bool), StoreError> {
+        let asset = finding.asset_id.as_deref().unwrap_or("");
+        let endpoint = finding
+            .asset_id
+            .as_deref()
+            .unwrap_or(finding.title.as_str());
+        let fp = compute_finding_fingerprint(&finding.vuln_class, asset, endpoint);
+        self.upsert_finding_dedup_with_fingerprint(finding, &fp)
+    }
+
+    /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`
+    /// inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// When `fingerprint` is non-empty and matches an existing `finding_triage.fingerprint` whose
+    /// parent finding row exists, mutable fields on the existing finding are merged in place
+    /// (elevating severity/status when higher and updating `summary`, `poc_script`, `traffic_id`,
+    /// and triage `updated_at_ms`) without wiping `fingerprint` or creating a duplicate row,
+    /// returning `(existing_id, true)`.
+    ///
+    /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
+    /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
+    pub fn upsert_finding_dedup_with_fingerprint(
+        &self,
+        finding: &FindingRecord,
+        fingerprint: &str,
+    ) -> Result<(String, bool), StoreError> {
+        if finding.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "finding id must not be empty".to_string(),
+            ));
+        }
+        let fp = fingerprint.trim();
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !fp.is_empty() {
+            let existing: Option<FindingRecord> = tx
+                .query_row(
+                    "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
+                     FROM finding_triage ft
+                     JOIN findings f ON f.id = ft.finding_id
+                     WHERE ft.fingerprint = ?1
+                     LIMIT 1",
+                    params![fp],
+                    map_finding_row,
+                )
+                .optional()?;
+
+            if let Some(cur) = existing {
+                let merged_severity =
+                    if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
+                        finding.severity.as_str()
+                    } else {
+                        cur.severity.as_str()
+                    };
+                let merged_status =
+                    if finding_status_rank(&finding.status) > finding_status_rank(&cur.status) {
+                        finding.status.as_str()
+                    } else {
+                        cur.status.as_str()
+                    };
+                let merged_summary = if !finding.summary.trim().is_empty() {
+                    finding.summary.as_str()
+                } else {
+                    cur.summary.as_str()
+                };
+                let merged_poc = finding
+                    .poc_script
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(cur.poc_script.as_deref());
+                let merged_traffic_id = finding.traffic_id.or(cur.traffic_id);
+                let merged_asset_id = cur.asset_id.as_deref().or(finding.asset_id.as_deref());
+                let merged_title = if cur.title.trim().is_empty() {
+                    finding.title.as_str()
+                } else {
+                    cur.title.as_str()
+                };
+
+                tx.execute(
+                    "UPDATE findings
+                     SET title = ?1,
+                         severity = ?2,
+                         status = ?3,
+                         asset_id = ?4,
+                         traffic_id = ?5,
+                         summary = ?6,
+                         poc_script = ?7
+                     WHERE id = ?8",
+                    params![
+                        merged_title,
+                        merged_severity,
+                        merged_status,
+                        merged_asset_id,
+                        merged_traffic_id,
+                        merged_summary,
+                        merged_poc,
+                        cur.id,
+                    ],
+                )?;
+
+                let updated_at = finding.created_at_ms.max(current_epoch_ms());
+                tx.execute(
+                    "UPDATE finding_triage
+                     SET updated_at_ms = ?1
+                     WHERE finding_id = ?2",
+                    params![updated_at, cur.id],
+                )?;
+
+                tx.commit()?;
+                return Ok((cur.id, true));
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO findings
+                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                severity = excluded.severity,
+                status = excluded.status,
+                asset_id = COALESCE(excluded.asset_id, findings.asset_id),
+                traffic_id = COALESCE(excluded.traffic_id, findings.traffic_id),
+                summary = excluded.summary,
+                poc_script = COALESCE(excluded.poc_script, findings.poc_script)",
+            params![
+                finding.id,
+                finding.title,
+                finding.severity,
+                finding.vuln_class,
+                finding.status,
+                finding.asset_id,
+                finding.traffic_id,
+                finding.summary,
+                finding.poc_script,
+                finding.created_at_ms,
+            ],
+        )?;
+
+        if !fp.is_empty() {
+            tx.execute(
+                "INSERT INTO finding_triage
+                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                 VALUES (?1, ?2, 'L1', 'pending', '', ?3)
+                 ON CONFLICT(finding_id) DO UPDATE SET
+                    fingerprint = CASE
+                        WHEN finding_triage.fingerprint = '' THEN excluded.fingerprint
+                        ELSE finding_triage.fingerprint
+                    END,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![finding.id, fp, finding.created_at_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok((finding.id.clone(), false))
     }
 
     pub fn get_finding(&self, finding_id: &str) -> Result<Option<FindingRecord>, StoreError> {
@@ -1487,7 +1793,7 @@ impl WorkspaceStore {
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, actor, kind, summary, payload_json FROM events ORDER BY id ASC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(500)], |row| {
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -1783,9 +2089,12 @@ impl WorkspaceStore {
         if let Some(fid) = finding_id {
             let mut stmt = conn.prepare(
                 "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
-                 FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC",
+                 FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fid], map_retest_row)?;
+            let rows = stmt.query_map(
+                params![fid, clamp_query_limit(MAX_QUERY_LIMIT)],
+                map_retest_row,
+            )?;
             for r in rows {
                 out.push(r?);
             }
@@ -1836,11 +2145,47 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_hypothesis(&self, rec: &HypothesisRecord) -> Result<(), StoreError> {
-        let conn = self
+        if rec.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "hypothesis id must not be empty".to_string(),
+            ));
+        }
+        let incoming_status = rec.status.trim().to_ascii_lowercase();
+        if is_hypothesis_closed_status(&incoming_status) && rec.close_reason.trim().is_empty() {
+            return Err(StoreError::InvalidHypothesisTransition(
+                "transitioning a hypothesis to a closed state requires a non-empty close_reason"
+                    .to_string(),
+            ));
+        }
+
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM hypotheses WHERE id = ?1 LIMIT 1",
+                params![rec.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(prev) = existing_status {
+            let prev_norm = prev.trim().to_ascii_lowercase();
+            if is_hypothesis_closed_status(&prev_norm)
+                && is_hypothesis_open_status(&incoming_status)
+                && (rec.new_evidence.trim().is_empty() || rec.reopen_reason.trim().is_empty())
+            {
+                return Err(StoreError::InvalidHypothesisTransition(
+                    "reopening a closed hypothesis requires non-empty new_evidence and reopen_reason"
+                        .to_string(),
+                ));
+            }
+        }
+
+        tx.execute(
             "INSERT INTO hypotheses (id, hypothesis, direction, status, close_reason, new_evidence, reopen_reason, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
@@ -1862,6 +2207,7 @@ impl WorkspaceStore {
                 rec.updated_at_ms
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1981,7 +2327,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(100);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, traffic_id, timestamp_ms, event_type, event_id, data_preview
              FROM sse_events ORDER BY id DESC LIMIT ?1",
@@ -2098,7 +2444,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(100);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, command, risk_score, risk_reasons_json, decision, actor
              FROM command_audit_log ORDER BY id DESC LIMIT ?1",
@@ -2154,7 +2500,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(50);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json
              FROM alert_deliveries ORDER BY id DESC LIMIT ?1",
@@ -2181,11 +2527,22 @@ impl WorkspaceStore {
     }
 
     pub fn bind_finding_evidence(&self, rec: &FindingEvidenceRecord) -> Result<i64, StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn.transaction()?;
+        let parent_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
+                params![rec.finding_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
+        }
+        tx.execute(
             "INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -2196,7 +2553,9 @@ impl WorkspaceStore {
                 rec.created_at_ms
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn list_finding_evidence(
@@ -2207,22 +2566,23 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_query_limit(MAX_QUERY_LIMIT);
         let mut out = Vec::new();
         if let Some(fid) = finding_id {
             let mut stmt = conn.prepare(
                 "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
-                 FROM finding_evidence WHERE finding_id = ?1 ORDER BY id DESC",
+                 FROM finding_evidence WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fid], map_evidence_row)?;
+            let rows = stmt.query_map(params![fid, lim], map_evidence_row)?;
             for r in rows {
                 out.push(r?);
             }
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
-                 FROM finding_evidence ORDER BY id DESC",
+                 FROM finding_evidence ORDER BY id DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map([], map_evidence_row)?;
+            let rows = stmt.query_map(params![lim], map_evidence_row)?;
             for r in rows {
                 out.push(r?);
             }
@@ -2231,11 +2591,22 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_finding_triage(&self, rec: &FindingTriageRecord) -> Result<(), StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
+        let tx = conn.transaction()?;
+        let parent_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
+                params![rec.finding_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
+        }
+        tx.execute(
             "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(finding_id) DO UPDATE SET
@@ -2253,7 +2624,72 @@ impl WorkspaceStore {
                 rec.updated_at_ms
             ],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Update only triage fields (`triage_status`, `poe_level`, `verification_note`, `updated_at_ms`)
+    /// for `id` inside a `BEGIN IMMEDIATE` transaction without ever overwriting `fingerprint`.
+    ///
+    /// Returns `Ok(false)` when no finding exists for `id`.
+    pub fn update_finding_triage_preserving_fingerprint(
+        &self,
+        id: &str,
+        triage_state: &str,
+        poe_level: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let state = triage_state.trim();
+        if state.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "triage_state must not be empty".to_string(),
+            ));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let parent_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            return Ok(false);
+        }
+
+        let now_ms = current_epoch_ms();
+        let updated = tx.execute(
+            "UPDATE finding_triage
+             SET triage_status = ?1,
+                 poe_level = COALESCE(?2, poe_level),
+                 verification_note = COALESCE(?3, verification_note),
+                 updated_at_ms = ?4
+             WHERE finding_id = ?5",
+            params![state, poe_level, notes, now_ms, id],
+        )?;
+
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO finding_triage
+                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    poe_level.unwrap_or("L1"),
+                    state,
+                    notes.unwrap_or(""),
+                    now_ms,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_finding_triages(&self) -> Result<Vec<FindingTriageRecord>, StoreError> {
@@ -2293,7 +2729,7 @@ impl WorkspaceStore {
                 params![fp],
                 |row| row.get::<_, String>(0),
             )
-            .ok();
+            .optional()?;
         Ok(res)
     }
 
@@ -2325,7 +2761,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(200);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, traffic_id, rule_id, severity, title, host, path, evidence, promoted_finding_id, created_at_ms
              FROM passive_alerts ORDER BY id DESC LIMIT ?1",
@@ -2485,7 +2921,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(100);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens
              FROM llm_sessions ORDER BY id DESC LIMIT ?1",
@@ -2515,12 +2951,23 @@ impl WorkspaceStore {
         &self,
         ann: &TrafficAnnotationRecord,
     ) -> Result<(), StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tags_json = serde_json::to_string(&ann.tags)?;
-        conn.execute(
+        let tx = conn.transaction()?;
+        let parent_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM traffic_exchanges WHERE id = ?1 LIMIT 1",
+                params![ann.traffic_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            return Err(StoreError::TrafficNotFound(ann.traffic_id));
+        }
+        tx.execute(
             "INSERT INTO traffic_annotations (traffic_id, color, bookmarked, tags_json, note, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(traffic_id) DO UPDATE SET
@@ -2538,6 +2985,7 @@ impl WorkspaceStore {
                 ann.updated_at_ms
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2598,7 +3046,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = i64::try_from(limit).unwrap_or(100);
+        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
              FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
@@ -2888,14 +3336,15 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_proxy_pool_entry(&self, p: &ProxyPoolRecord) -> Result<(), StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
         if p.active {
-            let _ = conn.execute("UPDATE proxy_pool SET active = 0", []);
+            tx.execute("UPDATE proxy_pool SET active = 0", [])?;
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO proxy_pool (id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
@@ -2919,6 +3368,7 @@ impl WorkspaceStore {
                 p.updated_at_ms
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2960,29 +3410,37 @@ impl WorkspaceStore {
     }
 
     pub fn purge_traffic_by_host(&self, host: &str) -> Result<usize, StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM traffic_annotations WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
+            params![host],
+        )?;
+        tx.execute(
             "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM traffic_exchanges WHERE host = ?1)",
             params![host],
-        );
-        let deleted = conn.execute(
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM traffic_exchanges WHERE host = ?1",
             params![host],
         )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
     pub fn purge_all_traffic(&self) -> Result<usize, StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = conn.execute("DELETE FROM traffic_fts", []);
-        let _ = conn.execute("DELETE FROM traffic_annotations", []);
-        let deleted = conn.execute("DELETE FROM traffic_exchanges", [])?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM traffic_annotations", [])?;
+        tx.execute("DELETE FROM traffic_fts", [])?;
+        let deleted = tx.execute("DELETE FROM traffic_exchanges", [])?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -2992,19 +3450,11 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut set = HashSet::new();
-        for sql in [
-            "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
-            "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
-            "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
-            "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
-            "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
-        ] {
-            if let Ok(mut stmt) = conn.prepare(sql)
-                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-            {
-                for h in rows.flatten() {
-                    set.insert(h);
-                }
+        for sql in BLOB_REFERENCE_QUERIES {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                set.insert(row?);
             }
         }
         Ok(set)
@@ -3015,10 +3465,10 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO traffic_fts(traffic_fts) VALUES('optimize')",
             [],
-        );
+        )?;
         conn.execute_batch("VACUUM;")?;
         Ok(())
     }
@@ -3412,7 +3862,7 @@ impl WorkspaceStore {
              FROM protection_audit_log ORDER BY seq ASC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![i64::try_from(limit).unwrap_or(1000)], |r| {
+            .query_map(params![clamp_query_limit(limit)], |r| {
                 Ok(ProtectionAuditRow {
                     seq: r.get(0)?,
                     timestamp_ms: r.get(1)?,
@@ -3586,7 +4036,7 @@ impl WorkspaceStore {
              FROM workflow_runs ORDER BY updated_at_ms DESC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![i64::try_from(limit).unwrap_or(50)], |r| {
+            .query_map(params![clamp_query_limit(limit)], |r| {
                 Ok(WorkflowRunRow {
                     run_id: r.get(0)?,
                     workflow_id: r.get(1)?,
@@ -3815,6 +4265,407 @@ impl WorkspaceStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    /// Persist an LLM provider invocation telemetry row (idempotent by `id`).
+    pub fn record_llm_telemetry(&self, record: &LlmTelemetryRecord) -> Result<(), StoreError> {
+        if record.id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry id must not be empty".to_string(),
+            ));
+        }
+        if record.provider.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry provider must not be empty".to_string(),
+            ));
+        }
+        if record.model.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry model must not be empty".to_string(),
+            ));
+        }
+        if record.status.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry status must not be empty".to_string(),
+            ));
+        }
+        if record.attempt_count == 0 {
+            return Err(StoreError::InvalidInput(
+                "llm_telemetry attempt_count must be >= 1".to_string(),
+            ));
+        }
+        let latency_ms = i64::try_from(record.latency_ms).unwrap_or(i64::MAX);
+        let prompt_tokens = i64::try_from(record.prompt_tokens).unwrap_or(i64::MAX);
+        let completion_tokens = i64::try_from(record.completion_tokens).unwrap_or(i64::MAX);
+        let attempt_count = i64::from(record.attempt_count);
+
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO llm_telemetry
+                (id, created_at_ms, provider, model, latency_ms, prompt_tokens, completion_tokens, failover_from, attempt_count, status, error_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                created_at_ms = excluded.created_at_ms,
+                provider = excluded.provider,
+                model = excluded.model,
+                latency_ms = excluded.latency_ms,
+                prompt_tokens = excluded.prompt_tokens,
+                completion_tokens = excluded.completion_tokens,
+                failover_from = excluded.failover_from,
+                attempt_count = excluded.attempt_count,
+                status = excluded.status,
+                error_summary = excluded.error_summary",
+            params![
+                record.id,
+                record.created_at_ms,
+                record.provider,
+                record.model,
+                latency_ms,
+                prompt_tokens,
+                completion_tokens,
+                record.failover_from,
+                attempt_count,
+                record.status,
+                record.error_summary,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List recent LLM telemetry entries ordered newest-first (`limit` clamped to `<= 2000`).
+    pub fn list_llm_telemetry(&self, limit: usize) -> Result<Vec<LlmTelemetryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_limit_to(limit, MAX_LLM_TELEMETRY_LIMIT);
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at_ms, provider, model, latency_ms, prompt_tokens, completion_tokens, failover_from, attempt_count, status, error_summary
+             FROM llm_telemetry
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], map_llm_telemetry_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Aggregate LLM call counts, failures, failovers, average latency, and token totals per provider.
+    pub fn summarize_llm_telemetry(&self) -> Result<Vec<ProviderTelemetrySummary>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT
+                provider,
+                COUNT(*) AS total_calls,
+                SUM(CASE WHEN LOWER(TRIM(status)) NOT IN ('ok', 'success', 'succeeded', 'completed') THEN 1 ELSE 0 END) AS failed_calls,
+                SUM(CASE WHEN failover_from IS NOT NULL AND TRIM(failover_from) != '' THEN 1 ELSE 0 END) AS failover_calls,
+                AVG(CAST(latency_ms AS REAL)) AS avg_latency_ms,
+                SUM(prompt_tokens) AS total_prompt_tokens,
+                SUM(completion_tokens) AS total_completion_tokens
+             FROM llm_telemetry
+             GROUP BY provider
+             ORDER BY provider ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let total_calls = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+                let failed_calls = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                let failover_calls = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
+                let avg_latency_ms: f64 = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0);
+                let total_prompt_tokens = u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+                let total_completion_tokens = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+                Ok(ProviderTelemetrySummary {
+                    provider: row.get(0)?,
+                    total_calls,
+                    failed_calls,
+                    failover_calls,
+                    avg_latency_ms,
+                    total_prompt_tokens,
+                    total_completion_tokens,
+                    total_tokens: total_prompt_tokens.saturating_add(total_completion_tokens),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persist a static reverse-engineering binary triage report (idempotent upsert by `sha256`).
+    ///
+    /// Preserves an existing `yara_rule` when `yara_rule` is `None` on subsequent upserts.
+    pub fn save_binary_triage_report(
+        &self,
+        file_name: &str,
+        report: &StaticTriageReport,
+        yara_rule: Option<&str>,
+    ) -> Result<StoredBinaryTriageRecord, StoreError> {
+        let clean_name = file_name.trim();
+        if clean_name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "binary triage file_name must not be empty".to_string(),
+            ));
+        }
+        let sha256 = report.sha256.trim().to_ascii_lowercase();
+        if sha256.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "binary triage report sha256 must not be empty".to_string(),
+            ));
+        }
+
+        let created_at_ms = current_epoch_ms();
+        let id = format!("re-{sha256}");
+        let format_str = report.format.as_str().to_string();
+        let size_bytes = i64::try_from(report.size_bytes).unwrap_or(i64::MAX);
+        let anomaly_count = i64::try_from(report.anomalies.len()).unwrap_or(i64::MAX);
+        let llm_injection_count_usize = report
+            .evidence
+            .iter()
+            .filter(|ev| ev.kind == EvidenceKind::LlmInjectionText)
+            .count();
+        let llm_injection_count = i64::try_from(llm_injection_count_usize).unwrap_or(i64::MAX);
+        let report_json = serde_json::to_string(report)?;
+        let yara_clean = yara_rule.filter(|s| !s.trim().is_empty());
+
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO binary_triage_reports
+                (id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(sha256) DO UPDATE SET
+                created_at_ms = excluded.created_at_ms,
+                file_name = excluded.file_name,
+                blake3 = excluded.blake3,
+                format = excluded.format,
+                size_bytes = excluded.size_bytes,
+                overall_entropy = excluded.overall_entropy,
+                anomaly_count = excluded.anomaly_count,
+                llm_injection_count = excluded.llm_injection_count,
+                report_json = excluded.report_json,
+                yara_rule = COALESCE(excluded.yara_rule, binary_triage_reports.yara_rule)",
+            params![
+                id,
+                created_at_ms,
+                clean_name,
+                sha256,
+                report.blake3,
+                format_str,
+                size_bytes,
+                report.overall_entropy,
+                anomaly_count,
+                llm_injection_count,
+                report_json,
+                yara_clean,
+            ],
+        )?;
+
+        let stored = tx.query_row(
+            "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+             FROM binary_triage_reports
+             WHERE sha256 = ?1
+             LIMIT 1",
+            params![sha256],
+            map_binary_triage_row,
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Look up a persisted static binary triage report by its lowercase SHA-256 hex digest.
+    pub fn get_binary_triage_report_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<StoredBinaryTriageRecord>, StoreError> {
+        let normalized = sha256.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = conn
+            .query_row(
+                "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+                 FROM binary_triage_reports
+                 WHERE sha256 = ?1
+                 LIMIT 1",
+                params![normalized],
+                map_binary_triage_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// List persisted static binary triage reports ordered newest-first (`limit` clamped to `<= 500`).
+    pub fn list_binary_triage_reports(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredBinaryTriageRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_limit_to(limit, MAX_BINARY_TRIAGE_LIMIT);
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at_ms, file_name, sha256, blake3, format, size_bytes, overall_entropy, anomaly_count, llm_injection_count, report_json, yara_rule
+             FROM binary_triage_reports
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], map_binary_triage_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// Persisted LLM provider invocation telemetry row (latency, tokens, failovers, status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmTelemetryRecord {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub failover_from: Option<String>,
+    pub attempt_count: u32,
+    pub status: String,
+    pub error_summary: Option<String>,
+}
+
+/// Aggregated LLM telemetry metrics per provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTelemetrySummary {
+    pub provider: String,
+    pub total_calls: u64,
+    pub failed_calls: u64,
+    pub failover_calls: u64,
+    pub avg_latency_ms: f64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Persisted static reverse-engineering binary triage report with optional YARA-X rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredBinaryTriageRecord {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub file_name: String,
+    pub sha256: String,
+    pub blake3: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub overall_entropy: f64,
+    pub anomaly_count: usize,
+    pub llm_injection_count: usize,
+    pub report_json: String,
+    pub yara_rule: Option<String>,
+}
+
+impl StoredBinaryTriageRecord {
+    /// Deserialize the persisted JSON payload back into a [`StaticTriageReport`].
+    pub fn parse_report(&self) -> Result<StaticTriageReport, StoreError> {
+        Ok(serde_json::from_str(&self.report_json)?)
+    }
+}
+
+fn map_finding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRecord> {
+    Ok(FindingRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        severity: row.get(2)?,
+        vuln_class: row.get(3)?,
+        status: row.get(4)?,
+        asset_id: row.get(5)?,
+        traffic_id: row.get(6)?,
+        summary: row.get(7)?,
+        poc_script: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
+
+fn map_llm_telemetry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmTelemetryRecord> {
+    let latency_ms = u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
+    let prompt_tokens = u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+    let completion_tokens = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+    let attempt_count = u32::try_from(row.get::<_, i64>(8)?).unwrap_or(1).max(1);
+    Ok(LlmTelemetryRecord {
+        id: row.get(0)?,
+        created_at_ms: row.get(1)?,
+        provider: row.get(2)?,
+        model: row.get(3)?,
+        latency_ms,
+        prompt_tokens,
+        completion_tokens,
+        failover_from: row.get(7)?,
+        attempt_count,
+        status: row.get(9)?,
+        error_summary: row.get(10)?,
+    })
+}
+
+fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBinaryTriageRecord> {
+    let size_bytes = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+    let anomaly_count = usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+    let llm_injection_count = usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
+    Ok(StoredBinaryTriageRecord {
+        id: row.get(0)?,
+        created_at_ms: row.get(1)?,
+        file_name: row.get(2)?,
+        sha256: row.get(3)?,
+        blake3: row.get(4)?,
+        format: row.get(5)?,
+        size_bytes,
+        overall_entropy: row.get(7)?,
+        anomaly_count,
+        llm_injection_count,
+        report_json: row.get(10)?,
+        yara_rule: row.get(11)?,
+    })
+}
+
+fn finding_status_rank(status: &str) -> u8 {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "verified" => 3,
+        "fixed" => 2,
+        "candidate" => 1,
+        _ => 0,
+    }
+}
+
+fn is_hypothesis_closed_status(normalized_status: &str) -> bool {
+    matches!(normalized_status, "closed" | "refuted" | "confirmed")
+}
+
+fn is_hypothesis_open_status(normalized_status: &str) -> bool {
+    matches!(
+        normalized_status,
+        "open" | "active" | "investigating" | "reopened"
+    )
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn clamp_limit_to(limit: usize, max: usize) -> i64 {
+    let clamped = limit.min(max);
+    i64::try_from(clamped).unwrap_or(i64::MAX)
 }
 
 fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingEvidenceRecord> {
@@ -3841,15 +4692,70 @@ fn map_retest_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRetestReco
     })
 }
 
-fn apply_migration(conn: &Connection, name: &str, sql: &str) -> Result<(), StoreError> {
+#[cfg(unix)]
+fn restrict_db_file_permissions(path: &Path) -> Result<(), StoreError> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let perms = std::fs::Permissions::from_mode(0o600);
+    if path.exists() {
+        std::fs::set_permissions(path, perms.clone())?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = OsString::from(path.as_os_str());
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            std::fs::set_permissions(&sidecar_path, perms.clone())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_db_file(path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path == Path::new(":memory:") || path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if path.exists() {
+        return restrict_db_file_permissions(path);
+    }
+    if path
+        .parent()
+        .is_some_and(|p| p.as_os_str().is_empty() || p.is_dir())
+    {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                restrict_db_file_permissions(path)?;
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn clamp_query_limit(limit: usize) -> i64 {
+    i64::try_from(limit.min(MAX_QUERY_LIMIT)).unwrap_or(MAX_QUERY_LIMIT_I64)
+}
+
+fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), StoreError> {
     let checksum = blake3::hash(sql.as_bytes()).to_hex().to_string();
-    let existing: Option<String> = conn
+    let tx = conn.transaction()?;
+    let existing: Option<String> = tx
         .query_row(
             "SELECT checksum FROM schema_migrations WHERE name = ?1",
             params![name],
             |row| row.get(0),
         )
-        .ok();
+        .optional()?;
 
     if let Some(prev) = existing {
         if prev != checksum {
@@ -3860,15 +4766,16 @@ fn apply_migration(conn: &Connection, name: &str, sql: &str) -> Result<(), Store
         return Ok(());
     }
 
-    conn.execute_batch(sql)?;
+    tx.execute_batch(sql)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0);
-    conn.execute(
+    tx.execute(
         "INSERT INTO schema_migrations (name, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
         params![name, checksum, now_ms],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -3895,19 +4802,19 @@ fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
     &body[..end]
 }
 
-/// Safely quote user search terms for FTS5 so punctuation (like `/api/invoices` or `alg=none`)
-/// never causes SQLite FTS5 syntax errors while preserving multi-term AND matching.
+/// Safely quote and bound user search terms for FTS5: strips embedded NUL bytes, caps total
+/// input bytes to `MAX_FTS_QUERY_BYTES` on a UTF-8 char boundary, and caps token count to
+/// `MAX_FTS_QUERY_TOKENS` so punctuation or oversized token floods never DoS SQLite FTS5.
 fn sanitize_fts5_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
+    let bounded = truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES);
+    let cleaned = bounded.replace('\0', "");
+    let tokens: Vec<String> = cleaned
         .split_whitespace()
         .filter(|t| !t.is_empty())
+        .take(MAX_FTS_QUERY_TOKENS)
         .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect();
-    if tokens.is_empty() {
-        "\"\"".to_string()
-    } else {
-        tokens.join(" ")
-    }
+    tokens.join(" ")
 }
 
 #[cfg(test)]
@@ -4040,5 +4947,91 @@ mod retest_tests {
         assert_eq!(events[2].payload["previous_status"], "fixed");
         assert_eq!(events[2].payload["new_status"], "verified");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hardening_unit_tests {
+    use super::*;
+
+    #[test]
+    fn apply_migration_rolls_back_partial_ddl_and_propagates_lookup_errors()
+    -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                name TEXT PRIMARY KEY,
+                checksum TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )?;
+
+        // Statement 1 succeeds, statement 2 fails -> transaction must roll back statement 1.
+        let bad_sql = "CREATE TABLE partial_should_rollback (id INTEGER PRIMARY KEY);
+                       THIS IS INVALID SQL;";
+        let res = apply_migration(&mut conn, "9999_bad", bad_sql);
+        assert!(matches!(res, Err(StoreError::Sqlite(_))));
+
+        let table_exists: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='partial_should_rollback'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        assert!(
+            table_exists.is_none(),
+            "partial DDL must be rolled back on migration failure"
+        );
+
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT name FROM schema_migrations WHERE name='9999_bad'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        assert!(
+            recorded.is_none(),
+            "failed migration must not be recorded in schema_migrations"
+        );
+
+        // Missing schema_migrations table must propagate StoreError::Sqlite instead of .ok()
+        let mut broken_conn = Connection::open_in_memory()?;
+        let lookup_err = apply_migration(
+            &mut broken_conn,
+            "0001_test",
+            "CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY);",
+        );
+        assert!(matches!(lookup_err, Err(StoreError::Sqlite(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_fts5_query_strips_nul_and_enforces_byte_and_token_bounds() {
+        assert_eq!(sanitize_fts5_query("\0\0\0   \0"), "");
+        assert_eq!(sanitize_fts5_query("foo\0bar baz"), "\"foobar\" \"baz\"");
+
+        // Multi-byte UTF-8 boundary truncation must never panic
+        let utf8_flood = "é".repeat(MAX_FTS_QUERY_BYTES);
+        let sanitized_utf8 = sanitize_fts5_query(&utf8_flood);
+        assert!(sanitized_utf8.len() <= MAX_FTS_QUERY_BYTES + 2);
+
+        // Token flood capped at MAX_FTS_QUERY_TOKENS
+        let flood = (0..5_000)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sanitized = sanitize_fts5_query(&flood);
+        assert_eq!(sanitized.split_whitespace().count(), MAX_FTS_QUERY_TOKENS);
+    }
+
+    #[test]
+    fn clamp_query_limit_caps_to_max_query_limit() {
+        assert_eq!(clamp_query_limit(0), 0);
+        assert_eq!(clamp_query_limit(50), 50);
+        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT_I64);
+        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT + 1), MAX_QUERY_LIMIT_I64);
+        assert_eq!(clamp_query_limit(usize::MAX), MAX_QUERY_LIMIT_I64);
     }
 }

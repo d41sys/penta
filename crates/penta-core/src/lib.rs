@@ -1,7 +1,10 @@
 //! Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bus, and `petgraph` dual graphs.
 
+pub mod apk_axml;
 pub mod archive;
+pub mod binary_diff;
 pub mod blobs;
+pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
 pub mod export;
@@ -9,15 +12,39 @@ pub mod fingerprint;
 pub mod graph;
 pub mod har;
 pub mod httpql;
+pub mod js_deobf;
 pub mod notify;
+pub mod re_llm_packet;
+pub mod static_re;
 pub mod store;
+pub mod wasm_re;
 pub mod workspace;
 
+pub use apk_axml::{
+    ApkManifestReport, ApkSecurityFinding, AxmlError, EXCESSIVE_DANGEROUS_PERMISSIONS_THRESHOLD,
+    ExportedComponent, MAX_AXML_ATTRS_PER_ELEM, MAX_AXML_BYTES, MAX_AXML_CHUNKS, MAX_AXML_DEPTH,
+    MAX_AXML_STRINGS, MIN_SAFE_SDK_VERSION, RES_STRING_POOL_TYPE, RES_XML_CDATA_TYPE,
+    RES_XML_END_ELEMENT_TYPE, RES_XML_END_NAMESPACE_TYPE, RES_XML_RESOURCE_MAP_TYPE,
+    RES_XML_START_ELEMENT_TYPE, RES_XML_START_NAMESPACE_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
+    TYPE_INT_DEC, TYPE_INT_HEX, TYPE_STRING, UTF8_FLAG, is_dangerous_android_permission,
+    parse_apk_manifest_axml,
+};
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
     restore_workspace_archive,
 };
+pub use binary_diff::{
+    BinaryDiffReport, CorpusPivotIndex, DiffStatus, MAX_CORPUS_SAMPLES, MAX_DIFF_ITEMS,
+    MAX_DIFF_SECTIONS, MAX_FAMILY_YARA_INDICATORS, MAX_INDICATORS_PER_SAMPLE, MitigationDelta,
+    SectionDiff, diff_binary_reports,
+};
 pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use cve_patch_check::{
+    CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
+    MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
+    compare_dpkg_versions, compare_ecosystem_versions, compare_rpm_versions,
+    compare_semver_versions, evaluate_cve_patch_status,
+};
 pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
 };
@@ -39,21 +66,54 @@ pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
 pub use httpql::{HttpqlError, filter_traffic_httpql};
+pub use js_deobf::{
+    EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
+    MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
+    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, extract_script_blocks,
+};
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
+};
+pub use re_llm_packet::{
+    BoundedReLlmPacket, MAX_ANSWER_JSON_BYTES, MAX_EVIDENCE_VALUE_CHARS, MAX_PACKET_BLOB_BYTES,
+    MAX_PACKET_DISASM_LINES, MAX_PACKET_EVIDENCE_RECORDS, MAX_PACKET_RANGE_BYTES,
+    MAX_REPLAY_CACHE_ENTRIES, PacketDryRunPreview, PacketReplayCache, RePacketError,
+    RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
+    redact_local_paths, validate_structured_re_answer,
+};
+pub use static_re::{
+    BinaryFormat, BinaryMitigations, ChaffCorpus, DEFAULT_CHAFF_GOODWARE_THRESHOLD, DexSummary,
+    Endianness, EvidenceKind, ExtractedString, FatArchSummary, HIGH_ENTROPY_THRESHOLD,
+    MAX_FAT_ARCHS, MAX_FILE_BYTES, MAX_IMPORTS, MAX_LOAD_COMMANDS, MAX_PROGRAM_HEADERS,
+    MAX_SECTIONS, MAX_STRING_LEN, MAX_STRINGS, MAX_ULEB_BYTES, MAX_XOR_HITS, MAX_XOR_SCAN_BYTES,
+    MIN_STRING_LEN, Prevalence, SectionSummary, StaticReError, StaticTriageReport, StringEncoding,
+    TriageAnomaly, TriageEvidence, WasmSummary, XorStringHit, YaraCartItem, detect_format,
+    detect_llm_injection_strings, extract_strings, generate_yara_x_rule, scan_single_byte_xor,
+    sha256_hex, shannon_entropy, triage_binary, triage_binary_with_corpus,
 };
 pub use store::{
     AlertDeliveryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord, AuditTemplateRecord,
     AuthMacroRecord, CommandAuditRecord, CoverageEntryRecord, CustomToolRecord,
     FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
     FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
-    LlmTurnRecord, LuauHookRecord, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
+    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    MAX_LLM_TELEMETRY_LIMIT, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
     PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
-    PocReplayRecord, ProtectionAuditRow, ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict,
-    RsiLessonRecord, SessionCookieRecord, SseEventRecord, StoreError, TaskGoalRecord,
-    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord,
-    WorkflowRunRow, WorkspaceStore,
+    PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary, ProxyPoolRecord,
+    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
+    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
+    TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+};
+pub use wasm_re::{
+    MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
+    MAX_WASM_EXTRACTED_STRINGS, MAX_WASM_IMPORTS, MAX_WASM_SECTIONS, WASM_HIGH_ENTROPY_THRESHOLD,
+    WASM_LARGE_TABLE_ELEMENTS, WASM_OVERSIZED_MEMORY_PAGES, WasmCredentialIndicator,
+    WasmCustomSection, WasmDataSegmentMode, WasmDataSegmentSummary, WasmExport, WasmExportKind,
+    WasmImport, WasmImportCategory, WasmImportKind, WasmLlmInjectionHit, WasmMemoryInfo,
+    WasmReError, WasmRiskCategory, WasmRiskFinding, WasmRiskSeverity, WasmSectionInfo,
+    WasmSecurityReport, WasmTableElemType, WasmTableInfo, analyze_wasm_binary,
+    classify_wasm_import, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32, read_uleb128_u64,
 };
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
@@ -122,7 +182,9 @@ mod tests {
                 "0005_full_security_workbench",
                 "0006_round3_workbench",
                 "0007_protect_and_workflow",
-                "0008_kms_and_pam"
+                "0008_kms_and_pam",
+                "0009_referential_integrity",
+                "0010_telemetry_and_binary_triage"
             ]
         );
 
