@@ -7,13 +7,194 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use penta_core::{AuthMacroRecord, BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
-use penta_policy::ScopePolicy;
+use penta_policy::{AssessmentIdentity, PinnedResolver, ScopePolicy};
 use regex::RegexBuilder;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::remove_header_ci;
 use crate::replay::{ReplayRequest, replay_request};
+use crate::tls_profile::{BrowserTlsProfile, PinnedTlsConnector, TlsProfileError, TlsProfileSpec};
+
+/// Session-scoped browser TLS and HTTP identity configuration composing a selectable
+/// [`BrowserTlsProfile`] with optional per-origin [`AssessmentIdentity`] overrides and
+/// custom session headers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionClientProfile {
+    #[serde(default)]
+    pub tls_profile: BrowserTlsProfile,
+    #[serde(default)]
+    pub identity_rules: Vec<AssessmentIdentity>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl SessionClientProfile {
+    #[must_use]
+    pub fn new(tls_profile: BrowserTlsProfile) -> Self {
+        Self {
+            tls_profile,
+            identity_rules: Vec::new(),
+            extra_headers: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_identity_rules(mut self, rules: Vec<AssessmentIdentity>) -> Self {
+        self.identity_rules = rules;
+        self
+    }
+
+    /// Add a validated session-level HTTP header (rejecting empty names and CR/LF/NUL).
+    pub fn with_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, String> {
+        let name = name.into();
+        let value = value.into();
+        if name.trim().is_empty() || contains_ctl_or_crlf(&name) || contains_crlf_or_nul(&value) {
+            return Err(
+                "Session header contains empty name or forbidden control chars".to_string(),
+            );
+        }
+        remove_header_ci(&mut self.extra_headers, &name);
+        self.extra_headers.insert(name, value);
+        Ok(self)
+    }
+
+    /// Return the underlying [`TlsProfileSpec`] for this session.
+    #[must_use]
+    pub fn tls_spec(&self) -> TlsProfileSpec {
+        self.tls_profile.spec()
+    }
+
+    /// Build a verified `rustls::ClientConfig` matching this session's TLS profile.
+    pub fn build_tls_config(
+        &self,
+        extra_roots: &[CertificateDer<'_>],
+    ) -> Result<rustls::ClientConfig, TlsProfileError> {
+        self.tls_profile.build_client_config(extra_roots)
+    }
+
+    /// Build an SSRF-pinned [`PinnedTlsConnector`] matching this session's TLS profile.
+    pub fn build_pinned_connector(
+        &self,
+        resolver: PinnedResolver,
+        extra_roots: &[CertificateDer<'_>],
+    ) -> Result<PinnedTlsConnector, TlsProfileError> {
+        self.tls_profile
+            .build_pinned_connector(resolver, extra_roots)
+    }
+
+    /// Compose effective HTTP headers for `target_url`:
+    /// 1. Browser profile defaults (`User-Agent`, `Accept`, `Accept-Language`, `Sec-CH-UA*`)
+    /// 2. Session `extra_headers`
+    /// 3. Caller-supplied `base_headers`
+    /// 4. Scoped [`AssessmentIdentity`] UA override (if matching `target_url`, takes precedence
+    ///    over browser preset UA and clears conflicting `Sec-CH-UA*` client hints)
+    /// 5. RFC 6265 scoped cookies from `cookies` matching `target_url`
+    pub fn resolve_headers_for_url(
+        &self,
+        target_url: &str,
+        base_headers: &BTreeMap<String, String>,
+        cookies: &[SessionCookieRecord],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut out = self.tls_profile.default_headers();
+
+        for (k, v) in &self.extra_headers {
+            if k.trim().is_empty() || contains_ctl_or_crlf(k) || contains_crlf_or_nul(v) {
+                return Err(
+                    "Session extra_headers contain empty name or forbidden control chars"
+                        .to_string(),
+                );
+            }
+            remove_header_ci(&mut out, k);
+            out.insert(k.clone(), v.clone());
+        }
+
+        for (k, v) in base_headers {
+            if k.trim().is_empty() || contains_ctl_or_crlf(k) || contains_crlf_or_nul(v) {
+                return Err(
+                    "Request header contains empty name or forbidden control chars".to_string(),
+                );
+            }
+            remove_header_ci(&mut out, k);
+            out.insert(k.clone(), v.clone());
+        }
+
+        for rule in &self.identity_rules {
+            if let Some(ua) = rule.user_agent_for(target_url) {
+                remove_header_ci(&mut out, "user-agent");
+                remove_header_ci(&mut out, "sec-ch-ua");
+                remove_header_ci(&mut out, "sec-ch-ua-mobile");
+                remove_header_ci(&mut out, "sec-ch-ua-platform");
+                out.insert("User-Agent".to_string(), ua);
+                break;
+            }
+        }
+
+        if let Some(jar_cookie) = build_cookie_header_for_url(cookies, target_url) {
+            let existing_key = out
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("cookie"))
+                .cloned();
+            if let Some(key) = existing_key {
+                let existing = out.get(&key).cloned().unwrap_or_default();
+                let merged = merge_cookie_pair(&existing, &jar_cookie);
+                out.insert(key, merged);
+            } else {
+                out.insert("Cookie".to_string(), jar_cookie);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Apply this session profile in-place to `headers` for `target_url`.
+    pub fn apply_to_headers(
+        &self,
+        target_url: &str,
+        headers: &mut BTreeMap<String, String>,
+        cookies: &[SessionCookieRecord],
+    ) -> Result<(), String> {
+        let resolved = self.resolve_headers_for_url(target_url, headers, cookies)?;
+        *headers = resolved;
+        Ok(())
+    }
+}
+
+fn merge_cookie_pair(existing: &str, jar: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw in existing.split(';') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = trimmed.split_once('=') {
+            seen.push(name.trim().to_string());
+        }
+        parts.push(trimmed.to_string());
+    }
+    for raw in jar.split(';') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = trimmed
+            .split_once('=')
+            .map_or(trimmed, |(n, _)| n.trim())
+            .to_string();
+        if !seen.iter().any(|s| s == &name) {
+            seen.push(name);
+            parts.push(trimmed.to_string());
+        }
+    }
+    parts.join("; ")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthMacroOutcome {
@@ -245,6 +426,23 @@ pub async fn execute_auth_macro_with_headers(
         inject_header: m.inject_header.clone(),
         inject_value,
     })
+}
+
+/// Execute an `AuthMacroRecord` with a [`SessionClientProfile`] (composing browser TLS/UA
+/// defaults, `profile.extra_headers`, per-origin [`AssessmentIdentity`] overrides, and
+/// scoped jar cookies).
+pub async fn execute_auth_macro_with_profile(
+    m: &AuthMacroRecord,
+    profile: &SessionClientProfile,
+    cookies: &[SessionCookieRecord],
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<AuthMacroOutcome, String> {
+    let merged_headers =
+        profile.resolve_headers_for_url(&m.login_url, &BTreeMap::new(), cookies)?;
+    execute_auth_macro_with_headers(m, &merged_headers, policy, store, blobs, bus).await
 }
 
 fn build_macro_request_headers(
