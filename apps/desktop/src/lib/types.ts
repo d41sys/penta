@@ -909,3 +909,127 @@ export interface CbomReportView {
   deprecated_weak_count: number;
   assets: CbomAssetView[];
 }
+
+// Track 2: Security Code Review Workbench (crates/penta-core/src/code_review.rs)
+
+export type CodeReviewStatus = "unreviewed" | "in_review" | "clean" | "flagged";
+
+export type HotspotCategory =
+  | "auth_rbac"
+  | "route_handler"
+  | "crypto"
+  | "sql_sink"
+  | "shell_sink"
+  | "deserialization"
+  | "iac"
+  | "dependency"
+  | "secret_pattern";
+
+export type DiffLineKind = "context" | "added" | "removed";
+
+export type FileChangeKind = "added" | "modified" | "deleted" | "renamed";
+
+export type CodeReviewAnnotationSeverity = "critical" | "high" | "medium" | "low" | "info";
+
+export interface DiffLine {
+  kind: DiffLineKind;
+  old_line: number | null;
+  new_line: number | null;
+  content: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  old_path: string | null;
+  change_kind: FileChangeKind;
+  is_binary: boolean;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+}
+
+export interface CodeReviewDiff {
+  base_ref: string | null;
+  head_ref: string | null;
+  files: FileDiff[];
+  total_additions: number;
+  total_deletions: number;
+}
+
+export interface SecurityHotspot {
+  file_path: string;
+  line: number;
+  category: HotspotCategory;
+  score: number;
+  rationale: string;
+  snippet: string;
+}
+
+export interface HotspotScore {
+  file_path: string;
+  score: number;
+  categories: HotspotCategory[];
+  hotspots: SecurityHotspot[];
+}
+
+export interface CodeReviewFileRecord {
+  file_path: string;
+  status: CodeReviewStatus;
+  hotspot_score: number;
+  hotspot_categories: HotspotCategory[];
+  updated_at_ms: number;
+}
+
+export interface CodeReviewAnnotationInput {
+  id: string | null;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  severity: CodeReviewAnnotationSeverity;
+  category: string;
+  body: string;
+  linked_finding_id: string | null;
+}
+
+export interface CodeReviewAnnotationRecord {
+  id: string;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  severity: CodeReviewAnnotationSeverity;
+  category: string;
+  body: string;
+  linked_finding_id: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface CodeReviewCoverageSummary {
+  total_files: number;
+  unreviewed: number;
+  in_review: number;
+  clean: number;
+  flagged: number;
+  total_annotations: number;
+  highest_hotspot_score: number;
+}
+
+export interface CodeReviewDiffBundle {
+  diff: CodeReviewDiff;
+  hotspots: HotspotScore[];
+}
+
+export interface CodeReviewFileSource {
+  file_path: string;
+  content: string;
+  line_count: number;
+}
