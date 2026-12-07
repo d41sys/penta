@@ -434,7 +434,7 @@ mod tests {
         let args = build_linux_bwrap_args(&wd, false, &masked);
         assert!(args.contains(&"--unshare-net".to_string()));
         for sub in SENSITIVE_CREDENTIAL_SUBDIRS {
-            let expected = format!("/home/alice/{sub}");
+            let expected = home.join(sub).display().to_string();
             let pos = args.iter().position(|a| a == &expected);
             assert!(pos.is_some(), "expected bwrap to mask {expected}");
             if let Some(idx) = pos {
