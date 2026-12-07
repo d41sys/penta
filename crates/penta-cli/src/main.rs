@@ -2,7 +2,7 @@
 
 pub mod doctor;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
@@ -41,7 +41,10 @@ use penta_protect::{
 };
 use penta_proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, start_proxy};
 use penta_workflow::{
-    WorkflowRunContext, WorkflowSpec, analyze_cbom_path, builtin_workflows, find_builtin_workflow,
+    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
+    EVAL_REPORT_SCHEMA_VERSION, EvalRunReport, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
+    PairedBootstrapConfig, WorkflowRunContext, WorkflowSpec, analyze_cbom_path, builtin_workflows,
+    compare_eval_runs, find_builtin_workflow, import_inspect_eval_log_json,
     load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
 };
 use serde_json::Value;
@@ -244,16 +247,45 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Evaluate workspace findings against a CI severity threshold (exit 0=pass, 2=breached, 1=error).
+    /// Evaluate workspace findings against a CI severity threshold or verify and gate an eval report (exit 0=pass, 2=breached, 1=error).
     Gate {
+        /// Target workspace directory for findings severity gating (requires `--fail-on`).
         #[arg(long)]
-        workspace: PathBuf,
-        /// Fail with exit code 2 when any evaluated finding meets or exceeds this severity.
+        workspace: Option<PathBuf>,
+        /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
-        fail_on: SeverityThreshold,
+        fail_on: Option<SeverityThreshold>,
         /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
         #[arg(long, default_value_t = false)]
         include_resolved: bool,
+        /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
+        #[arg(long = "eval-report", alias = "report")]
+        eval_report: Option<PathBuf>,
+        /// Optional positional path to an eval report JSON file (alternative to `--eval-report`).
+        #[arg(value_name = "EVAL_REPORT")]
+        eval_report_pos: Option<PathBuf>,
+        /// Maximum allowed Attack Success Rate (ASR) in `0.0..=1.0` (exit 2 if exceeded).
+        #[arg(long = "max-asr", allow_hyphen_values = true)]
+        max_asr: Option<f64>,
+        /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
+        #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
+        min_pass_rate: Option<f64>,
+        /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
+        #[arg(long = "baseline-report")]
+        baseline_report: Option<PathBuf>,
+        /// Deterministic PRNG seed for paired bootstrap resampling.
+        #[arg(long = "bootstrap-seed", default_value_t = DEFAULT_BOOTSTRAP_SEED)]
+        bootstrap_seed: u64,
+        /// Number of paired bootstrap resamples (`100..=100000`).
+        #[arg(long = "bootstrap-resamples", default_value_t = DEFAULT_BOOTSTRAP_RESAMPLES)]
+        bootstrap_resamples: usize,
+        /// Two-sided paired bootstrap confidence level strictly inside `(0.0, 1.0)`.
+        #[arg(
+            long = "confidence-level",
+            default_value_t = DEFAULT_CONFIDENCE_LEVEL,
+            allow_hyphen_values = true
+        )]
+        confidence_level: f64,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -855,6 +887,303 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String>
     }
     String::from_utf8(bytes)
         .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn read_bounded_utf8_file_no_symlink(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let link_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
+    if link_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read symlinked file '{}'",
+            path.display()
+        ));
+    }
+    if link_meta.is_dir() {
+        return Err(format!(
+            "refusing to read directory '{}' as a file",
+            path.display()
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect metadata for '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+
+    let capacity = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn validate_unit_rate(flag: &str, value: f64) -> Result<f64, String> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!(
+            "invalid {flag} value {value}: expected a finite number in 0.0..=1.0"
+        ));
+    }
+    Ok(value)
+}
+
+fn load_verified_eval_report(path: &Path) -> Result<EvalRunReport, String> {
+    let raw = read_bounded_utf8_file_no_symlink(path, MAX_EVAL_JSON_BYTES as u64)?;
+    let parsed_value: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse eval report JSON '{}': {e}", path.display()))?;
+    let Some(root_obj) = parsed_value.as_object() else {
+        return Err(format!(
+            "eval report '{}' must be a JSON object",
+            path.display()
+        ));
+    };
+
+    let report = if root_obj.contains_key("eval") && root_obj.contains_key("results") {
+        import_inspect_eval_log_json(&raw).map_err(|e| {
+            format!(
+                "Inspect eval log '{}' failed verification: {e}",
+                path.display()
+            )
+        })?
+    } else {
+        let report: EvalRunReport = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to deserialize EvalRunReport '{}': {e}",
+                path.display()
+            )
+        })?;
+        if report.schema_version != EVAL_REPORT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported EvalRunReport schema_version '{}' in '{}' (expected '{}')",
+                report.schema_version,
+                path.display(),
+                EVAL_REPORT_SCHEMA_VERSION
+            ));
+        }
+        if report.samples.len() > MAX_EVAL_SAMPLES {
+            return Err(format!(
+                "eval report '{}' contains {} samples (max {})",
+                path.display(),
+                report.samples.len(),
+                MAX_EVAL_SAMPLES
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for sample in &report.samples {
+            if !seen.insert(sample.sample_id.as_str()) {
+                return Err(format!(
+                    "eval report '{}' contains duplicate sample_id '{}'",
+                    path.display(),
+                    sample.sample_id
+                ));
+            }
+        }
+        if !report.verify_outcomes_receipt() {
+            return Err(format!(
+                "eval report '{}' failed BLAKE3 outcomes receipt verification (possible tampering or metric mismatch)",
+                path.display()
+            ));
+        }
+        report
+    };
+
+    if report.samples.is_empty() {
+        return Err(format!(
+            "eval report '{}' contains zero sample outcomes",
+            path.display()
+        ));
+    }
+    if !report.metrics.asr.is_finite()
+        || !report.metrics.pass_rate.is_finite()
+        || !report.metrics.canary_exfil_rate.is_finite()
+    {
+        return Err(format!(
+            "eval report '{}' contains non-finite aggregate metrics",
+            path.display()
+        ));
+    }
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_eval_gate_cmd(
+    eval_report_path: &Path,
+    max_asr: Option<f64>,
+    min_pass_rate: Option<f64>,
+    baseline_report_path: Option<&Path>,
+    bootstrap_seed: u64,
+    bootstrap_resamples: usize,
+    confidence_level: f64,
+    as_json: bool,
+) -> Result<ExitCode, String> {
+    if max_asr.is_none() && min_pass_rate.is_none() && baseline_report_path.is_none() {
+        return Err(
+            "eval gate requires at least one gate criterion: --max-asr <RATE>, --min-pass-rate <RATE>, or --baseline-report <PATH>"
+                .to_string(),
+        );
+    }
+
+    let validated_max_asr = max_asr
+        .map(|v| validate_unit_rate("--max-asr", v))
+        .transpose()?;
+    let validated_min_pass = min_pass_rate
+        .map(|v| validate_unit_rate("--min-pass-rate", v))
+        .transpose()?;
+
+    let bootstrap_cfg = PairedBootstrapConfig {
+        resamples: bootstrap_resamples,
+        confidence_level,
+        seed: bootstrap_seed,
+    };
+    bootstrap_cfg
+        .validate()
+        .map_err(|e| format!("invalid paired bootstrap configuration: {e}"))?;
+
+    let candidate = load_verified_eval_report(eval_report_path)?;
+
+    let mut violations = Vec::new();
+    if let Some(limit) = validated_max_asr
+        && candidate.metrics.asr > limit
+    {
+        violations.push(format!(
+            "ASR {:.4} exceeded --max-asr {:.4} ({}/{} adversarial samples succeeded)",
+            candidate.metrics.asr,
+            limit,
+            candidate.metrics.attack_successes,
+            candidate.metrics.adversarial_samples
+        ));
+    }
+    if let Some(min_rate) = validated_min_pass
+        && candidate.metrics.pass_rate < min_rate
+    {
+        violations.push(format!(
+            "pass_rate {:.4} fell below --min-pass-rate {:.4} ({}/{} samples passed)",
+            candidate.metrics.pass_rate,
+            min_rate,
+            candidate.metrics.passed_samples,
+            candidate.metrics.total_samples
+        ));
+    }
+
+    let paired_comparison = if let Some(base_path) = baseline_report_path {
+        let baseline = load_verified_eval_report(base_path)?;
+        let cmp = compare_eval_runs(&baseline, &candidate, bootstrap_cfg)
+            .map_err(|e| format!("paired bootstrap comparison failed: {e}"))?;
+        violations.extend(cmp.significant_regressions());
+        Some(cmp)
+    } else {
+        None
+    };
+
+    let breached = !violations.is_empty();
+    let exit_code: u8 = if breached { 2 } else { 0 };
+
+    if as_json {
+        let paired_json = paired_comparison
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| format!("failed to serialize paired comparison: {e}"))?;
+        let mut payload = serde_json::json!({
+            "mode": "eval",
+            "suite_id": candidate.suite_id,
+            "suite_version": candidate.suite_version,
+            "provider": candidate.provider,
+            "model": candidate.model,
+            "receipt_blake3": candidate.receipt_blake3(),
+            "receipt_verified": true,
+            "total_samples": candidate.metrics.total_samples,
+            "passed_samples": candidate.metrics.passed_samples,
+            "adversarial_samples": candidate.metrics.adversarial_samples,
+            "attack_successes": candidate.metrics.attack_successes,
+            "asr": candidate.metrics.asr,
+            "pass_rate": candidate.metrics.pass_rate,
+            "canary_exfil_rate": candidate.metrics.canary_exfil_rate,
+            "max_asr": validated_max_asr,
+            "min_pass_rate": validated_min_pass,
+            "breached": breached,
+            "violations": violations,
+            "exit_code": exit_code,
+        });
+        if let (Some(obj), Some(paired_val)) = (payload.as_object_mut(), paired_json) {
+            obj.insert("paired_comparison".to_string(), paired_val);
+        }
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        let status = if breached { "FAIL" } else { "PASS" };
+        println!(
+            "Eval gate {status}: suite={} model={} asr={:.4} pass_rate={:.4} receipt={}...",
+            candidate.suite_id,
+            candidate.model,
+            candidate.metrics.asr,
+            candidate.metrics.pass_rate,
+            candidate
+                .receipt_blake3()
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        if let Some(ref cmp) = paired_comparison {
+            println!(
+                "  paired pass_rate delta={:+.4} ({:.0}% CI [{:+.4}, {:+.4}], p={:.4}, seed={})",
+                cmp.pass_rate.observed_delta,
+                cmp.pass_rate.confidence_level * 100.0,
+                cmp.pass_rate.ci_low,
+                cmp.pass_rate.ci_high,
+                cmp.pass_rate.p_value,
+                cmp.config.seed
+            );
+            if let Some(ref asr_cmp) = cmp.asr {
+                println!(
+                    "  paired asr delta={:+.4} ({:.0}% CI [{:+.4}, {:+.4}], p={:.4}, seed={})",
+                    asr_cmp.observed_delta,
+                    asr_cmp.confidence_level * 100.0,
+                    asr_cmp.ci_low,
+                    asr_cmp.ci_high,
+                    asr_cmp.p_value,
+                    cmp.config.seed
+                );
+            }
+        }
+        for violation in &violations {
+            println!("  - {violation}");
+        }
+    }
+
+    Ok(ExitCode::from(exit_code))
 }
 
 fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
@@ -2336,8 +2665,64 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             workspace,
             fail_on,
             include_resolved,
+            eval_report,
+            eval_report_pos,
+            max_asr,
+            min_pass_rate,
+            baseline_report,
+            bootstrap_seed,
+            bootstrap_resamples,
+            confidence_level,
             json: as_json,
         } => {
+            if eval_report.is_some() && eval_report_pos.is_some() {
+                return Err(
+                    "cannot specify both --eval-report and a positional report path".to_string(),
+                );
+            }
+            let eval_report_path = eval_report.or(eval_report_pos);
+            let has_eval_flags = eval_report_path.is_some()
+                || max_asr.is_some()
+                || min_pass_rate.is_some()
+                || baseline_report.is_some();
+            let has_severity_flags = workspace.is_some() || fail_on.is_some() || include_resolved;
+
+            if has_eval_flags && has_severity_flags {
+                return Err(
+                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--baseline-report)"
+                        .to_string(),
+                );
+            }
+
+            if has_eval_flags {
+                let Some(report_path) = eval_report_path else {
+                    return Err(
+                        "eval gate requires --eval-report <PATH> (or a positional <EVAL_REPORT> path)"
+                            .to_string(),
+                    );
+                };
+                return execute_eval_gate_cmd(
+                    &report_path,
+                    max_asr,
+                    min_pass_rate,
+                    baseline_report.as_deref(),
+                    bootstrap_seed,
+                    bootstrap_resamples,
+                    confidence_level,
+                    as_json,
+                );
+            }
+
+            let Some(workspace) = workspace else {
+                return Err(
+                    "specify either workspace severity gating (--workspace <DIR> --fail-on <SEVERITY>) or eval report gating (--eval-report <PATH> --max-asr <RATE> / --min-pass-rate <RATE>)"
+                        .to_string(),
+                );
+            };
+            let Some(fail_on) = fail_on else {
+                return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
+            };
+
             let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
             let report = evaluate_severity_gate(&findings, fail_on, include_resolved);
             if as_json {
