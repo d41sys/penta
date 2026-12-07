@@ -117,10 +117,11 @@ pub use h2_transport::{
     MAX_H2_MAX_CONCURRENT_STREAMS_CAP, MAX_H2_MAX_FRAME_SIZE_CAP, MAX_H2_MAX_HEADER_LIST_SIZE_CAP,
     MAX_H2_RESPONSE_BODY_BYTES_CAP, MAX_H2_STREAM_WINDOW_SIZE_CAP, MIN_H2_MAX_FRAME_SIZE,
     MIN_H2_MAX_HEADER_LIST_SIZE, MIN_H2_WINDOW_SIZE, NegotiatedProtocol, PROTOCOL_METADATA_HEADER,
-    SanitizedH2Request, alpn_protocols_for_policy, is_h2_hop_by_hop_header, is_valid_h2_status,
+    SanitizedH2Request, alpn_protocols_for_policy, connect_upstream_tls_with_alpn,
+    connect_upstream_tls_with_alpn_and_roots, is_h2_hop_by_hop_header, is_valid_h2_status,
     is_websocket_upgrade_headers, read_body_bounded, resolve_negotiated_protocol,
-    sanitize_h2_request, sanitize_h2_response_headers, select_alpn_policy,
-    send_over_negotiated_tls,
+    sanitize_h2_request, sanitize_h2_request_from_header_map, sanitize_h2_response_headers,
+    select_alpn_policy, send_over_negotiated_tls,
 };
 pub use intercept::{
     DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptFilter, InterceptPhase,
@@ -775,7 +776,13 @@ async fn forward_http_request(
     };
 
     let upstream_resp = if upstream_tls {
-        let tls = match connect_upstream_tls(stream, &host).await {
+        let tls = match h2_transport::connect_upstream_tls_with_alpn(
+            stream,
+            &host,
+            AlpnPolicy::PreferH2WithH1Fallback,
+        )
+        .await
+        {
             Ok(s) => s,
             Err(err) => {
                 return error_response(

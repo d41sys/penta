@@ -18,9 +18,9 @@ use penta_proxy::h2_transport::{
     ALPN_H2, ALPN_HTTP11, AlpnPolicy, DEFAULT_H2_MAX_FRAME_SIZE, H2OutboundRequest, H2Transport,
     H2TransportConfig, H2TransportError, MAX_H2_HEADERS_COUNT, MAX_H2_MAX_FRAME_SIZE_CAP,
     MAX_H2_MAX_HEADER_LIST_SIZE_CAP, MIN_H2_MAX_FRAME_SIZE, NegotiatedProtocol,
-    PROTOCOL_METADATA_HEADER, alpn_protocols_for_policy, is_websocket_upgrade_headers,
-    resolve_negotiated_protocol, sanitize_h2_request, sanitize_h2_response_headers,
-    select_alpn_policy,
+    PROTOCOL_METADATA_HEADER, alpn_protocols_for_policy, connect_upstream_tls_with_alpn_and_roots,
+    is_valid_h2_status, is_websocket_upgrade_headers, resolve_negotiated_protocol,
+    sanitize_h2_request, sanitize_h2_response_headers, select_alpn_policy,
 };
 use penta_proxy::intercept::{
     InterceptController, InterceptFilter, InterceptPhase, InterceptResolution,
@@ -1029,5 +1029,733 @@ async fn live_send_over_negotiated_tls_dispatches_h2_and_h1_cleanly() -> TestRes
         String::from_utf8_lossy(&body),
         "hook-ver:HTTP/2.0:/via-hook"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn connect_upstream_tls_with_alpn_negotiates_h2_and_force_h1() -> TestResult {
+    // 1. Dual-ALPN server advertising ["h2", "http/1.1"]
+    let dual_fixture = build_loopback_tls_fixture(vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(&dual_fixture.server_config));
+    let server_task = tokio::spawn(async move {
+        let mut server_seen = Vec::new();
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await?;
+            let tls = acceptor.accept(tcp).await?;
+            server_seen.push(tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec));
+        }
+        Ok::<Vec<Option<Vec<u8>>>, std::io::Error>(server_seen)
+    });
+
+    let tcp_h2 = tokio::net::TcpStream::connect(addr).await?;
+    let tls_h2 = connect_upstream_tls_with_alpn_and_roots(
+        tcp_h2,
+        "127.0.0.1",
+        AlpnPolicy::PreferH2WithH1Fallback,
+        dual_fixture.root_store.clone(),
+    )
+    .await?;
+    assert_eq!(tls_h2.get_ref().1.alpn_protocol(), Some(ALPN_H2));
+    drop(tls_h2);
+
+    let tcp_h1 = tokio::net::TcpStream::connect(addr).await?;
+    let tls_h1 = connect_upstream_tls_with_alpn_and_roots(
+        tcp_h1,
+        "127.0.0.1",
+        AlpnPolicy::ForceHttp11,
+        dual_fixture.root_store,
+    )
+    .await?;
+    assert_eq!(tls_h1.get_ref().1.alpn_protocol(), Some(ALPN_HTTP11));
+    drop(tls_h1);
+
+    let server_seen = server_task.await??;
+    assert_eq!(
+        server_seen,
+        vec![Some(ALPN_H2.to_vec()), Some(ALPN_HTTP11.to_vec())]
+    );
+
+    // 2. HTTP/1.1-only server falls back cleanly when PreferH2WithH1Fallback is requested
+    let h1_fixture = build_loopback_tls_fixture(vec![ALPN_HTTP11.to_vec()])?;
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h1_addr = h1_listener.local_addr()?;
+    let h1_acceptor = TlsAcceptor::from(Arc::clone(&h1_fixture.server_config));
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = h1_listener.accept().await {
+            let _ = h1_acceptor.accept(tcp).await;
+        }
+    });
+
+    let tcp_fallback = tokio::net::TcpStream::connect(h1_addr).await?;
+    let tls_fallback = connect_upstream_tls_with_alpn_and_roots(
+        tcp_fallback,
+        "127.0.0.1",
+        AlpnPolicy::PreferH2WithH1Fallback,
+        h1_fixture.root_store,
+    )
+    .await?;
+    assert_eq!(tls_fallback.get_ref().1.alpn_protocol(), Some(ALPN_HTTP11));
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_mitm_preserves_multi_set_cookie_through_rewrite_and_intercept() -> TestResult {
+    let fixture = build_loopback_tls_fixture(vec![ALPN_H2.to_vec()])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(&fixture.server_config));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let svc = service_fn(|_req: Request<Incoming>| async move {
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("set-cookie", "a=1; Path=/")
+                                .header("set-cookie", "b=2; HttpOnly")
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from_static(b"cookies-ok")))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                            Ok::<_, hyper::Error>(resp)
+                        });
+                        let _ = http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = temp_test_dir("h2-cookies");
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let bus = EventBus::new();
+    let policy = ScopePolicy::new(vec![server_addr.to_string()], vec![], true);
+    let rewrite = RewriteEngine::new();
+    let intercept = InterceptController::new(bus.clone());
+    let transport = H2Transport::with_root_store(H2TransportConfig::default(), fixture.root_store)?;
+
+    // Pass 1: forward_mitm_exchange with RewriteEngine::new() preserves both Set-Cookie headers.
+    let res = transport
+        .forward_mitm_exchange(
+            H2OutboundRequest {
+                method: "GET".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: server_addr.port(),
+                path_and_query: "/login".to_string(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                target_addr: server_addr,
+            },
+            &policy,
+            &rewrite,
+            &intercept,
+            &store,
+            &blobs,
+            &bus,
+        )
+        .await?;
+    assert_eq!(res.response.protocol, NegotiatedProtocol::Http2);
+    assert_eq!(
+        res.response.headers.get("set-cookie").map(String::as_str),
+        Some("a=1; Path=/\nb=2; HttpOnly")
+    );
+
+    // Pass 2: response intercept snapshot and Modify also preserve multi-Set-Cookie lines.
+    intercept.set_enabled(true);
+    intercept.try_set_filter(InterceptFilter {
+        intercept_responses: true,
+        ..InterceptFilter::default()
+    })?;
+    let ic_clone = intercept.clone();
+    let resolver = tokio::spawn(async move {
+        for _ in 0..400 {
+            if let Some(item) = ic_clone.list_pending().into_iter().next() {
+                if item.phase == InterceptPhase::Request {
+                    ic_clone.resolve(item.id, InterceptResolution::Forward);
+                    continue;
+                }
+                let seen_cookie = item.headers.get("set-cookie").cloned();
+                let mut hdrs = item.headers;
+                hdrs.insert("x-checked".to_string(), "1".to_string());
+                ic_clone.resolve(
+                    item.id,
+                    InterceptResolution::Modify {
+                        path: None,
+                        status_code: Some(200),
+                        headers: hdrs,
+                        body_utf8: item.body_utf8,
+                    },
+                );
+                return seen_cookie;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    });
+
+    let res2 = transport
+        .forward_mitm_exchange(
+            H2OutboundRequest {
+                method: "GET".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: server_addr.port(),
+                path_and_query: "/login-intercept".to_string(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                target_addr: server_addr,
+            },
+            &policy,
+            &rewrite,
+            &intercept,
+            &store,
+            &blobs,
+            &bus,
+        )
+        .await?;
+    assert_eq!(
+        resolver.await?.as_deref(),
+        Some("a=1; Path=/\nb=2; HttpOnly")
+    );
+    assert_eq!(
+        res2.response.headers.get("set-cookie").map(String::as_str),
+        Some("a=1; Path=/\nb=2; HttpOnly")
+    );
+
+    // CRLF-injected Set-Cookie must still be dropped cleanly.
+    let mut bad_status = 200;
+    let mut bad_headers = BTreeMap::from([(
+        "set-cookie".to_string(),
+        "a=1\r\nX-Injected: evil".to_string(),
+    )]);
+    let mut bad_body = Vec::new();
+    let _ = rewrite.apply_h2_response(
+        "GET",
+        "127.0.0.1:443",
+        "/login",
+        &mut bad_status,
+        &mut bad_headers,
+        &mut bad_body,
+    );
+    assert!(!bad_headers.contains_key("set-cookie"));
+
+    let _ = stop_tx.send(());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_mitm_strips_connection_nominated_hop_by_hop_headers() -> TestResult {
+    let fixture = build_loopback_tls_fixture(vec![ALPN_H2.to_vec()])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(&fixture.server_config));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let leaked_custom = req.headers().contains_key("x-custom-hop");
+                            let leaked_intercept = req.headers().contains_key("x-intercept-hop");
+                            let leaked_conn = req.headers().contains_key("connection");
+                            let kept = req
+                                .headers()
+                                .get("x-keep")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("missing");
+                            let payload = format!(
+                                "custom={leaked_custom};intercept={leaked_intercept};conn={leaked_conn};keep={kept}"
+                            );
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                            Ok::<_, hyper::Error>(resp)
+                        });
+                        let _ = http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    // Direct rewrite.apply_h2_request strips Connection-nominated headers before transport.
+    let rewrite = RewriteEngine::new();
+    let mut rw_path = "/hop".to_string();
+    let mut rw_headers = BTreeMap::from([
+        (
+            "Connection".to_string(),
+            "keep-alive, X-Custom-Hop".to_string(),
+        ),
+        ("X-Custom-Hop".to_string(), "leak".to_string()),
+        ("X-Keep".to_string(), "ok".to_string()),
+    ]);
+    let mut rw_body = Vec::new();
+    let _ = rewrite.apply_h2_request(
+        "GET",
+        "127.0.0.1:443",
+        &mut rw_path,
+        &mut rw_headers,
+        &mut rw_body,
+    );
+    assert!(!rw_headers.contains_key("connection"));
+    assert!(!rw_headers.contains_key("x-custom-hop"));
+    assert_eq!(rw_headers.get("x-keep").map(String::as_str), Some("ok"));
+
+    // End-to-end forward_mitm_exchange with intercept also attempting to inject Connection-nominated header.
+    let dir = temp_test_dir("h2-conn-hop");
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let bus = EventBus::new();
+    let policy = ScopePolicy::new(vec![server_addr.to_string()], vec![], true);
+    let intercept = InterceptController::new(bus.clone());
+    intercept.set_enabled(true);
+    intercept.try_set_filter(InterceptFilter {
+        intercept_responses: false,
+        ..InterceptFilter::default()
+    })?;
+
+    let ic_clone = intercept.clone();
+    let resolver = tokio::spawn(async move {
+        for _ in 0..200 {
+            if let Some(item) = ic_clone.list_pending().into_iter().next() {
+                let mut hdrs = item.headers;
+                hdrs.insert("Connection".to_string(), "X-Intercept-Hop".to_string());
+                hdrs.insert("X-Intercept-Hop".to_string(), "leak".to_string());
+                ic_clone.resolve(
+                    item.id,
+                    InterceptResolution::Modify {
+                        path: Some(item.path),
+                        status_code: None,
+                        headers: hdrs,
+                        body_utf8: item.body_utf8,
+                    },
+                );
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    });
+
+    let transport = H2Transport::with_root_store(H2TransportConfig::default(), fixture.root_store)?;
+    let res = transport
+        .forward_mitm_exchange(
+            H2OutboundRequest {
+                method: "GET".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: server_addr.port(),
+                path_and_query: "/hop-test".to_string(),
+                headers: BTreeMap::from([
+                    (
+                        "Connection".to_string(),
+                        "keep-alive, X-Custom-Hop".to_string(),
+                    ),
+                    ("X-Custom-Hop".to_string(), "leak".to_string()),
+                    ("X-Keep".to_string(), "yes".to_string()),
+                ]),
+                body: Vec::new(),
+                target_addr: server_addr,
+            },
+            &policy,
+            &rewrite,
+            &intercept,
+            &store,
+            &blobs,
+            &bus,
+        )
+        .await?;
+    assert!(resolver.await?);
+    assert_eq!(
+        String::from_utf8_lossy(&res.response.body),
+        "custom=false;intercept=false;conn=false;keep=yes"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_over_negotiated_tls_handles_duplicate_headermap_entries_and_status_101() -> TestResult
+{
+    let fixture = build_loopback_tls_fixture(vec![ALPN_H2.to_vec()])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(&fixture.server_config));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let cookies: Vec<&str> = req
+                                .headers()
+                                .get_all("cookie")
+                                .iter()
+                                .filter_map(|v| v.to_str().ok())
+                                .collect();
+                            let cookie_joined = cookies.join("; ");
+                            let leaked_hop = req.headers().contains_key("x-hop-two")
+                                || req.headers().contains_key("connection");
+                            let payload = format!("cookies={cookie_joined};hop={leaked_hop}");
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                            Ok::<_, hyper::Error>(resp)
+                        });
+                        let _ = http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let connect_h2 = |root_store: RootCertStore| async move {
+        let tcp = tokio::net::TcpStream::connect(server_addr).await?;
+        connect_upstream_tls_with_alpn_and_roots(
+            tcp,
+            "127.0.0.1",
+            AlpnPolicy::PreferH2WithH1Fallback,
+            root_store,
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+    };
+
+    // 1. Conflicting duplicate Content-Length headers in hyper::HeaderMap are rejected.
+    let tls = connect_h2(fixture.root_store.clone()).await?;
+    let dup_cl_req = Request::builder()
+        .method("POST")
+        .uri("/dup-cl")
+        .header("content-length", "5")
+        .header("content-length", "10")
+        .body(Full::new(Bytes::from_static(b"hello")))?;
+    let cl_err = penta_proxy::send_over_negotiated_tls(
+        tls,
+        &server_addr.to_string(),
+        dup_cl_req,
+        &H2TransportConfig::default(),
+    )
+    .await;
+    assert!(matches!(
+        cl_err,
+        Err(H2TransportError::InvalidHeader { .. })
+    ));
+
+    // 2. Conflicting duplicate Host headers in hyper::HeaderMap are rejected.
+    let tls = connect_h2(fixture.root_store.clone()).await?;
+    let dup_host_req = Request::builder()
+        .method("GET")
+        .uri("/dup-host")
+        .header("host", "a.example:443")
+        .header("host", "b.example:443")
+        .body(Full::new(Bytes::new()))?;
+    let host_err = penta_proxy::send_over_negotiated_tls(
+        tls,
+        &server_addr.to_string(),
+        dup_host_req,
+        &H2TransportConfig::default(),
+    )
+    .await;
+    assert!(matches!(
+        host_err,
+        Err(H2TransportError::InvalidAuthority(_))
+    ));
+
+    // 3. Non-UTF-8 / invalid header value bytes in hyper::HeaderMap are rejected.
+    let tls = connect_h2(fixture.root_store.clone()).await?;
+    let mut bad_bytes_req = Request::builder()
+        .method("GET")
+        .uri("/bad-bytes")
+        .body(Full::new(Bytes::new()))?;
+    bad_bytes_req.headers_mut().insert(
+        hyper::header::HeaderName::from_static("x-bin"),
+        hyper::header::HeaderValue::from_bytes(&[0xff])?,
+    );
+    let bin_err = penta_proxy::send_over_negotiated_tls(
+        tls,
+        &server_addr.to_string(),
+        bad_bytes_req,
+        &H2TransportConfig::default(),
+    )
+    .await;
+    assert!(matches!(
+        bin_err,
+        Err(H2TransportError::InvalidHeader { .. })
+    ));
+
+    // 4. Multiple Cookie headers merge with "; " and multiple Connection headers union nominated tokens.
+    let tls = connect_h2(fixture.root_store.clone()).await?;
+    let multi_req = Request::builder()
+        .method("GET")
+        .uri("/multi")
+        .header("cookie", "sid=abc")
+        .header("cookie", "theme=dark")
+        .header("connection", "keep-alive")
+        .header("connection", "X-Hop-Two")
+        .header("x-hop-two", "dropme")
+        .body(Full::new(Bytes::new()))?;
+    let (resp, proto) = penta_proxy::send_over_negotiated_tls(
+        tls,
+        &server_addr.to_string(),
+        multi_req,
+        &H2TransportConfig::default(),
+    )
+    .await?;
+    assert_eq!(proto, NegotiatedProtocol::Http2);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await?.to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "cookies=sid=abc; theme=dark;hop=false"
+    );
+
+    // 5. Status 101 is invalid on HTTP/2 and rejected by send_over_negotiated_tls.
+    assert!(!is_valid_h2_status(101));
+    assert!(is_valid_h2_status(200));
+
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let raw_addr = raw_listener.local_addr()?;
+    let raw_acceptor = TlsAcceptor::from(Arc::clone(&fixture.server_config));
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((tcp, _)) = raw_listener.accept().await
+            && let Ok(mut tls) = raw_acceptor.accept(tcp).await
+        {
+            // Send server SETTINGS frame (empty)
+            let _ = tls.write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]).await;
+            let _ = tls.flush().await;
+            // Read 24-byte client preface
+            let mut preface = [0u8; 24];
+            if tls.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Read frames until we receive the client's HEADERS frame (type 0x01) on stream 1
+            loop {
+                let mut hdr = [0u8; 9];
+                if tls.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let flags = hdr[4];
+                let mut payload = vec![0u8; len];
+                if len > 0 && tls.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                if frame_type == 0x04 && (flags & 0x01) == 0 {
+                    // ACK client's SETTINGS frame
+                    let _ = tls.write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]).await;
+                    let _ = tls.flush().await;
+                }
+                if frame_type == 0x01 {
+                    break;
+                }
+            }
+            // Send HEADERS frame on stream 1 with END_STREAM|END_HEADERS and HPACK `:status: 101`
+            let mut frame = vec![0, 0, 5, 0x01, 0x05, 0, 0, 0, 1];
+            frame.extend_from_slice(&[0x08, 0x03, b'1', b'0', b'1']);
+            let _ = tls.write_all(&frame).await;
+            let _ = tls.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let raw_tcp = tokio::net::TcpStream::connect(raw_addr).await?;
+    let raw_tls = connect_upstream_tls_with_alpn_and_roots(
+        raw_tcp,
+        "127.0.0.1",
+        AlpnPolicy::PreferH2WithH1Fallback,
+        fixture.root_store,
+    )
+    .await?;
+    let req_101 = Request::builder()
+        .method("GET")
+        .uri("/upgrade-101")
+        .body(Full::new(Bytes::new()))?;
+    let err_101 = penta_proxy::send_over_negotiated_tls(
+        raw_tls,
+        &raw_addr.to_string(),
+        req_101,
+        &H2TransportConfig::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            err_101,
+            Err(H2TransportError::InvalidStatus(101)) | Err(H2TransportError::Http(_))
+        ),
+        "expected HTTP/2 :status 101 rejection, got {err_101:?}"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn forward_mitm_exchange_updates_content_length_on_intercept_body_modify() -> TestResult {
+    let fixture = build_loopback_tls_fixture(vec![ALPN_H2.to_vec()])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(Arc::clone(&fixture.server_config));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let cl = req
+                                .headers()
+                                .get("content-length")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("none")
+                                .to_string();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                                .unwrap_or_default();
+                            let payload = format!("cl={cl};body={body}");
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", payload.len().to_string())
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                            Ok::<_, hyper::Error>(resp)
+                        });
+                        let _ = http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = temp_test_dir("h2-cl-sync");
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let bus = EventBus::new();
+    let policy = ScopePolicy::new(vec![server_addr.to_string()], vec![], true);
+    let rewrite = RewriteEngine::new();
+    let intercept = InterceptController::new(bus.clone());
+    intercept.set_enabled(true);
+    intercept.try_set_filter(InterceptFilter {
+        intercept_responses: true,
+        ..InterceptFilter::default()
+    })?;
+
+    let ic_clone = intercept.clone();
+    let resolver = tokio::spawn(async move {
+        let mut resolved = 0usize;
+        for _ in 0..400 {
+            if let Some(item) = ic_clone.list_pending().into_iter().next() {
+                match item.phase {
+                    InterceptPhase::Request => {
+                        ic_clone.resolve(
+                            item.id,
+                            InterceptResolution::Modify {
+                                path: Some(item.path),
+                                status_code: None,
+                                headers: item.headers,
+                                body_utf8: "hello-modified-body".to_string(),
+                            },
+                        );
+                    }
+                    InterceptPhase::Response => {
+                        ic_clone.resolve(
+                            item.id,
+                            InterceptResolution::Modify {
+                                path: None,
+                                status_code: Some(200),
+                                headers: item.headers,
+                                body_utf8: format!("{}|resp-mod", item.body_utf8),
+                            },
+                        );
+                    }
+                }
+                resolved += 1;
+                if resolved == 2 {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    });
+
+    let transport = H2Transport::with_root_store(H2TransportConfig::default(), fixture.root_store)?;
+    let res = transport
+        .forward_mitm_exchange(
+            H2OutboundRequest {
+                method: "POST".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: server_addr.port(),
+                path_and_query: "/cl-sync".to_string(),
+                headers: BTreeMap::from([("Content-Length".to_string(), "5".to_string())]),
+                body: b"hello".to_vec(),
+                target_addr: server_addr,
+            },
+            &policy,
+            &rewrite,
+            &intercept,
+            &store,
+            &blobs,
+            &bus,
+        )
+        .await?;
+
+    assert!(resolver.await?);
+    let expected_body = "cl=19;body=hello-modified-body|resp-mod";
+    assert_eq!(String::from_utf8_lossy(&res.response.body), expected_body);
+    assert_eq!(
+        res.response
+            .headers
+            .get("content-length")
+            .map(String::as_str),
+        Some(expected_body.len().to_string().as_str())
+    );
+
+    let _ = stop_tx.send(());
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

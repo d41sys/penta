@@ -398,6 +398,41 @@ pub fn is_h2_hop_by_hop_header(lower_name: &str) -> bool {
     )
 }
 
+/// Establish a rustls TLS client stream advertising the ALPN protocols for `policy`
+/// using Mozilla root CAs (`webpki-roots`).
+pub async fn connect_upstream_tls_with_alpn(
+    tcp: TcpStream,
+    host: &str,
+    policy: AlpnPolicy,
+) -> Result<TlsStream<TcpStream>, String> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    connect_upstream_tls_with_alpn_and_roots(tcp, host, policy, root_store).await
+}
+
+/// Establish a rustls TLS client stream advertising the ALPN protocols for `policy`
+/// with an explicit `rustls::RootCertStore` (e.g. custom/lab CA).
+pub async fn connect_upstream_tls_with_alpn_and_roots(
+    tcp: TcpStream,
+    host: &str,
+    policy: AlpnPolicy,
+    root_store: RootCertStore,
+) -> Result<TlsStream<TcpStream>, String> {
+    let config = build_tls_client_config(root_store, alpn_protocols_for_policy(policy))
+        .map_err(|e| e.to_string())?;
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let server_name = ServerName::try_from(clean_host.to_string())
+        .map_err(|e| format!("invalid SNI '{host}': {e}"))?;
+    let connector = TlsConnector::from(config);
+    connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Validate and sanitize an outbound request for RFC 9113 HTTP/2 compliance.
 ///
 /// Enforces:
@@ -416,6 +451,59 @@ pub fn sanitize_h2_request(
     body: Bytes,
     max_header_list_size: usize,
 ) -> Result<SanitizedH2Request, H2TransportError> {
+    let entries: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    sanitize_h2_request_entries(
+        method,
+        default_host_port,
+        path,
+        &entries,
+        body,
+        max_header_list_size,
+    )
+}
+
+/// Validate and sanitize an outbound request directly from a `hyper::HeaderMap` for RFC 9113
+/// HTTP/2 compliance without losing duplicate header entries.
+pub fn sanitize_h2_request_from_header_map(
+    method: &str,
+    default_host_port: &str,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: Bytes,
+    max_header_list_size: usize,
+) -> Result<SanitizedH2Request, H2TransportError> {
+    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let raw_name = name.as_str();
+        let raw_value = value
+            .to_str()
+            .map_err(|_| H2TransportError::InvalidHeader {
+                name: raw_name.to_string(),
+                reason: "header value is not valid visible ASCII".to_string(),
+            })?;
+        entries.push((raw_name, raw_value));
+    }
+    sanitize_h2_request_entries(
+        method,
+        default_host_port,
+        path,
+        &entries,
+        body,
+        max_header_list_size,
+    )
+}
+
+fn sanitize_h2_request_entries(
+    method: &str,
+    default_host_port: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Bytes,
+    max_header_list_size: usize,
+) -> Result<SanitizedH2Request, H2TransportError> {
     if !is_valid_http_token(method) {
         return Err(H2TransportError::InvalidMethod(method.to_string()));
     }
@@ -426,19 +514,21 @@ pub fn sanitize_h2_request(
     let mut connection_nominated: BTreeSet<String> = BTreeSet::new();
     let mut host_from_header: Option<String> = None;
 
-    for (raw_name, raw_value) in headers {
+    for &(raw_name, raw_value) in headers {
         if raw_name.starts_with(':') {
-            return Err(H2TransportError::ForbiddenPseudoHeader(raw_name.clone()));
+            return Err(H2TransportError::ForbiddenPseudoHeader(
+                raw_name.to_string(),
+            ));
         }
         if !is_valid_http_token(raw_name) {
             return Err(H2TransportError::InvalidHeader {
-                name: raw_name.clone(),
+                name: raw_name.to_string(),
                 reason: "header name contains forbidden characters".to_string(),
             });
         }
         if !is_valid_h2_header_value(raw_value) {
             return Err(H2TransportError::InvalidHeader {
-                name: raw_name.clone(),
+                name: raw_name.to_string(),
                 reason: "header value contains forbidden CR/LF/NUL/control bytes".to_string(),
             });
         }
@@ -466,8 +556,9 @@ pub fn sanitize_h2_request(
 
     let authority = host_from_header.unwrap_or_else(|| default_host_port.to_string());
     let mut clean_headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut surviving_count: usize = 0;
 
-    for (raw_name, raw_value) in headers {
+    for &(raw_name, raw_value) in headers {
         let lower = raw_name.to_ascii_lowercase();
         if lower == "host"
             || lower == PROTOCOL_METADATA_HEADER
@@ -478,32 +569,42 @@ pub fn sanitize_h2_request(
         }
         if lower == "te" {
             if raw_value.trim().eq_ignore_ascii_case("trailers") {
+                if !clean_headers.contains_key("te") {
+                    surviving_count = surviving_count.saturating_add(1);
+                }
                 clean_headers.insert("te".to_string(), "trailers".to_string());
             }
             continue;
         }
 
+        surviving_count = surviving_count.saturating_add(1);
+        if surviving_count > MAX_H2_HEADERS_COUNT {
+            return Err(H2TransportError::TooManyHeaders {
+                count: surviving_count,
+                limit: MAX_H2_HEADERS_COUNT,
+            });
+        }
+
         if let Some(existing) = clean_headers.get(&lower) {
-            if lower == "content-length" && existing.trim() != raw_value.trim() {
-                return Err(H2TransportError::InvalidHeader {
-                    name: lower,
-                    reason: "conflicting duplicate content-length headers".to_string(),
-                });
+            if lower == "content-length" {
+                if existing.trim() != raw_value.trim() {
+                    return Err(H2TransportError::InvalidHeader {
+                        name: lower,
+                        reason: "conflicting duplicate content-length headers".to_string(),
+                    });
+                }
+                continue;
             }
             if lower == "cookie" {
                 let merged = format!("{existing}; {raw_value}");
                 clean_headers.insert(lower, merged);
                 continue;
             }
+            let merged = format!("{existing}, {raw_value}");
+            clean_headers.insert(lower, merged);
+            continue;
         }
-        clean_headers.insert(lower, raw_value.clone());
-    }
-
-    if clean_headers.len() > MAX_H2_HEADERS_COUNT {
-        return Err(H2TransportError::TooManyHeaders {
-            count: clean_headers.len(),
-            limit: MAX_H2_HEADERS_COUNT,
-        });
+        clean_headers.insert(lower, raw_value.to_string());
     }
 
     let scheme = "https".to_string();
@@ -535,6 +636,18 @@ pub fn sanitize_h2_response_headers(
 ) -> Result<BTreeMap<String, String>, H2TransportError> {
     if status_code == 101 || !(100..=599).contains(&status_code) {
         return Err(H2TransportError::InvalidStatus(status_code));
+    }
+
+    let mut connection_nominated: BTreeSet<String> = BTreeSet::new();
+    for val in headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    connection_nominated.insert(trimmed);
+                }
+            }
+        }
     }
 
     let mut clean: BTreeMap<String, String> = BTreeMap::new();
@@ -570,7 +683,10 @@ pub fn sanitize_h2_response_headers(
         }
 
         let lower = raw_name.to_ascii_lowercase();
-        if is_h2_hop_by_hop_header(&lower) || lower == PROTOCOL_METADATA_HEADER {
+        if is_h2_hop_by_hop_header(&lower)
+            || lower == PROTOCOL_METADATA_HEADER
+            || connection_nominated.contains(&lower)
+        {
             continue;
         }
         if lower == "te" && !raw_value.trim().eq_ignore_ascii_case("trailers") {
@@ -653,16 +769,15 @@ pub async fn send_over_negotiated_tls(
             .await
             .map_err(|e| H2TransportError::Http(e.to_string()))?
             .to_bytes();
-        let raw_headers = header_map_to_btreemap(&parts.headers);
         let path = parts
             .uri
             .path_and_query()
             .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
-        let sanitized = sanitize_h2_request(
+        let sanitized = sanitize_h2_request_from_header_map(
             parts.method.as_str(),
             host_port,
             &path,
-            &raw_headers,
+            &parts.headers,
             body_bytes,
             safe_cfg.max_header_list_size as usize,
         )?;
@@ -688,6 +803,10 @@ pub async fn send_over_negotiated_tls(
             .await
             .map_err(|_| H2TransportError::Timeout("HTTP/2 request"))?
             .map_err(|e| H2TransportError::Http(e.to_string()))?;
+        let status_code = resp.status().as_u16();
+        if !is_valid_h2_status(status_code) {
+            return Err(H2TransportError::InvalidStatus(status_code));
+        }
         Ok((resp, NegotiatedProtocol::Http2))
     } else {
         let (mut sender, conn) = tokio::time::timeout(
@@ -975,8 +1094,13 @@ impl H2Transport {
                 {
                     req.path_and_query = p;
                 }
+                let new_body = body_utf8.into_bytes();
+                let body_changed = new_body != req.body;
                 req.headers = headers;
-                req.body = body_utf8.into_bytes();
+                req.body = new_body;
+                if body_changed {
+                    sync_content_length_header(&mut req.headers, req.body.len());
+                }
             }
             InterceptResolution::Drop {
                 status_code,
@@ -1054,8 +1178,13 @@ impl H2Transport {
                 if let Some(st) = status_code {
                     resp.status_code = st;
                 }
+                let new_body = body_utf8.into_bytes();
+                let body_changed = new_body != resp_body_vec;
                 resp.headers = headers;
-                resp_body_vec = body_utf8.into_bytes();
+                resp_body_vec = new_body;
+                if body_changed {
+                    sync_content_length_header(&mut resp.headers, resp_body_vec.len());
+                }
             }
             InterceptResolution::Drop {
                 status_code,
@@ -1322,7 +1451,9 @@ impl H2Transport {
 
     async fn evict_pooled_h2(&self, key: &PoolKey) {
         let mut pool = self.pool.lock().await;
-        pool.remove(key);
+        if pool.get(key).is_some_and(|c| c.sender.is_closed()) {
+            pool.remove(key);
+        }
     }
 
     async fn origin_connect_lock(&self, key: &PoolKey) -> Arc<Mutex<()>> {
@@ -1559,6 +1690,13 @@ fn format_authority(host: &str, port: u16) -> String {
     }
 }
 
+fn sync_content_length_header(headers: &mut BTreeMap<String, String>, new_len: usize) {
+    headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case("transfer-encoding") && !k.eq_ignore_ascii_case("content-length")
+    });
+    headers.insert("content-length".to_string(), new_len.to_string());
+}
+
 fn header_map_to_btreemap(headers: &hyper::HeaderMap) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in headers {
@@ -1588,4 +1726,68 @@ fn now_ms() -> i64 {
 #[must_use]
 pub fn is_valid_h2_status(code: u16) -> bool {
     code != 101 && StatusCode::from_u16(code).is_ok()
+}
+
+/// Normalize an HTTP/2 header map for rewrite and intercept passes:
+/// strips pseudo-headers, invalid names/values, standard hop-by-hop headers, and headers
+/// nominated by any `Connection` header; preserves valid `\n`-delimited multi-`Set-Cookie` lines.
+pub(crate) fn sanitize_h2_header_map(
+    headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut connection_nominated: BTreeSet<String> = BTreeSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let trimmed = token.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    connection_nominated.insert(trimmed);
+                }
+            }
+        }
+    }
+
+    let mut clean: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        if name.is_empty() || name.starts_with(':') || !is_valid_http_token(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_h2_hop_by_hop_header(&lower) || connection_nominated.contains(&lower) {
+            continue;
+        }
+        if lower == "set-cookie" {
+            if let Some(valid_cookies) = sanitize_h2_set_cookie_value(value) {
+                if let Some(existing) = clean.get_mut(&lower) {
+                    existing.push('\n');
+                    existing.push_str(&valid_cookies);
+                } else {
+                    clean.insert(lower, valid_cookies);
+                }
+            }
+            continue;
+        }
+        if !is_valid_h2_header_value(value) {
+            continue;
+        }
+        if lower == "te" && !value.trim().eq_ignore_ascii_case("trailers") {
+            continue;
+        }
+        clean.insert(lower, value.clone());
+    }
+    clean
+}
+
+fn sanitize_h2_set_cookie_value(value: &str) -> Option<String> {
+    if value.bytes().any(|b| b == b'\r' || b == 0) {
+        return None;
+    }
+    let lines: Vec<&str> = value
+        .split('\n')
+        .filter(|line| !line.is_empty() && is_valid_h2_header_value(line))
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
 }

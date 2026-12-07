@@ -513,24 +513,7 @@ fn update_content_length(headers: &mut BTreeMap<String, String>, new_len: usize)
 }
 
 fn normalize_h2_rewritten_headers(headers: &mut BTreeMap<String, String>) {
-    let mut normalized = BTreeMap::new();
-    for (name, value) in std::mem::take(headers) {
-        if name.starts_with(':') || !is_valid_header_name(&name) || !is_valid_header_value(&value) {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        if lower == "te" && !value.trim().eq_ignore_ascii_case("trailers") {
-            continue;
-        }
-        normalized.insert(lower, value);
-    }
-    *headers = normalized;
+    *headers = crate::h2_transport::sanitize_h2_header_map(headers);
 }
 
 #[cfg(test)]

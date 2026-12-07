@@ -451,30 +451,7 @@ impl InterceptController {
 }
 
 fn sanitize_h2_intercept_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut clean = BTreeMap::new();
-    for (name, value) in headers {
-        if name.is_empty()
-            || name.starts_with(':')
-            || !name
-                .bytes()
-                .all(|b| b > 0x20 && b < 0x7f && b != b':' && b != b'\r' && b != b'\n')
-            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-        {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        if lower == "te" && !value.trim().eq_ignore_ascii_case("trailers") {
-            continue;
-        }
-        clean.insert(lower, value.clone());
-    }
-    clean
+    crate::h2_transport::sanitize_h2_header_map(headers)
 }
 
 fn sanitize_h2_resolution(resolution: InterceptResolution) -> InterceptResolution {
