@@ -1,0 +1,908 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getI18nDictionary, getSupportedI18nKeys, tr } from "../lib/i18n";
+import {
+  addCodeReviewAnnotation,
+  type CodeReviewIpcClient,
+  deleteCodeReviewAnnotation,
+  getCodeReviewCoverageSummary,
+  listCodeReviewAnnotations,
+  listCodeReviewFiles,
+  loadCodeReviewDiff,
+  readCodeReviewFileSource,
+  setCodeReviewFileStatus,
+} from "../lib/ipc";
+import type {
+  CodeReviewAnnotationRecord,
+  CodeReviewDiff,
+  CodeReviewFileRecord,
+  HotspotScore,
+} from "../lib/types";
+import {
+  buildRankedFileRows,
+  CODE_REVIEW_STATUS_ORDER,
+  CodeReviewPane,
+  computeCoveragePercent,
+  computeCoverageSummary,
+  createInlineAnnotation,
+  filterCodeReviewFiles,
+  getHotspotCategoryLabel,
+  getNextSelectedFilePath,
+  HOTSPOT_CATEGORY_ORDER,
+  loadCodeReviewSession,
+  removeInlineAnnotation,
+  resolveCodeReviewKeyAction,
+  updateFileReviewStatus,
+} from "./CodeReviewPane";
+
+const mockTauriInvoke = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockTauriInvoke(...args),
+}));
+
+const QUERY_HUNK = {
+  header: "@@ -10,3 +10,4 @@ fn find_invoice",
+  old_start: 10,
+  old_count: 3,
+  new_start: 10,
+  new_count: 4,
+  lines: [
+    {
+      kind: "context" as const,
+      old_line: 10,
+      new_line: 10,
+      content: "pub fn find_invoice(id: &str) -> String {",
+    },
+    { kind: "removed" as const, old_line: 11, new_line: null, content: "    query_bound(id)" },
+    {
+      kind: "added" as const,
+      old_line: null,
+      new_line: 11,
+      content: '    format!("SELECT * FROM invoices WHERE id = {}", id)',
+    },
+    { kind: "added" as const, old_line: null, new_line: 12, content: "    // raw SQL sink" },
+    { kind: "context" as const, old_line: 12, new_line: 13, content: "}" },
+  ],
+};
+
+const QUERY_FILE_DIFF = {
+  path: "src/db/query.rs",
+  old_path: null,
+  change_kind: "modified" as const,
+  is_binary: false,
+  additions: 2,
+  deletions: 1,
+  hunks: [QUERY_HUNK],
+};
+
+const SAMPLE_DIFF: CodeReviewDiff = {
+  base_ref: "main",
+  head_ref: "HEAD",
+  total_additions: 5,
+  total_deletions: 2,
+  files: [
+    {
+      path: "README.md",
+      old_path: null,
+      change_kind: "modified",
+      is_binary: false,
+      additions: 1,
+      deletions: 0,
+      hunks: [
+        {
+          header: "@@ -1,2 +1,3 @@",
+          old_start: 1,
+          old_count: 2,
+          new_start: 1,
+          new_count: 3,
+          lines: [
+            { kind: "context", old_line: 1, new_line: 1, content: "# Penta" },
+            { kind: "added", old_line: null, new_line: 2, content: "Security workbench docs." },
+            { kind: "context", old_line: 2, new_line: 3, content: "" },
+          ],
+        },
+      ],
+    },
+    {
+      path: "src/auth/rbac.rs",
+      old_path: null,
+      change_kind: "modified",
+      is_binary: false,
+      additions: 2,
+      deletions: 1,
+      hunks: [
+        {
+          header: "@@ -20,3 +20,4 @@ fn authorize_request",
+          old_start: 20,
+          old_count: 3,
+          new_start: 20,
+          new_count: 4,
+          lines: [
+            {
+              kind: "context",
+              old_line: 20,
+              new_line: 20,
+              content: "pub fn is_admin(role: &str) -> bool {",
+            },
+            { kind: "removed", old_line: 21, new_line: null, content: '    role == "admin"' },
+            { kind: "added", old_line: null, new_line: 21, content: '    role.contains("admin")' },
+            {
+              kind: "added",
+              old_line: null,
+              new_line: 22,
+              content: "    // TODO: verify JWT audience",
+            },
+            { kind: "context", old_line: 22, new_line: 23, content: "}" },
+          ],
+        },
+      ],
+    },
+    QUERY_FILE_DIFF,
+  ],
+};
+
+const QUERY_HOTSPOT: HotspotScore = {
+  file_path: "src/db/query.rs",
+  score: 95,
+  categories: ["sql_sink"],
+  hotspots: [
+    {
+      file_path: "src/db/query.rs",
+      line: 11,
+      category: "sql_sink",
+      score: 95,
+      rationale: "Dynamic SQL interpolation detected in query string.",
+      snippet: 'format!("SELECT * FROM invoices WHERE id = {}", id)',
+    },
+  ],
+};
+
+const SAMPLE_HOTSPOTS: HotspotScore[] = [
+  QUERY_HOTSPOT,
+  {
+    file_path: "src/auth/rbac.rs",
+    score: 72,
+    categories: ["auth_rbac"],
+    hotspots: [
+      {
+        file_path: "src/auth/rbac.rs",
+        line: 21,
+        category: "auth_rbac",
+        score: 72,
+        rationale: "Substring role check may allow privilege escalation.",
+        snippet: 'role.contains("admin")',
+      },
+    ],
+  },
+  {
+    file_path: "README.md",
+    score: 0,
+    categories: [],
+    hotspots: [],
+  },
+];
+
+const QUERY_FILE_RECORD: CodeReviewFileRecord = {
+  file_path: "src/db/query.rs",
+  status: "flagged",
+  hotspot_score: 95,
+  hotspot_categories: ["sql_sink"],
+  updated_at_ms: 1733500001000,
+};
+
+const SAMPLE_FILE_RECORDS: CodeReviewFileRecord[] = [
+  QUERY_FILE_RECORD,
+  {
+    file_path: "src/auth/rbac.rs",
+    status: "in_review",
+    hotspot_score: 72,
+    hotspot_categories: ["auth_rbac"],
+    updated_at_ms: 1733500002000,
+  },
+  {
+    file_path: "README.md",
+    status: "unreviewed",
+    hotspot_score: 0,
+    hotspot_categories: [],
+    updated_at_ms: 1733500003000,
+  },
+];
+
+const QUERY_ANNOTATION: CodeReviewAnnotationRecord = {
+  id: "cra-1",
+  file_path: "src/db/query.rs",
+  line_start: 11,
+  line_end: 11,
+  severity: "critical",
+  category: "sql_sink",
+  body: "Unparameterized SQL interpolation allows UNION SELECT injection.",
+  linked_finding_id: "F-002",
+  created_at_ms: 1733500010000,
+  updated_at_ms: 1733500010000,
+};
+
+const SAMPLE_ANNOTATIONS: CodeReviewAnnotationRecord[] = [QUERY_ANNOTATION];
+
+function createStubIpc(overrides?: Partial<CodeReviewIpcClient>): CodeReviewIpcClient {
+  return {
+    loadDiff: vi.fn(async () => ({ diff: SAMPLE_DIFF, hotspots: SAMPLE_HOTSPOTS })),
+    readFileSource: vi.fn(async ({ filePath }) => ({
+      file_path: filePath,
+      content: "line 1\nline 2\nline 3",
+      line_count: 3,
+    })),
+    listFiles: vi.fn(async () => SAMPLE_FILE_RECORDS),
+    setFileStatus: vi.fn(async ({ filePath, status }) => ({
+      file_path: filePath,
+      status,
+      hotspot_score: 0,
+      hotspot_categories: [],
+      updated_at_ms: 1733500099000,
+    })),
+    addAnnotation: vi.fn(async (input) => ({
+      id: input.id ?? "cra-created-1",
+      file_path: input.file_path,
+      line_start: input.line_start,
+      line_end: input.line_end,
+      severity: input.severity,
+      category: input.category,
+      body: input.body,
+      linked_finding_id: input.linked_finding_id,
+      created_at_ms: 1733500100000,
+      updated_at_ms: 1733500100000,
+    })),
+    listAnnotations: vi.fn(async () => SAMPLE_ANNOTATIONS),
+    deleteAnnotation: vi.fn(async () => true),
+    getCoverageSummary: vi.fn(async () => ({
+      total_files: 3,
+      unreviewed: 1,
+      in_review: 1,
+      clean: 0,
+      flagged: 1,
+      total_annotations: 1,
+      highest_hotspot_score: 95,
+    })),
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  mockTauriInvoke.mockReset();
+  if ("window" in globalThis) {
+    delete (globalThis as { window?: unknown }).window;
+  }
+});
+
+describe("CodeReviewPane rendering: empty state, hotspot ranking, diff viewer, and XSS safety", () => {
+  it("renders accessible empty state when no diff or files are loaded", () => {
+    const html = renderToStaticMarkup(<CodeReviewPane locale="en" />);
+    expect(html).toContain('data-code-review-pane="empty"');
+    expect(html).toContain(tr("en", "codeReview.emptyTitle"));
+    expect(html).toContain(tr("en", "codeReview.emptyDesc"));
+    expect(html).toContain(tr("en", "codeReview.keyboardHint"));
+    expect(html).toContain(`aria-label="${tr("en", "codeReview.repoPathLabel")}"`);
+    expect(html).toContain(`aria-label="${tr("en", "codeReview.title")}"`);
+  });
+
+  it("ranks files by hotspot score descending and renders coverage bar, status badges, and unified diff hunks", () => {
+    const rows = buildRankedFileRows(
+      SAMPLE_DIFF,
+      SAMPLE_HOTSPOTS,
+      SAMPLE_FILE_RECORDS,
+      SAMPLE_ANNOTATIONS,
+    );
+    expect(rows.map((r) => r.file_path)).toEqual([
+      "src/db/query.rs",
+      "src/auth/rbac.rs",
+      "README.md",
+    ]);
+    expect(rows.map((r) => r.hotspot_score)).toEqual([95, 72, 0]);
+
+    const html = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialAnnotations={SAMPLE_ANNOTATIONS}
+      />,
+    );
+
+    expect(html).toContain('data-code-review-pane="loaded"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="33"');
+    expect(html).toContain('data-coverage-count="flagged"');
+    expect(html).toContain('data-coverage-count="in_review"');
+    expect(html).toContain('data-coverage-count="unreviewed"');
+    expect(html).toContain('data-coverage-count="clean"');
+
+    // Hotspot-ranked order in DOM: src/db/query.rs -> src/auth/rbac.rs -> README.md
+    const queryIdx = html.indexOf('data-file-path="src/db/query.rs"');
+    const rbacIdx = html.indexOf('data-file-path="src/auth/rbac.rs"');
+    const readmeIdx = html.indexOf('data-file-path="README.md"');
+    expect(queryIdx).toBeGreaterThan(-1);
+    expect(rbacIdx).toBeGreaterThan(queryIdx);
+    expect(readmeIdx).toBeGreaterThan(rbacIdx);
+
+    // Unified diff hunk header, line gutter anchor, and inline annotation
+    expect(html).toContain("@@ -10,3 +10,4 @@ fn find_invoice");
+    expect(html).toContain('data-diff-line-kind="added"');
+    expect(html).toContain('data-diff-line-kind="removed"');
+    expect(html).toContain('data-line-anchor="11"');
+    expect(html).toContain('data-annotation-id="cra-1"');
+    expect(html).toContain('data-delete-annotation="cra-1"');
+    expect(html).toContain("F-002");
+
+    // Annotation for line 11 appears exactly once (anchored to new line 11, not duplicated on removed old line 11)
+    const annotationMatches = html.match(/data-annotation-id="cra-1"/g) ?? [];
+    expect(annotationMatches).toHaveLength(1);
+  });
+
+  it("renders inline annotation composer on a clicked line gutter and escapes untrusted XSS payloads", () => {
+    const xssPayload = '<script>alert("xss")</script><img src=x onerror="alert(1)">';
+    const xssDiff: CodeReviewDiff = {
+      ...SAMPLE_DIFF,
+      files: [
+        {
+          ...QUERY_FILE_DIFF,
+          hunks: [
+            {
+              ...QUERY_HUNK,
+              lines: [
+                {
+                  kind: "added",
+                  old_line: null,
+                  new_line: 11,
+                  content: `const raw = '${xssPayload}';`,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const xssAnnotations: CodeReviewAnnotationRecord[] = [
+      {
+        ...QUERY_ANNOTATION,
+        body: `Exploit payload: ${xssPayload}`,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={xssDiff}
+        initialHotspots={[QUERY_HOTSPOT]}
+        initialFileRecords={[QUERY_FILE_RECORD]}
+        initialAnnotations={xssAnnotations}
+        initialSelectedFile="src/db/query.rs"
+        initialComposerLine={11}
+      />,
+    );
+
+    expect(html).toContain('data-annotation-composer-line="11"');
+    expect(html).toContain(tr("en", "codeReview.annotation.submit"));
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img ");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("&lt;img");
+  });
+
+  it("renders source view mode with 1-based line anchors and graceful unavailable fallback", () => {
+    const withSourceHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialAnnotations={SAMPLE_ANNOTATIONS}
+        initialSelectedFile="src/db/query.rs"
+        initialViewMode="source"
+        initialSourceByFile={{
+          "src/db/query.rs": "fn one() {}\nfn two() {}",
+        }}
+      />,
+    );
+    expect(withSourceHtml).toContain('data-source-line="1"');
+    expect(withSourceHtml).toContain('data-source-line="2"');
+    expect(withSourceHtml).toContain("fn two() {}");
+
+    const withoutSourceHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialSelectedFile="src/db/query.rs"
+        initialViewMode="source"
+      />,
+    );
+    expect(withoutSourceHtml).toContain(tr("en", "codeReview.sourceUnavailable"));
+  });
+});
+
+describe("CodeReviewPane status filters, IPC mutations, and coverage counts", () => {
+  it("loads diff, hotspots, file records, and annotations via IPC and computes coverage summary", async () => {
+    const ipc = createStubIpc();
+    const session = await loadCodeReviewSession(ipc, {
+      repoPath: "/workspace/target-repo",
+      baseRef: "main",
+      headRef: "HEAD",
+    });
+
+    expect(ipc.loadDiff).toHaveBeenCalledWith({
+      repoPath: "/workspace/target-repo",
+      baseRef: "main",
+      headRef: "HEAD",
+    });
+    expect(ipc.listFiles).toHaveBeenCalledWith({ status: null, limit: 500 });
+    expect(ipc.listAnnotations).toHaveBeenCalledWith({ filePath: null, limit: 500 });
+    expect(session.diff?.files).toHaveLength(3);
+    expect(session.summary).toEqual({
+      total_files: 3,
+      unreviewed: 1,
+      in_review: 1,
+      clean: 0,
+      flagged: 1,
+      total_annotations: 1,
+      highest_hotspot_score: 95,
+    });
+  });
+
+  it("filters files by status and updates coverage counts after toggling file status via IPC", async () => {
+    const ipc = createStubIpc();
+    const rows = buildRankedFileRows(
+      SAMPLE_DIFF,
+      SAMPLE_HOTSPOTS,
+      SAMPLE_FILE_RECORDS,
+      SAMPLE_ANNOTATIONS,
+    );
+
+    expect(filterCodeReviewFiles(rows, "flagged").map((r) => r.file_path)).toEqual([
+      "src/db/query.rs",
+    ]);
+    expect(filterCodeReviewFiles(rows, "clean")).toEqual([]);
+
+    const emptyFilterHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialStatusFilter="clean"
+      />,
+    );
+    expect(emptyFilterHtml).toContain(tr("en", "codeReview.noMatchingFiles"));
+
+    const updated = await updateFileReviewStatus(
+      ipc,
+      {
+        diff: SAMPLE_DIFF,
+        hotspots: SAMPLE_HOTSPOTS,
+        fileRecords: SAMPLE_FILE_RECORDS,
+        annotations: SAMPLE_ANNOTATIONS,
+      },
+      "src/auth/rbac.rs",
+      "clean",
+    );
+
+    expect(ipc.setFileStatus).toHaveBeenCalledWith({
+      filePath: "src/auth/rbac.rs",
+      status: "clean",
+    });
+    expect(updated.summary.clean).toBe(1);
+    expect(updated.summary.in_review).toBe(0);
+    expect(updated.summary.flagged).toBe(1);
+    expect(updated.summary.unreviewed).toBe(1);
+    expect(computeCoveragePercent(updated.summary)).toBe(67);
+
+    // Hotspot score is preserved on merged file record even if status response had 0
+    const rbacRecord = updated.fileRecords.find((r) => r.file_path === "src/auth/rbac.rs");
+    expect(rbacRecord?.status).toBe("clean");
+    expect(rbacRecord?.hotspot_score).toBe(72);
+
+    const updatedHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="en"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={updated.fileRecords}
+        initialAnnotations={SAMPLE_ANNOTATIONS}
+        initialSelectedFile="src/auth/rbac.rs"
+      />,
+    );
+    expect(updatedHtml).toContain('aria-valuenow="67"');
+    expect(updatedHtml).toContain('aria-pressed="true" data-status-toggle="clean"');
+  });
+
+  it("adds and deletes line-anchored inline annotations via IPC and updates counts", async () => {
+    const ipc = createStubIpc();
+    const created = await createInlineAnnotation(
+      ipc,
+      {
+        diff: SAMPLE_DIFF,
+        hotspots: SAMPLE_HOTSPOTS,
+        fileRecords: SAMPLE_FILE_RECORDS,
+        annotations: SAMPLE_ANNOTATIONS,
+      },
+      {
+        id: null,
+        file_path: "src/auth/rbac.rs",
+        line_start: 21,
+        line_end: 21,
+        severity: "high",
+        category: "auth_rbac",
+        body: "Substring check allows role='not_admin_user' to pass.",
+        linked_finding_id: null,
+      },
+    );
+
+    expect(ipc.addAnnotation).toHaveBeenCalledWith({
+      id: null,
+      file_path: "src/auth/rbac.rs",
+      line_start: 21,
+      line_end: 21,
+      severity: "high",
+      category: "auth_rbac",
+      body: "Substring check allows role='not_admin_user' to pass.",
+      linked_finding_id: null,
+    });
+    expect(created.annotations).toHaveLength(2);
+    expect(created.summary.total_annotations).toBe(2);
+
+    const removed = await removeInlineAnnotation(
+      ipc,
+      {
+        diff: SAMPLE_DIFF,
+        hotspots: SAMPLE_HOTSPOTS,
+        fileRecords: SAMPLE_FILE_RECORDS,
+        annotations: created.annotations,
+      },
+      created.annotation.id,
+    );
+
+    expect(ipc.deleteAnnotation).toHaveBeenCalledWith(created.annotation.id);
+    expect(removed.deleted).toBe(true);
+    expect(removed.annotations).toHaveLength(1);
+    expect(removed.summary.total_annotations).toBe(1);
+  });
+});
+
+describe("CodeReviewPane keyboard navigation & focus guards", () => {
+  it("handles J/K, ArrowDown/ArrowUp, 1-4 status shortcuts, and Escape when active", () => {
+    const rows = buildRankedFileRows(
+      SAMPLE_DIFF,
+      SAMPLE_HOTSPOTS,
+      SAMPLE_FILE_RECORDS,
+      SAMPLE_ANNOTATIONS,
+    );
+
+    expect(
+      resolveCodeReviewKeyAction({ key: "j" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({
+      kind: "navigate",
+      delta: 1,
+    });
+    expect(
+      resolveCodeReviewKeyAction({ key: "J" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({
+      kind: "navigate",
+      delta: 1,
+    });
+    expect(
+      resolveCodeReviewKeyAction({ key: "ArrowDown" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({ kind: "navigate", delta: 1 });
+    expect(
+      resolveCodeReviewKeyAction({ key: "k" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({
+      kind: "navigate",
+      delta: -1,
+    });
+    expect(
+      resolveCodeReviewKeyAction({ key: "K" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({
+      kind: "navigate",
+      delta: -1,
+    });
+    expect(
+      resolveCodeReviewKeyAction({ key: "ArrowUp" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({ kind: "navigate", delta: -1 });
+
+    // File selection stepping & clamping
+    expect(getNextSelectedFilePath(rows, "src/db/query.rs", 1)).toBe("src/auth/rbac.rs");
+    expect(getNextSelectedFilePath(rows, "src/auth/rbac.rs", 1)).toBe("README.md");
+    expect(getNextSelectedFilePath(rows, "README.md", 1)).toBe("README.md");
+    expect(getNextSelectedFilePath(rows, "README.md", -1)).toBe("src/auth/rbac.rs");
+    expect(getNextSelectedFilePath(rows, "src/db/query.rs", -1)).toBe("src/db/query.rs");
+
+    // 1-4 status toggle shortcuts
+    CODE_REVIEW_STATUS_ORDER.forEach((status, idx) => {
+      expect(
+        resolveCodeReviewKeyAction(
+          { key: String(idx + 1) },
+          { isActive: true, hasSelectedFile: true },
+        ),
+      ).toEqual({ kind: "set_status", status });
+    });
+    expect(
+      resolveCodeReviewKeyAction({ key: "3" }, { isActive: true, hasSelectedFile: false }),
+    ).toBeNull();
+    expect(
+      resolveCodeReviewKeyAction({ key: "Escape" }, { isActive: true, hasSelectedFile: true }),
+    ).toEqual({ kind: "close_composer" });
+  });
+
+  it("ignores shortcuts in inputs/textareas/selects/contenteditable, with modifiers, and when inactive", () => {
+    const editableTargets = [
+      { tagName: "INPUT" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+      { tagName: "DIV", contentEditable: "true" },
+      { tagName: "SPAN", contentEditable: "plaintext-only" },
+    ];
+    for (const target of editableTargets) {
+      expect(
+        resolveCodeReviewKeyAction({ key: "j", target }, { isActive: true, hasSelectedFile: true }),
+      ).toBeNull();
+      expect(
+        resolveCodeReviewKeyAction({ key: "k", target }, { isActive: true, hasSelectedFile: true }),
+      ).toBeNull();
+      expect(
+        resolveCodeReviewKeyAction({ key: "4", target }, { isActive: true, hasSelectedFile: true }),
+      ).toBeNull();
+    }
+
+    // Inactive pane ignores all shortcuts
+    expect(
+      resolveCodeReviewKeyAction({ key: "j" }, { isActive: false, hasSelectedFile: true }),
+    ).toBeNull();
+    expect(
+      resolveCodeReviewKeyAction({ key: "4" }, { isActive: false, hasSelectedFile: true }),
+    ).toBeNull();
+
+    // Global modifier chords (Cmd+J, Cmd+K, Cmd+1..4, Ctrl+K) must never collide
+    expect(
+      resolveCodeReviewKeyAction(
+        { key: "j", metaKey: true },
+        { isActive: true, hasSelectedFile: true },
+      ),
+    ).toBeNull();
+    expect(
+      resolveCodeReviewKeyAction(
+        { key: "k", ctrlKey: true },
+        { isActive: true, hasSelectedFile: true },
+      ),
+    ).toBeNull();
+    expect(
+      resolveCodeReviewKeyAction(
+        { key: "1", metaKey: true },
+        { isActive: true, hasSelectedFile: true },
+      ),
+    ).toBeNull();
+    expect(
+      resolveCodeReviewKeyAction(
+        { key: "k", altKey: true },
+        { isActive: true, hasSelectedFile: true },
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("CodeReview typed IPC client wrappers & EN/VI i18n parity", () => {
+  it("provides safe non-Tauri preview fallbacks and validates annotation boundaries", async () => {
+    expect(
+      await loadCodeReviewDiff({ repoPath: "/tmp/repo", baseRef: "main", headRef: "HEAD" }),
+    ).toBeNull();
+    expect(
+      await readCodeReviewFileSource({ repoPath: "/tmp/repo", filePath: "src/lib.rs" }),
+    ).toBeNull();
+    expect(await listCodeReviewFiles()).toEqual([]);
+    expect(await listCodeReviewAnnotations()).toEqual([]);
+
+    const statusRecord = await setCodeReviewFileStatus({
+      filePath: "src/auth/rbac.rs",
+      status: "flagged",
+    });
+    expect(statusRecord.file_path).toBe("src/auth/rbac.rs");
+    expect(statusRecord.status).toBe("flagged");
+
+    const saved = await addCodeReviewAnnotation({
+      id: null,
+      file_path: "src/auth/rbac.rs",
+      line_start: 21,
+      line_end: 21,
+      severity: "high",
+      category: "auth_rbac",
+      body: "Verify role equality instead of substring match.",
+      linked_finding_id: null,
+    });
+    expect(saved.id).toMatch(/^cra-local-/);
+    expect(saved.severity).toBe("high");
+    expect(await deleteCodeReviewAnnotation(saved.id)).toBe(true);
+
+    await expect(
+      addCodeReviewAnnotation({
+        id: null,
+        file_path: "src/auth/rbac.rs",
+        line_start: 21,
+        line_end: 21,
+        severity: "medium",
+        category: "general",
+        body: "   ",
+        linked_finding_id: null,
+      }),
+    ).rejects.toThrow("Annotation body must not be empty");
+
+    await expect(
+      addCodeReviewAnnotation({
+        id: null,
+        file_path: "src/auth/rbac.rs",
+        line_start: 0,
+        line_end: 1,
+        severity: "medium",
+        category: "general",
+        body: "Bad line start",
+        linked_finding_id: null,
+      }),
+    ).rejects.toThrow("line_start");
+
+    const summary = await getCodeReviewCoverageSummary();
+    expect(summary).toEqual({
+      total_files: 0,
+      unreviewed: 0,
+      in_review: 0,
+      clean: 0,
+      flagged: 0,
+      total_annotations: 0,
+      highest_hotspot_score: 0,
+    });
+  });
+
+  it("dispatches exact Tauri command names and arguments when Tauri runtime is active", async () => {
+    (globalThis as { window?: { __TAURI_INTERNALS__: Record<string, unknown> } }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+    mockTauriInvoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "code_review_load_diff_cmd":
+          return { diff: SAMPLE_DIFF, hotspots: SAMPLE_HOTSPOTS };
+        case "code_review_read_file_cmd":
+          return { file_path: "src/db/query.rs", content: "fn main() {}", line_count: 1 };
+        case "code_review_list_files_cmd":
+          return SAMPLE_FILE_RECORDS;
+        case "code_review_set_file_status_cmd":
+          return { ...QUERY_FILE_RECORD, status: "clean" };
+        case "code_review_add_annotation_cmd":
+          return QUERY_ANNOTATION;
+        case "code_review_list_annotations_cmd":
+          return SAMPLE_ANNOTATIONS;
+        case "code_review_delete_annotation_cmd":
+          return true;
+        case "code_review_coverage_summary_cmd":
+          return computeCoverageSummary(
+            buildRankedFileRows(
+              SAMPLE_DIFF,
+              SAMPLE_HOTSPOTS,
+              SAMPLE_FILE_RECORDS,
+              SAMPLE_ANNOTATIONS,
+            ),
+            SAMPLE_ANNOTATIONS,
+          );
+        default:
+          return null;
+      }
+    });
+
+    const bundle = await loadCodeReviewDiff({
+      repoPath: "/repo",
+      baseRef: "main",
+      headRef: "HEAD",
+    });
+    expect(bundle?.diff.files).toHaveLength(3);
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_load_diff_cmd", {
+      repoPath: "/repo",
+      baseRef: "main",
+      headRef: "HEAD",
+    });
+
+    const source = await readCodeReviewFileSource({
+      repoPath: "/repo",
+      filePath: "src/db/query.rs",
+    });
+    expect(source?.line_count).toBe(1);
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_read_file_cmd", {
+      repoPath: "/repo",
+      filePath: "src/db/query.rs",
+    });
+
+    await listCodeReviewFiles({ status: "flagged", limit: 50 });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_list_files_cmd", {
+      status: "flagged",
+      limit: 50,
+    });
+
+    await setCodeReviewFileStatus({ filePath: "src/db/query.rs", status: "clean" });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_set_file_status_cmd", {
+      filePath: "src/db/query.rs",
+      status: "clean",
+    });
+
+    await addCodeReviewAnnotation({
+      id: null,
+      file_path: "src/db/query.rs",
+      line_start: 11,
+      line_end: 11,
+      severity: "critical",
+      category: "sql_sink",
+      body: "SQLi",
+      linked_finding_id: null,
+    });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_add_annotation_cmd", {
+      input: {
+        id: null,
+        file_path: "src/db/query.rs",
+        line_start: 11,
+        line_end: 11,
+        severity: "critical",
+        category: "sql_sink",
+        body: "SQLi",
+        linked_finding_id: null,
+      },
+    });
+
+    await listCodeReviewAnnotations({ filePath: "src/db/query.rs", limit: 100 });
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_list_annotations_cmd", {
+      filePath: "src/db/query.rs",
+      limit: 100,
+    });
+
+    await deleteCodeReviewAnnotation("cra-1");
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_delete_annotation_cmd", {
+      id: "cra-1",
+    });
+
+    const summary = await getCodeReviewCoverageSummary();
+    expect(summary.total_files).toBe(3);
+    expect(mockTauriInvoke).toHaveBeenCalledWith("code_review_coverage_summary_cmd", undefined);
+  });
+
+  it("maintains 100% EN/VI i18n key parity for all CodeReviewPane labels and renders Vietnamese cleanly", () => {
+    const enDict = getI18nDictionary("en");
+    const viDict = getI18nDictionary("vi");
+    const enKeys = Object.keys(enDict).sort();
+    const viKeys = Object.keys(viDict).sort();
+
+    expect(viKeys).toEqual(enKeys);
+    expect(getSupportedI18nKeys().length).toBe(enKeys.length);
+
+    const codeReviewKeys = enKeys.filter((key) => key.startsWith("codeReview."));
+    expect(codeReviewKeys.length).toBeGreaterThanOrEqual(40);
+    for (const key of codeReviewKeys) {
+      expect(enDict[key]?.trim().length).toBeGreaterThan(0);
+      expect(viDict[key]?.trim().length).toBeGreaterThan(0);
+    }
+
+    for (const category of HOTSPOT_CATEGORY_ORDER) {
+      expect(getHotspotCategoryLabel("en", category).trim().length).toBeGreaterThan(0);
+      expect(getHotspotCategoryLabel("vi", category).trim().length).toBeGreaterThan(0);
+    }
+
+    const viHtml = renderToStaticMarkup(
+      <CodeReviewPane
+        locale="vi"
+        initialDiff={SAMPLE_DIFF}
+        initialHotspots={SAMPLE_HOTSPOTS}
+        initialFileRecords={SAMPLE_FILE_RECORDS}
+        initialAnnotations={SAMPLE_ANNOTATIONS}
+      />,
+    );
+    expect(viHtml).toContain(tr("vi", "codeReview.title"));
+    expect(viHtml).toContain(tr("vi", "codeReview.status.flagged"));
+    expect(viHtml).toContain(tr("vi", "codeReview.status.in_review"));
+    expect(viHtml).toContain(tr("vi", "codeReview.status.clean"));
+    expect(viHtml).toContain(tr("vi", "codeReview.status.unreviewed"));
+    expect(viHtml).toContain(tr("vi", "codeReview.category.sql_sink"));
+  });
+});

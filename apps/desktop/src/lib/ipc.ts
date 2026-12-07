@@ -1,4 +1,11 @@
 import type {
+  CodeReviewAnnotationInput,
+  CodeReviewAnnotationRecord,
+  CodeReviewCoverageSummary,
+  CodeReviewDiffBundle,
+  CodeReviewFileRecord,
+  CodeReviewFileSource,
+  CodeReviewStatus,
   CustomToolExecutionRequest,
   CustomToolExecutionResult,
   FindingItem,
@@ -99,6 +106,196 @@ export async function executeCustomTool(
     truncated: false,
   };
 }
+
+let localCodeReviewAnnotationSeq = 1;
+
+export interface CodeReviewIpcClient {
+  loadDiff: (params: {
+    repoPath: string;
+    baseRef?: string | null;
+    headRef?: string | null;
+  }) => Promise<CodeReviewDiffBundle | null>;
+  readFileSource: (params: {
+    repoPath: string;
+    filePath: string;
+  }) => Promise<CodeReviewFileSource | null>;
+  listFiles: (params?: {
+    status?: CodeReviewStatus | null;
+    limit?: number;
+  }) => Promise<CodeReviewFileRecord[]>;
+  setFileStatus: (params: {
+    filePath: string;
+    status: CodeReviewStatus;
+  }) => Promise<CodeReviewFileRecord>;
+  addAnnotation: (input: CodeReviewAnnotationInput) => Promise<CodeReviewAnnotationRecord>;
+  listAnnotations: (params?: {
+    filePath?: string | null;
+    limit?: number;
+  }) => Promise<CodeReviewAnnotationRecord[]>;
+  deleteAnnotation: (id: string) => Promise<boolean>;
+  getCoverageSummary: () => Promise<CodeReviewCoverageSummary>;
+}
+
+export async function loadCodeReviewDiff(params: {
+  repoPath: string;
+  baseRef?: string | null;
+  headRef?: string | null;
+}): Promise<CodeReviewDiffBundle | null> {
+  const repoPath = params.repoPath.trim();
+  if (!repoPath) {
+    return null;
+  }
+  return invokeNative<CodeReviewDiffBundle>("code_review_load_diff_cmd", {
+    repoPath,
+    baseRef: params.baseRef?.trim() || null,
+    headRef: params.headRef?.trim() || null,
+  });
+}
+
+export async function readCodeReviewFileSource(params: {
+  repoPath: string;
+  filePath: string;
+}): Promise<CodeReviewFileSource | null> {
+  const repoPath = params.repoPath.trim();
+  const filePath = params.filePath.trim();
+  if (!repoPath || !filePath) {
+    return null;
+  }
+  return invokeNative<CodeReviewFileSource>("code_review_read_file_cmd", {
+    repoPath,
+    filePath,
+  });
+}
+
+export async function listCodeReviewFiles(params?: {
+  status?: CodeReviewStatus | null;
+  limit?: number;
+}): Promise<CodeReviewFileRecord[]> {
+  const rows = await invokeNative<CodeReviewFileRecord[]>("code_review_list_files_cmd", {
+    status: params?.status ?? null,
+    limit: params?.limit ?? 500,
+  });
+  return rows ?? [];
+}
+
+export async function setCodeReviewFileStatus(params: {
+  filePath: string;
+  status: CodeReviewStatus;
+}): Promise<CodeReviewFileRecord> {
+  const filePath = params.filePath.trim();
+  const saved = await invokeNative<CodeReviewFileRecord>("code_review_set_file_status_cmd", {
+    filePath,
+    status: params.status,
+  });
+  if (saved) {
+    return saved;
+  }
+  return {
+    file_path: filePath,
+    status: params.status,
+    hotspot_score: 0,
+    hotspot_categories: [],
+    updated_at_ms: Date.now(),
+  };
+}
+
+export async function addCodeReviewAnnotation(
+  input: CodeReviewAnnotationInput,
+): Promise<CodeReviewAnnotationRecord> {
+  const body = input.body.trim();
+  if (!body) {
+    throw new Error("Annotation body must not be empty.");
+  }
+  if (!Number.isInteger(input.line_start) || input.line_start < 1) {
+    throw new Error("Annotation line_start must be an integer >= 1.");
+  }
+  if (!Number.isInteger(input.line_end) || input.line_end < input.line_start) {
+    throw new Error("Annotation line_end must be an integer >= line_start.");
+  }
+  const normalized: CodeReviewAnnotationInput = {
+    id: input.id?.trim() || null,
+    file_path: input.file_path.trim(),
+    line_start: input.line_start,
+    line_end: input.line_end,
+    severity: input.severity,
+    category: input.category.trim() || "general",
+    body,
+    linked_finding_id: input.linked_finding_id?.trim() || null,
+  };
+  const saved = await invokeNative<CodeReviewAnnotationRecord>("code_review_add_annotation_cmd", {
+    input: normalized,
+  });
+  if (saved) {
+    return saved;
+  }
+  const now = Date.now();
+  const seq = localCodeReviewAnnotationSeq;
+  localCodeReviewAnnotationSeq += 1;
+  return {
+    id: normalized.id ?? `cra-local-${now}-${seq}`,
+    file_path: normalized.file_path,
+    line_start: normalized.line_start,
+    line_end: normalized.line_end,
+    severity: normalized.severity,
+    category: normalized.category,
+    body: normalized.body,
+    linked_finding_id: normalized.linked_finding_id,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+}
+
+export async function listCodeReviewAnnotations(params?: {
+  filePath?: string | null;
+  limit?: number;
+}): Promise<CodeReviewAnnotationRecord[]> {
+  const rows = await invokeNative<CodeReviewAnnotationRecord[]>(
+    "code_review_list_annotations_cmd",
+    {
+      filePath: params?.filePath?.trim() || null,
+      limit: params?.limit ?? 500,
+    },
+  );
+  return rows ?? [];
+}
+
+export async function deleteCodeReviewAnnotation(id: string): Promise<boolean> {
+  const trimmed = id.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const deleted = await invokeNative<boolean>("code_review_delete_annotation_cmd", {
+    id: trimmed,
+  });
+  return deleted ?? true;
+}
+
+export async function getCodeReviewCoverageSummary(): Promise<CodeReviewCoverageSummary> {
+  const summary = await invokeNative<CodeReviewCoverageSummary>("code_review_coverage_summary_cmd");
+  if (summary) {
+    return summary;
+  }
+  return {
+    total_files: 0,
+    unreviewed: 0,
+    in_review: 0,
+    clean: 0,
+    flagged: 0,
+    total_annotations: 0,
+    highest_hotspot_score: 0,
+  };
+}
+
+export const CODE_REVIEW_IPC: CodeReviewIpcClient = {
+  loadDiff: loadCodeReviewDiff,
+  readFileSource: readCodeReviewFileSource,
+  listFiles: listCodeReviewFiles,
+  setFileStatus: setCodeReviewFileStatus,
+  addAnnotation: addCodeReviewAnnotation,
+  listAnnotations: listCodeReviewAnnotations,
+  deleteAnnotation: deleteCodeReviewAnnotation,
+  getCoverageSummary: getCodeReviewCoverageSummary,
+};
 
 export const STARTER_PLUGINS: PluginItem[] = [
   {
