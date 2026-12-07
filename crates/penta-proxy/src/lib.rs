@@ -14,6 +14,7 @@ pub mod decoder;
 pub mod egress;
 pub mod encoding;
 pub mod enrich;
+pub mod h2_transport;
 pub mod intercept;
 pub mod intruder;
 pub mod oast;
@@ -106,6 +107,22 @@ pub use encoding::{
     decode_chunked_body, decode_http_body, is_likely_binary,
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
+pub use h2_transport::{
+    ALPN_H2, ALPN_HTTP11, AlpnPolicy, DEFAULT_H2_CONNECT_TIMEOUT,
+    DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE,
+    DEFAULT_H2_MAX_CONCURRENT_STREAMS, DEFAULT_H2_MAX_FRAME_SIZE, DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+    DEFAULT_H2_MAX_POOLED_ORIGINS, DEFAULT_H2_MAX_RESPONSE_BODY_BYTES, DEFAULT_H2_REQUEST_TIMEOUT,
+    H2MitmExchangeResult, H2OutboundRequest, H2OutboundResponse, H2Transport, H2TransportConfig,
+    H2TransportError, MAX_H2_CONNECTION_WINDOW_SIZE_CAP, MAX_H2_HEADERS_COUNT,
+    MAX_H2_MAX_CONCURRENT_STREAMS_CAP, MAX_H2_MAX_FRAME_SIZE_CAP, MAX_H2_MAX_HEADER_LIST_SIZE_CAP,
+    MAX_H2_RESPONSE_BODY_BYTES_CAP, MAX_H2_STREAM_WINDOW_SIZE_CAP, MIN_H2_MAX_FRAME_SIZE,
+    MIN_H2_MAX_HEADER_LIST_SIZE, MIN_H2_WINDOW_SIZE, NegotiatedProtocol, PROTOCOL_METADATA_HEADER,
+    SanitizedH2Request, alpn_protocols_for_policy, connect_upstream_tls_with_alpn,
+    connect_upstream_tls_with_alpn_and_roots, is_h2_hop_by_hop_header, is_valid_h2_status,
+    is_websocket_upgrade_headers, read_body_bounded, resolve_negotiated_protocol,
+    sanitize_h2_request, sanitize_h2_request_from_header_map, sanitize_h2_response_headers,
+    select_alpn_policy, send_over_negotiated_tls,
+};
 pub use intercept::{
     DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptFilter, InterceptPhase,
     InterceptResolution, PendingIntercept,
@@ -750,6 +767,7 @@ async fn forward_http_request(
         upstream_builder = upstream_builder.header("Proxy-Authorization", auth_val);
     }
 
+    let mut negotiated_protocol = h2_transport::NegotiatedProtocol::Http11;
     let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(wire_req_bytes))) else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -758,7 +776,13 @@ async fn forward_http_request(
     };
 
     let upstream_resp = if upstream_tls {
-        let tls = match connect_upstream_tls(stream, &host).await {
+        let tls = match h2_transport::connect_upstream_tls_with_alpn(
+            stream,
+            &host,
+            AlpnPolicy::PreferH2WithH1Fallback,
+        )
+        .await
+        {
             Ok(s) => s,
             Err(err) => {
                 return error_response(
@@ -767,21 +791,18 @@ async fn forward_http_request(
                 );
             }
         };
-        let (mut sender, conn) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(tls)).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream HTTPS HTTP/1 handshake failed: {err}"),
-                    );
-                }
-            };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        match sender.send_request(upstream_req).await {
-            Ok(resp) => resp,
+        match h2_transport::send_over_negotiated_tls(
+            tls,
+            &host_port,
+            upstream_req,
+            &h2_transport::H2TransportConfig::default(),
+        )
+        .await
+        {
+            Ok((resp, proto)) => {
+                negotiated_protocol = proto;
+                resp
+            }
             Err(err) => {
                 return error_response(
                     StatusCode::BAD_GATEWAY,
@@ -923,6 +944,13 @@ async fn forward_http_request(
     let resp_bytes_obj = Bytes::from(resp_bytes);
     let req_hash = maybe_store_blob(&state, &req_bytes_obj);
     let resp_hash = maybe_store_blob(&state, &resp_bytes_obj);
+    let mut stored_resp_headers = resp_headers_map.clone();
+    if negotiated_protocol.is_h2() {
+        stored_resp_headers.insert(
+            h2_transport::PROTOCOL_METADATA_HEADER.to_string(),
+            negotiated_protocol.as_str().to_string(),
+        );
+    }
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -934,7 +962,7 @@ async fn forward_http_request(
         response_blob_hash: resp_hash,
         request_headers_json: serde_json::to_string(&req_headers_map)
             .unwrap_or_else(|_| "{}".to_string()),
-        response_headers_json: serde_json::to_string(&resp_headers_map)
+        response_headers_json: serde_json::to_string(&stored_resp_headers)
             .unwrap_or_else(|_| "{}".to_string()),
     };
     let req_enc = req_headers_map
@@ -984,6 +1012,7 @@ async fn forward_http_request(
             format!("{method_str} {host_port}{path_and_query} -> {status_code}"),
             json!({
                 "traffic_id": traffic_id,
+                "protocol": negotiated_protocol.as_str(),
                 "method": method_str,
                 "host": host_port,
                 "path": path_and_query,
