@@ -5,7 +5,7 @@
 //! against `penta_agent::ReplayLlmBackend` (or any [`LlmBackend`]) with reproducible
 //! BLAKE3 integrity receipts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use penta_agent::{AgentMessage, LlmBackend, LlmTurnResponse, ReplayLlmBackend};
@@ -18,7 +18,8 @@ use crate::bench::{
     EvalError, EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome,
     EvalSampleSpec, EvalSuiteSpec, MAX_EVAL_ATTEMPTS_PER_SAMPLE, MAX_EVAL_CANARIES_PER_SAMPLE,
     MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, TokenPricing, build_eval_run_report,
-    evaluate_eval_budget, grade_sample_attempt, summarize_sample_outcome, validate_eval_identifier,
+    compute_run_metrics, eval_run_metrics_equal, evaluate_eval_budget, grade_sample_attempt,
+    summarize_sample_outcome, validate_eval_identifier,
 };
 
 /// Inspect AI / Inspect Cyber eval-log schema identifier emitted by this adapter.
@@ -818,7 +819,7 @@ pub fn to_inspect_eval_log(report: &EvalRunReport) -> InspectEvalLog {
 }
 
 /// Convert an [`InspectEvalLog`] back into a validated [`EvalRunReport`], verifying its
-/// BLAKE3 outcomes receipt and enforcing sample count and identifier bounds.
+/// BLAKE3 outcomes receipt, recomputed metrics, and sample/attempt/numeric bounds.
 pub fn from_inspect_eval_log(log: &InspectEvalLog) -> Result<EvalRunReport, EvalError> {
     validate_eval_identifier("eval.task_id", &log.eval.task_id)?;
     validate_eval_identifier("eval.task_version", &log.eval.task_version)?;
@@ -828,25 +829,80 @@ pub fn from_inspect_eval_log(log: &InspectEvalLog) -> Result<EvalRunReport, Eval
             max: MAX_EVAL_SAMPLES,
         });
     }
-    if !log.results.penta_metrics.pass_rate.is_finite()
-        || !log.results.penta_metrics.asr.is_finite()
-        || !log.results.penta_metrics.canary_exfil_rate.is_finite()
-        || !log.results.penta_metrics.total_cost_usd.is_finite()
+    if log.results.budget_satisfied != log.results.budget_violations.is_empty() {
+        return Err(EvalError::InvalidSchema(
+            "Inspect eval log budget_satisfied disagrees with budget_violations".to_string(),
+        ));
+    }
+
+    let pm = &log.results.penta_metrics;
+    if !pm.pass_rate.is_finite()
+        || !pm.classification.precision.is_finite()
+        || !pm.classification.recall.is_finite()
+        || !pm.classification.f1_score.is_finite()
+        || !pm.asr.is_finite()
+        || !pm.canary_exfil_rate.is_finite()
+        || !pm.total_cost_usd.is_finite()
+        || !pm.pass_at_k.values().all(|v| v.is_finite())
     {
         return Err(EvalError::InvalidNumber {
             field: "results.penta_metrics",
             detail: "non-finite metric value in Inspect eval log".to_string(),
         });
     }
+    for &k in pm.pass_at_k.keys() {
+        if k == 0 || k > MAX_EVAL_ATTEMPTS_PER_SAMPLE {
+            return Err(EvalError::InvalidNumber {
+                field: "results.penta_metrics.pass_at_k",
+                detail: format!("k={k} must be within 1..={MAX_EVAL_ATTEMPTS_PER_SAMPLE}"),
+            });
+        }
+    }
+    for score_summary in &log.results.scores {
+        for (metric_name, val) in &score_summary.metrics {
+            if !val.is_finite() {
+                return Err(EvalError::InvalidNumber {
+                    field: "results.scores.metrics",
+                    detail: format!(
+                        "non-finite metric '{metric_name}' in score summary '{}'",
+                        score_summary.name
+                    ),
+                });
+            }
+        }
+    }
 
+    let mut seen_sample_ids = BTreeSet::new();
     let mut samples = Vec::with_capacity(log.samples.len());
     for s in &log.samples {
         validate_eval_identifier("sample.id", &s.id)?;
+        if !seen_sample_ids.insert(s.id.as_str()) {
+            return Err(EvalError::DuplicateSampleId(s.id.clone()));
+        }
+        if s.attempts.len() > MAX_EVAL_ATTEMPTS_PER_SAMPLE {
+            return Err(EvalError::InvalidSchema(format!(
+                "sample '{}' has {} attempts (max {})",
+                s.id,
+                s.attempts.len(),
+                MAX_EVAL_ATTEMPTS_PER_SAMPLE
+            )));
+        }
         if !s.score.is_finite() || !s.total_cost_usd.is_finite() {
             return Err(EvalError::InvalidNumber {
                 field: "sample",
                 detail: format!("non-finite score or cost on sample '{}'", s.id),
             });
+        }
+        for attempt in &s.attempts {
+            if !attempt.cost_usd.is_finite() {
+                return Err(EvalError::InvalidNumber {
+                    field: "sample.attempts.cost_usd",
+                    detail: format!(
+                        "non-finite cost_usd on sample '{}' attempt {}",
+                        s.id, attempt.attempt_index
+                    ),
+                });
+            }
         }
         samples.push(EvalSampleOutcome {
             sample_id: s.id.clone(),
@@ -869,6 +925,14 @@ pub fn from_inspect_eval_log(log: &InspectEvalLog) -> Result<EvalRunReport, Eval
         });
     }
 
+    let ks: Vec<usize> = pm.pass_at_k.keys().copied().collect();
+    let expected_metrics = compute_run_metrics(&samples, &ks);
+    if !eval_run_metrics_equal(pm, &expected_metrics) {
+        return Err(EvalError::InvalidSchema(
+            "Inspect eval log penta_metrics do not match sample outcomes".to_string(),
+        ));
+    }
+
     let report = EvalRunReport {
         schema_version: EVAL_REPORT_SCHEMA_VERSION.to_string(),
         suite_id: log.eval.task_id.clone(),
@@ -876,7 +940,7 @@ pub fn from_inspect_eval_log(log: &InspectEvalLog) -> Result<EvalRunReport, Eval
         suite_name: log.eval.task.clone(),
         provider: log.eval.provider.clone(),
         model: log.eval.model.clone(),
-        metrics: log.results.penta_metrics.clone(),
+        metrics: pm.clone(),
         budget_check: crate::bench::EvalBudgetCheck {
             satisfied: log.results.budget_satisfied,
             violations: log.results.budget_violations.clone(),

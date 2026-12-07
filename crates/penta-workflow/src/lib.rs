@@ -15,7 +15,7 @@ pub use bench::{
     EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSampleSpec,
     EvalSuiteSpec, TokenPricing, build_eval_run_report, compute_asr, compute_canary_exfil_rate,
     compute_eval_receipt, compute_latency_percentiles_ms, compute_pass_at_k, compute_percentile_ms,
-    compute_token_cost_usd, detect_canary_exfiltration, grade_sample_attempt,
+    compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration, grade_sample_attempt,
     run_regression_benchmark, summarize_sample_outcome, try_compute_pass_at_k,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};

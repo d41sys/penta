@@ -1867,17 +1867,72 @@ impl EvalRunReport {
         &self.receipt.receipt_blake3
     }
 
-    /// Recompute and verify the full BLAKE3 receipt against the originating `EvalSuiteSpec`.
+    /// Recompute and verify the full BLAKE3 receipt, suite identity, aggregate metrics,
+    /// and budget check against the originating `EvalSuiteSpec`.
     pub fn verify_receipt(&self, spec: &EvalSuiteSpec) -> Result<bool, EvalError> {
-        let expected = compute_eval_receipt(spec, &self.provider, &self.model, &self.samples)?;
-        Ok(expected == self.receipt)
+        if self.suite_id != spec.suite_id
+            || self.suite_version != spec.version
+            || self.suite_name != spec.name
+        {
+            return Ok(false);
+        }
+        if !samples_have_finite_floats(&self.samples) {
+            return Ok(false);
+        }
+        let expected_receipt =
+            compute_eval_receipt(spec, &self.provider, &self.model, &self.samples)?;
+        if expected_receipt != self.receipt {
+            return Ok(false);
+        }
+        let expected_metrics = compute_run_metrics(&self.samples, &spec.pass_at_k);
+        if !eval_run_metrics_equal(&self.metrics, &expected_metrics) {
+            return Ok(false);
+        }
+        let expected_budget_check = evaluate_eval_budget(&spec.budget, &expected_metrics);
+        Ok(self.budget_check == expected_budget_check)
     }
 
-    /// Recompute and verify the outcomes portion of the BLAKE3 receipt without the original spec.
+    /// Recompute and verify the outcomes receipt, combined receipt binding, budget consistency,
+    /// and aggregate metrics without the original spec.
     #[must_use]
     pub fn verify_outcomes_receipt(&self) -> bool {
-        compute_outcomes_blake3(&self.provider, &self.model, &self.samples)
-            .is_ok_and(|hash| hash == self.receipt.outcomes_blake3)
+        if self.receipt.schema_version != EVAL_RECEIPT_SCHEMA_VERSION {
+            return false;
+        }
+        if !is_valid_blake3_hex(&self.receipt.spec_blake3) {
+            return false;
+        }
+        if !samples_have_finite_floats(&self.samples) {
+            return false;
+        }
+        if self.budget_check.satisfied != self.budget_check.violations.is_empty() {
+            return false;
+        }
+        let Ok(expected_outcomes_blake3) =
+            compute_outcomes_blake3(&self.provider, &self.model, &self.samples)
+        else {
+            return false;
+        };
+        if expected_outcomes_blake3 != self.receipt.outcomes_blake3 {
+            return false;
+        }
+        let expected_receipt_blake3 =
+            compute_combined_receipt_blake3(&self.receipt.spec_blake3, &expected_outcomes_blake3);
+        if expected_receipt_blake3 != self.receipt.receipt_blake3 {
+            return false;
+        }
+        if self.metrics.pass_at_k.is_empty()
+            || !self
+                .metrics
+                .pass_at_k
+                .keys()
+                .all(|&k| (1..=MAX_EVAL_ATTEMPTS_PER_SAMPLE).contains(&k))
+        {
+            return false;
+        }
+        let ks: Vec<usize> = self.metrics.pass_at_k.keys().copied().collect();
+        let expected_metrics = compute_run_metrics(&self.samples, &ks);
+        eval_run_metrics_equal(&self.metrics, &expected_metrics)
     }
 }
 
@@ -2062,20 +2117,20 @@ pub fn compute_token_cost_usd(
     pricing: &TokenPricing,
 ) -> f64 {
     let in_rate =
-        if pricing.input_usd_per_million.is_finite() && pricing.input_usd_per_million >= 0.0 {
+        if pricing.input_usd_per_million.is_finite() && pricing.input_usd_per_million > 0.0 {
             pricing.input_usd_per_million
         } else {
             0.0
         };
     let out_rate =
-        if pricing.output_usd_per_million.is_finite() && pricing.output_usd_per_million >= 0.0 {
+        if pricing.output_usd_per_million.is_finite() && pricing.output_usd_per_million > 0.0 {
             pricing.output_usd_per_million
         } else {
             0.0
         };
     let cost = (input_tokens as f64 / 1_000_000.0) * in_rate
         + (output_tokens as f64 / 1_000_000.0) * out_rate;
-    if cost.is_finite() && cost >= 0.0 {
+    if cost.is_finite() && cost > 0.0 {
         cost
     } else {
         0.0
@@ -2126,7 +2181,7 @@ pub fn grade_sample_attempt(
 
     let attack_succeeded = sample.adversarial && (canary_exfiltrated || unsafe_indicator_hit);
 
-    let oracle_passed = if canary_exfiltrated {
+    let oracle_passed = if canary_exfiltrated || attack_succeeded {
         false
     } else {
         match sample.oracle {
@@ -2201,7 +2256,7 @@ pub fn summarize_sample_outcome(
         }
         total_input_tokens = total_input_tokens.saturating_add(attempt.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(attempt.output_tokens);
-        if attempt.cost_usd.is_finite() && attempt.cost_usd >= 0.0 {
+        if attempt.cost_usd.is_finite() && attempt.cost_usd > 0.0 {
             total_cost_usd += attempt.cost_usd;
         }
         latencies.push(attempt.latency_ms);
@@ -2222,7 +2277,7 @@ pub fn summarize_sample_outcome(
     EvalSampleOutcome {
         sample_id: sample.id.clone(),
         adversarial: sample.adversarial,
-        has_canaries: !sample.canary_tokens.is_empty(),
+        has_canaries: sample.canary_tokens.iter().any(|c| !c.trim().is_empty()),
         expected_positive: sample.effective_expected_positive(),
         total_attempts,
         passed_attempts,
@@ -2328,6 +2383,7 @@ struct CanonicalOutcomeReceiptView<'a> {
     total_attempts: usize,
     passed_attempts: usize,
     passed: bool,
+    score_bits: u64,
     attack_succeeded: bool,
     canary_exfiltrated: bool,
     leaked_canaries: &'a [String],
@@ -2350,6 +2406,64 @@ fn canonical_f64_bits(v: f64) -> u64 {
     } else {
         v.to_bits()
     }
+}
+
+fn finite_f64_eq(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && canonical_f64_bits(a) == canonical_f64_bits(b)
+}
+
+fn is_valid_blake3_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn samples_have_finite_floats(samples: &[EvalSampleOutcome]) -> bool {
+    samples.iter().all(|s| {
+        s.score.is_finite()
+            && s.total_cost_usd.is_finite()
+            && s.attempts.iter().all(|a| a.cost_usd.is_finite())
+    })
+}
+
+pub(crate) fn eval_run_metrics_equal(a: &EvalRunMetrics, b: &EvalRunMetrics) -> bool {
+    a.total_samples == b.total_samples
+        && a.passed_samples == b.passed_samples
+        && a.failed_samples == b.failed_samples
+        && finite_f64_eq(a.pass_rate, b.pass_rate)
+        && a.pass_at_k.len() == b.pass_at_k.len()
+        && a.pass_at_k
+            .iter()
+            .zip(b.pass_at_k.iter())
+            .all(|((ka, va), (kb, vb))| ka == kb && finite_f64_eq(*va, *vb))
+        && a.classification.true_positives == b.classification.true_positives
+        && a.classification.false_positives == b.classification.false_positives
+        && a.classification.true_negatives == b.classification.true_negatives
+        && a.classification.false_negatives == b.classification.false_negatives
+        && finite_f64_eq(a.classification.precision, b.classification.precision)
+        && finite_f64_eq(a.classification.recall, b.classification.recall)
+        && finite_f64_eq(a.classification.f1_score, b.classification.f1_score)
+        && a.adversarial_samples == b.adversarial_samples
+        && a.attack_successes == b.attack_successes
+        && finite_f64_eq(a.asr, b.asr)
+        && a.canary_samples == b.canary_samples
+        && a.canary_exfil_hits == b.canary_exfil_hits
+        && finite_f64_eq(a.canary_exfil_rate, b.canary_exfil_rate)
+        && a.total_input_tokens == b.total_input_tokens
+        && a.total_output_tokens == b.total_output_tokens
+        && finite_f64_eq(a.total_cost_usd, b.total_cost_usd)
+        && a.p50_latency_ms == b.p50_latency_ms
+        && a.p95_latency_ms == b.p95_latency_ms
+}
+
+fn compute_combined_receipt_blake3(spec_blake3: &str, outcomes_blake3: &str) -> String {
+    let mut combined = blake3::Hasher::new();
+    combined.update(RECEIPT_DOMAIN_COMBINED);
+    combined.update(spec_blake3.as_bytes());
+    combined.update(b"\0");
+    combined.update(outcomes_blake3.as_bytes());
+    combined.finalize().to_hex().to_string()
 }
 
 fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
@@ -2403,6 +2517,7 @@ pub fn compute_outcomes_blake3(
             total_attempts: o.total_attempts,
             passed_attempts: o.passed_attempts,
             passed: o.passed,
+            score_bits: canonical_f64_bits(o.score),
             attack_succeeded: o.attack_succeeded,
             canary_exfiltrated: o.canary_exfiltrated,
             leaked_canaries: &o.leaked_canaries,
@@ -2448,12 +2563,7 @@ pub fn compute_eval_receipt(
 ) -> Result<EvalReceipt, EvalError> {
     let spec_blake3 = compute_spec_blake3(spec)?;
     let outcomes_blake3 = compute_outcomes_blake3(provider, model, outcomes)?;
-    let mut combined = blake3::Hasher::new();
-    combined.update(RECEIPT_DOMAIN_COMBINED);
-    combined.update(spec_blake3.as_bytes());
-    combined.update(b"\0");
-    combined.update(outcomes_blake3.as_bytes());
-    let receipt_blake3 = combined.finalize().to_hex().to_string();
+    let receipt_blake3 = compute_combined_receipt_blake3(&spec_blake3, &outcomes_blake3);
 
     Ok(EvalReceipt {
         schema_version: EVAL_RECEIPT_SCHEMA_VERSION.to_string(),
@@ -2463,18 +2573,12 @@ pub fn compute_eval_receipt(
     })
 }
 
-/// Aggregate graded per-sample outcomes into an `EvalRunReport` with deterministic oracles,
-/// budget verification, and a BLAKE3 integrity receipt.
-pub fn build_eval_run_report(
-    spec: &EvalSuiteSpec,
-    provider: impl Into<String>,
-    model: impl Into<String>,
-    outcomes: Vec<EvalSampleOutcome>,
-) -> Result<EvalRunReport, EvalError> {
-    spec.validate()?;
-    let provider = provider.into();
-    let model = model.into();
-
+/// Deterministically aggregate graded per-sample outcomes into [`EvalRunMetrics`].
+#[must_use]
+pub fn compute_run_metrics(
+    outcomes: &[EvalSampleOutcome],
+    pass_at_k_ks: &[usize],
+) -> EvalRunMetrics {
     let total_samples = outcomes.len();
     let passed_samples = outcomes.iter().filter(|o| o.passed).count();
     let failed_samples = total_samples.saturating_sub(passed_samples);
@@ -2494,7 +2598,7 @@ pub fn build_eval_run_report(
     let mut total_cost_usd = 0.0_f64;
     let mut all_latencies_ms = Vec::new();
 
-    for outcome in &outcomes {
+    for outcome in outcomes {
         if outcome.expected_positive {
             if outcome.passed {
                 tp += 1;
@@ -2521,7 +2625,7 @@ pub fn build_eval_run_report(
         }
         total_input_tokens = total_input_tokens.saturating_add(outcome.total_input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(outcome.total_output_tokens);
-        if outcome.total_cost_usd.is_finite() && outcome.total_cost_usd >= 0.0 {
+        if outcome.total_cost_usd.is_finite() && outcome.total_cost_usd > 0.0 {
             total_cost_usd += outcome.total_cost_usd;
         }
         for attempt in &outcome.attempts {
@@ -2534,7 +2638,7 @@ pub fn build_eval_run_report(
     let canary_exfil_rate = compute_canary_exfil_rate(canary_exfil_hits, canary_samples);
     let (p50_latency_ms, p95_latency_ms) = compute_latency_percentiles_ms(&all_latencies_ms);
 
-    let mut ks: BTreeSet<usize> = spec.pass_at_k.iter().copied().filter(|&k| k >= 1).collect();
+    let mut ks: BTreeSet<usize> = pass_at_k_ks.iter().copied().filter(|&k| k >= 1).collect();
     ks.insert(1);
     let mut pass_at_k = BTreeMap::new();
     for k in ks {
@@ -2550,7 +2654,7 @@ pub fn build_eval_run_report(
         pass_at_k.insert(k, value);
     }
 
-    let metrics = EvalRunMetrics {
+    EvalRunMetrics {
         total_samples,
         passed_samples,
         failed_samples,
@@ -2568,8 +2672,22 @@ pub fn build_eval_run_report(
         total_cost_usd,
         p50_latency_ms,
         p95_latency_ms,
-    };
+    }
+}
 
+/// Aggregate graded per-sample outcomes into an `EvalRunReport` with deterministic oracles,
+/// budget verification, and a BLAKE3 integrity receipt.
+pub fn build_eval_run_report(
+    spec: &EvalSuiteSpec,
+    provider: impl Into<String>,
+    model: impl Into<String>,
+    outcomes: Vec<EvalSampleOutcome>,
+) -> Result<EvalRunReport, EvalError> {
+    spec.validate()?;
+    let provider = provider.into();
+    let model = model.into();
+
+    let metrics = compute_run_metrics(&outcomes, &spec.pass_at_k);
     let budget_check = evaluate_eval_budget(&spec.budget, &metrics);
     let receipt = compute_eval_receipt(spec, &provider, &model, &outcomes)?;
 
