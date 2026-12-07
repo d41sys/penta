@@ -15,6 +15,7 @@ hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+p12-keystore = "0.4"
 penta-core = { path = "../penta-core" }
 penta-policy = { path = "../penta-policy" }
 penta-protect = { path = "../penta-protect" }
@@ -31,6 +32,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

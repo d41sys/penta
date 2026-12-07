@@ -27,6 +27,7 @@ pub mod socks5;
 pub mod suite;
 pub mod templates;
 pub mod websocket;
+pub mod wordlists;
 pub mod ws_workbench;
 
 use std::collections::BTreeMap;
@@ -76,7 +77,10 @@ pub use audit_config::{
     action_risk_for_method, apply_payload_relocation, is_forbidden_hop_by_hop_header,
     validate_custom_header_name,
 };
-pub use ca::{CaError, WorkspaceCa};
+pub use ca::{
+    CaError, ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN,
+    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, UpstreamTlsConfig, WorkspaceCa,
+};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
 pub use crawler::{
@@ -129,7 +133,7 @@ pub use race::{
 pub use replay::{
     ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay,
     replay_request, replay_request_with_vault, replay_traffic_by_id, replay_with_options,
-    replay_with_pipeline,
+    replay_with_pipeline, replay_with_tls,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -160,6 +164,11 @@ pub use templates::{
 pub use websocket::{
     DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES, ParsedWsFrame, WsDecodeError,
     WsFrameDecoder, persist_ws_frame,
+};
+pub use wordlists::{
+    MAX_LAYER0_WORDLIST_BYTES, Wordlist, WordlistCategory, WordlistMetadata, all_wordlists,
+    deduplicated_entries, get_wordlist, list_wordlist_metadata, total_embedded_bytes,
+    wordlists_by_category,
 };
 pub use ws_workbench::{
     DEFAULT_WS_TIMEOUT_MS, MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, MAX_WS_JSON_DEPTH,
@@ -214,26 +223,34 @@ pub async fn connect_upstream_tls(
     tcp: TcpStream,
     host: &str,
 ) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::other(e.to_string()))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name = ServerName::try_from(host.to_string())
+    connect_upstream_tls_with_config(tcp, host, &UpstreamTlsConfig::default()).await
+}
+
+/// Establish a rustls TLS client stream with optional mTLS client certificate and extra trusted CAs.
+pub async fn connect_upstream_tls_with_config(
+    tcp: TcpStream,
+    host: &str,
+    tls_config: &UpstreamTlsConfig,
+) -> Result<TlsStream<TcpStream>, std::io::Error> {
+    let config = tls_config
+        .build_rustls_client_config()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let connector = TlsConnector::from(config);
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let server_name = ServerName::try_from(clean_host.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     connector.connect(server_name, tcp).await
 }
 
-/// Optional runtime controls and vault broker attached when launching a local proxy server.
+/// Optional runtime controls, mTLS identity, and vault broker attached when launching a local proxy server.
 #[derive(Debug, Default)]
 pub struct ProxyStartOptions {
     pub vault_broker: Option<AgentVaultBroker>,
     pub pipeline: ProxyPipelineControls,
+    pub upstream_tls: UpstreamTlsConfig,
 }
 
 impl ProxyStartOptions {
@@ -246,6 +263,12 @@ impl ProxyStartOptions {
     #[must_use]
     pub fn with_pipeline(mut self, pipeline: ProxyPipelineControls) -> Self {
         self.pipeline = pipeline;
+        self
+    }
+
+    #[must_use]
+    pub fn with_upstream_tls(mut self, upstream_tls: UpstreamTlsConfig) -> Self {
+        self.upstream_tls = upstream_tls;
         self
     }
 }
@@ -263,6 +286,7 @@ struct ProxyState {
     intercept: InterceptController,
     vault_broker: Option<AgentVaultBroker>,
     pipeline: ProxyPipelineControls,
+    upstream_tls: UpstreamTlsConfig,
 }
 
 /// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
@@ -330,6 +354,7 @@ pub async fn start_proxy_with_vault(
         ProxyStartOptions {
             vault_broker,
             pipeline: ProxyPipelineControls::default(),
+            upstream_tls: UpstreamTlsConfig::default(),
         },
     )
     .await
@@ -355,6 +380,7 @@ pub async fn start_proxy_with_pipeline(
         ProxyStartOptions {
             vault_broker: None,
             pipeline,
+            upstream_tls: UpstreamTlsConfig::default(),
         },
     )
     .await
@@ -399,6 +425,7 @@ pub async fn start_proxy_with_options(
         intercept: intercept.clone(),
         vault_broker: options.vault_broker,
         pipeline: pipeline.clone(),
+        upstream_tls: options.upstream_tls,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -758,7 +785,7 @@ async fn forward_http_request(
     };
 
     let upstream_resp = if upstream_tls {
-        let tls = match connect_upstream_tls(stream, &host).await {
+        let tls = match connect_upstream_tls_with_config(stream, &host, &state.upstream_tls).await {
             Ok(s) => s,
             Err(err) => {
                 return error_response(
@@ -1073,7 +1100,7 @@ async fn handle_websocket_upgrade(
     raw_handshake.push_str("\r\n");
 
     if upstream_tls {
-        let Ok(tls) = connect_upstream_tls(tcp, host).await else {
+        let Ok(tls) = connect_upstream_tls_with_config(tcp, host, &state.upstream_tls).await else {
             return error_response(StatusCode::BAD_GATEWAY, "websocket TLS connect failed");
         };
         complete_ws_tunnel(
