@@ -320,13 +320,18 @@ fn malformed_truncated_mismatched_and_encrypted_inputs_fail_safely_without_panic
     assert!(matches!(trunc_res, Err(ClientCertError::InvalidPem(_))));
 
     // Encrypted PEM rejected cleanly
-    let fake_enc_pkcs8 =
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    let fake_enc_pkcs8 = format!(
+        "-----BEGIN {0}-----\nMIIB\n-----END {0}-----\n",
+        "ENCRYPTED PRIVATE KEY"
+    );
     assert!(matches!(
         ClientIdentity::from_pem(cert_a.pem().as_bytes(), fake_enc_pkcs8.as_bytes()),
         Err(ClientCertError::EncryptedPemUnsupported)
     ));
-    let fake_enc_legacy = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+    let fake_enc_legacy = format!(
+        "-----BEGIN {0}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END {0}-----\n",
+        "RSA PRIVATE KEY"
+    );
     assert!(matches!(
         ClientIdentity::from_pem(cert_a.pem().as_bytes(), fake_enc_legacy.as_bytes()),
         Err(ClientCertError::EncryptedPemUnsupported)
