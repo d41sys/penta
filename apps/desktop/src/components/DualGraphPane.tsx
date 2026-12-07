@@ -11,7 +11,7 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import type {
   AssetEnrichmentItem,
@@ -24,14 +24,56 @@ import type {
 import { CodeViewer } from "./CodeViewer";
 import {
   AddIcon,
+  LockKeyholeIcon,
   MagnifierIcon,
   Radar2Icon,
   RefreshIcon,
+  SendSquareIcon,
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+
+export interface RepeaterSeed {
+  method: string;
+  url: string;
+  body?: string;
+}
+
+export interface SiteMapPathNode {
+  segment: string;
+  fullPath: string;
+  url: string;
+  methods: string[];
+  findingCount: number;
+  endpointCount: number;
+  sampleBody?: string;
+  nodeIds: string[];
+  children: SiteMapPathNode[];
+}
+
+export interface SiteMapOriginGroup {
+  origin: string;
+  scheme: "http" | "https";
+  host: string;
+  tlsPadlock: boolean;
+  inScope: boolean;
+  methods: string[];
+  findingCount: number;
+  endpointCount: number;
+  children: SiteMapPathNode[];
+}
+
+interface ImportedApiEndpointItem {
+  method: string;
+  path: string;
+  url: string;
+  summary?: string;
+  sample_body?: string;
+}
+
+type DualGraphView = "asset" | "sitemap" | "exploration" | "hypotheses" | "import";
 
 interface Props {
   assetNodes: GraphNodeData[];
@@ -40,6 +82,568 @@ interface Props {
   explorationEdges: GraphEdgeData[];
   onRefreshGraphs: () => void;
   onOpenInRepeater?: (method: string, url: string) => void;
+  onSeedRepeater?: (seed: RepeaterSeed) => void;
+  initialView?: DualGraphView;
+}
+
+/**
+ * Build a normalized endpoint URL from a site-map host and path:
+ * - Preserves an existing `http://` or `https://` scheme (lowercased), defaulting to `http://`.
+ * - Trims trailing slashes on the host and ensures a single leading `/` on the path.
+ */
+export function buildSiteMapEndpointUrl(host: string, path: string): string {
+  const trimmedHost = host.trim().replace(/\/+$/, "");
+  const schemeMatch = /^(https?):\/\/(.*)$/i.exec(trimmedHost);
+  const normalizedHost = schemeMatch
+    ? `${(schemeMatch[1] ?? "http").toLowerCase()}://${schemeMatch[2] ?? ""}`
+    : `http://${trimmedHost}`;
+  const trimmedPath = path.trim();
+  const normalizedPath = `/${trimmedPath.replace(/^\/+/, "")}`;
+  return `${normalizedHost}${normalizedPath}`;
+}
+
+interface ParsedNodeMetadata {
+  url?: string;
+  host?: string;
+  path?: string;
+  method?: string;
+  methods: string[];
+  body?: string;
+  inScope?: boolean;
+  findingCount: number;
+  assetId?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readStringField(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function parseNodeMetadata(raw?: string): ParsedNodeMetadata {
+  const empty: ParsedNodeMetadata = { methods: [], findingCount: 0 };
+  if (!raw) {
+    return empty;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) {
+      return empty;
+    }
+    const methods: string[] = [];
+    const singleMethod = readStringField(parsed, ["method"]);
+    if (singleMethod) {
+      methods.push(singleMethod.toUpperCase());
+    }
+    if (Array.isArray(parsed.methods)) {
+      for (const m of parsed.methods) {
+        if (typeof m === "string" && m.trim().length > 0) {
+          methods.push(m.trim().toUpperCase());
+        }
+      }
+    }
+
+    let inScope: boolean | undefined;
+    if (typeof parsed.inScope === "boolean") {
+      inScope = parsed.inScope;
+    } else if (typeof parsed.in_scope === "boolean") {
+      inScope = parsed.in_scope;
+    } else if (typeof parsed.scope === "string") {
+      const lowered = parsed.scope.trim().toLowerCase();
+      if (lowered === "out_of_scope" || lowered === "out-of-scope" || lowered === "denied") {
+        inScope = false;
+      } else if (lowered === "in_scope" || lowered === "in-scope" || lowered === "allowed") {
+        inScope = true;
+      }
+    }
+
+    let findingCount = 0;
+    if (typeof parsed.findingCount === "number" && Number.isFinite(parsed.findingCount)) {
+      findingCount = Math.max(0, Math.floor(parsed.findingCount));
+    } else if (typeof parsed.finding_count === "number" && Number.isFinite(parsed.finding_count)) {
+      findingCount = Math.max(0, Math.floor(parsed.finding_count));
+    } else if (typeof parsed.findings === "number" && Number.isFinite(parsed.findings)) {
+      findingCount = Math.max(0, Math.floor(parsed.findings));
+    } else if (Array.isArray(parsed.findings)) {
+      findingCount = parsed.findings.length;
+    }
+
+    return {
+      url: readStringField(parsed, ["url", "target", "endpoint", "endpoint_url"]),
+      host: readStringField(parsed, ["host", "origin", "base_url", "baseUrl"]),
+      path: readStringField(parsed, ["path"]),
+      method: singleMethod?.toUpperCase(),
+      methods,
+      body: readStringField(parsed, ["sample_body", "sampleBody", "body"]),
+      inScope,
+      findingCount,
+      assetId: readStringField(parsed, ["assetId", "asset_id"]),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+interface ParsedOriginParts {
+  scheme: "http" | "https";
+  host: string;
+  origin: string;
+  tlsPadlock: boolean;
+  pathname: string;
+  search: string;
+}
+
+function restoreTemplateBraces(value: string): string {
+  return value.replace(/%7B/gi, "{").replace(/%7D/gi, "}");
+}
+
+function parseUrlOrOrigin(raw: string): ParsedOriginParts | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("/")) {
+    return null;
+  }
+  const hasScheme = /^https?:\/\//i.test(trimmed);
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    const scheme = parsed.protocol === "https:" ? "https" : "http";
+    const host = parsed.host.toLowerCase();
+    if (!host) {
+      return null;
+    }
+    return {
+      scheme,
+      host,
+      origin: `${scheme}://${host}`,
+      tlsPadlock: scheme === "https",
+      pathname: restoreTemplateBraces(parsed.pathname || "/"),
+      search: restoreTemplateBraces(parsed.search || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function splitPathSegments(rawPath: string): { segments: string[]; cleanPath: string } {
+  const withoutHash = rawPath.split("#")[0] ?? rawPath;
+  const withoutQuery = withoutHash.split("?")[0] ?? withoutHash;
+  const trimmed = withoutQuery.trim();
+  const normalized = `/${trimmed.replace(/^\/+/, "")}`;
+  const rawSegments = normalized.split("/").filter((seg) => seg.length > 0);
+  if (rawSegments.length === 0) {
+    return { segments: ["/"], cleanPath: "/" };
+  }
+  return {
+    segments: rawSegments,
+    cleanPath: `/${rawSegments.join("/")}`,
+  };
+}
+
+interface MutablePathNode {
+  segment: string;
+  fullPath: string;
+  url: string;
+  ownMethods: Set<string>;
+  ownFindingCount: number;
+  ownEndpointCount: number;
+  sampleBody?: string;
+  nodeIds: string[];
+  children: Map<string, MutablePathNode>;
+}
+
+interface MutableOriginGroup {
+  origin: string;
+  scheme: "http" | "https";
+  host: string;
+  tlsPadlock: boolean;
+  inScope: boolean;
+  ownFindingCount: number;
+  children: Map<string, MutablePathNode>;
+}
+
+function ensureOriginGroup(
+  origins: Map<string, MutableOriginGroup>,
+  parts: ParsedOriginParts,
+  inScope?: boolean,
+): MutableOriginGroup {
+  const existing = origins.get(parts.origin);
+  if (existing) {
+    if (inScope === false) {
+      existing.inScope = false;
+    }
+    return existing;
+  }
+  const created: MutableOriginGroup = {
+    origin: parts.origin,
+    scheme: parts.scheme,
+    host: parts.host,
+    tlsPadlock: parts.tlsPadlock,
+    inScope: inScope ?? true,
+    ownFindingCount: 0,
+    children: new Map(),
+  };
+  origins.set(parts.origin, created);
+  return created;
+}
+
+function insertPathSegments(
+  originGroup: MutableOriginGroup,
+  segments: string[],
+  leafUrl: string,
+): MutablePathNode {
+  let map = originGroup.children;
+  let current: MutablePathNode | null = null;
+  const prefix: string[] = [];
+
+  for (const segment of segments) {
+    const fullPath = segment === "/" ? "/" : `/${[...prefix, segment].join("/")}`;
+    if (segment !== "/") {
+      prefix.push(segment);
+    }
+    let child = map.get(segment);
+    if (!child) {
+      child = {
+        segment,
+        fullPath,
+        url: `${originGroup.origin}${fullPath}`,
+        ownMethods: new Set(),
+        ownFindingCount: 0,
+        ownEndpointCount: 0,
+        nodeIds: [],
+        children: new Map(),
+      };
+      map.set(segment, child);
+    }
+    current = child;
+    map = child.children;
+  }
+
+  if (!current) {
+    return insertPathSegments(originGroup, ["/"], leafUrl);
+  }
+  current.url = leafUrl;
+  return current;
+}
+
+function finalizePathNode(node: MutablePathNode): SiteMapPathNode {
+  const children = Array.from(node.children.values())
+    .sort((a, b) => a.segment.localeCompare(b.segment))
+    .map(finalizePathNode);
+
+  const methodSet = new Set(node.ownMethods);
+  let findingCount = node.ownFindingCount;
+  let endpointCount = node.ownEndpointCount;
+  for (const child of children) {
+    for (const m of child.methods) {
+      methodSet.add(m);
+    }
+    findingCount += child.findingCount;
+    endpointCount += child.endpointCount;
+  }
+
+  return {
+    segment: node.segment,
+    fullPath: node.fullPath,
+    url: node.url,
+    methods: Array.from(methodSet).sort((a, b) => a.localeCompare(b)),
+    findingCount,
+    endpointCount,
+    sampleBody: node.sampleBody,
+    nodeIds: node.nodeIds,
+    children,
+  };
+}
+
+const HTTP_METHOD_PREFIX_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+(.+)$/i;
+
+/**
+ * Group asset and endpoint graph nodes deterministically by origin
+ * (`scheme`, `host`, `tlsPadlock`, `inScope`) and nested URL path segments
+ * with rolled-up HTTP method lists and finding counts.
+ */
+export function buildHierarchicalSiteMap(nodes: GraphNodeData[]): SiteMapOriginGroup[] {
+  const origins = new Map<string, MutableOriginGroup>();
+  let defaultOrigin: ParsedOriginParts | null = null;
+  const nodeIdTargets = new Map<
+    string,
+    { origin: ParsedOriginParts; segments: string[]; url: string }
+  >();
+
+  const parsedEntries = nodes.map((node) => ({
+    node,
+    kind: node.kind.trim().toUpperCase(),
+    meta: parseNodeMetadata(node.metadata),
+  }));
+
+  // Pass 1: register explicit origins.
+  for (const { node, kind, meta } of parsedEntries) {
+    if (kind !== "ORIGIN" && kind !== "HOST" && kind !== "DOMAIN") {
+      continue;
+    }
+    const rawOrigin = meta.url ?? meta.host ?? node.label;
+    const parts = parseUrlOrOrigin(rawOrigin);
+    if (!parts) {
+      continue;
+    }
+    const group = ensureOriginGroup(origins, parts, meta.inScope);
+    group.ownFindingCount += meta.findingCount;
+    if (!defaultOrigin) {
+      defaultOrigin = parts;
+    }
+  }
+
+  // Pass 2: insert endpoint/service URL paths into their origin's segment tree.
+  for (const { node, kind, meta } of parsedEntries) {
+    if (kind === "ORIGIN" || kind === "HOST" || kind === "DOMAIN" || kind === "FINDING") {
+      continue;
+    }
+    const methodMatch = HTTP_METHOD_PREFIX_RE.exec(node.label.trim());
+    const labelMethod = methodMatch?.[1]?.toUpperCase();
+    const labelRemainder = (methodMatch?.[2] ?? node.label).trim();
+
+    let resolvedOrigin: ParsedOriginParts | null = null;
+    let rawPath = meta.path ?? "";
+    let fullUrl = "";
+
+    const directUrlCandidate =
+      meta.url ?? (/^https?:\/\//i.test(labelRemainder) ? labelRemainder : undefined);
+    if (directUrlCandidate) {
+      const parsed = parseUrlOrOrigin(directUrlCandidate);
+      if (parsed) {
+        resolvedOrigin = parsed;
+        rawPath = `${parsed.pathname}${parsed.search}`;
+        fullUrl = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+      }
+    }
+
+    if (!resolvedOrigin) {
+      const hostCandidate = meta.host ? parseUrlOrOrigin(meta.host) : defaultOrigin;
+      if (hostCandidate && (rawPath.startsWith("/") || labelRemainder.startsWith("/"))) {
+        resolvedOrigin = hostCandidate;
+        rawPath = rawPath || labelRemainder;
+        fullUrl = buildSiteMapEndpointUrl(hostCandidate.origin, rawPath);
+      } else if (labelRemainder.startsWith("/")) {
+        const fallback = parseUrlOrOrigin("http://unassigned");
+        if (fallback) {
+          resolvedOrigin = fallback;
+          rawPath = labelRemainder;
+          fullUrl = buildSiteMapEndpointUrl(fallback.origin, rawPath);
+        }
+      }
+    }
+
+    if (!resolvedOrigin) {
+      continue;
+    }
+
+    const group = ensureOriginGroup(origins, resolvedOrigin, meta.inScope);
+    const { segments } = splitPathSegments(rawPath);
+    const leaf = insertPathSegments(group, segments, fullUrl);
+
+    const methods = new Set<string>(meta.methods);
+    if (labelMethod) {
+      methods.add(labelMethod);
+    }
+    if (methods.size === 0) {
+      methods.add("GET");
+    }
+    for (const m of methods) {
+      leaf.ownMethods.add(m);
+    }
+    leaf.ownEndpointCount += 1;
+    leaf.ownFindingCount += meta.findingCount;
+    leaf.nodeIds.push(node.id);
+    if (meta.body && !leaf.sampleBody) {
+      leaf.sampleBody = meta.body;
+    }
+
+    nodeIdTargets.set(node.id, { origin: resolvedOrigin, segments, url: fullUrl });
+  }
+
+  // Pass 3: attach finding nodes to their matching endpoint segment or origin.
+  for (const { node, kind, meta } of parsedEntries) {
+    if (kind !== "FINDING") {
+      continue;
+    }
+    const delta = meta.findingCount > 0 ? meta.findingCount : 1;
+
+    if (meta.assetId) {
+      const target = nodeIdTargets.get(meta.assetId);
+      if (target) {
+        const group = ensureOriginGroup(origins, target.origin, meta.inScope);
+        const leaf = insertPathSegments(group, target.segments, target.url);
+        leaf.ownFindingCount += delta;
+        continue;
+      }
+    }
+
+    const embeddedUrlMatch = /https?:\/\/[^\s)]+/i.exec(node.label);
+    const findingUrl = meta.url ?? embeddedUrlMatch?.[0];
+    if (findingUrl) {
+      const parsed = parseUrlOrOrigin(findingUrl);
+      if (parsed) {
+        const group = ensureOriginGroup(origins, parsed, meta.inScope);
+        const { segments } = splitPathSegments(`${parsed.pathname}${parsed.search}`);
+        const leaf = insertPathSegments(
+          group,
+          segments,
+          `${parsed.origin}${parsed.pathname}${parsed.search}`,
+        );
+        leaf.ownFindingCount += delta;
+        continue;
+      }
+    }
+
+    const embeddedPathMatch = /\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%{}-]+/.exec(node.label);
+    const findingPath = meta.path ?? embeddedPathMatch?.[0];
+    const targetOrigin = meta.host ? parseUrlOrOrigin(meta.host) : defaultOrigin;
+    if (targetOrigin) {
+      const group = ensureOriginGroup(origins, targetOrigin, meta.inScope);
+      if (findingPath) {
+        const { segments } = splitPathSegments(findingPath);
+        const leaf = insertPathSegments(
+          group,
+          segments,
+          buildSiteMapEndpointUrl(targetOrigin.origin, findingPath),
+        );
+        leaf.ownFindingCount += delta;
+      } else {
+        group.ownFindingCount += delta;
+      }
+    }
+  }
+
+  return Array.from(origins.values())
+    .map((group) => {
+      const children = Array.from(group.children.values())
+        .sort((a, b) => a.segment.localeCompare(b.segment))
+        .map(finalizePathNode);
+      const methodSet = new Set<string>();
+      let findingCount = group.ownFindingCount;
+      let endpointCount = 0;
+      for (const child of children) {
+        for (const m of child.methods) {
+          methodSet.add(m);
+        }
+        findingCount += child.findingCount;
+        endpointCount += child.endpointCount;
+      }
+      return {
+        origin: group.origin,
+        scheme: group.scheme,
+        host: group.host,
+        tlsPadlock: group.tlsPadlock,
+        inScope: group.inScope,
+        methods: Array.from(methodSet).sort((a, b) => a.localeCompare(b)),
+        findingCount,
+        endpointCount,
+        children,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.inScope) - Number(a.inScope) ||
+        a.host.localeCompare(b.host) ||
+        a.scheme.localeCompare(b.scheme),
+    );
+}
+
+function SiteMapTreeBranch({
+  nodes,
+  depth,
+  parentLabel,
+  onSeedRepeater,
+}: {
+  nodes: SiteMapPathNode[];
+  depth: number;
+  parentLabel: string;
+  onSeedRepeater?: (seed: RepeaterSeed) => void;
+}) {
+  if (nodes.length === 0) {
+    return null;
+  }
+  return (
+    <ul
+      aria-label={`Endpoints under ${parentLabel}`}
+      style={{
+        listStyle: "none",
+        margin: 0,
+        paddingLeft: depth > 1 ? "var(--space-md)" : "var(--space-xs)",
+        borderLeft: depth > 1 ? "1px solid var(--border-subtle)" : "none",
+      }}
+    >
+      {nodes.map((node) => {
+        const hasChildren = node.children.length > 0;
+        const primaryMethod = node.methods[0] ?? "GET";
+        const isActionableEndpoint = node.nodeIds.length > 0 || !hasChildren;
+        return (
+          <li key={node.fullPath} style={{ marginTop: 4 }}>
+            <div
+              className="wb-toolbar-group"
+              style={{
+                justifyContent: "space-between",
+                padding: "4px 6px",
+                borderRadius: "var(--radius-sm)",
+                background: isActionableEndpoint ? "var(--bg-surface)" : "transparent",
+              }}
+            >
+              <div className="wb-toolbar-group" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 500 }}>
+                  {node.segment === "/" ? "/" : `/${node.segment}`}
+                </span>
+                {node.methods.map((method) => (
+                  <RuneBadge key={`${node.fullPath}-${method}`} variant="subtle" mono>
+                    {method}
+                  </RuneBadge>
+                ))}
+                {node.findingCount > 0 && (
+                  <RuneBadge variant="danger" mono>
+                    {node.findingCount} finding{node.findingCount === 1 ? "" : "s"}
+                  </RuneBadge>
+                )}
+              </div>
+              {onSeedRepeater && isActionableEndpoint && (
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  aria-label={`Send ${primaryMethod} ${node.url} to Repeater`}
+                  onClick={() =>
+                    onSeedRepeater({
+                      method: primaryMethod,
+                      url: node.url,
+                      body: node.sampleBody,
+                    })
+                  }
+                >
+                  <SendSquareIcon size={12} aria-hidden="true" />
+                  Send to Repeater
+                </button>
+              )}
+            </div>
+            {hasChildren && (
+              <SiteMapTreeBranch
+                nodes={node.children}
+                depth={depth + 1}
+                parentLabel={node.fullPath}
+                onSeedRepeater={onSeedRepeater}
+              />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 function buildNodeStyle(highlighted: boolean) {
@@ -91,6 +695,30 @@ function toFlowEdges(items: GraphEdgeData[]): Edge[] {
   }));
 }
 
+function extractRepeaterSeed(node: GraphNodeData, fallbackOrigin?: string): RepeaterSeed | null {
+  const kind = node.kind.trim().toUpperCase();
+  if (kind === "FINDING" || kind === "GOAL" || kind === "HYPOTHESIS") {
+    return null;
+  }
+  const meta = parseNodeMetadata(node.metadata);
+  const methodMatch = HTTP_METHOD_PREFIX_RE.exec(node.label.trim());
+  const method = meta.method ?? methodMatch?.[1]?.toUpperCase() ?? "GET";
+  const remainder = (methodMatch?.[2] ?? node.label).trim();
+
+  if (meta.url && /^https?:\/\//i.test(meta.url)) {
+    return { method, url: meta.url, body: meta.body };
+  }
+  if (/^https?:\/\//i.test(remainder)) {
+    return { method, url: remainder, body: meta.body };
+  }
+  const host = meta.host ?? fallbackOrigin;
+  const path = meta.path ?? (remainder.startsWith("/") ? remainder : undefined);
+  if (host && path) {
+    return { method, url: buildSiteMapEndpointUrl(host, path), body: meta.body };
+  }
+  return null;
+}
+
 export function DualGraphPane({
   assetNodes,
   assetEdges,
@@ -98,10 +726,10 @@ export function DualGraphPane({
   explorationEdges,
   onRefreshGraphs,
   onOpenInRepeater,
+  onSeedRepeater,
+  initialView = "asset",
 }: Props) {
-  const [graphView, setGraphView] = useState<
-    "asset" | "sitemap" | "exploration" | "hypotheses" | "import"
-  >("asset");
+  const [graphView, setGraphView] = useState<DualGraphView>(initialView);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [customNodes, setCustomNodes] = useState<Record<"asset" | "exploration", GraphNodeData[]>>({
     asset: [],
@@ -123,6 +751,7 @@ export function DualGraphPane({
   const [transitionNote, setTransitionNote] = useState("");
 
   const [siteMap, setSiteMap] = useState<SiteMapHostItem[]>([]);
+  const [importedEndpoints, setImportedEndpoints] = useState<ImportedApiEndpointItem[]>([]);
   const [dslQuery, setDslQuery] = useState("");
   const [dslResults, setDslResults] = useState<SearchableAssetItem[] | null>(null);
   const [importKind, setImportKind] = useState<
@@ -144,6 +773,41 @@ export function DualGraphPane({
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
+  const canSeedRepeater = Boolean(onSeedRepeater || onOpenInRepeater);
+  const handleSeedRepeater = useCallback(
+    (seed: RepeaterSeed) => {
+      if (onSeedRepeater) {
+        onSeedRepeater(seed);
+      } else if (onOpenInRepeater) {
+        onOpenInRepeater(seed.method, seed.url);
+      }
+    },
+    [onOpenInRepeater, onSeedRepeater],
+  );
+
+  const hierarchicalSiteMap = useMemo(() => {
+    const liveNodes: GraphNodeData[] = [];
+    for (const hostEntry of siteMap) {
+      liveNodes.push({
+        id: `live-origin:${hostEntry.host}`,
+        kind: "ORIGIN",
+        label: hostEntry.host,
+      });
+      for (const ep of hostEntry.endpoints) {
+        liveNodes.push({
+          id: `live-ep:${hostEntry.host}:${ep.path}`,
+          kind: "ENDPOINT",
+          label: `${ep.methods[0] ?? "GET"} ${ep.path}`,
+          metadata: JSON.stringify({
+            url: buildSiteMapEndpointUrl(hostEntry.host, ep.path),
+            methods: ep.methods,
+          }),
+        });
+      }
+    }
+    return buildHierarchicalSiteMap([...assetNodes, ...customNodes.asset, ...liveNodes]);
+  }, [assetNodes, customNodes.asset, siteMap]);
+
   const canvasView: "asset" | "exploration" = graphView === "exploration" ? "exploration" : "asset";
   const serverItems = canvasView === "asset" ? assetNodes : explorationNodes;
   const serverEdges = canvasView === "asset" ? assetEdges : explorationEdges;
@@ -151,26 +815,42 @@ export function DualGraphPane({
   const userEdges = customEdges[canvasView];
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
         const loaded = await invokeNative<HypothesisItem[]>("list_hypotheses_cmd");
-        if (loaded) {
+        if (!cancelled && loaded) {
           setHypotheses(loaded);
         }
       } catch {
         // Keep empty local state when running outside Tauri
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (graphView === "sitemap") {
-      void invokeNative<SiteMapHostItem[]>("get_site_map_cmd").then((res) => {
-        if (res) {
+    if (graphView !== "sitemap") {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await invokeNative<SiteMapHostItem[]>("get_site_map_cmd");
+        if (!cancelled && res) {
           setSiteMap(res);
         }
-      });
-    }
+      } catch (err) {
+        if (!cancelled) {
+          setNotice(`Failed to load site map: ${String(err)}`);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [graphView]);
 
   useEffect(() => {
@@ -344,6 +1024,9 @@ export function DualGraphPane({
 
   const allItems = [...serverItems, ...userNodes];
   const selectedNode = allItems.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedNodeSeed = selectedNode
+    ? extractRepeaterSeed(selectedNode, hierarchicalSiteMap[0]?.origin)
+    : null;
   const assetTotal = assetNodes.length + customNodes.asset.length;
   const explorationTotal = explorationNodes.length + customNodes.exploration.length;
 
@@ -353,26 +1036,29 @@ export function DualGraphPane({
         <SlidingSeg activeKey={graphView}>
           <button
             type="button"
+            aria-pressed={graphView === "asset"}
             className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
             onClick={() => {
               setGraphView("asset");
               setSelectedNodeId(null);
             }}
           >
-            Asset graph ({assetTotal})
+            Graph ({assetTotal})
           </button>
           <button
             type="button"
+            aria-pressed={graphView === "sitemap"}
             className={`wb-seg-btn ${graphView === "sitemap" ? "active" : ""}`}
             onClick={() => {
               setGraphView("sitemap");
               setSelectedNodeId(null);
             }}
           >
-            Site Map ({siteMap.length})
+            Site Map ({hierarchicalSiteMap.length})
           </button>
           <button
             type="button"
+            aria-pressed={graphView === "exploration"}
             className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
             onClick={() => {
               setGraphView("exploration");
@@ -383,6 +1069,7 @@ export function DualGraphPane({
           </button>
           <button
             type="button"
+            aria-pressed={graphView === "hypotheses"}
             className={`wb-seg-btn ${graphView === "hypotheses" ? "active" : ""}`}
             onClick={() => {
               setGraphView("hypotheses");
@@ -393,6 +1080,7 @@ export function DualGraphPane({
           </button>
           <button
             type="button"
+            aria-pressed={graphView === "import"}
             className={`wb-seg-btn ${graphView === "import" ? "active" : ""}`}
             onClick={() => {
               setGraphView("import");
@@ -525,60 +1213,67 @@ export function DualGraphPane({
                 </tbody>
               </table>
             </div>
-          ) : siteMap.length === 0 ? (
+          ) : hierarchicalSiteMap.length === 0 ? (
             <div className="wb-empty">
               <strong>Site Map is empty</strong>
               <span>
-                Capture HTTP traffic via the proxy or Repeater to build a hierarchical host &amp;
-                endpoint tree automatically.
+                Capture HTTP traffic via the proxy, import an API schema, or enrich a target to
+                build a hierarchical origin &amp; endpoint tree automatically.
               </span>
             </div>
           ) : (
             <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
-              {siteMap.map((h) => (
-                <div
-                  key={h.host}
-                  className="pro-card"
-                  style={{ marginBottom: "var(--space-sm)", padding: "var(--space-sm)" }}
-                >
-                  <div
-                    className="wb-toolbar-group"
-                    style={{ justifyContent: "space-between", marginBottom: 6 }}
+              <ul
+                aria-label="Hierarchical site map"
+                style={{ listStyle: "none", margin: 0, padding: 0 }}
+              >
+                {hierarchicalSiteMap.map((originGroup) => (
+                  <li
+                    key={originGroup.origin}
+                    className="pro-card"
+                    style={{ marginBottom: "var(--space-sm)", padding: "var(--space-sm)" }}
                   >
-                    <strong className="mono">{h.host}</strong>
-                    <RuneBadge variant="subtle" mono>
-                      {h.total_requests} reqs
-                    </RuneBadge>
-                  </div>
-                  <table className="wb-table">
-                    <tbody>
-                      {h.endpoints.map((ep) => (
-                        <tr key={ep.path}>
-                          <td className="mono">{ep.path}</td>
-                          <td className="mono">{ep.methods.join(", ")}</td>
-                          <td className="mono">{ep.status_codes.join(", ")}</td>
-                          <td style={{ textAlign: "right" }}>
-                            {onOpenInRepeater && (
-                              <button
-                                type="button"
-                                className="wb-btn wb-btn-xs"
-                                onClick={() =>
-                                  onOpenInRepeater(
-                                    ep.methods[0] ?? "GET",
-                                    `http://${h.host}${ep.path}`,
-                                  )
-                                }
-                              >
-                                Repeater
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ))}
+                    <div
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between", marginBottom: 6, flexWrap: "wrap" }}
+                    >
+                      <div className="wb-toolbar-group" style={{ gap: 6, flexWrap: "wrap" }}>
+                        {originGroup.tlsPadlock ? (
+                          <RuneBadge variant="ok" mono>
+                            <LockKeyholeIcon size={11} aria-hidden="true" /> HTTPS
+                          </RuneBadge>
+                        ) : (
+                          <RuneBadge variant="warn" mono>
+                            HTTP
+                          </RuneBadge>
+                        )}
+                        <strong className="mono">{originGroup.host}</strong>
+                        <RuneBadge variant={originGroup.inScope ? "accent" : "subtle"}>
+                          {originGroup.inScope ? "In Scope" : "Out of Scope"}
+                        </RuneBadge>
+                      </div>
+                      <div className="wb-toolbar-group" style={{ gap: 6 }}>
+                        <RuneBadge variant="subtle" mono>
+                          {originGroup.endpointCount} endpoint
+                          {originGroup.endpointCount === 1 ? "" : "s"}
+                        </RuneBadge>
+                        {originGroup.findingCount > 0 && (
+                          <RuneBadge variant="danger" mono>
+                            {originGroup.findingCount} finding
+                            {originGroup.findingCount === 1 ? "" : "s"}
+                          </RuneBadge>
+                        )}
+                      </div>
+                    </div>
+                    <SiteMapTreeBranch
+                      nodes={originGroup.children}
+                      depth={2}
+                      parentLabel={originGroup.origin}
+                      onSeedRepeater={canSeedRepeater ? handleSeedRepeater : undefined}
+                    />
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
         </div>
@@ -603,7 +1298,7 @@ export function DualGraphPane({
                 { value: "ffuf_json", label: "ffuf JSON (-of json)" },
                 { value: "nmap_xml", label: "Nmap XML (-oX)" },
               ]}
-              onChange={(v) => setImportKind(v as typeof importKind)}
+              onChange={setImportKind}
             />
             {importKind === "api_schema" && (
               <input
@@ -623,12 +1318,15 @@ export function DualGraphPane({
                   if (importKind === "api_schema") {
                     const res = await invokeNative<{
                       schema_kind: string;
-                      endpoints: unknown[];
+                      endpoints: ImportedApiEndpointItem[];
                       nodes_added: number;
                     }>("import_api_schema_cmd", {
                       rawJson: importPayload,
                       defaultBaseUrl: importBaseUrl,
                     });
+                    if (res) {
+                      setImportedEndpoints(res.endpoints);
+                    }
                     setNotice(
                       res
                         ? `Imported ${res.endpoints.length} ${res.schema_kind.toUpperCase()} endpoints (+${res.nodes_added} graph nodes).`
@@ -667,6 +1365,48 @@ export function DualGraphPane({
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
           />
+          {importedEndpoints.length > 0 && (
+            <table className="wb-table" aria-label="Imported HTTP endpoints">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>URL</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {importedEndpoints.map((ep) => (
+                  <tr key={`${ep.method}:${ep.url}`}>
+                    <td>
+                      <RuneBadge variant="subtle" mono>
+                        {ep.method}
+                      </RuneBadge>
+                    </td>
+                    <td className="mono">{ep.url}</td>
+                    <td style={{ textAlign: "right" }}>
+                      {canSeedRepeater && (
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          aria-label={`Send ${ep.method} ${ep.url} to Repeater`}
+                          onClick={() =>
+                            handleSeedRepeater({
+                              method: ep.method,
+                              url: ep.url,
+                              body: ep.sample_body || undefined,
+                            })
+                          }
+                        >
+                          <SendSquareIcon size={12} aria-hidden="true" />
+                          Send to Repeater
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       ) : graphView === "hypotheses" ? (
         <div className="wb-pane" style={{ flex: 1 }}>
@@ -809,6 +1549,17 @@ export function DualGraphPane({
                   {selectedNode.kind.toLowerCase()}
                 </RuneBadge>
                 <div className="wb-toolbar-group">
+                  {canSeedRepeater && selectedNodeSeed && (
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      aria-label={`Send ${selectedNodeSeed.method} ${selectedNodeSeed.url} to Repeater`}
+                      onClick={() => handleSeedRepeater(selectedNodeSeed)}
+                    >
+                      <SendSquareIcon size={12} aria-hidden="true" />
+                      Send to Repeater
+                    </button>
+                  )}
                   {selectedNode.id.startsWith("wb-") && (
                     <button
                       type="button"

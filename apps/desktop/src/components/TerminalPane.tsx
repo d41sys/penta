@@ -20,7 +20,9 @@ export function TerminalPane({ sessionId, activeTab, focused }: Props) {
       return;
     }
     const entry = getOrCreateTerminal(sessionId);
-    mount.appendChild(entry.hostEl);
+    if (entry.hostEl.parentElement !== mount) {
+      mount.appendChild(entry.hostEl);
+    }
 
     let rafId = 0;
     const scheduleFit = () => {
@@ -55,5 +57,11 @@ export function TerminalPane({ sessionId, activeTab, focused }: Props) {
     return undefined;
   }, [activeTab, focused, sessionId]);
 
-  return <div ref={mountRef} className="tern-term-host" />;
+  return (
+    <section
+      ref={mountRef}
+      aria-label={`Terminal session ${sessionId}`}
+      className="tern-term-host"
+    />
+  );
 }
