@@ -47,12 +47,27 @@ const ANDROID_NSC_FILENAME: &str = "network_security_config.xml";
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0100;
 
-#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const UNIX_O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
 
 #[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "arm", target_arch = "aarch64"))
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x20000;
 
@@ -65,7 +80,8 @@ const UNIX_O_NOFOLLOW: i32 = 0x20000;
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
-        target_os = "linux"
+        target_os = "linux",
+        target_os = "android"
     ))
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0;
