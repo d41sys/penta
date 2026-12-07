@@ -128,10 +128,24 @@ pub async fn start_socks5_proxy_with_config(
     })
 }
 
+async fn flush_and_close_reply(client: &mut TcpStream, bytes: &[u8]) {
+    let _ = client.write_all(bytes).await;
+    let _ = client.shutdown().await;
+    // Drain any already-buffered trailing request bytes briefly before dropping the socket
+    // so Windows Winsock sends a clean FIN instead of a TCP RST that wipes the client's reply.
+    let mut drain = [0_u8; 256];
+    let _ = timeout(Duration::from_millis(50), async {
+        while let Ok(n) = client.read(&mut drain).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn send_reply(client: &mut TcpStream, reply_code: u8) {
-    let _ = client
-        .write_all(&[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await;
+    flush_and_close_reply(client, &[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
 }
 
 async fn read_socks5_handshake(
@@ -145,14 +159,14 @@ async fn read_socks5_handshake(
     }
     let nmethods = usize::from(head[1]);
     if nmethods == 0 {
-        let _ = client.write_all(&[0x05, 0xFF]).await;
+        flush_and_close_reply(client, &[0x05, 0xFF]).await;
         return Ok(None);
     }
     let mut methods = vec![0_u8; nmethods];
     client.read_exact(&mut methods).await?;
     if !methods.contains(&0x00) {
         // 0xFF: No acceptable authentication methods
-        let _ = client.write_all(&[0x05, 0xFF]).await;
+        flush_and_close_reply(client, &[0x05, 0xFF]).await;
         return Ok(None);
     }
     // Respond: VER=5, METHOD=0x00 (No Authentication Required — loopback only)
