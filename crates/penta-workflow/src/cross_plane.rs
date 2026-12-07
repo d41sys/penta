@@ -71,7 +71,10 @@ pub fn parse_k8s_rbac_yaml(yaml_text: &str) -> Vec<IdentityAttackEdge> {
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("ServiceAccount");
-            let subj_name = subj.get("name").and_then(Value::as_str).unwrap_or("default");
+            let subj_name = subj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
             let ns = subj
                 .get("namespace")
                 .and_then(Value::as_str)
@@ -681,9 +684,8 @@ pub async fn probe_tls_endpoint_cbom(
     let server_name = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         ServerName::from(ip)
     } else {
-        ServerName::try_from(clean_host.to_string()).map_err(|e| {
-            TlsProbeError::InvalidTarget(clean_host.to_string(), e.to_string())
-        })?
+        ServerName::try_from(clean_host.to_string())
+            .map_err(|e| TlsProbeError::InvalidTarget(clean_host.to_string(), e.to_string()))?
     };
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -756,10 +758,10 @@ pub async fn probe_tls_endpoint_cbom(
             )
         } else if cipher_upper.contains("AES_128_GCM") {
             (
-                QuantumPosture::SymmetricStrong,
-                "128-bit AEAD; prefer AES-256-GCM or ChaCha20-Poly1305 for long-term CNSA 2.0 margin"
-                    .to_string(),
-            )
+            QuantumPosture::SymmetricStrong,
+            "128-bit AEAD; prefer AES-256-GCM or ChaCha20-Poly1305 for long-term CNSA 2.0 margin"
+                .to_string(),
+        )
         } else {
             (
                 QuantumPosture::DeprecatedWeak,
@@ -879,9 +881,7 @@ fn inspect_x509_cert(
                 "Classical Ed448; plan migration to NIST FIPS 204 (ML-DSA)".to_string(),
             ),
             // NIST FIPS 204 ML-DSA-44 / ML-DSA-65 / ML-DSA-87 OIDs
-            "2.16.840.1.101.3.4.3.17"
-            | "2.16.840.1.101.3.4.3.18"
-            | "2.16.840.1.101.3.4.3.19" => (
+            "2.16.840.1.101.3.4.3.17" | "2.16.840.1.101.3.4.3.18" | "2.16.840.1.101.3.4.3.19" => (
                 "ML-DSA (FIPS 204)".to_string(),
                 0,
                 QuantumPosture::QuantumSafePqc,
@@ -903,7 +903,9 @@ fn inspect_x509_cert(
         .basic_constraints()
         .ok()
         .flatten()
-        .map_or((false, None), |bc| (bc.value.ca, bc.value.path_len_constraint));
+        .map_or((false, None), |bc| {
+            (bc.value.ca, bc.value.path_len_constraint)
+        });
 
     let sans: Vec<String> = cert
         .subject_alternative_name()
@@ -1002,9 +1004,7 @@ fn classify_sig_oid(oid: &str) -> (String, QuantumPosture, String) {
             QuantumPosture::QuantumVulnerableAsymmetric,
             "Plan migration from Ed25519 certificate signatures to FIPS 204 (ML-DSA)".to_string(),
         ),
-        "2.16.840.1.101.3.4.3.17"
-        | "2.16.840.1.101.3.4.3.18"
-        | "2.16.840.1.101.3.4.3.19" => (
+        "2.16.840.1.101.3.4.3.17" | "2.16.840.1.101.3.4.3.18" | "2.16.840.1.101.3.4.3.19" => (
             "ML-DSA (FIPS 204)".to_string(),
             QuantumPosture::QuantumSafePqc,
             "Compliant post-quantum certificate signature (NIST FIPS 204)".to_string(),
@@ -1061,8 +1061,16 @@ mod tests {
 
         // 2. Purple Team ATT&CK <-> D3FEND matrix
         let purple = evaluate_purple_coverage(&[
-            ("T1190", "Exploit Public-Facing App", DetectionOutcome::Detected),
-            ("T1552", "Unsecured Credentials", DetectionOutcome::BlindSpot),
+            (
+                "T1190",
+                "Exploit Public-Facing App",
+                DetectionOutcome::Detected,
+            ),
+            (
+                "T1552",
+                "Unsecured Credentials",
+                DetectionOutcome::BlindSpot,
+            ),
         ]);
         assert_eq!(purple.blind_spots, 1);
         assert!(purple.entries[1].sigma_rule_stub.is_some());
@@ -1120,7 +1128,8 @@ roleRef:
         use tokio_rustls::TlsAcceptor;
 
         // 1. Out-of-scope / SSRF targets must fail closed BEFORE dialing
-        let denied_policy = ScopePolicy::new(vec!["allowed.example.com".to_string()], vec![], false);
+        let denied_policy =
+            ScopePolicy::new(vec!["allowed.example.com".to_string()], vec![], false);
         assert!(matches!(
             probe_tls_endpoint_cbom("127.0.0.1", 443, &denied_policy).await,
             Err(TlsProbeError::PolicyDenied(_))
@@ -1133,9 +1142,8 @@ roleRef:
         // 2. Spin up a real ephemeral local TLS 1.3 server with an rcgen ECDSA P-256 certificate
         let cert_key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])?;
         let cert_der = CertificateDer::from(cert_key.cert.der().to_vec());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            cert_key.key_pair.serialize_der(),
-        ));
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_key.key_pair.serialize_der()));
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server_cfg = rustls::ServerConfig::builder_with_provider(provider)

@@ -351,11 +351,10 @@ impl PamAndLeaseBroker {
         let mut raw = [0_u8; 6];
         rand::rng().fill_bytes(&mut raw);
         let request_id = format!("pam_{}", hex::encode(raw));
-        let session_audit_hash = blake3::hash(
-            format!("{request_id}:{actor}:{target_resource}:{}", now_ms()).as_bytes(),
-        )
-        .to_hex()
-        .to_string();
+        let session_audit_hash =
+            blake3::hash(format!("{request_id}:{actor}:{target_resource}:{}", now_ms()).as_bytes())
+                .to_hex()
+                .to_string();
         let rec = PamElevationRecord {
             request_id: request_id.clone(),
             actor: actor.to_string(),
@@ -477,9 +476,7 @@ impl PamAndLeaseBroker {
                     ttl_seconds: i64::try_from(elev.ttl_seconds).unwrap_or(60),
                     status,
                     approved_by: elev.approved_by.clone(),
-                    expires_at_ms: elev
-                        .expires_at_ms
-                        .map(|ms| i64::try_from(ms).unwrap_or(0)),
+                    expires_at_ms: elev.expires_at_ms.map(|ms| i64::try_from(ms).unwrap_or(0)),
                     session_audit_hash: elev.session_audit_hash.clone(),
                     updated_at_ms: ts,
                 })
@@ -591,9 +588,7 @@ impl PamAndLeaseBroker {
                     ttl_seconds: u64::try_from(row.ttl_seconds).unwrap_or(60),
                     status,
                     approved_by: row.approved_by,
-                    expires_at_ms: row
-                        .expires_at_ms
-                        .map(|ms| u64::try_from(ms).unwrap_or(0)),
+                    expires_at_ms: row.expires_at_ms.map(|ms| u64::try_from(ms).unwrap_or(0)),
                     session_audit_hash: row.session_audit_hash,
                 },
             );
@@ -613,7 +608,11 @@ mod tests {
         let mut broker = PamAndLeaseBroker::new();
         let (mi, secret) =
             broker.register_machine_identity("github-ci-runner", vec!["workflow:run".to_string()]);
-        assert!(broker.authenticate_machine_identity(&mi.client_id, "wrong", 300).is_err());
+        assert!(
+            broker
+                .authenticate_machine_identity(&mi.client_id, "wrong", 300)
+                .is_err()
+        );
         let sess = broker.authenticate_machine_identity(&mi.client_id, &secret, 300)?;
         assert_eq!(sess.client_id, mi.client_id);
 
@@ -631,12 +630,8 @@ mod tests {
             Err(PamError::LeaseInactive(_))
         ));
 
-        let req = broker.request_pam_elevation(
-            "ai-worker",
-            "prod-k8s-readonly",
-            "Verify RBAC fix",
-            600,
-        );
+        let req =
+            broker.request_pam_elevation("ai-worker", "prod-k8s-readonly", "Verify RBAC fix", 600);
         assert_eq!(req.status, PamDecisionStatus::Pending);
         let approved = broker.approve_pam_elevation(&req.request_id, "senior-seceng")?;
         assert_eq!(approved.status, PamDecisionStatus::Approved);
@@ -658,7 +653,11 @@ mod tests {
         let restored = PamAndLeaseBroker::load_from_store(&master, &store)?;
         let sess2 = restored.authenticate_machine_identity(&mi.client_id, &secret, 300)?;
         assert_eq!(sess2.client_id, mi.client_id);
-        assert!(restored.authenticate_machine_identity(&mi.client_id, "wrong", 300).is_err());
+        assert!(
+            restored
+                .authenticate_machine_identity(&mi.client_id, "wrong", 300)
+                .is_err()
+        );
         assert!(matches!(
             restored.validate_lease(&lease.record.lease_id),
             Err(PamError::LeaseInactive(_))

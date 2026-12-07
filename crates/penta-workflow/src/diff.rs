@@ -236,7 +236,10 @@ mod tests {
         assert_eq!(diff.status_flips.len(), 1);
         assert_eq!(diff.status_flips[0].previous_status, 403);
         assert_eq!(diff.status_flips[0].current_status, 200);
-        assert_eq!(diff.new_open_ports, vec![("api.example.com".to_string(), 8443)]);
+        assert_eq!(
+            diff.new_open_ports,
+            vec![("api.example.com".to_string(), 8443)]
+        );
         assert_eq!(diff.changed_js_bundles.len(), 1);
         assert_eq!(diff.new_endpoints.len(), 2);
         assert_eq!(bus.snapshot().len(), 1);

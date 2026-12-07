@@ -476,8 +476,10 @@ fn ssn_regex() -> Option<&'static Regex> {
 
 fn card_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b").ok())
-        .as_ref()
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b").ok()
+    })
+    .as_ref()
 }
 
 fn iban_regex() -> Option<&'static Regex> {
@@ -515,10 +517,7 @@ impl SecretScanner {
             // Stage 1 + Stage 2: Secret rules
             for rule in compiled_rules() {
                 for cap in rule.regex.captures_iter(line) {
-                    let matched_val = cap
-                        .get(1)
-                        .or_else(|| cap.get(0))
-                        .map_or("", |m| m.as_str());
+                    let matched_val = cap.get(1).or_else(|| cap.get(0)).map_or("", |m| m.as_str());
                     if matched_val.is_empty() || is_likely_false_positive(matched_val) {
                         continue;
                     }
@@ -576,7 +575,11 @@ impl SecretScanner {
                 if let Some(re) = ssn_regex() {
                     for m in re.find_iter(line) {
                         let val = m.as_str();
-                        if val.starts_with("000-") || val.starts_with("666-") || val.contains("-00-") || val.ends_with("-0000") {
+                        if val.starts_with("000-")
+                            || val.starts_with("666-")
+                            || val.contains("-00-")
+                            || val.ends_with("-0000")
+                        {
                             continue;
                         }
                         let fp = blake3::hash(val.as_bytes()).to_hex().to_string();
@@ -885,11 +888,15 @@ mod tests {
         let gh_tok = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
         let placeholder = "api_key=YOUR_API_KEY_PLACEHOLDER_123456";
         let visa_luhn = format!("4111{}", "111111111111");
-        let text = format!(
-            "aws={aws_key}\ngithub={gh_tok}\n{placeholder}\ncard={visa_luhn}\n"
-        );
+        let text = format!("aws={aws_key}\ngithub={gh_tok}\n{placeholder}\ncard={visa_luhn}\n");
 
-        let hits = scanner.scan_text(&text, ScanSurface::HttpProxyTraffic, "/api/debug", None, None);
+        let hits = scanner.scan_text(
+            &text,
+            ScanSurface::HttpProxyTraffic,
+            "/api/debug",
+            None,
+            None,
+        );
         let ids: Vec<&str> = hits.iter().map(|h| h.detector_id.as_str()).collect();
         assert!(ids.contains(&"SEC-AWS-ACCESS-KEY"));
         assert!(ids.contains(&"SEC-GITHUB-PAT"));

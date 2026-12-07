@@ -283,13 +283,15 @@ export function DualGraphPane({
     };
     try {
       const saved = await invokeNative<HypothesisItem>("upsert_hypothesis_cmd", {
-        id: draft.id,
-        hypothesis: draft.hypothesis,
-        direction: draft.direction,
-        status: draft.status,
-        closeReason: draft.close_reason,
-        newEvidence: draft.new_evidence,
-        reopenReason: draft.reopen_reason,
+        payload: {
+          id: draft.id,
+          hypothesis: draft.hypothesis,
+          direction: draft.direction,
+          status: draft.status,
+          closeReason: draft.close_reason,
+          newEvidence: draft.new_evidence,
+          reopenReason: draft.reopen_reason,
+        },
       });
       setHypotheses((prev) => [saved ?? draft, ...prev]);
       setNewHypothesis("");
@@ -320,13 +322,15 @@ export function DualGraphPane({
           };
       try {
         const saved = await invokeNative<HypothesisItem>("upsert_hypothesis_cmd", {
-          id: next.id,
-          hypothesis: next.hypothesis,
-          direction: next.direction,
-          status: next.status,
-          closeReason: next.close_reason,
-          newEvidence: next.new_evidence,
-          reopenReason: next.reopen_reason,
+          payload: {
+            id: next.id,
+            hypothesis: next.hypothesis,
+            direction: next.direction,
+            status: next.status,
+            closeReason: next.close_reason,
+            newEvidence: next.new_evidence,
+            reopenReason: next.reopen_reason,
+          },
         });
         setHypotheses((prev) => prev.map((h) => (h.id === item.id ? (saved ?? next) : h)));
         setTransitionNote("");

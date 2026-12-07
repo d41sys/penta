@@ -312,13 +312,15 @@ export function PluginSidebar({
                   updated_at_ms: Date.now(),
                 };
                 const saved = await invokeNative<CustomToolItem>("upsert_custom_tool_cmd", {
-                  id: draft.id,
-                  name: draft.name,
-                  description: draft.description,
-                  kind: draft.kind,
-                  schemaJson: draft.schema_json,
-                  templateJson: draft.template_json,
-                  enabled: true,
+                  payload: {
+                    id: draft.id,
+                    name: draft.name,
+                    description: draft.description,
+                    kind: draft.kind,
+                    schemaJson: draft.schema_json,
+                    templateJson: draft.template_json,
+                    enabled: true,
+                  },
                 });
                 setCustomTools((prev) => [saved ?? draft, ...prev]);
               }}

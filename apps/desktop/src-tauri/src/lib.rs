@@ -13,9 +13,9 @@ use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
     BreakerStatus, CredentialVault, KnowledgeEntry, LlmPool, LlmPoolEntry, LlmProviderKind,
     MentorCard, MentorLens, ModelProfile, PlaybookSkill, ScanFormat, ScanIngestionReport,
-    SideQuestionResponse,
-    answer_side_question, compute_finding_fingerprint, ingest_scan_output, list_playbook_skills,
-    run_autonomous_loop, run_two_phase_assessment, save_playbook_skill, search_knowledge,
+    SideQuestionResponse, answer_side_question, compute_finding_fingerprint, ingest_scan_output,
+    list_playbook_skills, run_autonomous_loop, run_two_phase_assessment, save_playbook_skill,
+    search_knowledge,
 };
 use penta_core::{
     Actor, AlertChannelConfig, AlertDeliveryRecord, AlertSnapshot, ApprovalRuleRecord,
@@ -57,7 +57,7 @@ use penta_proxy::{
     start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
@@ -215,9 +215,11 @@ async fn update_scope_config(
         .filter(|s| !s.is_empty())
         .collect();
     *state.scope.lock().await = ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab);
-    state
-        .bus
-        .publish(Actor::Operator, EventKind::AssetUpdated, "Updated workspace scope policy");
+    state.bus.publish(
+        Actor::Operator,
+        EventKind::AssetUpdated,
+        "Updated workspace scope policy",
+    );
     Ok(())
 }
 
@@ -234,10 +236,7 @@ fn load_notes(state: tauri::State<'_, Arc<DesktopState>>) -> Result<String, Stri
 }
 
 #[tauri::command]
-fn save_notes(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    content: String,
-) -> Result<(), String> {
+fn save_notes(state: tauri::State<'_, Arc<DesktopState>>, content: String) -> Result<(), String> {
     let root = WorkspaceRoot::open(&state.workspace_dir).map_err(|e| e.to_string())?;
     root.write_bytes("notes.md", content.as_bytes())
         .map_err(|e| e.to_string())
@@ -501,7 +500,10 @@ async fn upsert_rewrite_rule(
     rule: RewriteRule,
 ) -> Result<(), String> {
     if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy.rewrite.upsert_rule(rule.clone()).map_err(|e| e.to_string())?;
+        proxy
+            .rewrite
+            .upsert_rule(rule.clone())
+            .map_err(|e| e.to_string())?;
     }
     let rule_json = serde_json::to_string(&rule).map_err(|e| e.to_string())?;
     state
@@ -521,7 +523,10 @@ async fn upsert_rewrite_rule(
 fn list_rewrite_rules(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Vec<RewriteRule>, String> {
-    let rows = state.store.list_rewrite_rules().map_err(|e| e.to_string())?;
+    let rows = state
+        .store
+        .list_rewrite_rules()
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if let Ok(rule) = serde_json::from_str::<RewriteRule>(&row.rule_json) {
@@ -539,7 +544,10 @@ async fn delete_rewrite_rule(
     if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
         proxy.rewrite.remove_rule(&id);
     }
-    state.store.delete_rewrite_rule(&id).map_err(|e| e.to_string())
+    state
+        .store
+        .delete_rewrite_rule(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -603,19 +611,22 @@ async fn run_lab_assessment(
                 kind: ExplorationKind::Finding,
                 title: format!("{}: {}", f.id, f.title),
                 status: ExplorationStatus::Completed,
-            asset_anchor: f.asset_id.clone(),
-        },
-        now_ms(),
-    );
-    let _ = state
-        .store
-        .add_exploration_edge("intent:tier0", &node_id, "verified");
+                asset_anchor: f.asset_id.clone(),
+            },
+            now_ms(),
+        );
+        let _ = state
+            .store
+            .add_exploration_edge("intent:tier0", &node_id, "verified");
     }
     let _ = state.store.upsert_exploration_node(
         &ExplorationNode {
             id: "goal:assessment".to_string(),
             kind: ExplorationKind::Goal,
-            title: format!("Assessed {base_url} ({} verified)", report.verified_findings.len()),
+            title: format!(
+                "Assessed {base_url} ({} verified)",
+                report.verified_findings.len()
+            ),
             status: ExplorationStatus::Completed,
             asset_anchor: Some(format!("origin:{base_url}")),
         },
@@ -737,7 +748,10 @@ async fn replay_http_request(
     let mut final_headers = headers;
     let mut final_body = body_utf8;
     if let Ok(hooks) = state.store.list_luau_hooks() {
-        for hook in hooks.into_iter().filter(|h| h.enabled && h.phase == "request") {
+        for hook in hooks
+            .into_iter()
+            .filter(|h| h.enabled && h.phase == "request")
+        {
             let payload = json!({
                 "method": final_method,
                 "url": url,
@@ -860,7 +874,8 @@ async fn pty_ensure(
     if let Some(r) = rows {
         cfg.rows = r;
     }
-    let (session, mut rx) = PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
+    let (session, mut rx) =
+        PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
     let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
     let entry = PtyEntry {
         session,
@@ -913,7 +928,12 @@ async fn pty_close(
     state: tauri::State<'_, Arc<DesktopState>>,
     session_id: String,
 ) -> Result<bool, String> {
-    Ok(state.pty_sessions.lock().await.remove(&session_id).is_some())
+    Ok(state
+        .pty_sessions
+        .lock()
+        .await
+        .remove(&session_id)
+        .is_some())
 }
 
 #[tauri::command]
@@ -1057,13 +1077,14 @@ fn list_traffic(
     Ok(records
         .into_iter()
         .map(|record| {
-            let req_enc = serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
-                .ok()
-                .and_then(|m| {
-                    m.into_iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                        .map(|(_, v)| v)
-                });
+            let req_enc =
+                serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
+                    .ok()
+                    .and_then(|m| {
+                        m.into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                            .map(|(_, v)| v)
+                    });
             let resp_enc =
                 serde_json::from_str::<BTreeMap<String, String>>(&record.response_headers_json)
                     .ok()
@@ -1190,9 +1211,7 @@ fn verify_workspace_integrity(
 }
 
 #[tauri::command]
-fn list_findings(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<FindingRecord>, String> {
+fn list_findings(state: tauri::State<'_, Arc<DesktopState>>) -> Result<Vec<FindingRecord>, String> {
     state.store.list_findings().map_err(|e| e.to_string())
 }
 
@@ -1205,7 +1224,9 @@ async fn latest_mentor_cards(
     let mut cards = Vec::new();
     for ev in &events {
         if let Some(card) = mentor.explain_event(ev)
-            && !cards.iter().any(|c: &MentorCard| c.concept_key == card.concept_key)
+            && !cards
+                .iter()
+                .any(|c: &MentorCard| c.concept_key == card.concept_key)
         {
             cards.push(card);
         }
@@ -1388,7 +1409,8 @@ async fn retest_finding(
         Some(&state.blobs),
         Some(&state.bus),
     )
-    .await {
+    .await
+    {
         Ok(resp) => {
             if resp.status_code >= 400 {
                 (
@@ -1456,9 +1478,7 @@ fn search_knowledge_base(
 }
 
 #[tauri::command]
-fn list_playbook_skills_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Vec<PlaybookSkill> {
+fn list_playbook_skills_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Vec<PlaybookSkill> {
     list_playbook_skills(Some(&state.workspace_dir))
 }
 
@@ -1619,11 +1639,7 @@ async fn stop_socks5_session(state: tauri::State<'_, Arc<DesktopState>>) -> Resu
 }
 
 #[tauri::command]
-fn test_luau_http_hook(
-    script: String,
-    fn_name: String,
-    payload: Value,
-) -> Result<Value, String> {
+fn test_luau_http_hook(script: String, fn_name: String, payload: Value) -> Result<Value, String> {
     run_luau_http_hook(&script, &fn_name, &payload).map_err(|e| e.to_string())
 }
 
@@ -1691,9 +1707,7 @@ fn save_alert_channels(
 }
 
 #[tauri::command]
-fn preview_alert_channel_payload(
-    channel: AlertChannelConfig,
-) -> Value {
+fn preview_alert_channel_payload(channel: AlertChannelConfig) -> Value {
     let sample = AlertSnapshot {
         title: "Sample Verified Finding".to_string(),
         severity: if channel.min_severity.is_empty() {
@@ -1715,9 +1729,9 @@ fn list_hypotheses_cmd(
     state.store.list_hypotheses().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn upsert_hypothesis_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertHypothesisInput {
     id: String,
     hypothesis: String,
     direction: String,
@@ -1725,20 +1739,32 @@ fn upsert_hypothesis_cmd(
     close_reason: String,
     new_evidence: String,
     reopen_reason: String,
-) -> Result<HypothesisRecord, String> {
-    if status == "closed" && close_reason.trim().is_empty() {
-        return Err("closing a hypothesis requires a close_reason".to_string());
+}
+
+impl UpsertHypothesisInput {
+    fn into_record(self, updated_at_ms: i64) -> Result<HypothesisRecord, String> {
+        if self.status == "closed" && self.close_reason.trim().is_empty() {
+            return Err("closing a hypothesis requires a close_reason".to_string());
+        }
+        Ok(HypothesisRecord {
+            id: self.id,
+            hypothesis: self.hypothesis,
+            direction: self.direction,
+            status: self.status,
+            close_reason: self.close_reason,
+            new_evidence: self.new_evidence,
+            reopen_reason: self.reopen_reason,
+            updated_at_ms,
+        })
     }
-    let rec = HypothesisRecord {
-        id,
-        hypothesis,
-        direction,
-        status,
-        close_reason,
-        new_evidence,
-        reopen_reason,
-        updated_at_ms: now_ms(),
-    };
+}
+
+#[tauri::command]
+fn upsert_hypothesis_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    payload: UpsertHypothesisInput,
+) -> Result<HypothesisRecord, String> {
+    let rec = payload.into_record(now_ms())?;
     state
         .store
         .upsert_hypothesis(&rec)
@@ -1871,8 +1897,9 @@ async fn dispatch_alert_channel_cmd(
         },
         vuln_class: "CWE-639".to_string(),
         asset: "workspace".to_string(),
-        summary: summary
-            .unwrap_or_else(|| "Live alert delivery check from Penta Security Workbench.".to_string()),
+        summary: summary.unwrap_or_else(|| {
+            "Live alert delivery check from Penta Security Workbench.".to_string()
+        }),
     };
     let rec = dispatch_alert_channel(&channel, &snap, true, &state.store).await;
     Ok(rec)
@@ -2014,7 +2041,11 @@ fn promote_passive_alert_cmd(
         .into_iter()
         .find(|a| a.id == alert_id)
         .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
-    let fid = format!("passive-{}-{}", alert.rule_id.to_ascii_lowercase(), alert.id);
+    let fid = format!(
+        "passive-{}-{}",
+        alert.rule_id.to_ascii_lowercase(),
+        alert.id
+    );
     let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
     let rec = FindingRecord {
         id: fid.clone(),
@@ -2028,7 +2059,10 @@ fn promote_passive_alert_cmd(
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    state.store.upsert_finding(&rec).map_err(|e| e.to_string())?;
+    state
+        .store
+        .upsert_finding(&rec)
+        .map_err(|e| e.to_string())?;
     let _ = state.store.upsert_finding_triage(&FindingTriageRecord {
         finding_id: fid.clone(),
         fingerprint: fp,
@@ -2439,7 +2473,8 @@ async fn start_oast_catcher_cmd(
         });
     }
     let addr = bind_addr.unwrap_or_else(|| "127.0.0.1:8799".to_string());
-    let catcher = start_loopback_oast_catcher(&addr, state.store.clone(), state.bus.clone()).await?;
+    let catcher =
+        start_loopback_oast_catcher(&addr, state.store.clone(), state.bus.clone()).await?;
     let payload = OastStatusPayload {
         running: true,
         listen_addr: Some(catcher.listen_addr.to_string()),
@@ -2498,7 +2533,10 @@ fn get_sample_audit_template_cmd() -> String {
 fn list_audit_templates_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Vec<AuditTemplateRecord>, String> {
-    state.store.list_audit_templates().map_err(|e| e.to_string())
+    state
+        .store
+        .list_audit_templates()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2549,7 +2587,10 @@ fn test_audit_template_cmd(
 fn list_session_cookies_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Vec<SessionCookieRecord>, String> {
-    state.store.list_session_cookies().map_err(|e| e.to_string())
+    state
+        .store
+        .list_session_cookies()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2654,7 +2695,14 @@ async fn run_auth_macro_cmd(
         .find(|x| x.id == id)
         .ok_or_else(|| format!("auth macro '{id}' not found"))?;
     let policy = state.scope.lock().await.clone();
-    execute_auth_macro(&m, &policy, &state.store, Some(&state.blobs), Some(&state.bus)).await
+    execute_auth_macro(
+        &m,
+        &policy,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2664,9 +2712,9 @@ fn list_custom_tools_cmd(
     state.store.list_custom_tools().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn upsert_custom_tool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertCustomToolInput {
     id: String,
     name: String,
     description: String,
@@ -2674,17 +2722,29 @@ fn upsert_custom_tool_cmd(
     schema_json: String,
     template_json: String,
     enabled: bool,
+}
+
+impl UpsertCustomToolInput {
+    fn into_record(self, updated_at_ms: i64) -> CustomToolRecord {
+        CustomToolRecord {
+            id: self.id,
+            name: self.name,
+            description: self.description,
+            kind: self.kind,
+            schema_json: self.schema_json,
+            template_json: self.template_json,
+            enabled: self.enabled,
+            updated_at_ms,
+        }
+    }
+}
+
+#[tauri::command]
+fn upsert_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    payload: UpsertCustomToolInput,
 ) -> Result<CustomToolRecord, String> {
-    let rec = CustomToolRecord {
-        id,
-        name,
-        description,
-        kind,
-        schema_json,
-        template_json,
-        enabled,
-        updated_at_ms: now_ms(),
-    };
+    let rec = payload.into_record(now_ms());
     state
         .store
         .upsert_custom_tool(&rec)
@@ -3159,4 +3219,60 @@ pub fn run() {
             run_regression_benchmark_cmd,
         ])
         .run(tauri::generate_context!());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UpsertCustomToolInput, UpsertHypothesisInput};
+
+    #[test]
+    fn upsert_hypothesis_input_deserializes_camel_case_and_enforces_close_reason() {
+        let closed_missing_reason: UpsertHypothesisInput =
+            serde_json::from_value(serde_json::json!({
+                "id": "hyp-1",
+                "hypothesis": "IDOR on /api/invoices/{id}",
+                "direction": "Compare user_a vs user_b",
+                "status": "closed",
+                "closeReason": "   ",
+                "newEvidence": "",
+                "reopenReason": ""
+            }))
+            .expect("deserialize closed hypothesis payload");
+        assert!(closed_missing_reason.into_record(1000).is_err());
+
+        let valid: UpsertHypothesisInput = serde_json::from_value(serde_json::json!({
+            "id": "hyp-2",
+            "hypothesis": "SQLi in search",
+            "direction": "Test quote injection",
+            "status": "closed",
+            "closeReason": "Confirmed in lab",
+            "newEvidence": "500 error on single quote",
+            "reopenReason": ""
+        }))
+        .expect("deserialize valid hypothesis payload");
+        let rec = valid.into_record(2000).expect("valid record");
+        assert_eq!(rec.id, "hyp-2");
+        assert_eq!(rec.close_reason, "Confirmed in lab");
+        assert_eq!(rec.updated_at_ms, 2000);
+    }
+
+    #[test]
+    fn upsert_custom_tool_input_deserializes_camel_case() {
+        let input: UpsertCustomToolInput = serde_json::from_value(serde_json::json!({
+            "id": "tool-1",
+            "name": "Invoice Probe",
+            "description": "http template",
+            "kind": "http",
+            "schemaJson": "{}",
+            "templateJson": "{\"method\":\"GET\"}",
+            "enabled": true
+        }))
+        .expect("deserialize custom tool payload");
+        let rec = input.into_record(3000);
+        assert_eq!(rec.id, "tool-1");
+        assert_eq!(rec.schema_json, "{}");
+        assert_eq!(rec.template_json, "{\"method\":\"GET\"}");
+        assert!(rec.enabled);
+        assert_eq!(rec.updated_at_ms, 3000);
+    }
 }

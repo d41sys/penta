@@ -511,7 +511,10 @@ mod tests {
             &policy,
             Some(&bus),
         );
-        assert!(matches!(bad_method, Err(AgentVaultError::BindingDenied(_, _))));
+        assert!(matches!(
+            bad_method,
+            Err(AgentVaultError::BindingDenied(_, _))
+        ));
 
         // 3. Disallowed MCP tool -> BLOCKED; allowed MCP tool -> ALLOWED!
         assert!(matches!(
@@ -549,8 +552,7 @@ mod tests {
             Some("Bearer REAL_SUPER_SECRET_JWT_998877")
         );
         let b64_echo = STANDARD.encode("REAL_SUPER_SECRET_JWT_998877");
-        let echoed_resp =
-            format!("echo=REAL_SUPER_SECRET_JWT_998877 b64={b64_echo} safe=ok");
+        let echoed_resp = format!("echo=REAL_SUPER_SECRET_JWT_998877 b64={b64_echo} safe=ok");
         let redacted = injected.redactor.redact_text(&echoed_resp);
         assert!(!redacted.contains("REAL_SUPER_SECRET_JWT_998877"));
         assert!(!redacted.contains(&b64_echo));

@@ -51,7 +51,10 @@ pub fn map_secret_blast_radius(
 
         let (targets, target_kind, priority) = infer_blast_radius_targets(hit);
         for target_label in &targets {
-            let target_id = format!("target:{}", target_label.to_ascii_lowercase().replace(' ', "_"));
+            let target_id = format!(
+                "target:{}",
+                target_label.to_ascii_lowercase().replace(' ', "_")
+            );
             graph.upsert_node(AssetNode {
                 id: target_id.clone(),
                 kind: target_kind,
@@ -175,7 +178,8 @@ pub fn build_infisical_sync_plan(
         ));
     }
     let auth_endpoint = format!("{base}/api/v1/auth/universal-auth/login");
-    if let PolicyDecision::Deny { reason } = policy.evaluate_url(&auth_endpoint, ActionRisk::Passive)
+    if let PolicyDecision::Deny { reason } =
+        policy.evaluate_url(&auth_endpoint, ActionRisk::Passive)
     {
         return Err(InfisicalSyncError::ScopeDenied(reason));
     }
@@ -242,7 +246,9 @@ pub async fn sync_from_infisical(
     let access_token = login_json
         .get("accessToken")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| InfisicalSyncError::Http("missing accessToken in login response".to_string()))?;
+        .ok_or_else(|| {
+            InfisicalSyncError::Http("missing accessToken in login response".to_string())
+        })?;
 
     let sec_resp = client
         .get(&plan.secrets_endpoint)
@@ -326,7 +332,10 @@ mod tests {
         let allow_policy =
             ScopePolicy::new(vec!["vault.internal.local".to_string()], vec![], false);
         let plan = build_infisical_sync_plan(&cfg, &allow_policy)?;
-        assert!(plan.auth_endpoint.ends_with("/api/v1/auth/universal-auth/login"));
+        assert!(
+            plan.auth_endpoint
+                .ends_with("/api/v1/auth/universal-auth/login")
+        );
         assert!(plan.secrets_endpoint.contains("workspaceId=proj-123"));
         Ok(())
     }

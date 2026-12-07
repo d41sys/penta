@@ -162,11 +162,7 @@ async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
     // Yet caller response, response headers, SQLite FTS5, and BLAKE3 blobs MUST NOT contain raw_secret!
     assert!(!resp.body_utf8.contains(raw_secret));
     assert!(resp.body_utf8.contains("[REDACTED_VAULT_SECRET]"));
-    assert!(
-        resp.headers
-            .values()
-            .all(|v| !v.contains(raw_secret))
-    );
+    assert!(resp.headers.values().all(|v| !v.contains(raw_secret)));
     let fts_hits = store.search_traffic_fts(raw_secret, 10)?;
     assert!(
         fts_hits.is_empty(),

@@ -67,7 +67,9 @@ impl HoneytokenRegistry {
         let suffix = hex::encode(raw);
         let id = format!("ht-{}", &suffix[..10]);
         let decoy_value = match kind {
-            HoneytokenKind::GenericCanary => format!("PENTA_CANARY_{}", suffix.to_ascii_uppercase()),
+            HoneytokenKind::GenericCanary => {
+                format!("PENTA_CANARY_{}", suffix.to_ascii_uppercase())
+            }
             HoneytokenKind::BearerToken => format!("penta_canary_tok_{suffix}"),
             HoneytokenKind::AwsStyleKey => {
                 // Uses AKIA-shaped decoy prefix with explicit CANARY marker segment
@@ -157,7 +159,10 @@ mod tests {
             "staging/rag-doc.md",
             Some("http://127.0.0.1:49999"),
         );
-        assert!(ht.decoy_value.starts_with("http://127.0.0.1:49999/cb/canary-"));
+        assert!(
+            ht.decoy_value
+                .starts_with("http://127.0.0.1:49999/cb/canary-")
+        );
 
         let bus = EventBus::new();
         let audit = ProtectionAuditLog::new();

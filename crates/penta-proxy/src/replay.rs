@@ -116,9 +116,13 @@ pub async fn replay_request_with_vault(
         None => None,
     };
 
-    let wire_url = injected.as_ref().map_or(req.url.as_str(), |i| i.url.as_str());
+    let wire_url = injected
+        .as_ref()
+        .map_or(req.url.as_str(), |i| i.url.as_str());
     let wire_headers = injected.as_ref().map_or(&req.headers, |i| &i.headers);
-    let wire_body = injected.as_ref().map_or(req.body.as_slice(), |i| i.body.as_slice());
+    let wire_body = injected
+        .as_ref()
+        .map_or(req.body.as_slice(), |i| i.body.as_slice());
 
     let parsed = Url::parse(wire_url)
         .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;

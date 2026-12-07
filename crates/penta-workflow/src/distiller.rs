@@ -113,7 +113,9 @@ mod tests {
         for i in 0..4000 {
             noisy.push_str(&format!("noise line {i} padding padding padding\n"));
         }
-        noisy.push_str(&format!("CRITICAL CVE-2026-9999 exposed /api/admin key={aws_key}\n"));
+        noisy.push_str(&format!(
+            "CRITICAL CVE-2026-9999 exposed /api/admin key={aws_key}\n"
+        ));
 
         let delta = distill_tool_output("nuclei", &noisy, "nonce-1234", Some(&blobs), 800);
         assert!(delta.truncated);
