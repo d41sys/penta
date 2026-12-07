@@ -1014,7 +1014,14 @@ fn build_android_network_security_config(
     ca_sha256_hex: &str,
     spki_pin_b64: &str,
 ) -> String {
-    let escaped_ws = escape_xml(&workspace_name.replace("--", "- -"));
+    let mut safe_ws = workspace_name.to_string();
+    while safe_ws.contains("--") {
+        safe_ws = safe_ws.replace("--", "- -");
+    }
+    if safe_ws.ends_with('-') {
+        safe_ws.push(' ');
+    }
+    let escaped_ws = escape_xml(&safe_ws);
     let escaped_pin = escape_xml(spki_pin_b64);
     let escaped_sha = escape_xml(ca_sha256_hex);
 
@@ -1208,7 +1215,7 @@ fn write_confined_file(path: &Path, bytes: &[u8]) -> Result<(), MobileWizardErro
     {
         let mut perms = file.metadata()?.permissions();
         perms.set_mode(0o600);
-        fs::set_permissions(path, perms)?;
+        file.set_permissions(perms)?;
     }
     Ok(())
 }

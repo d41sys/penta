@@ -469,6 +469,60 @@ fn mobile_wizard_rejects_shell_crlf_and_non_local_proxy_inputs_and_escapes_xml()
 }
 
 #[test]
+fn android_xml_comments_forbid_double_hyphens_and_trailing_hyphen_for_multi_dash_workspace_names()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ca = WorkspaceCaSummary::from_pem(TEST_EPHEMERAL_CA_PEM)?;
+
+    for workspace_name in ["a---b", "a----b", "evil-->", "trailing---", "single-"] {
+        let wizard = generate_mobile_intercept_wizard(&MobileWizardConfig {
+            workspace_name: workspace_name.to_string(),
+            proxy: ProxyEndpoint::loopback(8788)?,
+            ca: ca.clone(),
+            playwright_user_data_dir: PathBuf::from("/tmp/penta-pw-xml-comments"),
+            playwright_target_url: None,
+            playwright_headless: true,
+        })?;
+
+        let xml = &wizard.android.network_security_config_xml;
+        let mut remaining = xml.as_str();
+        let mut comment_bodies = Vec::new();
+        while let Some(start) = remaining.find("<!--") {
+            let after_open = &remaining[start + 4..];
+            let Some(end) = after_open.find("-->") else {
+                return Err(format!(
+                    "unterminated XML comment for workspace '{workspace_name}': {xml}"
+                )
+                .into());
+            };
+            let body = &after_open[..end];
+            assert!(
+                !body.contains("--"),
+                "XML comment body must not contain '--' for workspace '{workspace_name}': {body:?}"
+            );
+            assert!(
+                !body.ends_with('-'),
+                "XML comment body must not end with '-' for workspace '{workspace_name}': {body:?}"
+            );
+            comment_bodies.push(body);
+            remaining = &after_open[end + 3..];
+        }
+
+        assert_eq!(
+            comment_bodies.len(),
+            2,
+            "expected exactly two well-formed XML comments for workspace '{workspace_name}'"
+        );
+        assert!(
+            comment_bodies[0].contains("CA SHA-256:"),
+            "header comment must not terminate early for workspace '{workspace_name}': {:?}",
+            comment_bodies[0]
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn export_mobile_ca_bundle_writes_safe_files_and_rejects_traversal_and_symlinks()
 -> Result<(), Box<dyn std::error::Error>> {
     let ca = WorkspaceCaSummary::from_pem(TEST_EPHEMERAL_CA_PEM)?;
@@ -507,6 +561,19 @@ fn export_mobile_ca_bundle_writes_safe_files_and_rejects_traversal_and_symlinks(
             let mode = fs::metadata(path)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "exported file {} must be 0600", path.display());
         }
+
+        // Re-exporting over an existing permissive regular file must tighten mode back to 0600 via fd.
+        fs::set_permissions(&exported.pem_path, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            fs::metadata(&exported.pem_path)?.permissions().mode() & 0o777,
+            0o644
+        );
+        export_mobile_ca_bundle(temp.path(), &wizard, &ca)?;
+        assert_eq!(
+            fs::metadata(&exported.pem_path)?.permissions().mode() & 0o777,
+            0o600,
+            "re-exported regular file must be tightened back to 0600"
+        );
     }
 
     // Reject path traversal in output_dir.
