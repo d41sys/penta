@@ -2432,51 +2432,31 @@ pub struct TestingBrowserLaunch {
     pub profile_dir: String,
 }
 
-/// Chromium-family browsers, most common first.
-fn chromium_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if cfg!(target_os = "macos") {
-        let apps = [
-            "Google Chrome.app/Contents/MacOS/Google Chrome",
-            "Chromium.app/Contents/MacOS/Chromium",
-            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "Brave Browser.app/Contents/MacOS/Brave Browser",
-        ];
-        let mut roots = vec![PathBuf::from("/Applications")];
-        if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join("Applications"));
-        }
-        for root in &roots {
-            out.extend(apps.iter().map(|app| root.join(app)));
-        }
-    } else if cfg!(windows) {
-        let rel = [
-            r"Google\Chrome\Application\chrome.exe",
-            r"Microsoft\Edge\Application\msedge.exe",
-            r"BraveSoftware\Brave-Browser\Application\brave.exe",
-            r"Chromium\Application\chrome.exe",
-        ];
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(var) {
-                out.extend(rel.iter().map(|r| PathBuf::from(&root).join(r)));
-            }
-        }
-    } else {
-        let names = [
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge",
-            "brave-browser",
-        ];
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
-                out.extend(names.iter().map(|n| dir.join(n)));
-            }
-        }
+/// Address and CA key of the recording proxy, started if it is not running.
+pub(crate) async fn running_proxy(state: &DesktopState) -> Result<(String, String), String> {
+    let needs_proxy = state.active_proxy.lock().await.is_none();
+    if needs_proxy {
+        launch_proxy(state, None).await?;
     }
-    out
+    let guard = state.active_proxy.lock().await;
+    let proxy = guard
+        .as_ref()
+        .ok_or_else(|| "proxy is not running".to_string())?;
+    Ok((
+        proxy_cmds::client_proxy_addr(proxy.addr),
+        proxy.ca_spki_sha256.clone(),
+    ))
+}
+
+/// Chromium flags that send all traffic (loopback included) through the proxy and trust its CA.
+pub(crate) fn proxy_browser_flags(proxy_addr: &str, ca_spki_sha256: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server=http://{proxy_addr}"),
+        // Chromium bypasses proxies for localhost unless told otherwise; local targets must be captured.
+        // PoC pages are the exception: they are served by Penta itself, not part of the target.
+        format!("--proxy-bypass-list=<-loopback>;{}", poc_cmds::POC_HOST),
+        format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
+    ]
 }
 
 /// Flags that route an isolated profile through the proxy and trust only the Penta CA's key.
@@ -2486,21 +2466,21 @@ fn testing_browser_args(
     profile_dir: &Path,
     start_url: &str,
 ) -> Vec<String> {
-    vec![
-        format!("--user-data-dir={}", profile_dir.display()),
-        format!("--proxy-server=http://{proxy_addr}"),
-        // Chromium bypasses proxies for localhost unless told otherwise; local targets must be captured.
-        // PoC pages are the exception: they are served by Penta itself, not part of the target.
-        format!("--proxy-bypass-list=<-loopback>;{}", poc_cmds::POC_HOST),
-        format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
-        "--no-first-run".to_string(),
-        "--no-default-browser-check".to_string(),
-        // Keep Chrome's own update/sync calls out of the history and the intercept queue.
-        "--disable-background-networking".to_string(),
-        "--disable-component-update".to_string(),
-        "--disable-sync".to_string(),
-        start_url.to_string(),
-    ]
+    let mut args = vec![format!("--user-data-dir={}", profile_dir.display())];
+    args.extend(proxy_browser_flags(proxy_addr, ca_spki_sha256));
+    args.extend(
+        [
+            "--no-first-run",
+            "--no-default-browser-check",
+            // Keep Chrome's own update/sync calls out of the history and the intercept queue.
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            start_url,
+        ]
+        .map(str::to_string),
+    );
+    args
 }
 
 #[tauri::command]
@@ -2508,26 +2488,10 @@ async fn open_testing_browser(
     state: tauri::State<'_, Arc<DesktopState>>,
     start_url: Option<String>,
 ) -> Result<TestingBrowserLaunch, String> {
-    let browser = chromium_candidates()
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            "No Chrome, Chromium, Edge or Brave installation found. Install one, or point another browser at the proxy and import the CA certificate.".to_string()
-        })?;
-    let needs_proxy = state.active_proxy.lock().await.is_none();
-    if needs_proxy {
-        launch_proxy(&state, None).await?;
-    }
-    let (proxy_addr, spki) = {
-        let guard = state.active_proxy.lock().await;
-        let proxy = guard
-            .as_ref()
-            .ok_or_else(|| "proxy is not running".to_string())?;
-        (
-            proxy_cmds::client_proxy_addr(proxy.addr),
-            proxy.ca_spki_sha256.clone(),
-        )
-    };
+    let browser = penta_proxy::browser::find_chromium().ok_or_else(|| {
+        "No Chrome, Chromium, Edge or Brave installation found. Install one, or point another browser at the proxy and import the CA certificate.".to_string()
+    })?;
+    let (proxy_addr, spki) = running_proxy(&state).await?;
     let start_url = start_url
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         .unwrap_or_else(|| "about:blank".to_string());

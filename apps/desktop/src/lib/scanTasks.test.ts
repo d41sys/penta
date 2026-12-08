@@ -159,6 +159,25 @@ describe("request smuggling drafts", () => {
   });
 });
 
+describe("browser crawl drafts", () => {
+  it("defaults to 50 pages, depth 3, a 15 s page timeout, no clicking and DOM hooks on", () => {
+    expect(defaultSpec("browser_crawl").browser).toEqual({
+      maxPages: 50,
+      maxDepth: 3,
+      pageTimeoutMs: 15000,
+      clickElements: false,
+      domHooks: true,
+    });
+  });
+
+  it("needs seed URLs like a plain crawl", () => {
+    for (const kind of ["browser_crawl", "browser_crawl_and_audit"] as const) {
+      expect(scanDraftProblem({ ...defaultSpec(kind), trafficIds: [1] }, 0)).toMatch(/URL/);
+      expect(scanDraftProblem(defaultSpec(kind), 1)).toBeNull();
+    }
+  });
+});
+
 describe("API findings", () => {
   const finding: EndpointFinding = {
     ruleId: "bola-numeric-id",

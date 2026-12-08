@@ -40,6 +40,8 @@ import { Check, LinesField, NumField } from "./intruder/fields";
 import { useMessageActions } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
 import { ApiScanFields } from "./scans/ApiScanFields";
+import { BrowserCrawlFields } from "./scans/BrowserCrawlFields";
+import { BrowserCrawlReportView } from "./scans/BrowserCrawlReportView";
 import { DesyncScanFields } from "./scans/DesyncScanFields";
 import { EndpointFindingList } from "./scans/EndpointFindingList";
 import { SEVERITY_VARIANT, useProofExchange } from "./scans/shared";
@@ -48,6 +50,8 @@ import { HttpMessageView } from "./traffic/HttpMessageView";
 const KIND_LABEL: Record<ScanKind, string> = {
   crawl: "Crawl",
   crawl_and_audit: "Crawl and audit",
+  browser_crawl: "Browser crawl",
+  browser_crawl_and_audit: "Browser crawl and audit",
   audit: "Audit selected requests",
   discovery: "Content discovery",
   api: "API",
@@ -307,8 +311,12 @@ function NewScanForm({
   const isDesync = draft.kind === "desync";
   const needsSeeds = draft.kind !== "audit" && !isApi && !isDesync;
   const crawls = draft.kind === "crawl" || draft.kind === "crawl_and_audit";
+  const browserCrawls = draft.kind === "browser_crawl" || draft.kind === "browser_crawl_and_audit";
   const audits =
-    draft.kind === "crawl_and_audit" || draft.kind === "audit" || (isApi && draft.api.activeAudit);
+    draft.kind === "crawl_and_audit" ||
+    draft.kind === "browser_crawl_and_audit" ||
+    draft.kind === "audit" ||
+    (isApi && draft.api.activeAudit);
   const discovers = draft.kind === "discovery";
   const selectedChecks: CheckId[] =
     draft.audit.checks.length > 0 ? draft.audit.checks : CHECKS.map((check) => check.id);
@@ -327,6 +335,8 @@ function NewScanForm({
     onChange({ ...draft, desync: { ...draft.desync, ...patch } });
   const setCrawl = (patch: Partial<ScanTaskSpec["crawl"]>) =>
     onChange({ ...draft, crawl: { ...draft.crawl, ...patch } });
+  const setBrowser = (patch: Partial<ScanTaskSpec["browser"]>) =>
+    onChange({ ...draft, browser: { ...draft.browser, ...patch } });
   const toggleCheck = (id: CheckId, on: boolean) => {
     const next = on ? [...selectedChecks, id] : selectedChecks.filter((check) => check !== id);
     setAudit({ checks: next.length === CHECKS.length ? [] : next });
@@ -429,6 +439,7 @@ function NewScanForm({
           pacing; out-of-scope requests are never sent.
         </p>
       )}
+      {browserCrawls && <BrowserCrawlFields browser={draft.browser} onChange={setBrowser} />}
       {crawls && (
         <div className="wb-row-wrap">
           <NumField
@@ -586,13 +597,7 @@ function TaskDetail({
   onSelect: (id: number | null) => void;
 }) {
   const [detail, setDetail] = useState<ScanTaskDetail | null>(null);
-  const [tab, setTab] = useState<DetailTab>(
-    summary?.kind === "discovery"
-      ? "found"
-      : summary?.kind === "api" || summary?.kind === "desync"
-        ? "endpoint"
-        : "issues",
-  );
+  const [tab, setTab] = useState<DetailTab>(TABS[summary?.kind ?? "audit"][0] ?? "issues");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [selectedIssue, setSelectedIssue] = useState<number | null>(null);
   const [selectedFinding, setSelectedFinding] = useState<number | null>(null);
@@ -640,7 +645,7 @@ function TaskDetail({
   }
   const running = isRunning(current);
   const issues = detail?.issues ?? [];
-  const findingsLabel = current.kind === "desync" ? "Smuggling findings" : "API findings";
+  const findingsLabel = FINDINGS_LABEL[current.kind];
 
   return (
     <div className="wb-pane">
@@ -752,14 +757,7 @@ function TaskDetail({
         </div>
       )}
       <div className="wb-toolbar" role="tablist">
-        {(current.kind === "discovery"
-          ? DISCOVERY_TABS
-          : current.kind === "api"
-            ? API_TABS
-            : current.kind === "desync"
-              ? DESYNC_TABS
-              : AUDIT_TABS
-        ).map((name) => (
+        {TABS[current.kind].map((name) => (
           <button
             key={name}
             type="button"
@@ -776,7 +774,9 @@ function TaskDetail({
                   ? `Found (${current.pathsFound})`
                   : name === "log"
                     ? "Log"
-                    : "Crawl"}
+                    : name === "browser"
+                      ? `Browser (${current.pagesCrawled} pages)`
+                      : "Crawl"}
           </button>
         ))}
       </div>
@@ -813,6 +813,7 @@ function TaskDetail({
         </div>
       )}
       {tab === "found" && <DiscoveredList items={detail?.discovered ?? []} />}
+      {tab === "browser" && <BrowserCrawlReportView report={detail?.browser ?? null} />}
       {tab === "crawl" && (
         <div className="wb-scroll mono" style={{ padding: 8, fontSize: "var(--text-xs)" }}>
           {detail?.crawl ? (
@@ -826,11 +827,29 @@ function TaskDetail({
   );
 }
 
-type DetailTab = "endpoint" | "issues" | "found" | "log" | "crawl";
+type DetailTab = "endpoint" | "browser" | "issues" | "found" | "log" | "crawl";
 const AUDIT_TABS: DetailTab[] = ["issues", "log", "crawl"];
-const DISCOVERY_TABS: DetailTab[] = ["found", "log"];
-const API_TABS: DetailTab[] = ["endpoint", "issues", "log"];
-const DESYNC_TABS: DetailTab[] = ["endpoint", "log"];
+const TABS: Record<ScanKind, DetailTab[]> = {
+  crawl: AUDIT_TABS,
+  crawl_and_audit: AUDIT_TABS,
+  audit: AUDIT_TABS,
+  browser_crawl: ["browser", "endpoint", "log"],
+  browser_crawl_and_audit: ["browser", "endpoint", "issues", "log"],
+  discovery: ["found", "log"],
+  api: ["endpoint", "issues", "log"],
+  desync: ["endpoint", "log"],
+};
+/** Label of the endpoint-findings tab, for kinds that have one. */
+const FINDINGS_LABEL: Record<ScanKind, string> = {
+  crawl: "Findings",
+  crawl_and_audit: "Findings",
+  audit: "Findings",
+  discovery: "Findings",
+  api: "API findings",
+  desync: "Smuggling findings",
+  browser_crawl: "DOM findings",
+  browser_crawl_and_audit: "DOM findings",
+};
 
 function DiscoveredList({ items }: { items: DiscoveredPath[] }) {
   const { bind } = useMessageActions();

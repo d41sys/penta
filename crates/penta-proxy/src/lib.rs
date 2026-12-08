@@ -9,6 +9,7 @@ pub mod api_import;
 pub mod api_scan;
 pub mod audit_config;
 pub mod authz;
+pub mod browser;
 pub mod ca;
 pub mod codegen;
 pub mod comparer;
@@ -41,7 +42,7 @@ pub mod ws_workbench;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -693,6 +694,10 @@ async fn forward_http_request(
     state.pipeline.pace_egress(&host_port).await;
 
     let mut req_headers_map = headers_to_map(req.headers());
+    let from_crawler = req_headers_map
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(CRAWLER_TOOL_HEADER) && *v == *CRAWLER_TOKEN);
+    remove_header_ci(&mut req_headers_map, CRAWLER_TOOL_HEADER);
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
@@ -721,29 +726,33 @@ async fn forward_http_request(
     );
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
-    // 2. Request-phase interactive intercept breakpoint
+    // 2. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
     // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
     let intercept_in_scope = initial_policy.url_in_scope(&format!(
         "{}://{host_port}{path_and_query}",
         if upstream_tls { "https" } else { "http" }
     ));
-    match state
-        .intercept
-        .maybe_pause(
-            InterceptPhase::Request,
-            &InterceptExchange {
-                method: &method_str,
-                host: &host_port,
-                path: &path_and_query,
-                in_scope: intercept_in_scope,
-                has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
-            },
-            None,
-            &req_headers_map,
-            &req_bytes,
-        )
-        .await
-    {
+    let request_resolution = if from_crawler {
+        InterceptResolution::Forward
+    } else {
+        state
+            .intercept
+            .maybe_pause(
+                InterceptPhase::Request,
+                &InterceptExchange {
+                    method: &method_str,
+                    host: &host_port,
+                    path: &path_and_query,
+                    in_scope: intercept_in_scope,
+                    has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
+                },
+                None,
+                &req_headers_map,
+                &req_bytes,
+            )
+            .await
+    };
+    match request_resolution {
         InterceptResolution::Forward => {}
         InterceptResolution::Modify {
             method,
@@ -1153,23 +1162,27 @@ async fn forward_http_request(
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
 
     // 4. Response-phase interactive intercept breakpoint
-    match state
-        .intercept
-        .maybe_pause(
-            InterceptPhase::Response,
-            &InterceptExchange {
-                method: &method_str,
-                host: &host_port,
-                path: &path_and_query,
-                in_scope: intercept_in_scope,
-                has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
-            },
-            Some(status_code),
-            &resp_headers_map,
-            &resp_bytes,
-        )
-        .await
-    {
+    let response_resolution = if from_crawler {
+        InterceptResolution::Forward
+    } else {
+        state
+            .intercept
+            .maybe_pause(
+                InterceptPhase::Response,
+                &InterceptExchange {
+                    method: &method_str,
+                    host: &host_port,
+                    path: &path_and_query,
+                    in_scope: intercept_in_scope,
+                    has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
+                },
+                Some(status_code),
+                &resp_headers_map,
+                &resp_bytes,
+            )
+            .await
+    };
+    match response_resolution {
         InterceptResolution::Forward => {}
         InterceptResolution::Modify {
             status_code: new_st,
@@ -1215,7 +1228,11 @@ async fn forward_http_request(
         response_headers_json: serde_json::to_string(&resp_headers_map)
             .unwrap_or_else(|_| "{}".to_string()),
         scheme: TrafficScheme::from_scheme(scheme_str),
-        tool: TrafficTool::Proxy,
+        tool: if from_crawler {
+            TrafficTool::Crawler
+        } else {
+            TrafficTool::Proxy
+        },
     };
     let req_enc = req_headers_map
         .iter()
@@ -1756,6 +1773,18 @@ pub(crate) fn redact_response_with_vault(
         resp_headers.insert("content-length".to_string(), resp_bytes.len().to_string());
     }
 }
+
+/// Header Penta's browser crawler adds to its requests; the proxy strips it, records the
+/// exchange as crawler traffic and never holds it for interception.
+pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
+
+/// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
+pub static CRAWLER_TOKEN: LazyLock<String> = LazyLock::new(|| {
+    use std::hash::BuildHasher;
+    let a = std::collections::hash_map::RandomState::new().hash_one(0_u8);
+    let b = std::collections::hash_map::RandomState::new().hash_one(1_u8);
+    format!("crawler-{a:016x}{b:016x}")
+});
 
 pub(crate) fn remove_header_ci(map: &mut BTreeMap<String, String>, key: &str) {
     let victims: Vec<String> = map

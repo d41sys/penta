@@ -1,5 +1,6 @@
-//! Scan tasks: crawl, crawl-and-audit, audit-selected-requests, content discovery, API
-//! definition and request-smuggling runs with a lifecycle
+//! Scan tasks: crawl, browser crawl (each optionally followed by an audit),
+//! audit-selected-requests, content discovery, API definition and request-smuggling runs with a
+//! lifecycle
 //! (pause, resume, stop, rename, rerun, delete) and live progress on `penta://scan`.
 //!
 //! Tasks live for the app session; the findings they confirm are stored in the workspace and
@@ -16,6 +17,10 @@ use penta_proxy::api_scan::{
     ApiScanEvent, ApiScanOptions, EndpointFinding, requests_from_spec, run_api_scan,
 };
 use penta_proxy::audit_config::AuditStrategy;
+use penta_proxy::browser::{
+    Browser, BrowserCrawlConfig, BrowserCrawlEvent, BrowserCrawlReport, browser_crawl,
+    find_chromium,
+};
 use penta_proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
 use penta_proxy::desync::{DesyncEvent, DesyncOptions, run_desync_scan};
 use penta_proxy::discovery::{
@@ -42,6 +47,11 @@ pub enum ScanKind {
     Api,
     /// HTTP request smuggling probes against the selected requests' endpoints.
     Desync,
+    /// Crawl in a headless browser that runs page scripts, recording XHR/fetch calls and
+    /// DOM sink hits.
+    BrowserCrawl,
+    /// Browser crawl, then audit the pages, forms and XHR/fetch calls it found.
+    BrowserCrawlAndAudit,
 }
 
 /// API scan settings: endpoints come from `spec` (OpenAPI/Swagger/GraphQL) and the selected
@@ -135,6 +145,8 @@ pub struct ScanTaskSpec {
     pub api: ApiOptions,
     #[serde(default)]
     pub desync: DesyncOptions,
+    #[serde(default)]
+    pub browser: BrowserCrawlConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -187,6 +199,7 @@ pub struct ScanTaskDetail {
     pub crawl: Option<CrawlReport>,
     pub discovered: Vec<DiscoveredPath>,
     pub endpoint_findings: Vec<EndpointFinding>,
+    pub browser: Option<BrowserCrawlReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +230,7 @@ struct TaskEntry {
     crawl: Option<CrawlReport>,
     discovered: Vec<DiscoveredPath>,
     endpoint_findings: Vec<EndpointFinding>,
+    browser: Option<BrowserCrawlReport>,
     running: bool,
     log_seq: u64,
 }
@@ -432,6 +446,58 @@ async fn run_task(
         }
     }
 
+    if matches!(
+        spec.kind,
+        ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit
+    ) {
+        update(&app, id, |e| {
+            e.summary.state = ScanState::Crawling;
+            e.log(
+                "info",
+                format!("Browser crawl of {} seed URL(s)", spec.seeds.len()),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        match run_browser_crawl(&app, &state, id, &spec, ctx, &control).await {
+            Ok(report) => {
+                if spec.kind == ScanKind::BrowserCrawlAndAudit && !control.is_stopped() {
+                    requests.extend(requests_from_browser_crawl(&report, &spec.seeds));
+                }
+                update(&app, id, |e| {
+                    e.log(
+                        "info",
+                        format!(
+                            "Browser crawl finished: {} pages, {} XHR/fetch calls, {} forms, {} DOM sink hits, {} out of scope skipped{}",
+                            report.pages.len(),
+                            report.script_requests.len(),
+                            report.forms.len(),
+                            report.dom_hits.len(),
+                            report.skipped_out_of_scope,
+                            if report.truncated { " (limit reached)" } else { "" }
+                        ),
+                    );
+                    e.browser = Some(report);
+                });
+            }
+            Err(err) => {
+                update(&app, id, |e| {
+                    e.summary.state = ScanState::Failed;
+                    e.summary.error = Some(err.clone());
+                    e.summary.finished_at_ms = Some(now_ms());
+                    e.running = false;
+                    e.log("error", format!("Browser crawl failed: {err}"));
+                });
+                return;
+            }
+        }
+    }
+
     if spec.kind == ScanKind::Discovery {
         let ctx = AttackContext {
             policy: &policy,
@@ -585,8 +651,10 @@ async fn run_task(
         });
     }
 
-    let audits = matches!(spec.kind, ScanKind::CrawlAndAudit | ScanKind::Audit)
-        || (spec.kind == ScanKind::Api && spec.api.active_audit);
+    let audits = matches!(
+        spec.kind,
+        ScanKind::CrawlAndAudit | ScanKind::Audit | ScanKind::BrowserCrawlAndAudit
+    ) || (spec.kind == ScanKind::Api && spec.api.active_audit);
     if audits && !control.is_stopped() {
         let mut audit = spec.audit.clone();
         if spec.use_oast {
@@ -689,6 +757,119 @@ async fn run_task(
     });
 }
 
+/// Launch a headless browser through the recording proxy and crawl the task's seeds.
+async fn run_browser_crawl(
+    app: &AppHandle,
+    state: &DesktopState,
+    id: u64,
+    spec: &ScanTaskSpec,
+    ctx: AttackContext<'_>,
+    control: &AttackControl,
+) -> Result<BrowserCrawlReport, String> {
+    let executable =
+        find_chromium().ok_or("Browser crawls need Chrome, Chromium, Edge or Brave installed.")?;
+    let (proxy_addr, spki) = crate::running_proxy(state).await?;
+    let profile = state
+        .workspace_dir
+        .join(format!("browser-crawl-profile-{id}"));
+    let _ = std::fs::remove_dir_all(&profile);
+    let browser = Browser::launch(
+        &executable,
+        &profile,
+        &crate::proxy_browser_flags(&proxy_addr, &spki),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .via_penta_proxy();
+    let result = browser_crawl(
+        &browser,
+        &spec.seeds,
+        &spec.browser,
+        ctx,
+        control,
+        |event| match event {
+            BrowserCrawlEvent::Page { page } => update(app, id, |e| {
+                e.summary.pages_crawled += 1;
+                e.summary.current_url = Some(page.url.clone());
+                e.log(
+                    "debug",
+                    format!("Visited {} ({} links)", page.url, page.links),
+                );
+            }),
+            BrowserCrawlEvent::ScriptRequest { request } => update(app, id, |e| {
+                e.log(
+                    "info",
+                    format!("{} call {} {}", request.kind, request.method, request.url),
+                );
+            }),
+            BrowserCrawlEvent::DomHit { finding } => record_endpoint_finding(app, id, finding),
+            BrowserCrawlEvent::Error { url, message } => update(app, id, |e| {
+                e.log("warn", format!("{url}: {message}"));
+            }),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string());
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&profile);
+    result
+}
+
+/// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.
+fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) -> Vec<AuditRequest> {
+    let mut seen = BTreeSet::new();
+    let get = |url: &str| AuditRequest {
+        method: "GET".into(),
+        url: url.to_string(),
+        headers: BTreeMap::new(),
+        body: String::new(),
+    };
+    let pages = report
+        .pages
+        .iter()
+        .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
+        .map(|p| get(&p.url));
+    let forms = report.forms.iter().map(|form| {
+        let query = form
+            .fields
+            .iter()
+            .map(|name| format!("{}=1", encode_component(name)))
+            .collect::<Vec<_>>()
+            .join("&");
+        if form.method == "POST" {
+            AuditRequest {
+                method: "POST".into(),
+                url: form.action.clone(),
+                headers: BTreeMap::from([(
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                )]),
+                body: query,
+            }
+        } else {
+            let sep = if form.action.contains('?') { '&' } else { '?' };
+            get(&format!("{}{sep}{query}", form.action))
+        }
+    });
+    // Browser-managed headers are recomputed on send.
+    let calls = report.script_requests.iter().map(|r| AuditRequest {
+        method: r.method.clone(),
+        url: r.url.clone(),
+        headers: r
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        body: r.body.clone(),
+    });
+    pages
+        .chain(forms)
+        .chain(calls)
+        .filter(|r| seen.insert((r.method.clone(), r.url.clone(), r.body.clone())))
+        .collect()
+}
+
 fn record_endpoint_finding(app: &AppHandle, id: u64, finding: Box<EndpointFinding>) {
     update(app, id, |e| {
         *e.summary
@@ -752,7 +933,11 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
         ScanKind::Api if !selected && spec.api.spec.trim().is_empty() => {
             return Err("Paste an API definition or select requests.".into());
         }
-        ScanKind::Crawl | ScanKind::CrawlAndAudit | ScanKind::Discovery
+        ScanKind::Crawl
+        | ScanKind::CrawlAndAudit
+        | ScanKind::Discovery
+        | ScanKind::BrowserCrawl
+        | ScanKind::BrowserCrawlAndAudit
             if spec.seeds.is_empty() =>
         {
             return Err("Enter at least one start URL.".into());
@@ -787,7 +972,10 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
         state: match spec.kind {
             ScanKind::Audit | ScanKind::Api | ScanKind::Desync => ScanState::Auditing,
             ScanKind::Discovery => ScanState::Discovering,
-            ScanKind::Crawl | ScanKind::CrawlAndAudit => ScanState::Crawling,
+            ScanKind::Crawl
+            | ScanKind::CrawlAndAudit
+            | ScanKind::BrowserCrawl
+            | ScanKind::BrowserCrawlAndAudit => ScanState::Crawling,
         },
         created_at_ms: now_ms(),
         finished_at_ms: None,
@@ -823,6 +1011,7 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
                 crawl: None,
                 discovered: Vec::new(),
                 endpoint_findings: Vec::new(),
+                browser: None,
                 running: true,
                 log_seq: 0,
             },
@@ -869,6 +1058,7 @@ pub(crate) fn get_scan_task(task_id: u64) -> Option<ScanTaskDetail> {
         crawl: e.crawl.clone(),
         discovered: e.discovered.clone(),
         endpoint_findings: e.endpoint_findings.clone(),
+        browser: e.browser.clone(),
     })
 }
 

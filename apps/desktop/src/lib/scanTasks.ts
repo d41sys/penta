@@ -2,7 +2,15 @@ import { invokeNative } from "./ipc";
 import { type MessageSelection, registerMessageAction } from "./messageActions";
 import { parseHttpUrl, type RawRequest } from "./rawHttp";
 
-export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery" | "api" | "desync";
+export type ScanKind =
+  | "crawl"
+  | "crawl_and_audit"
+  | "browser_crawl"
+  | "browser_crawl_and_audit"
+  | "audit"
+  | "discovery"
+  | "api"
+  | "desync";
 type ScanState =
   | "crawling"
   | "discovering"
@@ -89,6 +97,13 @@ export interface ScanTaskSpec {
     probeTeCl: boolean;
     probeCl0: boolean;
   };
+  browser: {
+    maxPages: number;
+    maxDepth: number;
+    pageTimeoutMs: number;
+    clickElements: boolean;
+    domHooks: boolean;
+  };
 }
 
 export interface ScanTaskSummary {
@@ -138,11 +153,29 @@ export interface ScanTaskDetail {
   crawl: { pages_crawled: number; discovered_urls: string[] } | null;
   discovered: DiscoveredPath[];
   endpointFindings: EndpointFinding[];
+  browser: BrowserCrawlReport | null;
+}
+
+export interface BrowserCrawlReport {
+  pages: { url: string; title: string; depth: number; links: number }[];
+  /** XHR/fetch calls the pages made; `kind` is "XHR", "Fetch" or another initiator. */
+  scriptRequests: (AuditRequest & { kind: string; pageUrl: string })[];
+  forms: { action: string; method: string; fields: string[] }[];
+  domHits: {
+    sink: string;
+    source: string;
+    pageUrl: string;
+    value: string;
+    unencoded: string;
+    stack: string;
+  }[];
+  skippedOutOfScope: number;
+  truncated: boolean;
 }
 
 export interface EndpointFinding {
   ruleId: string;
-  /** OWASP API Top 10 category, e.g. "API1:2023". */
+  /** OWASP API Top 10 category (e.g. "API1:2023"), "HTTP request smuggling" or "DOM-based vulnerability". */
   category: string;
   cwe: string;
   severity: (typeof SEVERITIES)[number];
@@ -201,6 +234,13 @@ export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
       activeAudit: false,
     },
     desync: { timeoutMs: 8_000, probeClTe: true, probeTeCl: true, probeCl0: true },
+    browser: {
+      maxPages: 50,
+      maxDepth: 3,
+      pageTimeoutMs: 15_000,
+      clickElements: false,
+      domHooks: true,
+    },
   };
 }
 
