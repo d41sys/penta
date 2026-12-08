@@ -1,5 +1,5 @@
 import { trafficMessage } from "../../lib/messageActions";
-import type { ApiScanFinding } from "../../lib/scanTasks";
+import type { EndpointFinding } from "../../lib/scanTasks";
 import { useMessageActions } from "../MessageContextMenu";
 import { RuneBadge } from "../RunePrimitives";
 import { HttpMessageView } from "../traffic/HttpMessageView";
@@ -12,12 +12,14 @@ const CELL_CLIP = {
   whiteSpace: "nowrap",
 } as const;
 
-export function ApiFindingList({
+export function EndpointFindingList({
   findings,
+  emptyText,
   selected,
   onSelect,
 }: {
-  findings: ApiScanFinding[];
+  findings: EndpointFinding[];
+  emptyText: string;
   selected: number | null;
   onSelect: (index: number) => void;
 }) {
@@ -29,7 +31,7 @@ export function ApiFindingList({
   if (findings.length === 0) {
     return (
       <div className="wb-empty">
-        <span>No API findings yet.</span>
+        <span>{emptyText}</span>
       </div>
     );
   }

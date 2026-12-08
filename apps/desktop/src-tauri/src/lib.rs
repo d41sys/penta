@@ -5626,6 +5626,7 @@ pub fn run() {
             run_autonomous_agent,
             repeater_cmds::repeater_send,
             repeater_cmds::repeater_cancel,
+            repeater_cmds::repeater_race,
             diff_auth_roles_request,
             pty_ensure,
             pty_spawn,
@@ -6803,6 +6804,7 @@ mod tests {
             body_utf8: "{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
                 .to_string(),
             duration_ms: 17,
+            http_version: penta_proxy::HttpVersion::Http11,
         };
         let evidence_bytes = build_retest_evidence_blob(&resp);
         let hash = blobs.put(&evidence_bytes).expect("store evidence blob");

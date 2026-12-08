@@ -2,7 +2,7 @@ import { invokeNative } from "./ipc";
 import { type MessageSelection, registerMessageAction } from "./messageActions";
 import { parseHttpUrl, type RawRequest } from "./rawHttp";
 
-export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery" | "api";
+export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery" | "api" | "desync";
 type ScanState =
   | "crawling"
   | "discovering"
@@ -83,6 +83,12 @@ export interface ScanTaskSpec {
     probeGraphql: boolean;
     activeAudit: boolean;
   };
+  desync: {
+    timeoutMs: number;
+    probeClTe: boolean;
+    probeTeCl: boolean;
+    probeCl0: boolean;
+  };
 }
 
 export interface ScanTaskSummary {
@@ -131,10 +137,10 @@ export interface ScanTaskDetail {
   issues: AuditIssue[];
   crawl: { pages_crawled: number; discovered_urls: string[] } | null;
   discovered: DiscoveredPath[];
-  apiFindings: ApiScanFinding[];
+  endpointFindings: EndpointFinding[];
 }
 
-export interface ApiScanFinding {
+export interface EndpointFinding {
   ruleId: string;
   /** OWASP API Top 10 category, e.g. "API1:2023". */
   category: string;
@@ -161,7 +167,7 @@ export interface DiscoveredPath {
 export type ScanEvent =
   | { kind: "updated"; task: ScanTaskSummary }
   | { kind: "issue"; task_id: number; issue: AuditIssue }
-  | { kind: "api_finding"; task_id: number; finding: ApiScanFinding }
+  | { kind: "endpoint_finding"; task_id: number; finding: EndpointFinding }
   | { kind: "removed"; task_id: number };
 
 export const SCAN_EVENT = "penta://scan";
@@ -194,6 +200,7 @@ export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
       probeGraphql: true,
       activeAudit: false,
     },
+    desync: { timeoutMs: 8_000, probeClTe: true, probeTeCl: true, probeCl0: true },
   };
 }
 
@@ -210,6 +217,12 @@ export function scanDraftProblem(spec: ScanTaskSpec, seedCount: number): string 
       : "Paste or load an API definition, or send requests here from History.";
   }
   if (spec.kind === "audit") return selected > 0 ? null : "Select requests to audit first.";
+  if (spec.kind === "desync") {
+    if (selected === 0) return "Select requests to scan first.";
+    if (!(spec.desync.timeoutMs >= 1_000)) return "The timeout must be at least 1000 ms.";
+    const { probeClTe, probeTeCl, probeCl0 } = spec.desync;
+    return probeClTe || probeTeCl || probeCl0 ? null : "Pick at least one probe.";
+  }
   return seedCount > 0 ? null : "Add at least one http(s) URL.";
 }
 
@@ -229,10 +242,10 @@ export function apiSpecFileProblem(file: { name: string; size: number }): string
 }
 
 /** Appends a live API finding unless the list already has the same one (a reload can race the event). */
-export function appendApiFinding(
-  findings: ApiScanFinding[],
-  finding: ApiScanFinding,
-): ApiScanFinding[] {
+export function appendEndpointFinding(
+  findings: EndpointFinding[],
+  finding: EndpointFinding,
+): EndpointFinding[] {
   const duplicate = findings.some(
     (known) =>
       known.ruleId === finding.ruleId &&
@@ -313,6 +326,19 @@ function toAuditRequest(request: RawRequest): AuditRequest {
   return { method: request.method, url: request.url, headers: request.headers, body: request.body };
 }
 
+function acceptsRequest(selection: MessageSelection): boolean {
+  return (
+    !selection.analysisOnly &&
+    (selection.ref.kind === "traffic" ||
+      (selection.ref.kind === "raw" && selection.side === "request"))
+  );
+}
+
+function seedSelection(draft: ScanTaskSpec, selection: MessageSelection, request?: RawRequest) {
+  if (selection.ref.kind === "traffic") draft.trafficIds = [selection.ref.id];
+  else if (request) draft.requests = [toAuditRequest(request)];
+}
+
 export const startScanTask = (spec: ScanTaskSpec) =>
   invokeNative<number>("start_scan_task", { spec });
 export const listScanTasks = () => invokeNative<ScanTaskSummary[]>("list_scan_tasks");
@@ -356,15 +382,11 @@ export function registerScanMessageAction(openScans: () => void): () => void {
     id: "scanner",
     label: "Active scan…",
     group: "send",
-    accepts: (selection: MessageSelection) =>
-      !selection.analysisOnly &&
-      (selection.ref.kind === "traffic" ||
-        (selection.ref.kind === "raw" && selection.side === "request")),
+    accepts: acceptsRequest,
     run: (selection, message) => {
       const draft = defaultSpec("audit");
       draft.name = `Audit ${message.url}`;
-      if (selection.ref.kind === "traffic") draft.trafficIds = [selection.ref.id];
-      else if (message.request) draft.requests = [toAuditRequest(message.request)];
+      seedSelection(draft, selection, message.request);
       offerDraft(draft);
       openScans();
     },
@@ -377,17 +399,30 @@ export function registerApiScanMessageAction(openScans: () => void): () => void 
     id: "api_scan",
     label: "API scan…",
     group: "send",
-    accepts: (selection: MessageSelection) =>
-      !selection.analysisOnly &&
-      (selection.ref.kind === "traffic" ||
-        (selection.ref.kind === "raw" && selection.side === "request")),
+    accepts: acceptsRequest,
     run: (selection, message) => {
       const draft = defaultSpec("api");
       draft.name = `API scan ${message.url}`;
       const url = parseHttpUrl(message.url);
       if (url) draft.api.baseUrl = url.origin;
-      if (selection.ref.kind === "traffic") draft.trafficIds = [selection.ref.id];
-      else if (message.request) draft.requests = [toAuditRequest(message.request)];
+      seedSelection(draft, selection, message.request);
+      offerDraft(draft);
+      openScans();
+    },
+  });
+}
+
+/** "Scan for request smuggling": opens the Scans pane with a desync draft for the selected request. */
+export function registerDesyncScanMessageAction(openScans: () => void): () => void {
+  return registerMessageAction({
+    id: "desync_scan",
+    label: "Scan for request smuggling…",
+    group: "send",
+    accepts: acceptsRequest,
+    run: (selection, message) => {
+      const draft = defaultSpec("desync");
+      draft.name = `Smuggling ${message.url}`;
+      seedSelection(draft, selection, message.request);
       offerDraft(draft);
       openScans();
     },

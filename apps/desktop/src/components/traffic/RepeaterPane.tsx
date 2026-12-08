@@ -32,6 +32,12 @@ import {
   sandboxedHtmlDocument,
   syncContentLength,
 } from "../../lib/repeater";
+import {
+  clampRaceCount,
+  type LastByteRaceReport,
+  RACE_MAX,
+  RACE_MIN,
+} from "../../lib/repeaterRace";
 import type {
   AuthMacroItem,
   RepeaterRequest,
@@ -62,6 +68,7 @@ import {
   extractJsonBodyCandidate,
   JsonRoleDiffSummary,
 } from "./JsonRoleDiff";
+import { RepeaterRacePanel } from "./RepeaterRacePanel";
 import {
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
@@ -91,6 +98,7 @@ interface RepeaterDraft {
   raw: string;
   redirectMode: RedirectMode;
   autoContentLength: boolean;
+  http2: boolean;
 }
 
 interface RepeaterTabItem extends RepeaterDraft {
@@ -98,6 +106,8 @@ interface RepeaterTabItem extends RepeaterDraft {
   /** Hop of the shown send to display; null shows the last hop. */
   hopIndex: number | null;
   roleDiffResult: RoleDiffResponseItem | null;
+  /** Last race of this tab; kept in memory only. */
+  raceReport: LastByteRaceReport | null;
 }
 
 /** Native `repeater_send` result. */
@@ -111,6 +121,7 @@ interface RepeaterSendResultItem {
     body_utf8: string;
     body_len: number;
     duration_ms: number;
+    http_version: "HTTP/1.1" | "HTTP/2";
   }[];
   stop: RedirectStop;
   error: string | null;
@@ -129,6 +140,9 @@ const STOP_NOTES: Partial<Record<RedirectStop, string>> = {
   hop_limit: "Stopped: redirect limit reached",
   invalid_location: "Stopped: the Location header is not an HTTP URL",
 };
+
+const HTTP2_TITLE =
+  "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Ignored when an upstream proxy is set.";
 
 function draftFromRequest({ method, url, headers, body }: RepeaterRequest) {
   const parts = /^(https?:\/\/([^/?#]+))([^#]*)/i.exec(url);
@@ -152,10 +166,12 @@ function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem
     name: `Request ${n}`,
     ...draftFromRequest({ method: "GET", url: target, headers: {}, body: "" }),
     redirectMode: "never",
+    http2: false,
     autoContentLength: true,
     history: EMPTY_HISTORY,
     hopIndex: null,
     roleDiffResult: null,
+    raceReport: null,
   };
 }
 
@@ -208,6 +224,7 @@ function loadRepeaterTabs(): RepeaterTabItem[] {
       const redirectMode =
         REDIRECT_OPTIONS.find((o) => "redirectMode" in row && o.value === row.redirectMode)
           ?.value ?? "never";
+      const http2 = "http2" in row && row.http2 === true;
       const autoContentLength = !("autoContentLength" in row) || row.autoContentLength !== false;
       return [
         {
@@ -215,10 +232,12 @@ function loadRepeaterTabs(): RepeaterTabItem[] {
           name: row.name,
           ...draft,
           redirectMode,
+          http2,
           autoContentLength,
           history: EMPTY_HISTORY,
           hopIndex: null,
           roleDiffResult: null,
+          raceReport: null,
         },
       ];
     });
@@ -269,7 +288,8 @@ export function RepeaterPane({
   const [selectedRepTabId, setActiveRepTabId] = useState<string>();
   const [repEditTab, setRepEditTab] = useState<"raw" | "session">("raw");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
-  const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
+  const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | "race" | null>(null);
+  const [raceCount, setRaceCount] = useState(10);
   const [tabMenu, setTabMenu] = useState<ContextMenuState | null>(null);
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const inFlightSendRef = useRef<string | null>(null);
@@ -290,7 +310,12 @@ export function RepeaterPane({
   const hop = hops[shownHopIndex];
   const roleDiffResult = activeRep?.roleDiffResult ?? null;
   const repResponse = hop
-    ? buildRawResponse({ statusCode: hop.statusCode, headers: hop.headers, body: hop.body })
+    ? buildRawResponse({
+        statusCode: hop.statusCode,
+        headers: hop.headers,
+        body: hop.body,
+        httpVersion: hop.httpVersion,
+      })
     : snapshot?.error
       ? `Request failed: ${snapshot.error}`
       : "";
@@ -401,6 +426,7 @@ export function RepeaterPane({
       target: source.target,
       raw: source.raw,
       redirectMode: source.redirectMode,
+      http2: source.http2,
       autoContentLength: source.autoContentLength,
     };
     setRepTabs((prev) => {
@@ -521,12 +547,13 @@ export function RepeaterPane({
   useEffect(() => {
     try {
       const drafts = repTabs.map(
-        ({ id, name, target, raw, redirectMode, autoContentLength }): RepeaterDraft => ({
+        ({ id, name, target, raw, redirectMode, http2, autoContentLength }): RepeaterDraft => ({
           id,
           name,
           target,
           raw,
           redirectMode,
+          http2,
           autoContentLength,
         }),
       );
@@ -619,6 +646,7 @@ export function RepeaterPane({
         headers,
         bodyUtf8: body,
         redirectMode: activeRep.redirectMode,
+        http2: activeRep.http2,
       });
       if (res) {
         record({
@@ -632,6 +660,7 @@ export function RepeaterPane({
             body: h.body_utf8,
             bodyLen: h.body_len,
             durationMs: h.duration_ms,
+            httpVersion: h.http_version,
           })),
           stop: res.stop,
           error: res.error,
@@ -658,6 +687,42 @@ export function RepeaterPane({
       invokeNative<boolean>("repeater_cancel", { requestId }).catch((err: unknown) =>
         showNotice(`Cancel failed: ${String(err)}`, "danger"),
       );
+    }
+  };
+
+  const handleRace = async () => {
+    if (repBusy || !activeRep) {
+      return;
+    }
+    const request = readRepeaterRequest();
+    if (!request) {
+      return;
+    }
+    const targetTabId = activeRep.id;
+    const copy = {
+      method: request.method,
+      url: request.url,
+      headers: request.headers,
+      bodyUtf8: request.body,
+    };
+    const count = clampRaceCount(raceCount);
+    setRaceCount(count);
+    setRepAction("race");
+    setNotice(null);
+    try {
+      const report = await invokeNative<LastByteRaceReport>("repeater_race", {
+        requests: Array.from({ length: count }, () => copy),
+      });
+      if (report) {
+        updateTab(targetTabId, { raceReport: report });
+        onRefreshTraffic();
+      } else {
+        showNotice("Race runs inside Penta.app.");
+      }
+    } catch (err) {
+      showNotice(`Race failed: ${String(err)}`, "danger");
+    } finally {
+      setRepAction(null);
     }
   };
 
@@ -988,6 +1053,15 @@ export function RepeaterPane({
           />
           <button
             type="button"
+            className="wb-btn"
+            aria-pressed={activeRep?.http2 ?? false}
+            title={HTTP2_TITLE}
+            onClick={() => updateActiveRep({ http2: !activeRep?.http2 })}
+          >
+            <span>HTTP/2</span>
+          </button>
+          <button
+            type="button"
             className={`wb-btn ${activeRep?.autoContentLength ? "active" : ""}`}
             aria-pressed={activeRep?.autoContentLength ?? false}
             title="Rewrite the Content-Length header as the body is edited"
@@ -1016,6 +1090,35 @@ export function RepeaterPane({
             )}
             <span>{tr(locale, "traffic.probe")}</span>
           </button>
+          <div className="wb-toolbar-group">
+            <button
+              type="button"
+              className={`wb-btn wb-btn-fixed ${repAction === "race" ? "busy" : ""}`}
+              aria-busy={repAction === "race"}
+              aria-disabled={repBusy}
+              title="Send N copies with last-byte sync: each request is held back by its final byte, then all are released together. Always HTTP/1.1, since the sync needs a separate HTTP/1.1 connection per request."
+              onClick={() => void handleRace()}
+            >
+              {repAction === "race" ? (
+                <PentaSpinner variant={spinnerStyle} size={14} label="Racing requests" />
+              ) : (
+                <PlayIcon size={13} />
+              )}
+              <span>Race</span>
+            </button>
+            <input
+              type="number"
+              aria-label="Race request count"
+              title={`Requests to race (${RACE_MIN}–${RACE_MAX})`}
+              className="wb-input mono"
+              style={{ width: 56 }}
+              min={RACE_MIN}
+              max={RACE_MAX}
+              value={Number.isNaN(raceCount) ? "" : raceCount}
+              onChange={(e) => setRaceCount(e.target.valueAsNumber)}
+              onBlur={() => setRaceCount(clampRaceCount(raceCount))}
+            />
+          </div>
           <button
             type="button"
             className={`wb-btn ${repAction === "diff" ? "busy" : ""}`}
@@ -1357,6 +1460,11 @@ export function RepeaterPane({
                   <RuneBadge variant="subtle" mono>
                     {hop.durationMs} ms
                   </RuneBadge>
+                  <span title={HTTP2_TITLE}>
+                    <RuneBadge variant={hop.httpVersion === "HTTP/2" ? "accent" : "subtle"} mono>
+                      {hop.httpVersion ?? "HTTP/1.1"}
+                    </RuneBadge>
+                  </span>
                   {hops.length > 1 && (
                     <RuneBadge variant="subtle" mono>
                       chain {totalMs} ms
@@ -1414,6 +1522,13 @@ export function RepeaterPane({
                 </RuneBadge>
               )}
             </div>
+          )}
+
+          {activeRep?.raceReport && (
+            <RepeaterRacePanel
+              report={activeRep.raceReport}
+              onClose={() => updateActiveRep({ raceReport: null })}
+            />
           )}
 
           {shownResMode === "diff" && roleDiffResult ? (

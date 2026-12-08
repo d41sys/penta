@@ -14,6 +14,7 @@ pub mod codegen;
 pub mod comparer;
 pub mod crawler;
 pub mod decoder;
+pub mod desync;
 pub mod discovery;
 pub mod egress;
 pub mod encoding;
@@ -24,6 +25,7 @@ pub mod oast;
 pub mod passive;
 pub mod payloads;
 pub mod race;
+mod raw_http;
 pub mod replay;
 pub mod rewrite;
 pub mod routing;
@@ -147,9 +149,9 @@ pub use race::{
     StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
 };
 pub use replay::{
-    ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult, diff_role_replay,
-    replay_request, replay_request_with_vault, replay_traffic_by_id, replay_with_options,
-    replay_with_pipeline,
+    HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
+    diff_role_replay, replay_request, replay_request_with_vault, replay_traffic_by_id,
+    replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -244,15 +246,34 @@ pub async fn connect_upstream_tls(
     tcp: TcpStream,
     host: &str,
 ) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    connect_tls_with_roots(tcp, host, root_store).await
+    connect_upstream_tls_alpn(tcp, host, &[]).await
 }
 
+/// [`connect_upstream_tls`] offering `alpn` protocols (e.g. `h2`, `http/1.1`).
+pub async fn connect_upstream_tls_alpn(
+    tcp: TcpStream,
+    host: &str,
+    alpn: &[&[u8]],
+) -> Result<TlsStream<TcpStream>, std::io::Error> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    connect_tls_with_roots_alpn(tcp, host, root_store, alpn).await
+}
+
+#[cfg(test)]
 async fn connect_tls_with_roots(
     tcp: TcpStream,
     host: &str,
     root_store: rustls::RootCertStore,
+) -> Result<TlsStream<TcpStream>, std::io::Error> {
+    connect_tls_with_roots_alpn(tcp, host, root_store, &[]).await
+}
+
+async fn connect_tls_with_roots_alpn(
+    tcp: TcpStream,
+    host: &str,
+    root_store: rustls::RootCertStore,
+    alpn: &[&[u8]],
 ) -> Result<TlsStream<TcpStream>, std::io::Error> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -261,6 +282,8 @@ async fn connect_tls_with_roots(
         .map_err(|e| std::io::Error::other(e.to_string()))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
+    let mut config = config;
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;

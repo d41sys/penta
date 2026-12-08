@@ -43,6 +43,7 @@ export type SinkId =
   | "run_script"
   | "authz"
   | "api_scan"
+  | "desync_scan"
   | "agent";
 
 export interface ResolvedMessage {

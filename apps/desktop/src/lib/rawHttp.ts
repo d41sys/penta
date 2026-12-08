@@ -129,9 +129,10 @@ export function buildRawResponse({
   statusCode,
   headers,
   body,
-}: MessageContent & { statusCode: number }): string {
+  httpVersion = "HTTP/1.1",
+}: MessageContent & { statusCode: number; httpVersion?: string }): string {
   return buildMessage(
-    [`HTTP/1.1 ${statusCode} ${STATUS_TEXT[statusCode] ?? ""}`],
+    [`${httpVersion} ${statusCode} ${STATUS_TEXT[statusCode] ?? ""}`],
     Object.entries(headers),
     body,
   );

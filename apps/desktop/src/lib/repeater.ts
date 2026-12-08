@@ -20,6 +20,8 @@ interface RepeaterHop {
   body: string;
   bodyLen: number;
   durationMs: number;
+  /** Protocol the server answered with; missing on sends recorded before HTTP/2 support. */
+  httpVersion?: "HTTP/1.1" | "HTTP/2";
 }
 
 /** One send of a tab: the request as it was sent and every hop it produced. */

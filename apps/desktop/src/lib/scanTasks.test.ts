@@ -1,16 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type MessageSelection, messageActionsFor } from "./messageActions";
 import {
-  type ApiScanFinding,
   apiSpecFileProblem,
-  appendApiFinding,
+  appendEndpointFinding,
   defaultSpec,
+  type EndpointFinding,
   evidenceSnippets,
   filterTasks,
   onScanDraft,
   parseSeeds,
   progressPercent,
   registerApiScanMessageAction,
+  registerDesyncScanMessageAction,
   type ScanTaskSpec,
   type ScanTaskSummary,
   scanDraftProblem,
@@ -128,8 +129,38 @@ describe("API scan drafts", () => {
   });
 });
 
+describe("request smuggling drafts", () => {
+  it("defaults to an 8 s timeout with every probe on", () => {
+    expect(defaultSpec("desync").desync).toEqual({
+      timeoutMs: 8000,
+      probeClTe: true,
+      probeTeCl: true,
+      probeCl0: true,
+    });
+  });
+
+  it("needs selected requests, a timeout of at least 1 s and one probe", () => {
+    const empty = defaultSpec("desync");
+    expect(scanDraftProblem(empty, 3)).toBe("Select requests to scan first.");
+    const selected = { ...empty, trafficIds: [4] };
+    expect(scanDraftProblem(selected, 0)).toBeNull();
+    expect(
+      scanDraftProblem({ ...selected, desync: { ...selected.desync, timeoutMs: 999 } }, 0),
+    ).toMatch(/1000 ms/);
+    expect(
+      scanDraftProblem(
+        {
+          ...selected,
+          desync: { ...selected.desync, probeClTe: false, probeTeCl: false, probeCl0: false },
+        },
+        0,
+      ),
+    ).toMatch(/probe/);
+  });
+});
+
 describe("API findings", () => {
-  const finding: ApiScanFinding = {
+  const finding: EndpointFinding = {
     ruleId: "bola-numeric-id",
     category: "API1:2023",
     cwe: "CWE-639",
@@ -144,12 +175,12 @@ describe("API findings", () => {
   };
 
   it("appends live findings once even when a reload already delivered them", () => {
-    const once = appendApiFinding([], finding);
+    const once = appendEndpointFinding([], finding);
     expect(once).toEqual([finding]);
-    expect(appendApiFinding(once, { ...finding, trafficId: 10 })).toBe(once);
-    expect(appendApiFinding(once, { ...finding, url: "https://api.test/users/43" })).toHaveLength(
-      2,
-    );
+    expect(appendEndpointFinding(once, { ...finding, trafficId: 10 })).toBe(once);
+    expect(
+      appendEndpointFinding(once, { ...finding, url: "https://api.test/users/43" }),
+    ).toHaveLength(2);
   });
 });
 
@@ -195,5 +226,26 @@ describe("API scan message action", () => {
     await apiAction(selection)?.run(selection, { url: request.url, request });
     stop();
     expect(received).toEqual([expect.objectContaining({ trafficIds: [], requests: [request] })]);
+  });
+});
+
+describe("request smuggling message action", () => {
+  let unregister: (() => void) | undefined;
+  afterEach(() => {
+    unregister?.();
+    takePendingScanDraft();
+  });
+
+  it("hands a traffic row to the Scans pane as a desync draft", async () => {
+    const openScans = vi.fn();
+    unregister = registerDesyncScanMessageAction(openScans);
+    const selection: MessageSelection = { ref: { kind: "traffic", id: 5 }, side: "request" };
+    const action = messageActionsFor(selection).find((a) => a.id === "desync_scan");
+    expect(action?.label).toBe("Scan for request smuggling…");
+    await action?.run(selection, { url: "https://shop.test/cart" });
+    const draft = takePendingScanDraft();
+    expect(draft?.kind).toBe("desync");
+    expect(draft?.trafficIds).toEqual([5]);
+    expect(openScans).toHaveBeenCalledOnce();
   });
 });

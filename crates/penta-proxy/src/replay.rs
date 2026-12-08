@@ -9,10 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Request;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, TrafficTool,
-    WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, WorkspaceStore,
 };
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
@@ -22,7 +21,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::connect_upstream_tls;
+use crate::connect_upstream_tls_alpn;
 use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
@@ -61,7 +60,29 @@ pub struct ReplayResponse {
     pub body: Vec<u8>,
     pub body_utf8: String,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub http_version: HttpVersion,
 }
+
+/// Protocol a response came back over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpVersion {
+    #[default]
+    #[serde(rename = "HTTP/1.1")]
+    Http11,
+    #[serde(rename = "HTTP/2")]
+    Http2,
+}
+
+/// Headers HTTP/2 forbids (RFC 9113 §8.2.2); `Host` travels as `:authority`.
+const H2_FORBIDDEN_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+];
 
 /// Differential comparison result when replaying the same endpoint under two roles (e.g., UserA vs UserB).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +109,9 @@ pub struct ReplayOptions<'a> {
     pub actor_label: &'a str,
     pub pipeline: Option<&'a ProxyPipelineControls>,
     pub tool_source: ToolSource,
+    /// Offer HTTP/2 (ALPN `h2` over TLS, prior knowledge over cleartext); HTTPS servers
+    /// without HTTP/2 are answered over HTTP/1.1. Ignored through an upstream proxy.
+    pub http2: bool,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -99,6 +123,7 @@ impl Default for ReplayOptions<'_> {
             actor_label: "operator",
             pipeline: None,
             tool_source: ToolSource::Repeater,
+            http2: false,
         }
     }
 }
@@ -136,6 +161,7 @@ pub async fn replay_with_pipeline(
             actor_label: "operator",
             pipeline: Some(pipeline),
             tool_source: ToolSource::Repeater,
+            http2: false,
         },
     )
     .await
@@ -168,6 +194,7 @@ pub async fn replay_request_with_vault(
             actor_label,
             pipeline: None,
             tool_source: ToolSource::Repeater,
+            http2: false,
         },
     )
     .await
@@ -366,7 +393,6 @@ pub(crate) async fn replay_once(
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
 
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-    const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
     let started = Instant::now();
     let (tcp, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
@@ -427,51 +453,66 @@ pub(crate) async fn replay_once(
         (tcp, path_and_query.clone(), None)
     };
 
-    let mut builder = Request::builder()
-        .method(working_method.as_str())
-        .uri(&wire_uri);
-    let mut has_host = false;
-    for (k, v) in wire_headers {
-        if k.eq_ignore_ascii_case("host") {
-            has_host = true;
+    let build_request = |h2: bool| {
+        let host_header = wire_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.clone());
+        let uri = if h2 {
+            let authority = host_header.as_deref().unwrap_or(&host_port);
+            format!("{scheme}://{authority}{path_and_query}")
+        } else {
+            wire_uri.clone()
+        };
+        let mut builder = Request::builder().method(working_method.as_str()).uri(&uri);
+        for (k, v) in wire_headers {
+            let forbidden = h2
+                && (H2_FORBIDDEN_HEADERS
+                    .iter()
+                    .any(|h| k.eq_ignore_ascii_case(h))
+                    || (k.eq_ignore_ascii_case("te") && !v.eq_ignore_ascii_case("trailers")));
+            if !forbidden {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
         }
-        builder = builder.header(k.as_str(), v.as_str());
-    }
-    if !has_host {
-        builder = builder.header(hyper::header::HOST, &host_port);
-    }
-    if let Some(auth_val) = proxy_auth_hdr {
-        builder = builder.header("Proxy-Authorization", auth_val);
-    }
-    let hyper_req = builder
-        .body(Full::new(Bytes::from(wire_body.to_vec())))
-        .map_err(|e| ReplayError::Transport(e.to_string()))?;
+        if !h2 && host_header.is_none() {
+            builder = builder.header(hyper::header::HOST, &host_port);
+        }
+        if let Some(auth_val) = &proxy_auth_hdr {
+            builder = builder.header("Proxy-Authorization", auth_val.as_str());
+        }
+        builder
+            .body(Full::new(Bytes::from(wire_body.to_vec())))
+            .map_err(|e| ReplayError::Transport(e.to_string()))
+    };
+    let offer_h2 = options.http2 && upstream_proxy.is_none();
 
-    let upstream_resp = if scheme == "https" {
-        let tls = connect_upstream_tls(tcp, &host)
+    let (upstream_resp, http_version) = if scheme == "https" {
+        let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
+        let tls = connect_upstream_tls_alpn(tcp, &host, alpn)
             .await
             .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|e| ReplayError::Transport(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
-            .await
-            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
-            .map_err(|e| ReplayError::Transport(e.to_string()))?
+        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+            (
+                send_h2(tls, build_request(true)?).await?,
+                HttpVersion::Http2,
+            )
+        } else {
+            (
+                send_h1(tls, build_request(false)?).await?,
+                HttpVersion::Http11,
+            )
+        }
+    } else if offer_h2 {
+        (
+            send_h2(tcp, build_request(true)?).await?,
+            HttpVersion::Http2,
+        )
     } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
-            .map_err(|e| ReplayError::Transport(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(hyper_req))
-            .await
-            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
-            .map_err(|e| ReplayError::Transport(e.to_string()))?
+        (
+            send_h1(tcp, build_request(false)?).await?,
+            HttpVersion::Http11,
+        )
     };
 
     let mut status_code = upstream_resp.status().as_u16();
@@ -599,18 +640,7 @@ pub(crate) async fn replay_once(
         response_headers_json: serde_json::to_string(&resp_headers)
             .unwrap_or_else(|_| "{}".to_string()),
         scheme: TrafficScheme::from_scheme(&scheme),
-        tool: match &options.tool_source {
-            ToolSource::Proxy => TrafficTool::Proxy,
-            ToolSource::Repeater => TrafficTool::Repeater,
-            ToolSource::Intruder => TrafficTool::Intruder,
-            ToolSource::Scanner => TrafficTool::Scanner,
-            ToolSource::Crawler => TrafficTool::Crawler,
-            ToolSource::Agent => TrafficTool::Agent,
-            ToolSource::Discovery => TrafficTool::Discovery,
-            ToolSource::Sequencer => TrafficTool::Sequencer,
-            ToolSource::Authz => TrafficTool::Authz,
-            ToolSource::Race | ToolSource::Plugin(_) => TrafficTool::Unknown,
-        },
+        tool: options.tool_source.traffic_tool(),
     };
     let traffic_id = store
         .record_traffic_timed(
@@ -698,7 +728,49 @@ pub(crate) async fn replay_once(
         body: resp_bytes,
         body_utf8,
         duration_ms,
+        http_version,
     })
+}
+
+const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn send_h1<S>(
+    io: S,
+    req: Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| ReplayError::Transport(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+        .map_err(|e| ReplayError::Transport(e.to_string()))
+}
+
+async fn send_h2<S>(
+    io: S,
+    req: Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .map_err(|e| ReplayError::Transport(format!("HTTP/2 handshake failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+        .map_err(|e| ReplayError::Transport(format!("HTTP/2 request failed: {e}")))
 }
 
 /// How [`replay_following_redirects`] treats a 3xx response that carries a `Location` header.

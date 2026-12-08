@@ -86,7 +86,11 @@ import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageAc
 import { registerOrganizerMessageAction } from "./lib/organizer";
 import { registerPocMessageActions } from "./lib/poc";
 import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
-import { registerApiScanMessageAction, registerScanMessageAction } from "./lib/scanTasks";
+import {
+  registerApiScanMessageAction,
+  registerDesyncScanMessageAction,
+  registerScanMessageAction,
+} from "./lib/scanTasks";
 import {
   OPEN_SETTINGS_EVENT,
   openSettingsEntry,
@@ -1257,9 +1261,11 @@ export function App() {
     const openScans = () => openBlockInNewTab("scans");
     const unregisterScan = registerScanMessageAction(openScans);
     const unregisterApi = registerApiScanMessageAction(openScans);
+    const unregisterDesync = registerDesyncScanMessageAction(openScans);
     return () => {
       unregisterScan();
       unregisterApi();
+      unregisterDesync();
     };
   }, [openBlockInNewTab]);
 

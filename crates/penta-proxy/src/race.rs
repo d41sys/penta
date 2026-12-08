@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Barrier;
 use url::Url;
 
+use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
+use crate::suite::ToolSource;
 
 pub const MAX_RACE_CONCURRENCY: usize = 32;
 pub const DEFAULT_RACE_REQUEST_TIMEOUT_MS: u64 = 10_000;
@@ -319,6 +321,139 @@ pub async fn probe_workflow_step_skip(
         status_code: resp.status_code,
         potential_workflow_bypass,
         traffic_id: resp.traffic_id,
+    })
+}
+
+/// One request of a last-byte synchronised race.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastByteOutcome {
+    pub index: usize,
+    pub status_code: Option<u16>,
+    pub body_len: usize,
+    pub traffic_id: Option<i64>,
+    /// Time from releasing this request's last byte to the end of its response.
+    pub response_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastByteRaceReport {
+    pub outcomes: Vec<LastByteOutcome>,
+    /// Microseconds between releasing the first and the last request.
+    pub release_spread_us: u64,
+    pub status_histogram: BTreeMap<u16, usize>,
+}
+
+/// Send up to [`MAX_RACE_CONCURRENCY`] HTTP/1.1 requests on separate connections, each held
+/// back by its final byte, then release all final bytes together so the server receives the
+/// requests within a fraction of a millisecond (last-byte synchronisation).
+///
+/// Every request is scope-checked as an active action, and every exchange is recorded.
+pub async fn run_last_byte_race(
+    requests: &[ReplayRequest],
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    timeout: Duration,
+) -> Result<LastByteRaceReport, ReplayError> {
+    if !(2..=MAX_RACE_CONCURRENCY).contains(&requests.len()) {
+        return Err(ReplayError::Transport(format!(
+            "a race needs 2 to {MAX_RACE_CONCURRENCY} requests"
+        )));
+    }
+    let mut prepared = Vec::with_capacity(requests.len());
+    for req in requests {
+        let target = RawTarget::resolve(&req.url, policy, ActionRisk::Active).await?;
+        let bytes = serialize_request(req, &target)?;
+        prepared.push((target, bytes));
+    }
+    let mut conns =
+        futures_util::future::join_all(prepared.iter().map(|(target, _)| target.connect()))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+    for (conn, (_, bytes)) in conns.iter_mut().zip(&prepared) {
+        conn.write(&bytes[..bytes.len() - 1]).await?;
+    }
+    // Let the server parse everything it has before the release.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut released = Vec::with_capacity(conns.len());
+    for (conn, (_, bytes)) in conns.iter_mut().zip(&prepared) {
+        conn.write(&bytes[bytes.len() - 1..]).await?;
+        released.push(Instant::now());
+    }
+    let release_spread_us = released
+        .last()
+        .zip(released.first())
+        .map_or(0, |(last, first)| {
+            u64::try_from(last.duration_since(*first).as_micros()).unwrap_or(u64::MAX)
+        });
+
+    let responses =
+        futures_util::future::join_all(conns.iter_mut().zip(&released).zip(requests).map(
+            |((conn, at), req)| async move {
+                let head_only = req.method.eq_ignore_ascii_case("HEAD");
+                let resp = conn.read_response(timeout, head_only).await;
+                (
+                    resp,
+                    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            },
+        ))
+        .await;
+
+    let mut outcomes = Vec::with_capacity(requests.len());
+    let mut status_histogram = BTreeMap::new();
+    for (index, ((resp, response_ms), (req, (target, _)))) in responses
+        .into_iter()
+        .zip(requests.iter().zip(&prepared))
+        .enumerate()
+    {
+        let outcome = match resp {
+            Ok(resp) => {
+                *status_histogram.entry(resp.status).or_default() += 1;
+                let traffic_id = record_exchange(
+                    store,
+                    blobs,
+                    bus,
+                    ToolSource::Repeater,
+                    target,
+                    req,
+                    &resp,
+                    response_ms,
+                )
+                .ok();
+                LastByteOutcome {
+                    index,
+                    status_code: Some(resp.status),
+                    body_len: resp.body.len(),
+                    traffic_id,
+                    response_ms,
+                    error: None,
+                }
+            }
+            Err(err) => LastByteOutcome {
+                index,
+                status_code: None,
+                body_len: 0,
+                traffic_id: None,
+                response_ms,
+                error: Some(match err {
+                    RawReadError::Timeout => "no response before the timeout".into(),
+                    RawReadError::Closed => "connection closed without a response".into(),
+                    RawReadError::Invalid(e) => e,
+                }),
+            },
+        };
+        outcomes.push(outcome);
+    }
+    Ok(LastByteRaceReport {
+        outcomes,
+        release_spread_us,
+        status_histogram,
     })
 }
 

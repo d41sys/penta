@@ -42,7 +42,7 @@ impl Default for ApiScanOptions {
 /// One API finding, tied to the request that showed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApiScanFinding {
+pub struct EndpointFinding {
     pub rule_id: String,
     /// OWASP API Security Top 10 code, e.g. `API1:2023`.
     pub category: String,
@@ -68,7 +68,7 @@ pub enum ApiScanEvent {
         url: String,
     },
     Finding {
-        finding: Box<ApiScanFinding>,
+        finding: Box<EndpointFinding>,
     },
     Progress {
         requests_sent: usize,
@@ -129,13 +129,20 @@ fn without_query(url: &str) -> String {
     )
 }
 
-fn persist(ctx: AttackContext<'_>, finding: &ApiScanFinding) -> Option<String> {
+pub(crate) fn persist_endpoint_finding(
+    ctx: AttackContext<'_>,
+    finding: &EndpointFinding,
+    id_prefix: &str,
+) -> Option<String> {
     let parsed = Url::parse(&finding.url).ok()?;
     let asset = parsed.host_str().unwrap_or_default().to_string();
     let endpoint = format!("{} {}", finding.method, parsed.path());
     let fingerprint = compute_finding_fingerprint(&finding.rule_id, &asset, &endpoint);
     let record = FindingRecord {
-        id: format!("api-{}", fingerprint.chars().take(16).collect::<String>()),
+        id: format!(
+            "{id_prefix}-{}",
+            fingerprint.chars().take(16).collect::<String>()
+        ),
         title: finding.title.clone(),
         severity: serde_json::to_value(finding.severity)
             .ok()
@@ -226,7 +233,7 @@ fn emit(
     on_event: &mut impl FnMut(ApiScanEvent),
 ) {
     for f in found {
-        let mut finding = ApiScanFinding {
+        let mut finding = EndpointFinding {
             rule_id: f.rule_id,
             category: f.owasp_category.code().to_string(),
             cwe: f.cwe,
@@ -239,7 +246,7 @@ fn emit(
             traffic_id,
             finding_id: None,
         };
-        finding.finding_id = persist(ctx, &finding);
+        finding.finding_id = persist_endpoint_finding(ctx, &finding, "api");
         report.findings += 1;
         on_event(ApiScanEvent::Finding {
             finding: Box::new(finding),

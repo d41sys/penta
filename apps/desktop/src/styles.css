@@ -825,6 +825,12 @@
   cursor: not-allowed;
 }
 
+.wb-btn[aria-pressed="true"] {
+  background: var(--sem-info-bg);
+  border-color: var(--sem-info-border);
+  color: var(--sem-info);
+}
+
 .wb-btn.busy {
   cursor: progress;
   pointer-events: none;

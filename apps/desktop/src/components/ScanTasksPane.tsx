@@ -2,16 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { isTauriRuntime, listenNative } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
 import {
-  type ApiScanFinding,
   type AuditIssue,
   type AuditStrategy,
-  appendApiFinding,
+  appendEndpointFinding,
   CHECKS,
   type CheckId,
   controlScanTask,
   type DiscoveredPath,
   defaultSpec,
   deleteScanTask,
+  type EndpointFinding,
   evidenceSnippets,
   filterTasks,
   getScanTask,
@@ -39,8 +39,9 @@ import { formatHeaderLines, parseHeaderLines } from "../lib/websockets";
 import { Check, LinesField, NumField } from "./intruder/fields";
 import { useMessageActions } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
-import { ApiFindingList } from "./scans/ApiFindingList";
 import { ApiScanFields } from "./scans/ApiScanFields";
+import { DesyncScanFields } from "./scans/DesyncScanFields";
+import { EndpointFindingList } from "./scans/EndpointFindingList";
 import { SEVERITY_VARIANT, useProofExchange } from "./scans/shared";
 import { HttpMessageView } from "./traffic/HttpMessageView";
 
@@ -50,6 +51,7 @@ const KIND_LABEL: Record<ScanKind, string> = {
   audit: "Audit selected requests",
   discovery: "Content discovery",
   api: "API",
+  desync: "Request smuggling",
 };
 
 const STRATEGY_HELP: Record<AuditStrategy, string> = {
@@ -302,7 +304,8 @@ function NewScanForm({
   const parsed = useMemo(() => parseSeeds(seedText), [seedText]);
   const apiHeaders = useMemo(() => parseHeaderLines(apiHeadersText), [apiHeadersText]);
   const isApi = draft.kind === "api";
-  const needsSeeds = draft.kind !== "audit" && !isApi;
+  const isDesync = draft.kind === "desync";
+  const needsSeeds = draft.kind !== "audit" && !isApi && !isDesync;
   const crawls = draft.kind === "crawl" || draft.kind === "crawl_and_audit";
   const audits =
     draft.kind === "crawl_and_audit" || draft.kind === "audit" || (isApi && draft.api.activeAudit);
@@ -320,6 +323,8 @@ function NewScanForm({
     onChange({ ...draft, discovery: { ...draft.discovery, ...patch } });
   const setApi = (patch: Partial<ScanTaskSpec["api"]>) =>
     onChange({ ...draft, api: { ...draft.api, ...patch } });
+  const setDesync = (patch: Partial<ScanTaskSpec["desync"]>) =>
+    onChange({ ...draft, desync: { ...draft.desync, ...patch } });
   const setCrawl = (patch: Partial<ScanTaskSpec["crawl"]>) =>
     onChange({ ...draft, crawl: { ...draft.crawl, ...patch } });
   const toggleCheck = (id: CheckId, on: boolean) => {
@@ -371,7 +376,7 @@ function NewScanForm({
               type="radio"
               name="scan-kind"
               checked={draft.kind === kind}
-              disabled={kind === "audit" && auditTargets === 0}
+              disabled={(kind === "audit" || kind === "desync") && auditTargets === 0}
               onChange={() => set({ kind })}
             />
             {kind === "api" ? "API definition" : KIND_LABEL[kind]}
@@ -411,6 +416,12 @@ function NewScanForm({
           headersError={apiHeaders.error}
           onChange={setApi}
           onHeadersText={setApiHeadersText}
+        />
+      ) : isDesync ? (
+        <DesyncScanFields
+          desync={draft.desync}
+          selectedRequests={auditTargets}
+          onChange={setDesync}
         />
       ) : (
         <p className="wb-muted">
@@ -576,12 +587,16 @@ function TaskDetail({
 }) {
   const [detail, setDetail] = useState<ScanTaskDetail | null>(null);
   const [tab, setTab] = useState<DetailTab>(
-    summary?.kind === "discovery" ? "found" : summary?.kind === "api" ? "api" : "issues",
+    summary?.kind === "discovery"
+      ? "found"
+      : summary?.kind === "api" || summary?.kind === "desync"
+        ? "endpoint"
+        : "issues",
   );
   const [renaming, setRenaming] = useState<string | null>(null);
   const [selectedIssue, setSelectedIssue] = useState<number | null>(null);
   const [selectedFinding, setSelectedFinding] = useState<number | null>(null);
-  const [liveFindings, setLiveFindings] = useState<ApiScanFinding[]>([]);
+  const [liveFindings, setLiveFindings] = useState<EndpointFinding[]>([]);
 
   const reload = useCallback(async () => {
     setDetail(await getScanTask(taskId));
@@ -592,12 +607,12 @@ function TaskDetail({
     if (summary || !isTauriRuntime()) void reload();
   }, [summary, reload]);
 
-  // API findings show up as they arrive, ahead of the next detail fetch.
+  // Endpoint findings (API, smuggling) show up as they arrive, ahead of the next detail fetch.
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
     void listenNative<ScanEvent>(SCAN_EVENT, (event) => {
-      if (event.kind === "api_finding" && event.task_id === taskId) {
+      if (event.kind === "endpoint_finding" && event.task_id === taskId) {
         setLiveFindings((prev) => [...prev, event.finding]);
       }
     }).then((dispose) => {
@@ -610,8 +625,8 @@ function TaskDetail({
     };
   }, [taskId]);
 
-  const apiFindings = useMemo(
-    () => liveFindings.reduce(appendApiFinding, detail?.apiFindings ?? []),
+  const endpointFindings = useMemo(
+    () => liveFindings.reduce(appendEndpointFinding, detail?.endpointFindings ?? []),
     [liveFindings, detail],
   );
 
@@ -625,6 +640,7 @@ function TaskDetail({
   }
   const running = isRunning(current);
   const issues = detail?.issues ?? [];
+  const findingsLabel = current.kind === "desync" ? "Smuggling findings" : "API findings";
 
   return (
     <div className="wb-pane">
@@ -665,6 +681,7 @@ function TaskDetail({
               ? `${current.pathsFound} found · `
               : current.kind !== "audit" &&
                 current.kind !== "api" &&
+                current.kind !== "desync" &&
                 `${current.pagesCrawled} pages · `}
             {current.itemsDone}/{current.itemsTotal} items · {current.requestsSent} requests ·{" "}
             {issueTotal(current)} issues
@@ -739,7 +756,9 @@ function TaskDetail({
           ? DISCOVERY_TABS
           : current.kind === "api"
             ? API_TABS
-            : AUDIT_TABS
+            : current.kind === "desync"
+              ? DESYNC_TABS
+              : AUDIT_TABS
         ).map((name) => (
           <button
             key={name}
@@ -749,8 +768,8 @@ function TaskDetail({
             className={`wb-btn wb-btn-xs ${tab === name ? "wb-btn-primary" : "wb-btn-ghost"}`}
             onClick={() => setTab(name)}
           >
-            {name === "api"
-              ? `API findings (${apiFindings.length})`
+            {name === "endpoint"
+              ? `${findingsLabel} (${endpointFindings.length})`
               : name === "issues"
                 ? `Issues (${issues.length})`
                 : name === "found"
@@ -761,9 +780,10 @@ function TaskDetail({
           </button>
         ))}
       </div>
-      {tab === "api" && (
-        <ApiFindingList
-          findings={apiFindings}
+      {tab === "endpoint" && (
+        <EndpointFindingList
+          findings={endpointFindings}
+          emptyText={`No ${findingsLabel.toLowerCase()} yet.`}
           selected={selectedFinding}
           onSelect={setSelectedFinding}
         />
@@ -778,7 +798,11 @@ function TaskDetail({
               <span className="wb-muted">{new Date(line.timeMs).toLocaleTimeString()}</span>{" "}
               <RuneBadge
                 variant={
-                  line.level === "error" ? "danger" : line.level === "issue" ? "warn" : "subtle"
+                  line.level === "error"
+                    ? "danger"
+                    : line.level === "issue" || line.level === "warn"
+                      ? "warn"
+                      : "subtle"
                 }
               >
                 {line.level}
@@ -802,10 +826,11 @@ function TaskDetail({
   );
 }
 
-type DetailTab = "api" | "issues" | "found" | "log" | "crawl";
+type DetailTab = "endpoint" | "issues" | "found" | "log" | "crawl";
 const AUDIT_TABS: DetailTab[] = ["issues", "log", "crawl"];
 const DISCOVERY_TABS: DetailTab[] = ["found", "log"];
-const API_TABS: DetailTab[] = ["api", "issues", "log"];
+const API_TABS: DetailTab[] = ["endpoint", "issues", "log"];
+const DESYNC_TABS: DetailTab[] = ["endpoint", "log"];
 
 function DiscoveredList({ items }: { items: DiscoveredPath[] }) {
   const { bind } = useMessageActions();

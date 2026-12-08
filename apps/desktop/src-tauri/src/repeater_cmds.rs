@@ -1,14 +1,18 @@
-//! Repeater send/cancel commands: one manual request per tab, optional redirect following,
-//! and cancellation of the in-flight send by a caller-chosen request id.
+//! Repeater send/cancel commands: one manual request per tab over HTTP/1.1 or HTTP/2, optional
+//! redirect following, cancellation of the in-flight send by a caller-chosen request id, and
+//! last-byte synchronised races.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::time::Duration;
 
 use penta_proxy::ReplayRequest;
+use penta_proxy::race::{LastByteRaceReport, run_last_byte_race};
 use penta_proxy::replay::{
-    RedirectChain, RedirectMode, RedirectStop, ReplayOptions, replay_following_redirects,
+    HttpVersion, RedirectChain, RedirectMode, RedirectStop, ReplayOptions,
+    replay_following_redirects,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -28,6 +32,7 @@ pub(crate) struct RepeaterHopItem {
     /// Response body size in bytes as received (before text decoding).
     body_len: usize,
     duration_ms: u64,
+    http_version: HttpVersion,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +57,7 @@ impl From<RedirectChain> for RepeaterSendResult {
                     body_len: hop.response.body.len(),
                     body_utf8: hop.response.body_utf8,
                     duration_ms: hop.response.duration_ms,
+                    http_version: hop.response.http_version,
                 })
                 .collect(),
             stop: chain.stop,
@@ -85,6 +91,7 @@ pub(crate) async fn repeater_send(
     headers: BTreeMap<String, String>,
     body_utf8: String,
     redirect_mode: RedirectMode,
+    http2: Option<bool>,
 ) -> Result<RepeaterSendResult, String> {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     IN_FLIGHT
@@ -94,7 +101,7 @@ pub(crate) async fn repeater_send(
     let _guard = InFlightGuard(request_id);
 
     tokio::select! {
-        result = send(&state, method, url, headers, body_utf8, redirect_mode) => result,
+        result = send(&state, method, url, headers, body_utf8, redirect_mode, http2.unwrap_or(false)) => result,
         _ = cancel_rx => Err("Request cancelled".to_string()),
     }
 }
@@ -116,14 +123,11 @@ async fn send(
     headers: BTreeMap<String, String>,
     body_utf8: String,
     redirect_mode: RedirectMode,
+    http2: bool,
 ) -> Result<RepeaterSendResult, String> {
     let policy = state.scope.lock().await.for_operator();
     let pacer = state.pacer.lock().await.clone();
-    let host_opt: Option<String> = url
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
-        .filter(|h| !h.is_empty());
+    let host_opt = pacer_host(&url);
     if let Some(host) = &host_opt {
         pacer.acquire(host).await;
     }
@@ -163,17 +167,7 @@ async fn send(
         }
     }
 
-    // The raw editor may carry stale framing headers; hyper recomputes them from the body.
-    final_headers.retain(|name, _| {
-        ![
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "proxy-connection",
-        ]
-        .iter()
-        .any(|h| name.eq_ignore_ascii_case(h))
-    });
+    strip_framing_headers(&mut final_headers);
     let req = ReplayRequest {
         method: final_method,
         url,
@@ -187,6 +181,7 @@ async fn send(
         ReplayOptions {
             blobs: Some(&state.blobs),
             bus: Some(&state.bus),
+            http2,
             ..ReplayOptions::default()
         },
         redirect_mode,
@@ -198,4 +193,71 @@ async fn send(
         pacer.record_status(host, last.response.status_code);
     }
     Ok(chain.into())
+}
+
+/// Host the egress pacer keys on.
+fn pacer_host(url: &str) -> Option<String> {
+    url.split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
+        .filter(|h| !h.is_empty())
+}
+
+/// The raw editor may carry stale framing headers; they are recomputed from the body.
+fn strip_framing_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|name, _| {
+        ![
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "proxy-connection",
+        ]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+    });
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RaceRequest {
+    method: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body_utf8: String,
+}
+
+/// Send `requests` (2-32) on separate HTTP/1.1 connections and release their last bytes
+/// together. Every exchange lands in History as a Repeater send.
+#[tauri::command]
+pub(crate) async fn repeater_race(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    requests: Vec<RaceRequest>,
+    timeout_ms: Option<u64>,
+) -> Result<LastByteRaceReport, String> {
+    let policy = state.scope.lock().await.for_operator();
+    let pacer = state.pacer.lock().await.clone();
+    let mut prepared = Vec::with_capacity(requests.len());
+    for req in requests {
+        if let Some(host) = pacer_host(&req.url) {
+            pacer.acquire(&host).await;
+        }
+        let mut headers = req.headers;
+        strip_framing_headers(&mut headers);
+        prepared.push(ReplayRequest {
+            method: req.method,
+            url: req.url,
+            headers,
+            body: req.body_utf8.into_bytes(),
+        });
+    }
+    run_last_byte_race(
+        &prepared,
+        &policy,
+        &state.store,
+        Some(&state.blobs),
+        Some(&state.bus),
+        Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(1_000, 60_000)),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }

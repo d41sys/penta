@@ -1,5 +1,5 @@
-//! Scan tasks: crawl, crawl-and-audit, audit-selected-requests, content discovery and API
-//! definition runs with a lifecycle
+//! Scan tasks: crawl, crawl-and-audit, audit-selected-requests, content discovery, API
+//! definition and request-smuggling runs with a lifecycle
 //! (pause, resume, stop, rename, rerun, delete) and live progress on `penta://scan`.
 //!
 //! Tasks live for the app session; the findings they confirm are stored in the workspace and
@@ -13,14 +13,16 @@ use penta_proxy::active::{
     ActiveAuditConfig, AuditEvent, AuditIssue, AuditRequest, run_active_audit,
 };
 use penta_proxy::api_scan::{
-    ApiScanEvent, ApiScanFinding, ApiScanOptions, requests_from_spec, run_api_scan,
+    ApiScanEvent, ApiScanOptions, EndpointFinding, requests_from_spec, run_api_scan,
 };
 use penta_proxy::audit_config::AuditStrategy;
 use penta_proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
+use penta_proxy::desync::{DesyncEvent, DesyncOptions, run_desync_scan};
 use penta_proxy::discovery::{
     DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery,
 };
 use penta_proxy::intruder::{AttackContext, AttackControl};
+use penta_proxy::replay::ReplayRequest;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -38,6 +40,8 @@ pub enum ScanKind {
     Audit,
     Discovery,
     Api,
+    /// HTTP request smuggling probes against the selected requests' endpoints.
+    Desync,
 }
 
 /// API scan settings: endpoints come from `spec` (OpenAPI/Swagger/GraphQL) and the selected
@@ -129,6 +133,8 @@ pub struct ScanTaskSpec {
     pub discovery: DiscoveryOptions,
     #[serde(default)]
     pub api: ApiOptions,
+    #[serde(default)]
+    pub desync: DesyncOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -180,7 +186,7 @@ pub struct ScanTaskDetail {
     pub issues: Vec<AuditIssue>,
     pub crawl: Option<CrawlReport>,
     pub discovered: Vec<DiscoveredPath>,
-    pub api_findings: Vec<ApiScanFinding>,
+    pub endpoint_findings: Vec<EndpointFinding>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,9 +202,9 @@ enum ScanEvent {
     Removed {
         task_id: u64,
     },
-    ApiFinding {
+    EndpointFinding {
         task_id: u64,
-        finding: Box<ApiScanFinding>,
+        finding: Box<EndpointFinding>,
     },
 }
 
@@ -210,7 +216,7 @@ struct TaskEntry {
     issues: Vec<AuditIssue>,
     crawl: Option<CrawlReport>,
     discovered: Vec<DiscoveredPath>,
-    api_findings: Vec<ApiScanFinding>,
+    endpoint_findings: Vec<EndpointFinding>,
     running: bool,
     log_seq: u64,
 }
@@ -511,29 +517,7 @@ async fn run_task(
             ApiScanEvent::Progress { requests_sent } => update(&app, id, |e| {
                 e.summary.requests_sent = requests_sent;
             }),
-            ApiScanEvent::Finding { finding } => {
-                update(&app, id, |e| {
-                    *e.summary
-                        .issue_counts
-                        .entry(severity_name(&finding))
-                        .or_default() += 1;
-                    e.log(
-                        "issue",
-                        format!(
-                            "{} ({}) at {} {}",
-                            finding.title, finding.category, finding.method, finding.url
-                        ),
-                    );
-                    e.api_findings.push((*finding).clone());
-                });
-                let _ = app.emit(
-                    SCAN_EVENT,
-                    ScanEvent::ApiFinding {
-                        task_id: id,
-                        finding,
-                    },
-                );
-            }
+            ApiScanEvent::Finding { finding } => record_endpoint_finding(&app, id, finding),
         })
         .await;
         api_sent = report.requests_sent;
@@ -549,6 +533,55 @@ async fn run_task(
                     ),
                 );
             }
+        });
+    }
+
+    if spec.kind == ScanKind::Desync {
+        let targets: Vec<ReplayRequest> = requests
+            .iter()
+            .map(|r| ReplayRequest {
+                method: r.method.clone(),
+                url: r.url.clone(),
+                headers: r.headers.clone(),
+                body: r.body.clone().into_bytes(),
+            })
+            .collect();
+        update(&app, id, |e| {
+            e.summary.items_total = targets.len();
+            e.log(
+                "info",
+                format!(
+                    "Probing {} endpoint(s) for request smuggling",
+                    targets.len()
+                ),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        let report = run_desync_scan(&targets, spec.desync, ctx, &control, |event| match event {
+            DesyncEvent::Item { index, total, url } => update(&app, id, |e| {
+                e.summary.items_done = index;
+                e.summary.items_total = total;
+                e.summary.current_url = Some(url.clone());
+                e.log("debug", format!("[{}/{total}] {url}", index + 1));
+            }),
+            DesyncEvent::Skipped { url, reason } => update(&app, id, |e| {
+                e.log("warn", format!("{url}: {reason}"));
+            }),
+            DesyncEvent::Progress { requests_sent } => update(&app, id, |e| {
+                e.summary.requests_sent = requests_sent;
+            }),
+            DesyncEvent::Finding { finding } => record_endpoint_finding(&app, id, finding),
+        })
+        .await;
+        update(&app, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
         });
     }
 
@@ -656,7 +689,31 @@ async fn run_task(
     });
 }
 
-fn severity_name(finding: &ApiScanFinding) -> String {
+fn record_endpoint_finding(app: &AppHandle, id: u64, finding: Box<EndpointFinding>) {
+    update(app, id, |e| {
+        *e.summary
+            .issue_counts
+            .entry(severity_name(&finding))
+            .or_default() += 1;
+        e.log(
+            "issue",
+            format!(
+                "{} ({}) at {} {}",
+                finding.title, finding.category, finding.method, finding.url
+            ),
+        );
+        e.endpoint_findings.push((*finding).clone());
+    });
+    let _ = app.emit(
+        SCAN_EVENT,
+        ScanEvent::EndpointFinding {
+            task_id: id,
+            finding,
+        },
+    );
+}
+
+fn severity_name(finding: &EndpointFinding) -> String {
     serde_json::to_value(finding.severity)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -689,8 +746,8 @@ fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>
 fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> Result<u64, String> {
     let selected = !spec.traffic_ids.is_empty() || !spec.requests.is_empty();
     match spec.kind {
-        ScanKind::Audit if !selected => {
-            return Err("Select at least one request to audit.".into());
+        ScanKind::Audit | ScanKind::Desync if !selected => {
+            return Err("Select at least one request to scan.".into());
         }
         ScanKind::Api if !selected && spec.api.spec.trim().is_empty() => {
             return Err("Paste an API definition or select requests.".into());
@@ -728,7 +785,7 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
         },
         kind: spec.kind,
         state: match spec.kind {
-            ScanKind::Audit | ScanKind::Api => ScanState::Auditing,
+            ScanKind::Audit | ScanKind::Api | ScanKind::Desync => ScanState::Auditing,
             ScanKind::Discovery => ScanState::Discovering,
             ScanKind::Crawl | ScanKind::CrawlAndAudit => ScanState::Crawling,
         },
@@ -765,7 +822,7 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
                 issues: Vec::new(),
                 crawl: None,
                 discovered: Vec::new(),
-                api_findings: Vec::new(),
+                endpoint_findings: Vec::new(),
                 running: true,
                 log_seq: 0,
             },
@@ -811,7 +868,7 @@ pub(crate) fn get_scan_task(task_id: u64) -> Option<ScanTaskDetail> {
         issues: e.issues.clone(),
         crawl: e.crawl.clone(),
         discovered: e.discovered.clone(),
-        api_findings: e.api_findings.clone(),
+        endpoint_findings: e.endpoint_findings.clone(),
     })
 }
 

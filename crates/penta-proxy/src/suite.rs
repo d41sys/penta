@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use penta_core::{FindingRecord, PassiveAlertRecord, TrafficRecord};
+use penta_core::{FindingRecord, PassiveAlertRecord, TrafficRecord, TrafficTool};
 use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -755,6 +755,23 @@ pub enum ToolSource {
 }
 
 impl ToolSource {
+    /// The history tool column for traffic this tool sends.
+    #[must_use]
+    pub const fn traffic_tool(&self) -> TrafficTool {
+        match self {
+            Self::Proxy => TrafficTool::Proxy,
+            Self::Repeater => TrafficTool::Repeater,
+            Self::Intruder => TrafficTool::Intruder,
+            Self::Scanner => TrafficTool::Scanner,
+            Self::Crawler => TrafficTool::Crawler,
+            Self::Agent => TrafficTool::Agent,
+            Self::Discovery => TrafficTool::Discovery,
+            Self::Sequencer => TrafficTool::Sequencer,
+            Self::Authz => TrafficTool::Authz,
+            Self::Race | Self::Plugin(_) => TrafficTool::Unknown,
+        }
+    }
+
     /// Human-readable lowercase tool label for filtering and display.
     #[must_use]
     pub fn label(&self) -> &str {
