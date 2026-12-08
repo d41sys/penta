@@ -7,8 +7,10 @@ export type ContextMenuEntry =
       type: "item";
       id: string;
       label: string;
+      title?: string;
       icon?: ReactNode;
       shortcut?: string;
+      shortcutKey?: string;
       danger?: boolean;
       disabled?: boolean;
       onSelect: () => void;
@@ -22,6 +24,7 @@ export interface ContextMenuState {
   x: number;
   y: number;
   entries: ContextMenuEntry[];
+  trigger?: { element: HTMLElement; label: string };
 }
 
 interface Props {
@@ -124,7 +127,12 @@ export function ContextMenu({ menu, onClose }: Props) {
       prevFocusRef.current?.focus();
     };
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && e.target instanceof Node && !menuRef.current.contains(e.target)) {
+      if (
+        menuRef.current &&
+        e.target instanceof Node &&
+        !menuRef.current.contains(e.target) &&
+        !menu.trigger?.element.contains(e.target)
+      ) {
         onClose();
       }
     };
@@ -141,6 +149,18 @@ export function ContextMenu({ menu, onClose }: Props) {
       }
       if (enabledItems.length === 0) {
         return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const shortcut = enabledItems.find((entry) => entry.shortcutKey === e.key.toLowerCase());
+        if (shortcut) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) {
+            onClose();
+            shortcut.onSelect();
+          }
+          return;
+        }
       }
       const currentIdx = enabledItems.findIndex((item) => item.id === activeIdRef.current);
       if (e.key === "ArrowDown") {
@@ -164,7 +184,8 @@ export function ContextMenu({ menu, onClose }: Props) {
         const target = currentIdx >= 0 ? enabledItems[currentIdx] : undefined;
         if (target) {
           e.preventDefault();
-          onClose();
+          if (menu.trigger) closeAndRestoreFocus();
+          else onClose();
           target.onSelect();
         }
       }
@@ -191,8 +212,8 @@ export function ContextMenu({ menu, onClose }: Props) {
       ref={menuRef}
       role="menu"
       tabIndex={-1}
-      aria-label="Context menu"
-      className="tern-ctx-menu"
+      aria-label={menu.trigger?.label ?? "Context menu"}
+      className={`tern-ctx-menu${menu.trigger ? " workspace-switcher-menu" : ""}`}
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -217,6 +238,7 @@ export function ContextMenu({ menu, onClose }: Props) {
             }}
             type="button"
             role="menuitem"
+            title={entry.title}
             disabled={entry.disabled}
             aria-disabled={entry.disabled ? true : undefined}
             tabIndex={entry.disabled ? -1 : entry.id === focusableId ? 0 : -1}
@@ -236,6 +258,7 @@ export function ContextMenu({ menu, onClose }: Props) {
                 return;
               }
               onClose();
+              menu.trigger?.element.focus();
               entry.onSelect();
             }}
           >

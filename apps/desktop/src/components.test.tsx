@@ -109,12 +109,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
 
   it("renders FindingsPane cleanly for empty state and for fixed findings", () => {
     const emptyHtml = renderToStaticMarkup(
-      <FindingsPane
-        findings={[]}
-        onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
-        onStartLab={() => {}}
-      />,
+      <FindingsPane findings={[]} onSendToTerminal={() => {}} onStartLab={() => {}} />,
     );
     assertCspSafeMarkup(emptyHtml, "FindingsPane (empty)");
     expect(emptyHtml).toContain("No verified findings in this workspace");
@@ -130,12 +125,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       pocCurl: "curl -sS -i 'http://127.0.0.1:3000/api/invoices/102'",
     };
     const filledHtml = renderToStaticMarkup(
-      <FindingsPane
-        findings={[fixedFinding]}
-        onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
-        onStartLab={() => {}}
-      />,
+      <FindingsPane findings={[fixedFinding]} onSendToTerminal={() => {}} onStartLab={() => {}} />,
     );
     assertCspSafeMarkup(filledHtml, "FindingsPane (fixed)");
     expect(filledHtml).toContain("F-009");
@@ -150,7 +140,6 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
         initialView="templates"
         trafficHistory={[]}
         onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
         onStartLab={() => {}}
       />,
     );
@@ -167,7 +156,6 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
         initialView="templates"
         trafficHistory={LAB_SAMPLE_TRAFFIC}
         onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
         onStartLab={() => {}}
       />,
     );

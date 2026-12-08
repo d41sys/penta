@@ -50,13 +50,14 @@ use penta_policy::{
 use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AuthMacroOutcome, DecoderPipelineResult, DecoderStep,
     DiffResult, EntropyReport, InterceptResolution, IntruderConfig, IntruderRunResult,
-    JwtInspectionResult, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
-    RoleDiffResult, RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang,
-    TemplateEvalResult, analyze_token_samples, builtin_intruder_presets, compute_text_diff,
-    decode_body_for_text, diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts,
-    enrich_asset_target, evaluate_yaml_template, execute_auth_macro, generate_request_snippet,
-    import_api_schema, inspect_jwt, parse_yaml_template, replay_request, run_decoder_pipeline,
-    run_intruder_batch, sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy,
+    JwtInspectionResult, PendingIntercept, ProxyConfig, ProxyStartOptions, ReplayRequest,
+    ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher, RunningProxy,
+    RunningSocks5Proxy, SnippetLang, TemplateEvalResult, WorkspaceCa, analyze_token_samples,
+    builtin_intruder_presets, compute_text_diff, decode_body_for_text, diff_role_replay,
+    dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template,
+    execute_auth_macro, generate_request_snippet, import_api_schema, inspect_jwt,
+    parse_yaml_template, replay_request, run_decoder_pipeline, run_intruder_batch,
+    sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy_with_options,
     start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
@@ -64,6 +65,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
+
+mod workspace_catalog;
+
+use workspace_catalog::{
+    DesktopWorkspace, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    require_empty_dir,
+};
 
 const MAX_PTY_SCROLLBACK_BYTES: usize = 131_072;
 const MAX_PTY_SESSIONS: usize = 16;
@@ -1080,6 +1088,9 @@ fn restore_workspace_archive_safe(
 ) -> Result<ArchiveSummary, String> {
     let archive = validate_restore_path_str(archive_path, "archive")?;
     let dest = validate_restore_path_str(dest_dir, "destination")?;
+    if !dest.is_absolute() {
+        return Err("Enter an absolute destination directory path.".to_owned());
+    }
 
     let archive_meta = std::fs::symlink_metadata(&archive)
         .map_err(|e| format!("archive path '{archive_path}' is not accessible: {e}"))?;
@@ -1110,6 +1121,7 @@ fn restore_workspace_archive_safe(
             ));
         }
     }
+    require_empty_dir(&dest)?;
 
     restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())
 }
@@ -1533,6 +1545,34 @@ fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     .with_passive_only_lock(passive_lock)
 }
 
+const DESKTOP_SCOPE_KV: &str = "desktop_scope";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredScope {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    allow_loopback_lab: bool,
+}
+
+/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
+fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
+    let base = load_startup_scope_policy(workspace_dir);
+    match store
+        .get_kv(DESKTOP_SCOPE_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
+    {
+        Some(saved) => rebuild_scope_preserving_safety(
+            &base,
+            saved.allow,
+            saved.deny,
+            saved.allow_loopback_lab,
+        ),
+        None => base,
+    }
+}
+
 fn rebuild_scope_preserving_safety(
     current: &ScopePolicy,
     allow_hosts: Vec<String>,
@@ -1580,6 +1620,7 @@ pub struct PtyEnsurePayload {
 #[derive(Debug)]
 struct DesktopState {
     workspace_dir: PathBuf,
+    workspace_name: String,
     store: WorkspaceStore,
     blobs: BlobStore,
     bus: EventBus,
@@ -1606,6 +1647,7 @@ pub struct VaultRoleSummary {
 #[derive(Debug, Serialize)]
 pub struct WorkspaceInfoPayload {
     pub workspace_dir: String,
+    pub workspace_name: String,
     pub allow_hosts: Vec<String>,
     pub deny_hosts: Vec<String>,
     pub allow_loopback_lab: bool,
@@ -1681,6 +1723,7 @@ async fn get_workspace_info(
 
     Ok(WorkspaceInfoPayload {
         workspace_dir: state.workspace_dir.display().to_string(),
+        workspace_name: state.workspace_name.clone(),
         allow_hosts: scope.allow_hosts().to_vec(),
         deny_hosts: scope.deny_hosts().to_vec(),
         allow_loopback_lab: scope.allow_loopback_lab(),
@@ -1689,6 +1732,43 @@ async fn get_workspace_info(
         intercept_enabled,
         vault_roles,
     })
+}
+
+#[tauri::command]
+fn get_workspace_catalog(state: tauri::State<'_, Arc<DesktopState>>) -> WorkspaceCatalog {
+    let mut catalog = desktop_config_path()
+        .as_deref()
+        .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
+    catalog.current.clone_from(&state.workspace_dir);
+    catalog
+}
+
+#[tauri::command]
+fn create_workspace(dir: PathBuf, name: String) -> Result<PathBuf, String> {
+    create_workspace_dir(&dir, &name)
+}
+
+#[tauri::command]
+fn open_workspace(app: AppHandle, dir: PathBuf) -> Result<(), String> {
+    let config_path = desktop_config_path().ok_or("Cannot locate the home directory.")?;
+    let mut catalog = WorkspaceCatalog::load(&config_path);
+    let workspace = DesktopWorkspace::open(&dir, &catalog)?;
+    catalog.select(&workspace, now_ms());
+    drop(workspace);
+    catalog.save(&config_path).map_err(|err| err.to_string())?;
+    app.restart()
+}
+
+#[tauri::command]
+fn forget_recent_workspace(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    dir: PathBuf,
+) -> Result<(), String> {
+    let config_path = desktop_config_path().ok_or("Cannot locate the home directory.")?;
+    let mut catalog = get_workspace_catalog(state);
+    let path = dir.canonicalize().unwrap_or(dir);
+    catalog.forget(&path);
+    catalog.save(&config_path).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -1706,6 +1786,19 @@ async fn update_scope_config(
             deny_hosts,
             allow_loopback_lab,
         );
+        if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
+            proxy.update_scope(scope_guard.for_operator());
+        }
+        let saved = StoredScope {
+            allow: scope_guard.allow_hosts().to_vec(),
+            deny: scope_guard.deny_hosts().to_vec(),
+            allow_loopback_lab: scope_guard.allow_loopback_lab(),
+        };
+        let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+        state
+            .store
+            .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+            .map_err(|e| e.to_string())?;
     }
     state.bus.publish(
         Actor::Operator,
@@ -2136,6 +2229,9 @@ async fn start_lab_session(
     {
         let mut scope_guard = state.scope.lock().await;
         *scope_guard = scope_for_lab_session(&scope_guard, scope_host.clone());
+        if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
+            proxy.update_scope(scope_guard.for_operator());
+        }
     }
 
     // Seed default lab credentials into AES-256-GCM vault
@@ -2189,25 +2285,30 @@ async fn start_lab_session(
     })
 }
 
-#[tauri::command]
-async fn start_proxy_session(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    listen_addr: Option<String>,
-) -> Result<ProxyLaunchResult, String> {
-    let raw_addr = listen_addr.unwrap_or_else(|| "127.0.0.1:8788".to_string());
-    let validated_addr = validate_loopback_listen_addr(&raw_addr)?;
-    let policy = state.scope.lock().await.clone();
+/// Start (or restart) the browser proxy. Operator scope: out-of-scope hosts pass through
+/// untouched, and the CA is stored in the workspace so browsers keep trusting it.
+async fn launch_proxy(state: &DesktopState, raw_addr: &str) -> Result<ProxyLaunchResult, String> {
+    let validated_addr = validate_loopback_listen_addr(raw_addr)?;
+    let scope = state.scope.lock().await.for_operator();
     let cfg = ProxyConfig {
         listen_addr: validated_addr.to_string(),
         ..ProxyConfig::default()
     };
-    let running = start_proxy(
+    let mut guard = state.active_proxy.lock().await;
+    // Free the port before binding when restarting on the same address.
+    if let Some(prev) = guard.take() {
+        prev.shutdown();
+    }
+    let running = start_proxy_with_options(
         cfg,
-        policy,
+        scope,
         state.store.clone(),
         state.blobs.clone(),
         state.bus.clone(),
         "penta-desktop",
+        ProxyStartOptions::default()
+            .with_ca_dir(proxy_ca_dir(&state.workspace_dir))
+            .with_passthrough_out_of_scope(true),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2216,12 +2317,170 @@ async fn start_proxy_session(
         listen_addr: running.addr.to_string(),
         ca_pem: running.ca_pem.clone(),
     };
-    let mut guard = state.active_proxy.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.shutdown();
-    }
     *guard = Some(running);
     Ok(res)
+}
+
+/// The proxy CA is shared by every workspace so a manually trusted certificate survives workspace switches.
+fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
+    desktop_config_path().map_or_else(
+        || workspace_dir.join("proxy-ca"),
+        |config| config.with_file_name("proxy-ca"),
+    )
+}
+
+#[tauri::command]
+async fn start_proxy_session(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    listen_addr: Option<String>,
+) -> Result<ProxyLaunchResult, String> {
+    launch_proxy(&state, listen_addr.as_deref().unwrap_or(DEFAULT_PROXY_ADDR)).await
+}
+
+const DEFAULT_PROXY_ADDR: &str = "127.0.0.1:8788";
+
+#[derive(Debug, Serialize)]
+pub struct ProxyCaPayload {
+    pub pem: String,
+    pub path: String,
+}
+
+#[tauri::command]
+fn get_proxy_ca(state: tauri::State<'_, Arc<DesktopState>>) -> Result<ProxyCaPayload, String> {
+    let dir = proxy_ca_dir(&state.workspace_dir);
+    let ca = WorkspaceCa::load_or_generate(&dir, "penta-desktop").map_err(|e| e.to_string())?;
+    Ok(ProxyCaPayload {
+        pem: ca.ca_cert_pem().to_string(),
+        path: dir.join(penta_proxy::CA_CERT_FILE).display().to_string(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct TestingBrowserLaunch {
+    pub browser: String,
+    pub proxy_addr: String,
+    pub profile_dir: String,
+}
+
+/// Chromium-family browsers, most common first.
+fn chromium_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if cfg!(target_os = "macos") {
+        let apps = [
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+        for root in &roots {
+            out.extend(apps.iter().map(|app| root.join(app)));
+        }
+    } else if cfg!(windows) {
+        let rel = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Chromium\Application\chrome.exe",
+        ];
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(var) {
+                out.extend(rel.iter().map(|r| PathBuf::from(&root).join(r)));
+            }
+        }
+    } else {
+        let names = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "brave-browser",
+        ];
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                out.extend(names.iter().map(|n| dir.join(n)));
+            }
+        }
+    }
+    out
+}
+
+/// Flags that route an isolated profile through the proxy and trust only the Penta CA's key.
+fn testing_browser_args(
+    proxy_addr: &str,
+    ca_spki_sha256: &str,
+    profile_dir: &Path,
+    start_url: &str,
+) -> Vec<String> {
+    vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        format!("--proxy-server=http://{proxy_addr}"),
+        // Chromium bypasses proxies for localhost unless told otherwise; local targets must be captured.
+        "--proxy-bypass-list=<-loopback>".to_string(),
+        format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        // Keep Chrome's own update/sync calls out of the history and the intercept queue.
+        "--disable-background-networking".to_string(),
+        "--disable-component-update".to_string(),
+        "--disable-sync".to_string(),
+        start_url.to_string(),
+    ]
+}
+
+#[tauri::command]
+async fn open_testing_browser(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    start_url: Option<String>,
+) -> Result<TestingBrowserLaunch, String> {
+    let browser = chromium_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            "No Chrome, Chromium, Edge or Brave installation found. Install one, or point another browser at the proxy and import the CA certificate.".to_string()
+        })?;
+    let needs_proxy = state.active_proxy.lock().await.is_none();
+    if needs_proxy {
+        launch_proxy(&state, DEFAULT_PROXY_ADDR).await?;
+    }
+    let (proxy_addr, spki) = {
+        let guard = state.active_proxy.lock().await;
+        let proxy = guard
+            .as_ref()
+            .ok_or_else(|| "proxy is not running".to_string())?;
+        (proxy.addr.to_string(), proxy.ca_spki_sha256.clone())
+    };
+    let start_url = start_url
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or_else(|| "about:blank".to_string());
+    let profile_dir = state.workspace_dir.join("browser-profile");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+    std::process::Command::new(&browser)
+        .args(testing_browser_args(
+            &proxy_addr,
+            &spki,
+            &profile_dir,
+            &start_url,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start {}: {e}", browser.display()))?;
+    state.bus.publish(
+        Actor::Operator,
+        EventKind::AssetUpdated,
+        format!("Opened testing browser through proxy {proxy_addr}"),
+    );
+    Ok(TestingBrowserLaunch {
+        browser: browser.display().to_string(),
+        proxy_addr,
+        profile_dir: profile_dir.display().to_string(),
+    })
 }
 
 #[tauri::command]
@@ -2711,7 +2970,7 @@ async fn replay_http_request(
     headers: BTreeMap<String, String>,
     body_utf8: String,
 ) -> Result<ReplayResponse, String> {
-    let policy = state.scope.lock().await.clone();
+    let policy = state.scope.lock().await.for_operator();
     let pacer = state.pacer.lock().await.clone();
     let host_opt: Option<String> = url
         .split_once("://")
@@ -2757,6 +3016,17 @@ async fn replay_http_request(
         }
     }
 
+    // The raw editor may carry stale framing headers; hyper recomputes them from the body.
+    final_headers.retain(|name, _| {
+        ![
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "proxy-connection",
+        ]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+    });
     let req = ReplayRequest {
         method: final_method,
         url,
@@ -3078,42 +3348,51 @@ fn list_traffic(
         .map_err(|e| e.to_string())?;
     Ok(records
         .into_iter()
-        .map(|record| {
-            let req_enc =
-                serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
-                    .ok()
-                    .and_then(|m| {
-                        m.into_iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                            .map(|(_, v)| v)
-                    });
-            let resp_enc =
-                serde_json::from_str::<BTreeMap<String, String>>(&record.response_headers_json)
-                    .ok()
-                    .and_then(|m| {
-                        m.into_iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                            .map(|(_, v)| v)
-                    });
-            let request_body = record
-                .request_blob_hash
-                .as_deref()
-                .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| decode_body_for_text(req_enc.as_deref(), &b))
-                .unwrap_or_default();
-            let response_body = record
-                .response_blob_hash
-                .as_deref()
-                .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| decode_body_for_text(resp_enc.as_deref(), &b))
-                .unwrap_or_default();
-            TrafficDetailPayload {
-                record,
-                request_body,
-                response_body,
-            }
-        })
+        .map(|record| traffic_detail(&state, record))
         .collect())
+}
+
+/// Fetch one captured exchange with decoded bodies, for send-to actions on rows outside the loaded page.
+#[tauri::command]
+fn get_traffic(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: i64,
+) -> Result<Option<TrafficDetailPayload>, String> {
+    let record = state
+        .store
+        .get_traffic_by_id(id)
+        .map_err(|e| e.to_string())?;
+    Ok(record.map(|record| traffic_detail(&state, record)))
+}
+
+fn traffic_detail(state: &DesktopState, record: TrafficRecord) -> TrafficDetailPayload {
+    let content_encoding = |headers_json: &str| {
+        serde_json::from_str::<BTreeMap<String, String>>(headers_json)
+            .ok()
+            .and_then(|m| {
+                m.into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                    .map(|(_, v)| v)
+            })
+    };
+    let body = |hash: Option<&str>, encoding: Option<String>| {
+        hash.and_then(|h| state.blobs.get(h).ok())
+            .map(|b| decode_body_for_text(encoding.as_deref(), &b))
+            .unwrap_or_default()
+    };
+    let request_body = body(
+        record.request_blob_hash.as_deref(),
+        content_encoding(&record.request_headers_json),
+    );
+    let response_body = body(
+        record.response_blob_hash.as_deref(),
+        content_encoding(&record.response_headers_json),
+    );
+    TrafficDetailPayload {
+        record,
+        request_body,
+        response_body,
+    }
 }
 
 #[tauri::command]
@@ -5211,8 +5490,8 @@ async fn run_regression_benchmark_cmd() -> penta_workflow::BenchmarkReport {
 }
 
 fn default_workspace_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let p = PathBuf::from(home).join(".penta").join("workspace");
+    if let Some(config_path) = desktop_config_path() {
+        let p = config_path.with_file_name("workspace");
         if std::fs::create_dir_all(&p).is_ok() {
             return p;
         }
@@ -5224,15 +5503,31 @@ fn default_workspace_dir() -> PathBuf {
 
 /// Launch the Tauri v2 desktop application with live EventBus forwarding.
 pub fn run() {
-    let workspace_dir = default_workspace_dir();
-    let Ok(blobs) = BlobStore::open(workspace_dir.join("blobs")) else {
-        eprintln!("failed to initialize Penta blob store");
-        return;
+    let config_path = desktop_config_path();
+    let mut catalog = config_path
+        .as_deref()
+        .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
+    let workspace = match catalog.startup(default_workspace_dir) {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            eprintln!("failed to initialize Penta workspace: {err}");
+            return;
+        }
     };
-    let Ok(store) = WorkspaceStore::open(workspace_dir.join("workspace.db")) else {
-        eprintln!("failed to initialize Penta workspace store");
-        return;
-    };
+    if catalog.current != workspace.path
+        && let Some(path) = config_path
+    {
+        catalog.select(&workspace, now_ms());
+        if let Err(err) = catalog.save(&path) {
+            eprintln!("could not save Penta desktop config: {err}");
+        }
+    }
+    let DesktopWorkspace {
+        path: workspace_dir,
+        name: workspace_name,
+        store,
+        blobs,
+    } = workspace;
 
     let bus = EventBus::new();
     let llm_breakers = BreakerRegistry::new();
@@ -5243,9 +5538,10 @@ pub fn run() {
         .flatten()
         .map(|s| NoiseProfile::from_str_lossy(&s))
         .unwrap_or(NoiseProfile::Balanced);
-    let init_scope = load_startup_scope_policy(&workspace_dir);
+    let init_scope = load_desktop_scope(&workspace_dir, &store);
     let state = Arc::new(DesktopState {
         workspace_dir,
+        workspace_name,
         store,
         blobs,
         bus: bus.clone(),
@@ -5277,6 +5573,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_starter_labs,
             get_workspace_info,
+            get_workspace_catalog,
+            create_workspace,
+            open_workspace,
+            forget_recent_workspace,
             update_scope_config,
             load_notes,
             save_notes,
@@ -5286,6 +5586,8 @@ pub fn run() {
             run_tier0_probe,
             start_lab_session,
             start_proxy_session,
+            open_testing_browser,
+            get_proxy_ca,
             stop_proxy_session,
             set_intercept_enabled,
             list_pending_intercepts,
@@ -5307,6 +5609,7 @@ pub fn run() {
             evaluate_terminal_command,
             load_dual_graphs,
             list_traffic,
+            get_traffic,
             search_traffic_fts,
             list_ws_frames,
             export_traffic_har_json,
@@ -5635,6 +5938,7 @@ mod tests {
                 })
                 .to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             })
             .expect("insert traffic");
         store
@@ -6588,24 +6892,55 @@ mod tests {
         let src = unique_test_dir("archive-src");
         let dst = unique_test_dir("archive-dst");
         let archive_path = src.join("workspace-backup.tar.gz");
+        let layout = penta_core::init_workspace(&src, "Restored project", &[]).expect("workspace");
+        let store = WorkspaceStore::open(&layout.db_file).expect("open source store");
+        store
+            .set_kv("workspace_test", "source value", 1)
+            .expect("seed source store");
+        drop(store);
 
         std::fs::write(src.join("notes.md"), "# Restored notes").expect("write notes");
-        std::fs::write(src.join("penta.yaml"), "apiVersion: penta/v1\nname: demo\n")
-            .expect("write yaml");
+        let occupied = src.join("occupied");
+        std::fs::create_dir(&occupied).expect("create occupied directory");
+        std::fs::write(occupied.join("notes.md"), "Keep these notes")
+            .expect("write occupied notes");
 
         let exported =
             export_workspace_archive(&src, &archive_path, 1_700_000_000_000).expect("export");
-        assert_eq!(exported.file_count, 2);
+        assert_eq!(exported.file_count, 3);
 
         let restored = restore_workspace_archive_safe(
             &archive_path.display().to_string(),
             &dst.display().to_string(),
         )
         .expect("restore archive");
-        assert_eq!(restored.file_count, 2);
+        assert_eq!(restored.file_count, 3);
         assert_eq!(
             std::fs::read_to_string(dst.join("notes.md")).expect("read restored notes"),
             "# Restored notes"
+        );
+        let reopened = super::DesktopWorkspace::open(&dst, &super::WorkspaceCatalog::default())
+            .expect("open restored workspace");
+        assert_eq!(reopened.name, "Restored project");
+        assert_eq!(
+            reopened
+                .store
+                .get_kv("workspace_test")
+                .expect("read restored database")
+                .as_deref(),
+            Some("source value")
+        );
+        drop(reopened);
+        assert!(
+            restore_workspace_archive_safe(
+                &archive_path.display().to_string(),
+                &occupied.display().to_string(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("notes.md")).expect("read occupied notes"),
+            "Keep these notes"
         );
 
         // Reject empty, whitespace, NUL, parent traversal

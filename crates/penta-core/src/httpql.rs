@@ -493,6 +493,7 @@ mod tests {
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             },
             TrafficRecord {
                 id: 2,
@@ -505,6 +506,7 @@ mod tests {
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             },
             TrafficRecord {
                 id: 3,
@@ -517,6 +519,7 @@ mod tests {
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             },
         ];
         let mut anns = HashMap::new();

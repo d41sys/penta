@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, EventKind, SessionCookieRecord, WorkspaceStore};
 use penta_policy::{
     AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, AssetMatchKind, EgressPacer,
     PaceConfig, PinnedResolver, ScopePolicy, StatefulLeaseRegistry,
 };
 use penta_proxy::{
-    HookHttpRequest, HookHttpResponse, ProxyConfig, ProxyPipelineControls, ReplayError,
-    ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter, SuiteLogger,
-    ToolSource, UpstreamProxyEntry, UpstreamProxySelector, analyze_response, replay_with_pipeline,
-    start_proxy_with_pipeline,
+    HookHttpRequest, HookHttpResponse, InterceptResolution, ProxyConfig, ProxyPipelineControls,
+    ReplayError, ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter,
+    SuiteLogger, ToolSource, UpstreamProxyEntry, UpstreamProxySelector, analyze_response,
+    replay_with_pipeline, start_proxy, start_proxy_with_pipeline,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,6 +37,84 @@ async fn send_raw_http_via_proxy(
     let mut buf = Vec::new();
     client.read_to_end(&mut buf).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[tokio::test]
+async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await?;
+        let mut buf = [0; 1024];
+        let _request_len = socket.read(&mut buf).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+    });
+
+    let dir = unique_temp_dir("live-scope");
+    let bus = EventBus::new();
+    let running = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::default(),
+        WorkspaceStore::open_in_memory()?,
+        BlobStore::open(dir.join("blobs"))?,
+        bus.clone(),
+        "live-scope",
+    )
+    .await?;
+    let addr = running.addr;
+    let request = format!(
+        "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    );
+    let send = || {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            send_raw_http_via_proxy(addr, &request),
+        )
+    };
+
+    assert!(send().await??.starts_with("HTTP/1.1 403"));
+    let allowed = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+    running.update_scope(allowed.clone());
+    assert!(send().await??.starts_with("HTTP/1.1 200"));
+    server.await??;
+
+    for revoked in [
+        ScopePolicy::default(),
+        ScopePolicy::new(vec![upstream_addr.to_string()], vec![], false),
+    ] {
+        running.update_scope(allowed.clone());
+        running.intercept.set_enabled(true);
+        let mut events = bus.subscribe();
+        let pending_request = send();
+        tokio::pin!(pending_request);
+        tokio::select! {
+            response = &mut pending_request => panic!("request did not pause: {response:?}"),
+            event = events.recv() => assert_eq!(event?.kind, EventKind::TrafficInterceptPaused),
+        }
+
+        running.update_scope(revoked);
+        let pending = running.intercept.list_pending();
+        assert!(
+            running
+                .intercept
+                .resolve(pending[0].id, InterceptResolution::Forward)
+        );
+        assert!(pending_request.await??.starts_with("HTTP/1.1 403"));
+
+        running.intercept.set_enabled(false);
+        assert!(send().await??.starts_with("HTTP/1.1 403"));
+        assert_eq!(running.addr, addr);
+    }
+
+    running.shutdown();
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[derive(Debug)]

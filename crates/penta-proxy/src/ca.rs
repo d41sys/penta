@@ -1,22 +1,32 @@
-//! Ephemeral per-workspace CA certificate and dynamic host leaf certificate minting via `rcgen`.
+//! Persistent per-workspace CA certificate and dynamic host leaf certificate minting via `rcgen`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const MAX_CACHED_LEAF_CERTS: usize = 512;
 const CLOCK_SKEW_BACKDATE_SECS: u64 = 3600;
 const ROOT_CA_VALIDITY_SECS: u64 = 5 * 365 * 86_400;
 const LEAF_CERT_VALIDITY_SECS: u64 = 390 * 86_400;
+/// CA certificate file written by [`WorkspaceCa::load_or_generate`]; import it to trust the proxy.
+pub const CA_CERT_FILE: &str = "penta-proxy-ca.pem";
+const CA_KEY_FILE: &str = "penta-proxy-ca.key.pem";
 
 #[derive(Debug, Error)]
 pub enum CaError {
@@ -26,6 +36,10 @@ pub enum CaError {
     Rustls(#[from] rustls::Error),
     #[error("invalid host for leaf certificate: {0}")]
     InvalidHost(String),
+    #[error("CA file error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("stored CA certificate is unreadable: {0}")]
+    StoredCert(String),
 }
 
 struct LeafCertCache {
@@ -69,10 +83,12 @@ impl LeafCertCache {
     }
 }
 
-/// Ephemeral workspace Certificate Authority used by the built-in MITM proxy.
+/// Workspace Certificate Authority used by the built-in MITM proxy.
 pub struct WorkspaceCa {
     ca_cert: Certificate,
     ca_key: KeyPair,
+    /// The exact certificate clients trust; `ca_cert` is only used to sign leaves.
+    ca_der: CertificateDer<'static>,
     ca_pem: String,
     leaf_cache: Mutex<LeafCertCache>,
 }
@@ -112,11 +128,53 @@ impl WorkspaceCa {
         let ca_pem = ca_cert.pem();
 
         Ok(Self {
+            ca_der: ca_cert.der().clone(),
             ca_cert,
             ca_key,
             ca_pem,
             leaf_cache: Mutex::new(LeafCertCache::new(MAX_CACHED_LEAF_CERTS)),
         })
+    }
+
+    /// Load the CA stored in `dir`, or generate one and store it there, so the CA a browser
+    /// or OS trusts stays the same across proxy restarts. The private key is written owner-only.
+    pub fn load_or_generate(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
+        let cert_path = dir.join(CA_CERT_FILE);
+        let key_path = dir.join(CA_KEY_FILE);
+        if cert_path.is_file() && key_path.is_file() {
+            return Self::from_pem(
+                &fs::read_to_string(&cert_path)?,
+                &fs::read_to_string(&key_path)?,
+            );
+        }
+        let ca = Self::generate(workspace_name)?;
+        fs::create_dir_all(dir)?;
+        let mut key_file = owner_only_file(&key_path)?;
+        key_file.write_all(ca.ca_key.serialize_pem().as_bytes())?;
+        fs::write(&cert_path, &ca.ca_pem)?;
+        Ok(ca)
+    }
+
+    fn from_pem(ca_pem: &str, key_pem: &str) -> Result<Self, CaError> {
+        let ca_key = KeyPair::from_pem(key_pem)?;
+        let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())
+            .map_err(|e| CaError::StoredCert(e.to_string()))?;
+        let ca_cert = CertificateParams::from_ca_cert_der(&ca_der)?.self_signed(&ca_key)?;
+        Ok(Self {
+            ca_cert,
+            ca_key,
+            ca_der,
+            ca_pem: ca_pem.to_string(),
+            leaf_cache: Mutex::new(LeafCertCache::new(MAX_CACHED_LEAF_CERTS)),
+        })
+    }
+
+    /// Base64 SHA-256 of the CA's SubjectPublicKeyInfo, the form Chromium's
+    /// `--ignore-certificate-errors-spki-list` expects.
+    #[must_use]
+    pub fn spki_sha256_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD
+            .encode(Sha256::digest(self.ca_key.public_key_der()))
     }
 
     #[must_use]
@@ -141,7 +199,7 @@ impl WorkspaceCa {
 
         let cert_chain = vec![
             CertificateDer::from(leaf_cert.der().to_vec()),
-            CertificateDer::from(self.ca_cert.der().to_vec()),
+            self.ca_der.clone(),
         ];
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
@@ -244,6 +302,17 @@ fn normalize_cert_host(raw: &str) -> Result<String, CaError> {
     Ok(normalized)
 }
 
+fn owner_only_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +404,50 @@ mod tests {
         assert_eq!(cache.len(), 3);
         assert!(!cache.entries.contains_key("a.lab.local"));
         assert!(cache.entries.contains_key("d.lab.local"));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_ca_is_reused_across_loads_and_signs_leaves() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "penta-ca-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let first = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
+        let second = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
+        assert_eq!(first.ca_cert_pem(), second.ca_cert_pem());
+        assert_eq!(first.spki_sha256_base64(), second.spki_sha256_base64());
+        assert_eq!(first.ca_der, second.ca_der);
+
+        // A leaf signed after reload must chain to the CA certificate stored on first run.
+        use rustls::client::danger::ServerCertVerifier as _;
+        let (leaf, _) = second.mint_leaf_cert("shop.test")?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(first.ca_der.clone())?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()?;
+        verifier.verify_server_cert(
+            leaf.der(),
+            &[],
+            &rustls::pki_types::ServerName::try_from("shop.test")?,
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(CA_KEY_FILE))?.permissions().mode();
+            assert_eq!(mode & 0o077, 0, "CA key must be owner-only");
+        }
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

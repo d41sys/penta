@@ -52,6 +52,9 @@ pub struct PendingIntercept {
 pub enum InterceptResolution {
     Forward,
     Modify {
+        /// Request phase only: replacement HTTP method.
+        #[serde(default)]
+        method: Option<String>,
         #[serde(default)]
         path: Option<String>,
         #[serde(default)]

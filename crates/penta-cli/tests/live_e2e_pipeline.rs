@@ -216,6 +216,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
                 response_blob_hash: None,
                 request_headers_json: r#"{"accept":"application/json"}"#.to_string(),
                 response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+                ..TrafficRecord::default()
             },
             "",
             &seeded_resp_json,

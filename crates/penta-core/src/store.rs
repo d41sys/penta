@@ -572,6 +572,33 @@ CREATE INDEX IF NOT EXISTS idx_finding_triage_fingerprint
     ON finding_triage(fingerprint);
 "#;
 
+const MIGRATION_0011_NAME: &str = "0011_traffic_provenance";
+const MIGRATION_0011_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN scheme TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_exchanges ADD COLUMN tool TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_tool ON traffic_exchanges(tool, id);
+"#;
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
+    (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
+    (MIGRATION_0003_NAME, MIGRATION_0003_SQL),
+    (MIGRATION_0004_NAME, MIGRATION_0004_SQL),
+    (MIGRATION_0005_NAME, MIGRATION_0005_SQL),
+    (MIGRATION_0006_NAME, MIGRATION_0006_SQL),
+    (MIGRATION_0007_NAME, MIGRATION_0007_SQL),
+    (MIGRATION_0008_NAME, MIGRATION_0008_SQL),
+    (MIGRATION_0009_NAME, MIGRATION_0009_SQL),
+    (MIGRATION_0010_NAME, MIGRATION_0010_SQL),
+    (MIGRATION_0011_NAME, MIGRATION_0011_SQL),
+];
+
+const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    name TEXT PRIMARY KEY,
+    checksum TEXT NOT NULL,
+    applied_at_ms INTEGER NOT NULL
+);";
+
 /// Maximum input byte length accepted for an FTS5 search query before truncation (CWE-400).
 pub const MAX_FTS_QUERY_BYTES: usize = 1_024;
 /// Maximum whitespace-separated tokens accepted for an FTS5 search query (CWE-400).
@@ -614,8 +641,95 @@ pub enum StoreError {
     InvalidHypothesisTransition(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficScheme {
+    Http,
+    Https,
+    #[default]
+    Unknown,
+}
+
+impl TrafficScheme {
+    #[must_use]
+    pub fn from_scheme(scheme: &str) -> Self {
+        if scheme.eq_ignore_ascii_case("https") {
+            Self::Https
+        } else if scheme.eq_ignore_ascii_case("http") {
+            Self::Http
+        } else {
+            Self::Unknown
+        }
+    }
+
+    #[must_use]
+    pub const fn as_http_str(self) -> Option<&'static str> {
+        match self {
+            Self::Http => Some("http"),
+            Self::Https => Some("https"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficScheme {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(Self::from_scheme(value.as_str()?))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficTool {
+    Proxy,
+    Repeater,
+    Intruder,
+    Scanner,
+    Crawler,
+    Sequencer,
+    Discovery,
+    Import,
+    Agent,
+    #[default]
+    Unknown,
+}
+
+impl TrafficTool {
+    const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Repeater => "repeater",
+            Self::Intruder => "intruder",
+            Self::Scanner => "scanner",
+            Self::Crawler => "crawler",
+            Self::Sequencer => "sequencer",
+            Self::Discovery => "discovery",
+            Self::Import => "import",
+            Self::Agent => "agent",
+            Self::Unknown => "",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficTool {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "proxy" => Self::Proxy,
+            "repeater" => Self::Repeater,
+            "intruder" => Self::Intruder,
+            "scanner" => Self::Scanner,
+            "crawler" => Self::Crawler,
+            "sequencer" => Self::Sequencer,
+            "discovery" => Self::Discovery,
+            "import" => Self::Import,
+            "agent" => Self::Agent,
+            _ => Self::Unknown,
+        })
+    }
+}
+
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficRecord {
     pub id: i64,
     pub timestamp_ms: i64,
@@ -627,6 +741,10 @@ pub struct TrafficRecord {
     pub response_blob_hash: Option<String>,
     pub request_headers_json: String,
     pub response_headers_json: String,
+    #[serde(default)]
+    pub scheme: TrafficScheme,
+    #[serde(default)]
+    pub tool: TrafficTool,
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
@@ -853,24 +971,10 @@ impl WorkspaceStore {
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                name TEXT PRIMARY KEY,
-                checksum TEXT NOT NULL,
-                applied_at_ms INTEGER NOT NULL
-            );",
-        )?;
-
-        apply_migration(&mut conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0009_NAME, MIGRATION_0009_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0010_NAME, MIGRATION_0010_SQL)?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS {
+            apply_migration(&mut conn, name, sql)?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1077,8 +1181,9 @@ impl WorkspaceStore {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO traffic_exchanges
-                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                 request_headers_json, response_headers_json, scheme, tool)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 record.timestamp_ms,
                 record.method,
@@ -1089,6 +1194,8 @@ impl WorkspaceStore {
                 record.response_blob_hash,
                 record.request_headers_json,
                 record.response_headers_json,
+                record.scheme.as_http_str().unwrap_or_default(),
+                record.tool.as_db_str(),
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1119,24 +1226,11 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool
              FROM traffic_exchanges WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            let status_i64: i64 = row.get(5)?;
-            Ok(TrafficRecord {
-                id: row.get(0)?,
-                timestamp_ms: row.get(1)?,
-                method: row.get(2)?,
-                host: row.get(3)?,
-                path: row.get(4)?,
-                status_code: u16::try_from(status_i64).unwrap_or(0),
-                request_blob_hash: row.get(6)?,
-                response_blob_hash: row.get(7)?,
-                request_headers_json: row.get(8)?,
-                response_headers_json: row.get(9)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], map_traffic_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
@@ -1164,6 +1258,7 @@ impl WorkspaceStore {
         let mut stmt = conn.prepare(
             "SELECT t.id, t.timestamp_ms, t.method, t.host, t.path, t.status_code,
                     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
+                    t.scheme, t.tool,
                     snippet(traffic_fts, -1, '[', ']', '...', 16)
              FROM traffic_fts
              JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
@@ -1172,21 +1267,9 @@ impl WorkspaceStore {
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![sanitized, clamp_query_limit(limit)], |row| {
-            let status_i64: i64 = row.get(5)?;
             Ok(TrafficSearchHit {
-                record: TrafficRecord {
-                    id: row.get(0)?,
-                    timestamp_ms: row.get(1)?,
-                    method: row.get(2)?,
-                    host: row.get(3)?,
-                    path: row.get(4)?,
-                    status_code: u16::try_from(status_i64).unwrap_or(0),
-                    request_blob_hash: row.get(6)?,
-                    response_blob_hash: row.get(7)?,
-                    request_headers_json: row.get(8)?,
-                    response_headers_json: row.get(9)?,
-                },
-                matched_excerpt: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                record: map_traffic_row(row)?,
+                matched_excerpt: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();
@@ -1478,24 +1561,11 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![clamp_query_limit(limit)], |row| {
-            let status_i64: i64 = row.get(5)?;
-            Ok(TrafficRecord {
-                id: row.get(0)?,
-                timestamp_ms: row.get(1)?,
-                method: row.get(2)?,
-                host: row.get(3)?,
-                path: row.get(4)?,
-                status_code: u16::try_from(status_i64).unwrap_or(0),
-                request_blob_hash: row.get(6)?,
-                response_blob_hash: row.get(7)?,
-                request_headers_json: row.get(8)?,
-                response_headers_json: row.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], map_traffic_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -4779,6 +4849,24 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), S
     Ok(())
 }
 
+fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
+    let status: i64 = row.get(5)?;
+    Ok(TrafficRecord {
+        id: row.get(0)?,
+        timestamp_ms: row.get(1)?,
+        method: row.get(2)?,
+        host: row.get(3)?,
+        path: row.get(4)?,
+        status_code: u16::try_from(status).unwrap_or(0),
+        request_blob_hash: row.get(6)?,
+        response_blob_hash: row.get(7)?,
+        request_headers_json: row.get(8)?,
+        response_headers_json: row.get(9)?,
+        scheme: row.get(10)?,
+        tool: row.get(11)?,
+    })
+}
+
 fn map_ws_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSocketFrameRecord> {
     Ok(WebSocketFrameRecord {
         id: row.get(0)?,
@@ -4953,6 +5041,33 @@ mod retest_tests {
 #[cfg(test)]
 mod hardening_unit_tests {
     use super::*;
+
+    #[test]
+    fn traffic_provenance_migration_preserves_legacy_rows() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name <= MIGRATION_0010_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        conn.execute(
+            "INSERT INTO traffic_exchanges (timestamp_ms, method, host, path, status_code)
+             VALUES (1000, 'GET', 'legacy.example:443', '/old', 200)",
+            [],
+        )?;
+        let id = conn.last_insert_rowid();
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(row) = store.get_traffic_by_id(id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert_eq!(row.path, "/old");
+        assert_eq!(row.scheme, TrafficScheme::Unknown);
+        assert_eq!(row.tool, TrafficTool::Unknown);
+        Ok(())
+    }
 
     #[test]
     fn apply_migration_rolls_back_partial_ddl_and_propagates_lookup_errors()

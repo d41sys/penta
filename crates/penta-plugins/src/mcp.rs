@@ -1632,6 +1632,7 @@ done
                 response_blob_hash: None,
                 request_headers_json: req_headers,
                 response_headers_json: resp_headers,
+                ..penta_core::TrafficRecord::default()
             })?;
         }
         store.upsert_finding(&penta_core::FindingRecord {

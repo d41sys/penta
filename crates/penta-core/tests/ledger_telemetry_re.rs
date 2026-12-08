@@ -51,7 +51,6 @@ fn migration_0010_is_idempotent_across_reopens() -> Result<(), Box<dyn std::erro
     {
         let store = WorkspaceStore::open(&db_path)?;
         let migrations = store.applied_migrations()?;
-        assert_eq!(migrations.len(), 10);
         assert!(
             migrations
                 .iter()
@@ -62,7 +61,12 @@ fn migration_0010_is_idempotent_across_reopens() -> Result<(), Box<dyn std::erro
 
     // Reopening the same SQLite database must pass checksum verification idempotently.
     let reopened = WorkspaceStore::open(&db_path)?;
-    assert_eq!(reopened.applied_migrations()?.len(), 10);
+    assert!(
+        reopened
+            .applied_migrations()?
+            .iter()
+            .any(|name| name == "0010_telemetry_and_binary_triage")
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

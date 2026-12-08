@@ -30,6 +30,7 @@ import type {
   StorageGcSummaryItem,
   VaultRoleItem,
 } from "../lib/types";
+import { openWorkspace } from "../lib/workspace";
 import {
   AddIcon,
   LockKeyholeIcon,
@@ -62,7 +63,7 @@ interface Props {
   vaultRoles: VaultRoleItem[];
   llmConfig: LlmConfig;
   workspaceDir: string;
-  onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => void;
+  onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => Promise<void> | void;
   onStoreVaultRole: (role: string, headerName: string, secretValue: string) => void;
   onChangeLlmConfig: (cfg: LlmConfig) => void;
   locale?: UiLocale;
@@ -146,6 +147,9 @@ export function SettingsPane({
   const [paceStats, setPaceStats] = useState<HostPaceStatsItem[]>(initialPaceStats);
   const [refreshingPaceStats, setRefreshingPaceStats] = useState(false);
   const [restoreArchivePath, setRestoreArchivePath] = useState("");
+  const [restoreDestination, setRestoreDestination] = useState("");
+  const [restoredWorkspace, setRestoredWorkspace] = useState<string | null>(null);
+  const [openingRestoredWorkspace, setOpeningRestoredWorkspace] = useState(false);
   const [restoringArchive, setRestoringArchive] = useState(false);
   const [proxyPool, setProxyPool] = useState<ProxyPoolItem[]>([]);
   const [proxyLabel, setProxyLabel] = useState("");
@@ -505,20 +509,21 @@ export function SettingsPane({
 
   const handleRestoreArchive = async () => {
     const archivePath = restoreArchivePath.trim();
-    if (!archivePath || restoringArchive) {
+    const destDir = restoreDestination.trim();
+    if (!archivePath || !destDir || restoringArchive || openingRestoredWorkspace) {
       return;
     }
     setRestoringArchive(true);
     try {
       const res = await invokeNative<ArchiveSummaryItem>("restore_workspace_archive_cmd", {
         archivePath,
+        destDir,
       });
       if (res) {
         setRestoreArchivePath("");
-        showStatus(
-          `Restored workspace archive (${res.file_count} files, ${res.total_bytes} bytes) from ${res.archive_path}.`,
-          "ok",
-        );
+        setRestoreDestination("");
+        setRestoredWorkspace(destDir);
+        showStatus(`Restored ${res.file_count} files to ${destDir}.`, "ok");
       } else {
         showStatus(
           `Preview mode: archive restore for "${archivePath}" runs inside Penta.app.`,
@@ -529,6 +534,17 @@ export function SettingsPane({
       showStatus(`Archive restore failed: ${String(err)}`, "danger");
     } finally {
       setRestoringArchive(false);
+    }
+  };
+
+  const handleOpenRestoredWorkspace = async (dir: string) => {
+    setOpeningRestoredWorkspace(true);
+    try {
+      await openWorkspace(dir);
+    } catch (err) {
+      showStatus(`Could not open the restored workspace: ${String(err)}`, "danger");
+    } finally {
+      setOpeningRestoredWorkspace(false);
     }
   };
 
@@ -674,13 +690,13 @@ export function SettingsPane({
     }
   };
 
-  useEffect(() => {
-    setAllowText(scopeHosts.join(", "));
-    setDenyText(denyHosts.join(", "));
-    setLoopback(allowLoopbackLab);
-  }, [scopeHosts, denyHosts, allowLoopbackLab]);
+  const savedAllowText = scopeHosts.join(", ");
+  const savedDenyText = denyHosts.join(", ");
+  useEffect(() => setAllowText(savedAllowText), [savedAllowText]);
+  useEffect(() => setDenyText(savedDenyText), [savedDenyText]);
+  useEffect(() => setLoopback(allowLoopbackLab), [allowLoopbackLab]);
 
-  const handleSaveScopeClick = () => {
+  const handleSaveScopeClick = async () => {
     const allow = allowText
       .split(",")
       .map((s) => s.trim())
@@ -689,8 +705,15 @@ export function SettingsPane({
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    onSaveScope(allow, deny, loopback);
-    showStatus(`Scope updated (${allow.length} allowed, ${deny.length} denied).`, "ok");
+    try {
+      await onSaveScope(allow, deny, loopback);
+      showStatus(
+        `Scope updated (${allow.length} allowed, ${deny.length} denied; loopback ${loopback ? "on" : "off"}).`,
+        "ok",
+      );
+    } catch (error) {
+      showStatus(`Scope was not saved: ${String(error)}`, "danger");
+    }
   };
 
   const handleSealCredential = () => {
@@ -1031,8 +1054,9 @@ export function SettingsPane({
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
             <p className="pro-section-desc">
-              Empty allowlists fail closed. Private RFC-1918 and cloud metadata ranges stay blocked
-              at DNS resolution time.
+              In-scope hosts are recorded and intercepted. Out-of-scope traffic from your browser
+              passes through untouched. Leave the allowlist empty to record everything. Scanners and
+              other automated tools only touch in-scope hosts.
             </p>
           </div>
           <div className="pro-card">
@@ -1060,7 +1084,7 @@ export function SettingsPane({
                   Denied hosts
                 </label>
                 <span className="pro-row-hint">
-                  Explicit exclusions that always override allowlist rules.
+                  Never contacted, even from your browser. Overrides allowlist rules.
                 </span>
               </div>
               <input
@@ -1076,8 +1100,9 @@ export function SettingsPane({
               <div className="pro-row-meta">
                 <span className="pro-row-label">Allow loopback target</span>
                 <span className="pro-row-hint">
-                  Permit requests to <code className="penta-inline-code">127.0.0.1</code> for local
-                  targets and the Practice Lab.
+                  Permit automated tools to reach{" "}
+                  <code className="penta-inline-code">127.0.0.1</code> for local targets and the
+                  Practice Lab.
                 </span>
               </div>
               <RuneSwitch
@@ -1907,15 +1932,42 @@ export function SettingsPane({
                   onChange={(e) => setRestoreArchivePath(e.target.value)}
                   placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
                 />
+                <label className="pro-row-meta" style={{ flex: 1 }}>
+                  <span className="pro-row-label">{tr(locale, "settings.restoreDestination")}</span>
+                  <input
+                    className="wb-input mono"
+                    value={restoreDestination}
+                    onChange={(e) => setRestoreDestination(e.target.value)}
+                    placeholder="/path/to/restored-workspace"
+                  />
+                </label>
                 <button
                   type="button"
                   className="wb-btn"
-                  disabled={!restoreArchivePath.trim() || restoringArchive}
+                  disabled={
+                    !restoreArchivePath.trim() ||
+                    !restoreDestination.trim() ||
+                    restoringArchive ||
+                    openingRestoredWorkspace
+                  }
                   onClick={() => void handleRestoreArchive()}
                 >
                   {tr(locale, "settings.restoreArchive")}
                 </button>
               </div>
+              {restoredWorkspace && (
+                <div className="wb-toolbar-group">
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    title={restoredWorkspace}
+                    disabled={restoringArchive || openingRestoredWorkspace}
+                    onClick={() => void handleOpenRestoredWorkspace(restoredWorkspace)}
+                  >
+                    {tr(locale, "settings.openRestoredWorkspace")}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="pro-row pro-row-stack">

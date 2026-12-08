@@ -81,6 +81,12 @@
   background: var(--bg-active);
 }
 
+.tern-session-badge > span {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tern-vsep {
   width: 1px;
   height: 14px;
@@ -1127,6 +1133,13 @@
   flex-shrink: 0;
 }
 
+.wb-message-header {
+  height: auto;
+  min-height: 40px;
+  padding-block: var(--space-2xs);
+  flex-wrap: wrap;
+}
+
 .wb-pane-header .wb-seg {
   height: 28px;
 }
@@ -1277,7 +1290,7 @@
 
 .wb-http-head {
   display: grid;
-  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px 72px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
   height: 32px;
@@ -1296,7 +1309,7 @@
   left: 0;
   width: 100%;
   display: grid;
-  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px 72px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
   padding: 0 var(--space-md);
@@ -2471,6 +2484,26 @@
   box-shadow: var(--shadow-float);
 }
 
+.workspace-path-dialog {
+  max-width: calc(100% - var(--space-md) * 2);
+  margin: auto;
+  padding: 0;
+  color: var(--ink-primary);
+}
+
+.workspace-path-dialog:not([open]) {
+  display: none;
+}
+
+.workspace-path-dialog::backdrop {
+  background: var(--scrim);
+}
+
+.workspace-path-dialog h2 {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
 .rune-dialog-head {
   display: flex;
   align-items: center;
@@ -2670,6 +2703,18 @@
   animation: ternPaletteIn var(--dur-micro) var(--ease-out);
 }
 
+.workspace-switcher-menu {
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100dvh - var(--topbar-height) - var(--space-sm));
+  overflow: auto;
+}
+
+.workspace-switcher-menu .tern-ctx-main > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tern-ctx-item {
   position: relative;
   z-index: 1;
@@ -2688,6 +2733,10 @@
   cursor: pointer;
   text-align: left;
   transition: color var(--dur-micro) var(--ease-out);
+}
+
+.workspace-switcher-menu .tern-ctx-item {
+  flex-shrink: 0;
 }
 
 .tern-ctx-item:disabled {

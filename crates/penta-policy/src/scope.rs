@@ -45,6 +45,9 @@ pub struct ScopePolicy {
     /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock (denies all Active/Intrusive actions).
     #[serde(default)]
     passive_only_lock: bool,
+    /// Set by [`Self::for_operator`]; never persisted.
+    #[serde(skip)]
+    operator: bool,
 }
 
 impl ScopePolicy {
@@ -65,7 +68,42 @@ impl ScopePolicy {
                 .collect(),
             allow_loopback_lab,
             passive_only_lock: false,
+            operator: false,
         }
+    }
+
+    /// Policy for traffic a person drives by hand: their own browser through the proxy and
+    /// Repeater. An empty allowlist allows every host, and dial-time private/loopback address
+    /// checks are off, because the operator can reach those addresses directly anyway.
+    /// The denylist and `passive_only_lock` still apply. Automated tools keep the fail-closed policy.
+    #[must_use]
+    pub fn for_operator(&self) -> Self {
+        Self {
+            operator: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether `host` (optionally `host:port`) matches the denylist.
+    #[must_use]
+    pub fn denies(&self, host: &str) -> bool {
+        let normalized = normalize_host_rule(host);
+        self.deny_hosts.iter().any(|d| host_matches(&normalized, d))
+    }
+
+    /// Whether `host` (optionally `host:port`) is inside the workspace scope, ignoring action risk.
+    #[must_use]
+    pub fn in_scope(&self, host: &str) -> bool {
+        let normalized = normalize_host_rule(host);
+        if normalized.is_empty() || self.denies(&normalized) {
+            return false;
+        }
+        if self.allow_hosts.is_empty() {
+            return self.operator;
+        }
+        self.allow_hosts
+            .iter()
+            .any(|a| host_matches(&normalized, a))
     }
 
     #[must_use]
@@ -142,7 +180,7 @@ impl ScopePolicy {
                 not_in_allowlist_only: false,
             };
         }
-        if self.allow_hosts.is_empty() {
+        if self.allow_hosts.is_empty() && !self.operator {
             return HostEvalResult {
                 decision: PolicyDecision::Deny {
                     reason: "workspace scope allowlist is empty (fail-closed)".to_string(),
@@ -158,10 +196,11 @@ impl ScopePolicy {
                 not_in_allowlist_only: false,
             };
         }
-        if !self
-            .allow_hosts
-            .iter()
-            .any(|a| host_matches(&normalized, a))
+        if !self.allow_hosts.is_empty()
+            && !self
+                .allow_hosts
+                .iter()
+                .any(|a| host_matches(&normalized, a))
         {
             return HostEvalResult {
                 decision: PolicyDecision::Deny {
@@ -212,6 +251,9 @@ impl ScopePolicy {
     /// Validate a dial-time resolved IP address against SSRF/metadata/private ranges.
     #[must_use]
     pub fn is_dial_ip_allowed(&self, ip: IpAddr) -> bool {
+        if self.operator {
+            return !ip.is_unspecified();
+        }
         match ip {
             IpAddr::V4(v4) => self.is_ipv4_allowed(v4),
             IpAddr::V6(v6) => self.is_ipv6_allowed(v6),
@@ -383,5 +425,41 @@ mod tests {
             policy.evaluate_url("https://app.example.com/ok", ActionRisk::Passive),
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn operator_policy_opens_empty_scope_and_loopback_but_keeps_denylist_and_lock() {
+        let empty = ScopePolicy::new(vec![], vec!["ads.example".to_string()], false);
+        assert!(!empty.in_scope("localhost:3000"));
+        assert!(matches!(
+            empty.evaluate_host("localhost:3000", ActionRisk::Passive),
+            PolicyDecision::Deny { .. }
+        ));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(!empty.is_dial_ip_allowed(loopback));
+
+        let operator = empty.for_operator();
+        assert!(operator.in_scope("localhost:3000"));
+        assert!(!operator.in_scope("ads.example:443"));
+        assert_eq!(
+            operator.evaluate_host("localhost:3000", ActionRisk::Active),
+            PolicyDecision::Allow
+        );
+        assert!(operator.is_dial_ip_allowed(loopback));
+        assert!(operator.is_dial_ip_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+
+        let scoped = ScopePolicy::new(vec!["shop.test".to_string()], vec![], false).for_operator();
+        assert!(scoped.in_scope("shop.test:443"));
+        assert!(!scoped.in_scope("cdn.other.test:443"));
+        assert!(matches!(
+            scoped.evaluate_host("cdn.other.test:443", ActionRisk::Passive),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let locked = operator.with_passive_only_lock(true);
+        assert!(matches!(
+            locked.evaluate_host("localhost:3000", ActionRisk::Active),
+            PolicyDecision::Deny { .. }
+        ));
     }
 }

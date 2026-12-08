@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::blobs::BlobStore;
 use crate::export::ExportRedactor;
-use crate::store::{StoreError, TrafficRecord, WorkspaceStore};
+use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
 
 #[derive(Debug, Error)]
 pub enum HarError {
@@ -57,11 +57,13 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 })
             };
 
-            let scheme = if rec.host.ends_with(":443") {
-                "https"
-            } else {
-                "http"
-            };
+            let scheme = rec.scheme.as_http_str().unwrap_or_else(|| {
+                if rec.host.ends_with(":443") {
+                    "https"
+                } else {
+                    "http"
+                }
+            });
             let url = format!("{scheme}://{}{}", rec.host, rec.path);
 
             let mut content = json!({
@@ -274,7 +276,7 @@ pub fn import_traffic_har(
             .unwrap_or("GET")
             .to_string();
         let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("/");
-        let (host, path) = split_url_host_path(raw_url);
+        let (scheme, host, path) = split_traffic_url(raw_url);
         let status_code = resp
             .get("status")
             .and_then(Value::as_u64)
@@ -332,6 +334,8 @@ pub fn import_traffic_har(
             response_blob_hash,
             request_headers_json: serde_json::to_string(&req_headers_map)?,
             response_headers_json: serde_json::to_string(&resp_headers_map)?,
+            scheme,
+            tool: TrafficTool::Import,
         };
         let id = store.record_traffic_with_fts(
             &record,
@@ -374,17 +378,21 @@ fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-fn split_url_host_path(raw: &str) -> (String, String) {
-    let without_scheme = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .unwrap_or(raw);
+fn split_traffic_url(raw: &str) -> (TrafficScheme, String, String) {
+    let (prefix, rest) = raw.split_once("://").unwrap_or(("", raw));
+    let scheme = TrafficScheme::from_scheme(prefix);
+    let without_scheme = if scheme == TrafficScheme::Unknown {
+        raw
+    } else {
+        rest
+    };
     match without_scheme.find('/') {
         Some(idx) => (
+            scheme,
             without_scheme[..idx].to_string(),
             without_scheme[idx..].to_string(),
         ),
-        None => (without_scheme.to_string(), "/".to_string()),
+        None => (scheme, without_scheme.to_string(), "/".to_string()),
     }
 }
 
@@ -467,6 +475,7 @@ mod tests {
                 "X-Leaked-Key": aws_key,
                 "Content-Type": "application/octet-stream"
             }))?,
+            ..TrafficRecord::default()
         };
 
         let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);

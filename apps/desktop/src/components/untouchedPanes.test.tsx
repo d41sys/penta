@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE } from "../lib/appearance";
-import type { LlmConfig, PendingApproval, TrafficExchangeItem } from "../lib/types";
+import type { LlmConfig, PendingApproval } from "../lib/types";
 import { PaneErrorBoundary } from "../PaneErrorBoundary";
 import { ApprovalModal } from "./ApprovalModal";
 import { CodeViewer } from "./CodeViewer";
@@ -22,57 +22,7 @@ import { applyIntruderPayload, clampMaxRequests, IntruderPane } from "./Intruder
 import { MentorPane } from "./MentorPane";
 import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
-import { buildCurlCommand, TrafficPane } from "./TrafficPane";
-
-describe("TrafficPane.buildCurlCommand shell escaping", () => {
-  it("single-quote escapes method, host, path, header keys, header values, and adds --", () => {
-    const item: TrafficExchangeItem = {
-      id: 7,
-      method: "POST'; rm -rf / #",
-      host: "evil.test'$(id)'",
-      path: "/search?q=apple'$(whoami)",
-      statusCode: 200,
-      requestRaw: [
-        "POST /search?q=apple'$(whoami) HTTP/1.1",
-        "Host: evil.test",
-        "X-Bad'Key: val'$(uname)",
-        "",
-        "body='$(cat /etc/passwd)'",
-      ].join("\n"),
-      responseRaw: "",
-    };
-
-    const cmd = buildCurlCommand(item);
-    expect(cmd).toContain("-X 'GET'");
-    expect(cmd).toContain("-- 'http://evil.test'\\''$(id)'\\''/search?q=apple'\\''$(whoami)'");
-    expect(cmd).toContain("-H 'X-Bad'\\''Key: val'\\''$(uname)'");
-    expect(cmd).toContain("--data 'body='\\''$(cat /etc/passwd)'\\'''");
-  });
-
-  it("respects https:// when host uses port 443, scheme prefix, or X-Forwarded-Proto", () => {
-    const tlsPort: TrafficExchangeItem = {
-      id: 8,
-      method: "GET",
-      host: "api.example.com:443",
-      path: "/v1/me",
-      statusCode: 200,
-      requestRaw: "GET /v1/me HTTP/1.1\nHost: api.example.com:443",
-      responseRaw: "",
-    };
-    expect(buildCurlCommand(tlsPort)).toContain("-- 'https://api.example.com:443/v1/me'");
-
-    const forwardedHttps: TrafficExchangeItem = {
-      id: 9,
-      method: "POST",
-      host: "app.example.com",
-      path: "/login",
-      statusCode: 200,
-      requestRaw: "POST /login HTTP/1.1\nX-Forwarded-Proto: https\n\n{}",
-      responseRaw: "",
-    };
-    expect(buildCurlCommand(forwardedHttps)).toContain("-- 'https://app.example.com/login'");
-  });
-});
+import { TrafficPane } from "./TrafficPane";
 
 describe("DecoderPane security & encoding invariants", () => {
   it("throws clear errors on odd-length or non-hex input in hexDecode", () => {
@@ -328,11 +278,14 @@ describe("Untouched workbench panes SSR rendering", () => {
           rewriteRules={[]}
           wsFrames={[]}
           interceptEnabled={false}
+          isTabActive
+          proxyAddr={null}
+          openingBrowser={false}
+          onOpenBrowser={() => {}}
           defaultTargetUrl="http://127.0.0.1:3000"
           spinnerStyle="orbit"
           repeaterSeed={null}
           onConsumeRepeaterSeed={() => {}}
-          onOpenInRepeater={() => {}}
           onToggleIntercept={() => {}}
           onResolveIntercept={() => {}}
           onUpsertRewriteRule={() => {}}

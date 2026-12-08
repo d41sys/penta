@@ -1,14 +1,36 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { LoaderStyle, UiLocale } from "../lib/appearance";
 import { type I18nKey, tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
+import {
+  buildCurlCommand,
+  type MessageSelection,
+  requestFromExchange,
+  trafficMessage,
+} from "../lib/messageActions";
+import {
+  buildRawRequest,
+  buildRawResponse,
+  buildTrafficUrl,
+  parseHttpUrl,
+  parseRawRequest,
+  parseRawResponse,
+} from "../lib/rawHttp";
 import type {
   AuthMacroItem,
+  InterceptResolution,
   LuauHookItem,
   OastCallbackItem,
   OastStatusItem,
   PendingInterceptItem,
+  RepeaterRequest,
   ReplayResponseItem,
   RewriteRuleItem,
   RoleDiffResponseItem,
@@ -21,10 +43,10 @@ import type {
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer, parseRawHttp } from "./CodeViewer";
+import { MessageMenuButton, useMessageActions } from "./MessageContextMenu";
 import {
   AddIcon,
   ArrowRightUpIcon,
-  CheckIcon,
   CloseCircleIcon,
   CloseIcon,
   CopyIcon,
@@ -43,27 +65,21 @@ import { SlidingSeg } from "./SlidingSeg";
 
 interface Props {
   section: "history" | "intercept" | "repeater";
+  isTabActive: boolean;
   exchanges: TrafficExchangeItem[];
   pendingIntercepts: PendingInterceptItem[];
   rewriteRules: RewriteRuleItem[];
   wsFrames: WsFrameItem[];
   interceptEnabled: boolean;
+  proxyAddr: string | null;
+  openingBrowser: boolean;
+  onOpenBrowser: () => void;
   defaultTargetUrl: string;
   spinnerStyle: LoaderStyle;
-  repeaterSeed: { method: string; url: string } | null;
+  repeaterSeed: RepeaterRequest | null;
   onConsumeRepeaterSeed: () => void;
-  onOpenInRepeater: (method: string, url: string) => void;
-  onSendToDecoder?: (text: string) => void;
-  onSendToComparer?: (left: string) => void;
-  onSendToIntruder?: (method: string, url: string) => void;
   onToggleIntercept: (enabled: boolean) => void;
-  onResolveIntercept: (
-    id: number,
-    resolution:
-      | { action: "forward" }
-      | { action: "drop"; status_code: number; reason: string }
-      | { action: "modify"; path?: string; headers: Record<string, string>; body_utf8: string },
-  ) => void;
+  onResolveIntercept: (id: number, resolution: InterceptResolution) => Promise<void> | void;
   onUpsertRewriteRule: (rule: RewriteRuleItem) => void;
   onDeleteRewriteRule: (id: string) => void;
   onRefreshTraffic: () => void;
@@ -105,24 +121,6 @@ export function normalizeAnnotationColor(raw: string | undefined): AnnotationCol
   }
 }
 
-export function buildRepeaterRawRequest(
-  method: string,
-  url: string,
-  authHeader: string,
-  body: string,
-): string {
-  const safeMethod = method.trim().toUpperCase() || "GET";
-  const lines = [`${safeMethod} ${url} HTTP/1.1`];
-  if (authHeader.trim()) {
-    lines.push(`Authorization: ${authHeader.trim()}`);
-  }
-  lines.push("");
-  if (body) {
-    lines.push(body);
-  }
-  return lines.join("\n");
-}
-
 export function buildRepeaterSnippetFallback(
   method: string,
   url: string,
@@ -149,16 +147,13 @@ export function buildRepeaterSnippetFallback(
     .filter(([k]) => k.length > 0);
 
   switch (lang) {
-    case "curl": {
-      const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(cleanUrl)}`];
-      for (const [k, v] of safeHeaders) {
-        parts.push(`  -H ${shellSingleQuote(`${k}: ${v}`)}`);
-      }
-      if (body.trim()) {
-        parts.push(`  --data ${shellSingleQuote(body)}`);
-      }
-      return parts.join(" \\\n");
-    }
+    case "curl":
+      return buildCurlCommand({
+        method: safeMethod,
+        url: cleanUrl,
+        headers: Object.fromEntries(safeHeaders),
+        body,
+      });
     case "python_requests": {
       const hdrObj = Object.fromEntries(safeHeaders);
       const lines = [
@@ -497,13 +492,14 @@ type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
 type InspectorMode = "pretty" | "headers" | "raw" | "hex";
 type RepeaterResMode = InspectorMode | "diff";
 
-interface RepeaterTabItem {
+interface RepeaterDraft {
   id: string;
   name: string;
-  method: string;
-  url: string;
-  authHeader: string;
-  body: string;
+  target: string;
+  raw: string;
+}
+
+interface RepeaterTabItem extends RepeaterDraft {
   response: string;
   meta: {
     statusCode: number;
@@ -512,6 +508,90 @@ interface RepeaterTabItem {
     trafficId: number;
   } | null;
   roleDiffResult: RoleDiffResponseItem | null;
+}
+
+const REPEATER_STORAGE_KEY = "penta-repeater-tabs-v1";
+
+function draftFromRequest({ method, url, headers, body }: RepeaterRequest) {
+  const parts = /^(https?:\/\/([^/?#]+))([^#]*)/i.exec(url);
+  const path = parts?.[3] ?? "";
+  return {
+    target: parts?.[1] ?? url,
+    raw: buildRawRequest({
+      method,
+      path: path.startsWith("/") ? path : `/${path}`,
+      hostPort: parts?.[2] ?? "",
+      headers,
+      body,
+    }),
+  };
+}
+
+function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem {
+  const target = /^(https?:\/\/[^/?#]+)/i.exec(defaultTargetUrl)?.[1] ?? defaultTargetUrl;
+  return {
+    id: `rep-${n}`,
+    name: `Request ${n}`,
+    ...draftFromRequest({ method: "GET", url: target, headers: {}, body: "" }),
+    response: "",
+    meta: null,
+    roleDiffResult: null,
+  };
+}
+
+function loadRepeaterTabs(): RepeaterTabItem[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const stored = window.localStorage.getItem(REPEATER_STORAGE_KEY);
+    const rows: unknown = stored ? JSON.parse(stored) : null;
+    if (!Array.isArray(rows)) {
+      return [];
+    }
+    return rows.flatMap((row: unknown) => {
+      if (
+        !row ||
+        typeof row !== "object" ||
+        !("id" in row) ||
+        !("name" in row) ||
+        typeof row.id !== "string" ||
+        typeof row.name !== "string"
+      ) {
+        return [];
+      }
+      let draft: Pick<RepeaterDraft, "target" | "raw">;
+      if (
+        "target" in row &&
+        "raw" in row &&
+        typeof row.target === "string" &&
+        typeof row.raw === "string"
+      ) {
+        draft = { target: row.target, raw: row.raw };
+      } else if (
+        "url" in row &&
+        "method" in row &&
+        typeof row.url === "string" &&
+        typeof row.method === "string"
+      ) {
+        const auth =
+          "authHeader" in row && typeof row.authHeader === "string" ? row.authHeader.trim() : "";
+        draft = draftFromRequest({
+          method: row.method,
+          url: row.url,
+          headers: auth ? { Authorization: auth } : {},
+          body: "body" in row && typeof row.body === "string" ? row.body : "",
+        });
+      } else {
+        return [];
+      }
+      return [
+        { id: row.id, name: row.name, ...draft, response: "", meta: null, roleDiffResult: null },
+      ];
+    });
+  } catch {
+    return [];
+  }
 }
 
 const RE_STATIC_ASSET = /\.(?:png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|map)(?:\?|$)/i;
@@ -554,57 +634,27 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function buildExchangeUrl(
-  item: TrafficExchangeItem,
-  headers?: readonly [string, string][],
-  startLine?: string,
-): string {
-  const cleanHost = item.host.replace(/[\r\n]+/g, "").trim();
-  const cleanPath = item.path.replace(/[\r\n]+/g, "");
-  if (/^https?:\/\//i.test(cleanPath)) {
-    return cleanPath;
-  }
-  const normalizedPath =
-    cleanPath === "" || cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
-  if (/^https?:\/\//i.test(cleanHost)) {
-    return `${cleanHost.replace(/\/+$/, "")}${normalizedPath}`;
-  }
-  const hasHttpsHeader =
-    headers?.some(
-      ([k, v]) =>
-        (k.toLowerCase() === "x-forwarded-proto" || k.toLowerCase() === ":scheme") &&
-        v.trim().toLowerCase() === "https",
-    ) ?? false;
-  const hasHttpsStartLine = startLine ? /\bhttps:\/\//i.test(startLine) : false;
-  const isHttps = cleanHost.endsWith(":443") || hasHttpsHeader || hasHttpsStartLine;
-  return `${isHttps ? "https" : "http"}://${cleanHost}${normalizedPath}`;
-}
-
-export function buildCurlCommand(item: TrafficExchangeItem): string {
-  const parsed = parseRawHttp(item.requestRaw);
-  const rawMethod = item.method.trim().toUpperCase();
-  const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
-  const url = buildExchangeUrl(item, parsed.headers, parsed.startLine);
-  const parts = [`curl -i -X ${shellSingleQuote(safeMethod)} -- ${shellSingleQuote(url)}`];
-  for (const [k, v] of parsed.headers) {
-    const lower = k.toLowerCase();
-    if (lower === "host" || lower === "content-length" || lower.startsWith(":")) {
-      continue;
-    }
-    const cleanKey = k.replace(/[\r\n]+/g, "").trim();
-    if (!cleanKey) {
-      continue;
-    }
-    const cleanVal = v.replace(/[\r\n]+/g, " ");
-    parts.push(`  -H ${shellSingleQuote(`${cleanKey}: ${cleanVal}`)}`);
-  }
-  if (parsed.body.trim()) {
-    parts.push(`  --data ${shellSingleQuote(parsed.body)}`);
-  }
-  return parts.join(" \\\n");
-}
-
 export function HttpMessageView({
+  selection,
+  ...props
+}: Parameters<typeof HttpMessageContent>[0] & { selection?: MessageSelection }) {
+  const { bind } = useMessageActions();
+  return selection && props.raw ? (
+    <section
+      className="wb-pane"
+      style={{ flex: 1 }}
+      aria-label={`HTTP ${selection.side} message`}
+      tabIndex={-1}
+      {...bind(selection)}
+    >
+      <HttpMessageContent {...props} />
+    </section>
+  ) : (
+    <HttpMessageContent {...props} />
+  );
+}
+
+function HttpMessageContent({
   raw,
   mode,
   emptyText,
@@ -821,21 +871,151 @@ export function JsonRoleDiffSummary({
   );
 }
 
+function InterceptQueueItem({
+  item,
+  onResolve,
+}: {
+  item: PendingInterceptItem;
+  onResolve: Props["onResolveIntercept"];
+}) {
+  const { bind, run } = useMessageActions();
+  const original = useMemo(() => {
+    const content = { headers: item.headers, body: item.body_utf8 };
+    return item.phase === "request"
+      ? buildRawRequest({ ...content, method: item.method, path: item.path, hostPort: item.host })
+      : buildRawResponse({ ...content, statusCode: item.status_code });
+  }, [item]);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const raw = draft ?? original;
+
+  const resolve = async (action: "forward" | "drop") => {
+    setError("");
+    setBusy(true);
+    try {
+      let resolution: InterceptResolution;
+      if (action === "drop") {
+        resolution = { action, status_code: 499, reason: "Dropped by operator" };
+      } else if (raw === original) {
+        resolution = { action };
+      } else if (item.phase === "request") {
+        const { method, path, headers, body } = parseRawRequest(raw);
+        resolution = { action: "modify", method, path, headers, body_utf8: body };
+      } else {
+        const { statusCode, headers, body } = parseRawResponse(raw);
+        resolution = { action: "modify", status_code: statusCode, headers, body_utf8: body };
+      }
+      await onResolve(item.id, resolution);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selection = (): MessageSelection => {
+    if (item.phase === "request" && draft !== null) {
+      const { method, path, url, headers, body } = parseRawRequest(raw);
+      return {
+        ref: {
+          kind: "raw",
+          request: {
+            method,
+            url: url ?? buildTrafficUrl({ host: item.host, path }),
+            headers,
+            body,
+          },
+        },
+        side: "request",
+        rawText: raw,
+      };
+    }
+    return { ref: { kind: "intercept", id: item.id }, side: item.phase, rawText: raw };
+  };
+
+  return (
+    <div
+      {...bind(selection)}
+      className="pro-card"
+      style={{
+        marginBottom: "var(--space-sm)",
+        padding: "var(--space-sm)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-xs)",
+      }}
+    >
+      <div
+        className="wb-toolbar-group"
+        style={{ justifyContent: "space-between", flexWrap: "wrap" }}
+      >
+        <span className="mono" style={{ fontWeight: 600 }}>
+          #{item.id} [{item.phase}] {item.method} {item.host}
+        </span>
+        <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="wb-btn wb-btn-primary"
+            disabled={busy}
+            onClick={() => void resolve("forward")}
+          >
+            <PlayIcon size={13} />
+            Forward
+          </button>
+          <button
+            type="button"
+            className="wb-btn wb-btn-danger"
+            disabled={busy}
+            onClick={() => void resolve("drop")}
+          >
+            <CloseCircleIcon size={13} />
+            Drop
+          </button>
+          {item.phase === "request" && (
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={busy}
+              onClick={() => run("repeater", selection)}
+            >
+              <ArrowRightUpIcon size={13} />
+              Send to Repeater
+            </button>
+          )}
+        </div>
+      </div>
+      <textarea
+        aria-label={`Raw intercepted ${item.phase} ${item.id}`}
+        className="wb-textarea"
+        rows={8}
+        spellCheck={false}
+        value={raw}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          setError("");
+        }}
+      />
+      {error && <RuneCallout tone="danger" description={error} />}
+    </div>
+  );
+}
+
 export function TrafficPane({
   section,
+  isTabActive,
   exchanges,
   pendingIntercepts,
   rewriteRules,
   wsFrames,
   interceptEnabled,
+  proxyAddr,
+  openingBrowser,
+  onOpenBrowser,
   defaultTargetUrl,
   spinnerStyle,
   repeaterSeed,
   onConsumeRepeaterSeed,
-  onOpenInRepeater,
-  onSendToDecoder,
-  onSendToComparer,
-  onSendToIntruder,
   onToggleIntercept,
   onResolveIntercept,
   onUpsertRewriteRule,
@@ -843,9 +1023,11 @@ export function TrafficPane({
   onRefreshTraffic,
   locale = "en",
 }: Props) {
+  const { bind, openMenu, run } = useMessageActions();
   const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
     "queue",
   );
+  const [caCertificate, setCaCertificate] = useState<{ pem: string; path: string } | null>(null);
   const [oastStatus, setOastStatus] = useState<OastStatusItem>({
     running: false,
     listen_addr: null,
@@ -892,53 +1074,34 @@ export function TrafficPane({
   const [hoveredHttpId, setHoveredHttpId] = useState<number | null>(null);
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
-  const [copiedCurl, setCopiedCurl] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "warn" | "danger" } | null>(
     null,
   );
-  const copyCurlTimerRef = useRef<number | null>(null);
   const searchSeqRef = useRef(0);
 
   const showNotice = (text: string, tone: "info" | "warn" | "danger" = "info") => {
     setNotice({ text, tone });
   };
 
-  useEffect(() => {
-    return () => {
-      if (copyCurlTimerRef.current !== null) {
-        window.clearTimeout(copyCurlTimerRef.current);
-      }
-    };
-  }, []);
-
-  const [editBodies, setEditBodies] = useState<Record<number, string>>({});
-  const [editPaths, setEditPaths] = useState<Record<number, string>>({});
-
-  const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => [
-    {
-      id: "rep-1",
-      name: "Request 1",
-      method: "GET",
-      url: `${defaultTargetUrl}/api/invoices/101`,
-      authHeader: "",
-      body: "",
-      response: "",
-      meta: null,
-      roleDiffResult: null,
-    },
-  ]);
-  const [activeRepTabId, setActiveRepTabId] = useState("rep-1");
-  const nextRepTabRef = useRef(2);
-  const [repEditTab, setRepEditTab] = useState<"headers" | "body" | "session">("headers");
+  const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => {
+    const saved = section === "repeater" ? loadRepeaterTabs() : [];
+    return saved.length > 0 ? saved : [createRepeaterTab(1, defaultTargetUrl)];
+  });
+  const nextRepTabRef = useRef(0);
+  if (nextRepTabRef.current === 0) {
+    nextRepTabRef.current =
+      repTabs.reduce((max, tab) => Math.max(max, Number(tab.id.replace(/^rep-/, "")) || 0), 0) + 1;
+  }
+  const [selectedRepTabId, setActiveRepTabId] = useState<string>();
+  const [repEditTab, setRepEditTab] = useState<"raw" | "session">("raw");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
   const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
   const repBusy = repAction !== null;
 
-  const activeRep = repTabs.find((t) => t.id === activeRepTabId) ?? repTabs[0];
-  const repMethod = activeRep?.method ?? "GET";
-  const repUrl = activeRep?.url ?? `${defaultTargetUrl}/api/invoices/101`;
-  const repAuthHeader = activeRep?.authHeader ?? "";
-  const repBody = activeRep?.body ?? "";
+  const activeRep = repTabs.find((t) => t.id === selectedRepTabId) ?? repTabs[0];
+  const activeRepTabId = activeRep?.id ?? "";
+  const repRaw = activeRep?.raw ?? "";
+  const repTarget = activeRep?.target ?? "";
   const repResponse = activeRep?.response ?? "";
   const repMeta = activeRep?.meta ?? null;
   const roleDiffResult = activeRep?.roleDiffResult ?? null;
@@ -947,24 +1110,48 @@ export function TrafficPane({
     setRepTabs((prev) => prev.map((t) => (t.id === activeRepTabId ? { ...t, ...patch } : t)));
   };
 
+  const readRepeaterRequest = (): RepeaterRequest | null => {
+    try {
+      const { method, path, url, headers, body } = parseRawRequest(repRaw);
+      if (url) {
+        return { method, url, headers, body };
+      }
+      const origin = /^https?:\/\/[^/?#\\]+(?=\/?$)/i.exec(repTarget.trim())?.[0];
+      const target = origin ? parseHttpUrl(origin) : null;
+      if (!target || target.username || target.password) {
+        throw new Error("Enter a target origin like https://example.com:8443.");
+      }
+      if (!path.startsWith("/")) {
+        throw new Error("Start the request path with /, or include a complete HTTP or HTTPS URL.");
+      }
+      return { method, url: `${target.origin}${path}`, headers, body };
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : String(err), "danger");
+      return null;
+    }
+  };
+
+  const repeaterRequestSelection = (): MessageSelection | null => {
+    const request = readRepeaterRequest();
+    return request ? { ref: { kind: "raw", request }, side: "request", rawText: repRaw } : null;
+  };
+  const repeaterResponseSelection = repMeta?.trafficId
+    ? { ...trafficMessage(repMeta.trafficId, "response"), rawText: repResponse }
+    : undefined;
+
+  const sendOnShortcut = (e: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      void handleSendRepeater();
+    }
+  };
+
   const handleAddRepTab = () => {
     const n = nextRepTabRef.current++;
-    const id = `rep-${n}`;
-    setRepTabs((prev) => [
-      ...prev,
-      {
-        id,
-        name: `Request ${n}`,
-        method: "GET",
-        url: `${defaultTargetUrl}/api/invoices/101`,
-        authHeader: "",
-        body: "",
-        response: "",
-        meta: null,
-        roleDiffResult: null,
-      },
-    ]);
-    setActiveRepTabId(id);
+    const tab = createRepeaterTab(n, defaultTargetUrl);
+    setRepTabs((prev) => [...prev, tab]);
+    setActiveRepTabId(tab.id);
+    setRepEditTab("raw");
   };
 
   const handleCloseRepTab = (tabId: string) => {
@@ -988,28 +1175,37 @@ export function TrafficPane({
   const [ruleValOrRepl, setRuleValOrRepl] = useState("authorized-test");
 
   useEffect(() => {
-    if (repeaterSeed) {
-      setRepTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeRepTabId
-            ? { ...t, method: repeaterSeed.method, url: repeaterSeed.url }
-            : t,
-        ),
-      );
-      onConsumeRepeaterSeed();
+    if (section !== "repeater" || !repeaterSeed) {
+      return;
     }
-  }, [repeaterSeed, activeRepTabId, onConsumeRepeaterSeed]);
-
-  // Keep Repeater default URL synced when Practice Lab binds a fresh loopback port
-  useEffect(() => {
     setRepTabs((prev) =>
-      prev.map((t) =>
-        t.url.startsWith("http://127.0.0.1:3000")
-          ? { ...t, url: t.url.replace("http://127.0.0.1:3000", defaultTargetUrl) }
-          : t,
+      prev.map((tab) =>
+        tab.id === activeRepTabId
+          ? {
+              ...tab,
+              ...draftFromRequest(repeaterSeed),
+              response: "",
+              meta: null,
+              roleDiffResult: null,
+            }
+          : tab,
       ),
     );
-  }, [defaultTargetUrl]);
+    setRepEditTab("raw");
+    onConsumeRepeaterSeed();
+  }, [section, repeaterSeed, activeRepTabId, onConsumeRepeaterSeed]);
+
+  useEffect(() => {
+    if (section !== "repeater") {
+      return;
+    }
+    try {
+      const drafts = repTabs.map(({ id, name, target, raw }) => ({ id, name, target, raw }));
+      window.localStorage.setItem(REPEATER_STORAGE_KEY, JSON.stringify(drafts));
+    } catch {
+      // Keep requests usable when local storage is unavailable or full.
+    }
+  }, [section, repTabs]);
 
   const filtered = useMemo(() => {
     let base = exchanges;
@@ -1068,6 +1264,11 @@ export function TrafficPane({
 
   const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
   const selectedExchangeId = selected?.id ?? null;
+  const historyRequestSelection = selected ? trafficMessage(selected.id) : null;
+  const historyResponseSelection = selected?.responseRaw
+    ? trafficMessage(selected.id, "response")
+    : null;
+  const historyPreferredSelection = historyResponseSelection ?? historyRequestSelection;
 
   useEffect(() => {
     if (selectedExchangeId === null) {
@@ -1102,7 +1303,7 @@ export function TrafficPane({
   useFlipIndicator(repTabsRef, repTabPillRef, {
     activeKey:
       section === "repeater"
-        ? `${activeRepTabId}:${repTabs.map((t) => `${t.id}:${t.method}:${t.name}`).join("|")}`
+        ? `${activeRepTabId}:${repTabs.map((t) => `${t.id}:${t.name}`).join("|")}`
         : null,
     getTarget: (el) => el.querySelector<HTMLElement>(".pro-rep-tab.active"),
     duration: 250,
@@ -1219,10 +1420,11 @@ export function TrafficPane({
   useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body", "session"], 22, 210);
 
   useEffect(() => {
-    if (section !== "history") {
+    if (section !== "history" || !isTabActive) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       const isEditableTarget =
         target !== null &&
@@ -1253,30 +1455,25 @@ export function TrafficPane({
         return;
       }
       const idx = filtered.findIndex((item) => item.id === selected?.id);
-      if (e.key === "j" || e.key === "ArrowDown") {
+      if (!e.metaKey && !e.ctrlKey && (e.key === "j" || e.key === "ArrowDown")) {
         e.preventDefault();
         const next = filtered[Math.min(filtered.length - 1, idx + 1)];
         if (next) {
           setSelectedId(next.id);
+          httpRowRefs.current.get(next.id)?.focus();
         }
-      } else if (e.key === "k" || e.key === "ArrowUp") {
+      } else if (!e.metaKey && !e.ctrlKey && (e.key === "k" || e.key === "ArrowUp")) {
         e.preventDefault();
         const prev = filtered[Math.max(0, idx - 1)];
         if (prev) {
           setSelectedId(prev.id);
+          httpRowRefs.current.get(prev.id)?.focus();
         }
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r" && selected) {
-        e.preventDefault();
-        const parsed = parseRawHttp(selected.requestRaw);
-        onOpenInRepeater(
-          selected.method,
-          buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-        );
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [section, filtered, selected, onOpenInRepeater, searchQuery]);
+  }, [section, isTabActive, filtered, selected, searchQuery]);
 
   const handleFtsSearch = async (query: string) => {
     setSearchQuery(query);
@@ -1306,58 +1503,53 @@ export function TrafficPane({
     }
   };
 
-  const handleCopyCurl = () => {
-    if (!selected || typeof navigator === "undefined" || !navigator.clipboard) {
-      return;
+  const handleGetCa = async () => {
+    try {
+      const certificate = await invokeNative<{ pem: string; path: string }>("get_proxy_ca");
+      if (certificate) {
+        setCaCertificate(certificate);
+      } else {
+        showNotice("The proxy CA is available inside Penta.app.");
+      }
+    } catch (err) {
+      showNotice(String(err), "danger");
     }
-    void navigator.clipboard
-      .writeText(buildCurlCommand(selected))
-      .then(() => {
-        setCopiedCurl(true);
-        if (copyCurlTimerRef.current !== null) {
-          window.clearTimeout(copyCurlTimerRef.current);
-        }
-        copyCurlTimerRef.current = window.setTimeout(() => {
-          setCopiedCurl(false);
-          copyCurlTimerRef.current = null;
-        }, 1500);
-      })
-      .catch((err) => {
-        showNotice(`Clipboard copy failed: ${String(err)}`, "warn");
-      });
   };
 
   const handleSendRepeater = async () => {
     if (repBusy) {
       return;
     }
+    const request = readRepeaterRequest();
+    if (!request) {
+      return;
+    }
+    const { method, url, headers, body } = request;
     const targetTabId = activeRepTabId;
     setRepAction("send");
+    setNotice(null);
     setRepTabs((prev) =>
       prev.map((t) => (t.id === targetTabId ? { ...t, roleDiffResult: null } : t)),
     );
-    const headers: Record<string, string> = {};
-    if (repAuthHeader.trim()) {
-      headers.Authorization = repAuthHeader.trim();
-    }
     try {
       const res = await invokeNative<ReplayResponseItem>("replay_http_request", {
-        method: repMethod,
-        url: repUrl,
+        method,
+        url,
         headers,
-        bodyUtf8: repBody,
+        bodyUtf8: body,
       });
       if (res) {
-        const hdrLines = Object.entries(res.headers)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join("\n");
         const meta = {
           statusCode: res.status_code,
           durationMs: res.duration_ms,
           bytes: new TextEncoder().encode(res.body_utf8).length,
           trafficId: res.traffic_id,
         };
-        const response = `HTTP/1.1 ${res.status_code}\n${hdrLines}\n\n${res.body_utf8}`;
+        const response = buildRawResponse({
+          statusCode: res.status_code,
+          headers: res.headers,
+          body: res.body_utf8,
+        });
         setRepTabs((prev) =>
           prev.map((t) => (t.id === targetTabId ? { ...t, meta, response } : t)),
         );
@@ -1366,18 +1558,7 @@ export function TrafficPane({
         }
         onRefreshTraffic();
       } else {
-        setRepTabs((prev) =>
-          prev.map((t) =>
-            t.id === targetTabId
-              ? {
-                  ...t,
-                  meta: null,
-                  response:
-                    "HTTP/1.1 501 Desktop Runtime Required\n\nDNS-pinned HTTP replay runs inside Penta.app.",
-                }
-              : t,
-          ),
-        );
+        showNotice("HTTP replay runs inside Penta.app.");
       }
     } catch (err) {
       setRepTabs((prev) =>
@@ -1396,6 +1577,10 @@ export function TrafficPane({
     if (repBusy) {
       return;
     }
+    const request = readRepeaterRequest();
+    if (!request) {
+      return;
+    }
     setRepAction("probe");
     try {
       const res = await invokeNative<{
@@ -1403,7 +1588,7 @@ export function TrafficPane({
         status_code: number;
         title?: string | null;
         detected_tech: string[];
-      }>("run_tier0_probe", { url: repUrl });
+      }>("run_tier0_probe", { url: request.url });
       if (res) {
         showNotice(
           `Probe ${res.url}: HTTP ${res.status_code}${res.title ? ` (${res.title})` : ""}${
@@ -1426,12 +1611,16 @@ export function TrafficPane({
     if (repBusy) {
       return;
     }
+    const request = readRepeaterRequest();
+    if (!request) {
+      return;
+    }
     const targetTabId = activeRepTabId;
     setRepAction("diff");
     try {
       const diff = await invokeNative<RoleDiffResponseItem>("diff_auth_roles_request", {
-        method: repMethod,
-        url: repUrl,
+        method: request.method,
+        url: request.url,
         baselineRole: "user_b",
         testRole: "user_a",
       });
@@ -1521,21 +1710,21 @@ export function TrafficPane({
   };
 
   const handleCopyRepeaterCode = async () => {
-    const headers: Record<string, string> = {};
-    if (repAuthHeader.trim()) {
-      headers.Authorization = repAuthHeader.trim();
+    const request = readRepeaterRequest();
+    if (!request) {
+      return;
     }
+    const { method, url, headers, body } = request;
     try {
       const code = await invokeNative<string>("generate_request_snippet_cmd", {
-        method: repMethod,
-        url: repUrl,
+        method,
+        url,
         headers,
-        bodyUtf8: repBody,
+        bodyUtf8: body,
         lang: repSnippetLang,
         redactAuth: true,
       });
-      const text =
-        code ?? buildRepeaterSnippetFallback(repMethod, repUrl, headers, repBody, repSnippetLang);
+      const text = code ?? buildRepeaterSnippetFallback(method, url, headers, body, repSnippetLang);
       if (typeof navigator !== "undefined" && navigator.clipboard) {
         await navigator.clipboard.writeText(text);
       }
@@ -1720,24 +1909,21 @@ export function TrafficPane({
                   return;
                 }
                 if (snippetLang === "curl") {
-                  handleCopyCurl();
+                  run("copy_curl", trafficMessage(selected.id));
                   return;
                 }
                 try {
-                  const parsed = parseRawHttp(selected.requestRaw);
-                  const hdrs: Record<string, string> = {};
-                  for (const [k, v] of parsed.headers) {
-                    hdrs[k] = v;
-                  }
+                  const { method, url, headers, body } = requestFromExchange(selected);
                   const code = await invokeNative<string>("generate_request_snippet_cmd", {
-                    method: selected.method,
-                    url: buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-                    headers: hdrs,
-                    bodyUtf8: parsed.body,
+                    method,
+                    url,
+                    headers,
+                    bodyUtf8: body,
                     lang: snippetLang,
                     redactAuth: true,
                   });
-                  const text = code ?? buildCurlCommand(selected);
+                  const text =
+                    code ?? buildRepeaterSnippetFallback(method, url, headers, body, snippetLang);
                   if (typeof navigator !== "undefined" && navigator.clipboard) {
                     await navigator.clipboard.writeText(text);
                   }
@@ -1747,7 +1933,7 @@ export function TrafficPane({
                 }
               }}
             >
-              {copiedCurl ? <CheckIcon size={13} /> : <CopyIcon size={14} />}
+              <CopyIcon size={14} />
               {tr(locale, "traffic.copyCode")}
             </button>
             <button
@@ -1770,65 +1956,35 @@ export function TrafficPane({
               type="button"
               className="wb-btn"
               disabled={!selected}
-              onClick={() => {
-                if (selected) {
-                  const parsed = parseRawHttp(selected.requestRaw);
-                  onOpenInRepeater(
-                    selected.method,
-                    buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-                  );
-                }
-              }}
+              onClick={() => run("repeater", historyRequestSelection)}
             >
               <ArrowRightUpIcon size={14} />
               {tr(locale, "traffic.sendToRepeater")}
             </button>
-            {onSendToIntruder && (
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={!selected}
-                onClick={() => {
-                  if (selected) {
-                    const parsed = parseRawHttp(selected.requestRaw);
-                    onSendToIntruder(
-                      selected.method,
-                      buildExchangeUrl(selected, parsed.headers, parsed.startLine),
-                    );
-                  }
-                }}
-              >
-                {tr(locale, "traffic.sendToIntruder")}
-              </button>
-            )}
-            {onSendToDecoder && (
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={!selected}
-                onClick={() => {
-                  if (selected) {
-                    onSendToDecoder(selected.responseRaw || selected.requestRaw);
-                  }
-                }}
-              >
-                Decoder
-              </button>
-            )}
-            {onSendToComparer && (
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={!selected}
-                onClick={() => {
-                  if (selected) {
-                    onSendToComparer(selected.responseRaw || selected.requestRaw);
-                  }
-                }}
-              >
-                Comparer
-              </button>
-            )}
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={() => run("intruder", historyRequestSelection)}
+            >
+              {tr(locale, "traffic.sendToIntruder")}
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={() => run("decoder", historyPreferredSelection)}
+            >
+              Decoder
+            </button>
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={!selected}
+              onClick={() => run("comparer", historyPreferredSelection)}
+            >
+              Comparer
+            </button>
             <button
               type="button"
               className="wb-btn"
@@ -1888,10 +2044,7 @@ export function TrafficPane({
         {exchanges.length === 0 ? (
           <div className="wb-empty">
             <strong>{tr(locale, "traffic.emptyHistory")}</strong>
-            <span>
-              Click the Proxy toggle in the top bar, send requests via Repeater, or route curl
-              through <code className="penta-inline-code">HTTP_PROXY=http://127.0.0.1:8788</code>.
-            </span>
+            <span>Open a testing browser from Intercept, or send a request from Repeater.</span>
           </div>
         ) : (
           <div className="wb-split-v">
@@ -1900,7 +2053,8 @@ export function TrafficPane({
                 <span>#</span>
                 <span>Method</span>
                 <span>Status</span>
-                <span>Host &amp; Path</span>
+                <span>Tool</span>
+                <span>URL</span>
               </div>
               <div ref={parentRef} className="wb-scroll">
                 <div
@@ -1923,6 +2077,7 @@ export function TrafficPane({
                       return null;
                     }
                     const active = item.id === selected?.id;
+                    const selection = trafficMessage(item.id);
                     return (
                       <button
                         key={item.id}
@@ -1939,11 +2094,20 @@ export function TrafficPane({
                         className={`wb-http-row ${active ? "selected" : ""}`}
                         style={{ height: `${row.size}px`, transform: `translateY(${row.start}px)` }}
                         onMouseEnter={() => setHoveredHttpId(item.id)}
+                        {...bind(selection)}
+                        onFocus={() => setSelectedId(item.id)}
                         onClick={() => setSelectedId(item.id)}
+                        onContextMenu={(event) => {
+                          event.currentTarget.focus({ preventScroll: true });
+                          openMenu(event, selection);
+                        }}
                       >
                         <span style={{ color: "var(--ink-muted)" }}>#{item.id}</span>
                         <span className={methodClass(item.method)}>{item.method}</span>
                         <span className={statusClass(item.statusCode)}>{item.statusCode}</span>
+                        <span style={{ textTransform: "capitalize" }}>
+                          {item.tool ?? "unknown"}
+                        </span>
                         <span
                           style={{
                             overflow: "hidden",
@@ -1951,8 +2115,7 @@ export function TrafficPane({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {item.host}
-                          {item.path}
+                          {buildTrafficUrl(item)}
                         </span>
                       </button>
                     );
@@ -2010,7 +2173,7 @@ export function TrafficPane({
                     </button>
                   </div>
                 )}
-                <div className="wb-pane-header">
+                <div className="wb-pane-header wb-message-header">
                   <div className="wb-toolbar-group">
                     <span>{tr(locale, "traffic.request")}</span>
                     {selected && (
@@ -2020,6 +2183,9 @@ export function TrafficPane({
                       >
                         #{selected.id}
                       </span>
+                    )}
+                    {historyRequestSelection && (
+                      <MessageMenuButton selection={historyRequestSelection} />
                     )}
                   </div>
                   <SlidingSeg activeKey={reqMode}>
@@ -2036,6 +2202,7 @@ export function TrafficPane({
                   </SlidingSeg>
                 </div>
                 <HttpMessageView
+                  selection={historyRequestSelection ?? undefined}
                   raw={selected?.requestRaw}
                   mode={reqMode}
                   emptyText="Select an exchange to inspect its request."
@@ -2044,7 +2211,7 @@ export function TrafficPane({
               </div>
 
               <div className="wb-pane">
-                <div className="wb-pane-header">
+                <div className="wb-pane-header wb-message-header">
                   <div className="wb-toolbar-group">
                     <span>{tr(locale, "traffic.response")}</span>
                     {selected && (
@@ -2063,6 +2230,9 @@ export function TrafficPane({
                         HTTP {selected.statusCode}
                       </RuneBadge>
                     )}
+                    {historyResponseSelection && (
+                      <MessageMenuButton selection={historyResponseSelection} />
+                    )}
                   </div>
                   <SlidingSeg activeKey={resMode}>
                     {(["pretty", "headers", "raw", "hex"] as const).map((m) => (
@@ -2078,6 +2248,7 @@ export function TrafficPane({
                   </SlidingSeg>
                 </div>
                 <HttpMessageView
+                  selection={historyResponseSelection ?? undefined}
                   raw={selected?.responseRaw}
                   mode={resMode}
                   emptyText="Select an exchange to inspect its response."
@@ -2133,6 +2304,26 @@ export function TrafficPane({
             </button>
           </SlidingSeg>
 
+          <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              disabled={openingBrowser}
+              onClick={onOpenBrowser}
+            >
+              {openingBrowser && (
+                <PentaSpinner variant={spinnerStyle} size={13} label="Opening browser" />
+              )}
+              Open browser
+            </button>
+            <button type="button" className="wb-btn" onClick={() => void handleGetCa()}>
+              CA certificate
+            </button>
+            <span className="pro-row-hint" role="status">
+              {proxyAddr ? `Proxy listening on ${proxyAddr}` : "Proxy off"}
+            </span>
+          </div>
+
           <div className="wb-toolbar-group">
             <span
               style={{
@@ -2160,6 +2351,42 @@ export function TrafficPane({
           </div>
         )}
 
+        {caCertificate && (
+          <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
+            <RuneCallout
+              title="Proxy CA certificate"
+              description={
+                <>
+                  <code className="penta-inline-code" style={{ overflowWrap: "anywhere" }}>
+                    {caCertificate.path}
+                  </code>
+                  <div>
+                    Only needed for browsers Penta did not open: import this file as a trusted
+                    root/authority.
+                  </div>
+                </>
+              }
+              onDismiss={() => setCaCertificate(null)}
+            >
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(caCertificate.pem);
+                    showNotice("Copied CA certificate PEM.");
+                  } catch (err) {
+                    showNotice(`Clipboard copy failed: ${String(err)}`, "warn");
+                  }
+                }}
+              >
+                <CopyIcon size={13} />
+                Copy PEM
+              </button>
+            </RuneCallout>
+          </div>
+        )}
+
         <div ref={interceptBodyRef} className="wb-pane" style={{ flex: 1 }}>
           {interceptTab === "queue" &&
             (pendingIntercepts.length === 0 ? (
@@ -2170,92 +2397,18 @@ export function TrafficPane({
                 <span>
                   {interceptEnabled
                     ? "Proxied requests pause here so you can inspect, modify, forward, or drop them."
-                    : "Enable the Proxy toggle in the top bar and switch Intercept on to hold live traffic."}
+                    : "Turn Intercept on, then browse in the browser opened with Open browser."}
                 </span>
               </div>
             ) : (
               <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
-                {pendingIntercepts.map((item) => {
-                  const curPath = editPaths[item.id] ?? item.path;
-                  const curBody = editBodies[item.id] ?? item.body_utf8;
-                  return (
-                    <div
-                      key={item.id}
-                      className="pro-card"
-                      style={{
-                        marginBottom: "var(--space-sm)",
-                        padding: "var(--space-sm)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "var(--space-xs)",
-                      }}
-                    >
-                      <div
-                        className="wb-toolbar-group"
-                        style={{ justifyContent: "space-between", width: "100%" }}
-                      >
-                        <span className="mono" style={{ fontWeight: 600 }}>
-                          #{item.id} [{item.phase}] {item.method} {item.host}
-                        </span>
-                        <div className="wb-toolbar-group">
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-primary"
-                            onClick={() =>
-                              onResolveIntercept(item.id, {
-                                action: "modify",
-                                path: curPath,
-                                headers: item.headers,
-                                body_utf8: curBody,
-                              })
-                            }
-                          >
-                            <PlayIcon size={13} />
-                            Modify &amp; forward
-                          </button>
-                          <button
-                            type="button"
-                            className="wb-btn"
-                            onClick={() => onResolveIntercept(item.id, { action: "forward" })}
-                          >
-                            Forward
-                          </button>
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-danger"
-                            onClick={() =>
-                              onResolveIntercept(item.id, {
-                                action: "drop",
-                                status_code: 499,
-                                reason: "Dropped by operator",
-                              })
-                            }
-                          >
-                            <CloseCircleIcon size={13} />
-                            Drop
-                          </button>
-                        </div>
-                      </div>
-                      <input
-                        aria-label={`Intercept path ${item.id}`}
-                        className="wb-input mono"
-                        value={curPath}
-                        onChange={(e) =>
-                          setEditPaths((prev) => ({ ...prev, [item.id]: e.target.value }))
-                        }
-                      />
-                      <textarea
-                        aria-label={`Intercept body ${item.id}`}
-                        className="wb-textarea"
-                        rows={4}
-                        value={curBody}
-                        onChange={(e) =>
-                          setEditBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
-                        }
-                      />
-                    </div>
-                  );
-                })}
+                {pendingIntercepts.map((item) => (
+                  <InterceptQueueItem
+                    key={`${item.id}:${item.phase}`}
+                    item={item}
+                    onResolve={onResolveIntercept}
+                  />
+                ))}
               </div>
             ))}
 
@@ -2747,37 +2900,43 @@ export function TrafficPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div ref={repTabsRef} className="pro-rep-tabs">
         <span ref={repTabPillRef} aria-hidden="true" className="pro-rep-tab-pill" />
-        {repTabs.map((tab) => (
-          <div key={tab.id} className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}>
-            <button
-              type="button"
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "var(--space-2xs)",
-                cursor: "pointer",
-              }}
-              onClick={() => setActiveRepTabId(tab.id)}
+        {repTabs.map((tab) => {
+          const method = /^(\S+)[ \t]/.exec(tab.raw)?.[1] ?? "";
+          return (
+            <div
+              key={tab.id}
+              className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}
             >
-              <span className={`mono ${methodClass(tab.method)}`}>{tab.method}</span>
-              <span>{tab.name}</span>
-            </button>
-            {repTabs.length > 1 && (
               <button
                 type="button"
-                className="wb-term-icon-btn"
-                style={{ width: 16, height: 16, minWidth: 16 }}
-                aria-label={`Close ${tab.name}`}
-                onClick={() => handleCloseRepTab(tab.id)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "var(--space-2xs)",
+                  cursor: "pointer",
+                }}
+                onClick={() => setActiveRepTabId(tab.id)}
               >
-                <CloseIcon size={10} />
+                <span className={`mono ${methodClass(method)}`}>{method}</span>
+                <span>{tab.name}</span>
               </button>
-            )}
-          </div>
-        ))}
+              {repTabs.length > 1 && (
+                <button
+                  type="button"
+                  className="wb-term-icon-btn"
+                  style={{ width: 16, height: 16, minWidth: 16 }}
+                  aria-label={`Close ${tab.name}`}
+                  onClick={() => handleCloseRepTab(tab.id)}
+                >
+                  <CloseIcon size={10} />
+                </button>
+              )}
+            </div>
+          );
+        })}
         <button
           type="button"
           className="pro-rep-tab"
@@ -2800,34 +2959,22 @@ export function TrafficPane({
           rowGap: 6,
         }}
       >
-        <div className="pro-request-bar">
-          <ProSelect
-            ariaLabel="Replay HTTP method"
-            variant="request-method"
-            value={repMethod}
-            valueClassName={methodClass(repMethod)}
-            options={[
-              { value: "GET", label: "GET", className: "m-get mono" },
-              { value: "POST", label: "POST", className: "m-post mono" },
-              { value: "PUT", label: "PUT", className: "m-put mono" },
-              { value: "PATCH", label: "PATCH", className: "m-put mono" },
-              { value: "DELETE", label: "DELETE", className: "m-delete mono" },
-            ]}
-            onChange={(method) => updateActiveRep({ method })}
-          />
+        <label
+          className="pro-request-bar"
+          title="Connection origin for requests with a relative path"
+        >
+          <span className="pro-row-hint" style={{ paddingLeft: "var(--space-sm)" }}>
+            Target
+          </span>
           <input
             aria-label="Replay target URL"
             className="pro-request-input"
-            value={repUrl}
-            onChange={(e) => updateActiveRep({ url: e.target.value })}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
-                e.preventDefault();
-                void handleSendRepeater();
-              }
-            }}
+            value={repTarget}
+            onChange={(e) => updateActiveRep({ target: e.target.value })}
+            onKeyDown={sendOnShortcut}
+            spellCheck={false}
           />
-        </div>
+        </label>
 
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap", rowGap: 6 }}>
           <button
@@ -2885,32 +3032,20 @@ export function TrafficPane({
             <CopyIcon size={13} />
             <span>{tr(locale, "traffic.copyAsCode")}</span>
           </button>
-          {onSendToDecoder && (
-            <button
-              type="button"
-              className="wb-btn"
-              onClick={() =>
-                onSendToDecoder(
-                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
-                )
-              }
-            >
-              <span>{tr(locale, "traffic.sendToDecoder")}</span>
-            </button>
-          )}
-          {onSendToComparer && (
-            <button
-              type="button"
-              className="wb-btn"
-              onClick={() =>
-                onSendToComparer(
-                  repResponse || buildRepeaterRawRequest(repMethod, repUrl, repAuthHeader, repBody),
-                )
-              }
-            >
-              <span>{tr(locale, "traffic.sendToComparer")}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="wb-btn"
+            onClick={() => run("decoder", repeaterResponseSelection ?? repeaterRequestSelection)}
+          >
+            <span>{tr(locale, "traffic.sendToDecoder")}</span>
+          </button>
+          <button
+            type="button"
+            className="wb-btn"
+            onClick={() => run("comparer", repeaterResponseSelection ?? repeaterRequestSelection)}
+          >
+            <span>{tr(locale, "traffic.sendToComparer")}</span>
+          </button>
         </div>
       </div>
 
@@ -2950,17 +3085,10 @@ export function TrafficPane({
             <SlidingSeg activeKey={repEditTab}>
               <button
                 type="button"
-                className={`wb-seg-btn ${repEditTab === "headers" ? "active" : ""}`}
-                onClick={() => setRepEditTab("headers")}
+                className={`wb-seg-btn ${repEditTab === "raw" ? "active" : ""}`}
+                onClick={() => setRepEditTab("raw")}
               >
-                Auth &amp; Headers
-              </button>
-              <button
-                type="button"
-                className={`wb-seg-btn ${repEditTab === "body" ? "active" : ""}`}
-                onClick={() => setRepEditTab("body")}
-              >
-                Body{repBody.trim() ? " •" : ""}
+                Raw HTTP
               </button>
               <button
                 type="button"
@@ -3139,20 +3267,29 @@ export function TrafficPane({
                       className="wb-btn wb-btn-xs"
                       onClick={async () => {
                         try {
+                          const request = parseRawRequest(repRaw);
                           const out = await invokeNative<{ inject_value: string }>(
                             "run_auth_macro_cmd",
-                            { id: m.id },
+                            {
+                              id: m.id,
+                            },
                           );
-                          if (out) {
-                            updateActiveRep({ authHeader: out.inject_value });
-                            showNotice("Macro refreshed Authorization header.", "info");
-                          } else {
-                            updateActiveRep({ authHeader: "Bearer preview-refreshed-token" });
-                            showNotice(
-                              "Preview mode: macro populated Authorization header.",
-                              "info",
-                            );
+                          if (!out) {
+                            showNotice("Auth macros run inside Penta.app.");
+                            return;
                           }
+                          const header =
+                            Object.keys(request.headers).find(
+                              (name) => name.toLowerCase() === m.inject_header.toLowerCase(),
+                            ) ?? m.inject_header;
+                          const raw = buildRawRequest({
+                            ...request,
+                            path: request.url ?? request.path,
+                            hostPort: parseHttpUrl(request.url ?? repTarget)?.host ?? "",
+                            headers: { ...request.headers, [header]: out.inject_value },
+                          });
+                          updateActiveRep({ raw });
+                          showNotice(`Macro refreshed ${header} header.`);
                         } catch (err) {
                           showNotice(`Auth macro failed: ${String(err)}`, "danger");
                         }
@@ -3163,36 +3300,9 @@ export function TrafficPane({
                   </div>
                 ))}
               </div>
-            ) : repEditTab === "headers" ? (
-              <div
-                style={{
-                  padding: "var(--space-md)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "var(--space-sm)",
-                }}
-              >
-                <label className="wb-field">
-                  <span>Authorization header</span>
-                  <input
-                    aria-label="Authorization header"
-                    className="wb-input mono"
-                    value={repAuthHeader}
-                    onChange={(e) => updateActiveRep({ authHeader: e.target.value })}
-                    placeholder="Bearer eyJ…"
-                  />
-                </label>
-                <span className="pro-row-hint">
-                  DNS-pinned and scope-gated in Rust. Sealed Vault identities can be compared
-                  directly with{" "}
-                  <strong style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-                    Role Diff
-                  </strong>
-                  .
-                </span>
-              </div>
             ) : (
               <div
+                {...bind(repeaterRequestSelection)}
                 style={{
                   padding: "var(--space-md)",
                   flex: 1,
@@ -3202,18 +3312,13 @@ export function TrafficPane({
                 }}
               >
                 <textarea
-                  aria-label="Replay request body"
+                  aria-label="Raw HTTP request"
                   className="wb-textarea"
                   style={{ flex: 1 }}
-                  value={repBody}
-                  onChange={(e) => updateActiveRep({ body: e.target.value })}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !repBusy) {
-                      e.preventDefault();
-                      void handleSendRepeater();
-                    }
-                  }}
-                  placeholder='{"amount": 100}'
+                  spellCheck={false}
+                  value={repRaw}
+                  onChange={(e) => updateActiveRep({ raw: e.target.value })}
+                  onKeyDown={sendOnShortcut}
                 />
               </div>
             )}
@@ -3221,7 +3326,7 @@ export function TrafficPane({
         </div>
 
         <div className="wb-pane">
-          <div className="wb-pane-header">
+          <div className="wb-pane-header wb-message-header">
             <div className="wb-toolbar-group" style={{ overflow: "hidden" }}>
               <span style={{ whiteSpace: "nowrap" }}>Response</span>
               {repMeta && (
@@ -3247,6 +3352,9 @@ export function TrafficPane({
                     {repMeta.bytes} B
                   </RuneBadge>
                 </>
+              )}
+              {repeaterResponseSelection && (
+                <MessageMenuButton selection={repeaterResponseSelection} />
               )}
             </div>
             <SlidingSeg activeKey={repResMode} style={{ flexShrink: 0 }}>
@@ -3312,6 +3420,7 @@ export function TrafficPane({
             </div>
           ) : (
             <HttpMessageView
+              selection={repeaterResponseSelection}
               raw={repResponse || null}
               mode={repResMode === "diff" ? "pretty" : repResMode}
               emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."

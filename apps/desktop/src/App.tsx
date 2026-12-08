@@ -14,6 +14,7 @@ import { DualGraphPane } from "./components/DualGraphPane";
 import { FindingsPane } from "./components/FindingsPane";
 import { IntruderPane } from "./components/IntruderPane";
 import { MentorPane } from "./components/MentorPane";
+import { MessageActionsProvider } from "./components/MessageContextMenu";
 import { type AppNotification, NotificationCenter } from "./components/NotificationCenter";
 import {
   AddIcon,
@@ -44,6 +45,7 @@ import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { TrafficPane } from "./components/TrafficPane";
 import { WorkflowPane } from "./components/WorkflowPane";
+import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
 import {
   type AppearanceConfig,
   applyAppearanceToDocument,
@@ -51,7 +53,15 @@ import {
   resolveAccentHex,
   saveAppearance,
 } from "./lib/appearance";
-import { invokeNative, isTauriRuntime, listenNative, STARTER_PLUGINS } from "./lib/ipc";
+import {
+  invokeNative,
+  isTauriRuntime,
+  listenNative,
+  listTraffic,
+  STARTER_PLUGINS,
+} from "./lib/ipc";
+import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
+import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
 import {
   closeLeaf,
   countLeaves,
@@ -79,6 +89,7 @@ import type {
   FindingItem,
   GraphEdgeData,
   GraphNodeData,
+  InterceptResolution,
   LeafPane,
   LlmConfig,
   MentorCardItem,
@@ -87,30 +98,18 @@ import type {
   PendingApproval,
   PendingInterceptItem,
   PluginItem,
+  RepeaterRequest,
   RewriteRuleItem,
   TrafficExchangeItem,
   VaultRoleItem,
+  WorkspaceCatalog,
   WorkspaceInfoPayload,
   WorkspaceTab,
   WsFrameItem,
 } from "./lib/types";
 import { animateSlideEnter, useFlipIndicator } from "./lib/useFlipSlide";
-import { requiresApprovalForPlugin } from "./lib/workspace";
+import { openWorkspace, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
-
-interface NativeTrafficDetail {
-  record: {
-    id: number;
-    method: string;
-    host: string;
-    path: string;
-    status_code: number;
-    request_headers_json: string;
-    response_headers_json: string;
-  };
-  request_body: string;
-  response_body: string;
-}
 
 interface NativeFinding {
   id: string;
@@ -188,6 +187,9 @@ export function App() {
   const nextTabRef = useRef(2);
 
   const [workspaceDir, setWorkspaceDir] = useState<string>("~/.penta/workspace");
+  const [workspaceName, setWorkspaceName] = useState("Default");
+  const [workspaceCatalog, setWorkspaceCatalog] = useState<WorkspaceCatalog | null>(null);
+  const [workspaceDialog, setWorkspaceDialog] = useState<"create" | "open" | null>(null);
   const [scopeHosts, setScopeHosts] = useState<string[]>([]);
   const [denyHosts, setDenyHosts] = useState<string[]>([]);
   const [allowLoopbackLab, setAllowLoopbackLab] = useState(false);
@@ -202,10 +204,10 @@ export function App() {
     "# Engagement notes\n\nRecord target scope, observations, and reproducible commands here.\n",
   );
   const [notesSavedLabel, setNotesSavedLabel] = useState("Saved");
-  const [repeaterSeed, setRepeaterSeed] = useState<{ method: string; url: string } | null>(null);
+  const [repeaterSeed, setRepeaterSeed] = useState<RepeaterRequest | null>(null);
   const [decoderSeed, setDecoderSeed] = useState<string | null>(null);
   const [comparerSeed, setComparerSeed] = useState<{ left?: string; right?: string } | null>(null);
-  const [intruderSeed, setIntruderSeed] = useState<{ method: string; url: string } | null>(null);
+  const [intruderSeed, setIntruderSeed] = useState<RepeaterRequest | null>(null);
 
   const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>([]);
   const [findings, setFindings] = useState<FindingItem[]>([]);
@@ -228,6 +230,7 @@ export function App() {
 
   const [interceptEnabled, setInterceptEnabled] = useState(false);
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
+  const [openingBrowser, setOpeningBrowser] = useState(false);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const [approvalRecords, setApprovalRecords] = useState<ApprovalRecord[]>(() => {
@@ -289,6 +292,20 @@ export function App() {
     },
     [pushNotification],
   );
+
+  useEffect(() => {
+    let active = true;
+    void invokeNative<WorkspaceCatalog>("get_workspace_catalog")
+      .then((catalog) => {
+        if (active) setWorkspaceCatalog(catalog);
+      })
+      .catch((err) => {
+        if (active) showToast(`Could not load recent workspaces: ${String(err)}`, "error");
+      });
+    return () => {
+      active = false;
+    };
+  }, [showToast]);
 
   const switchToTab = useCallback(
     (nextTabId: string) => {
@@ -592,7 +609,7 @@ export function App() {
     const [info, rawTraffic, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
       await Promise.all([
         invokeNative<WorkspaceInfoPayload>("get_workspace_info"),
-        invokeNative<NativeTrafficDetail[]>("list_traffic", { limit: 250 }),
+        listTraffic(250),
         invokeNative<NativeFinding[]>("list_findings"),
         invokeNative<PendingInterceptItem[]>("list_pending_intercepts"),
         invokeNative<NativeDualGraphs>("load_dual_graphs"),
@@ -603,6 +620,7 @@ export function App() {
 
     if (info) {
       setWorkspaceDir(info.workspace_dir);
+      setWorkspaceName(info.workspace_name);
       setScopeHosts(info.allow_hosts);
       setDenyHosts(info.deny_hosts);
       setAllowLoopbackLab(info.allow_loopback_lab);
@@ -612,19 +630,7 @@ export function App() {
       setVaultRoles(info.vault_roles);
     }
 
-    if (rawTraffic) {
-      setExchanges(
-        rawTraffic.map((item) => ({
-          id: item.record.id,
-          method: item.record.method,
-          host: item.record.host,
-          path: item.record.path,
-          statusCode: item.record.status_code,
-          requestRaw: `${item.record.method} ${item.record.path}\n${item.record.request_headers_json}\n\n${item.request_body}`,
-          responseRaw: `HTTP ${item.record.status_code}\n${item.record.response_headers_json}\n\n${item.response_body}`,
-        })),
-      );
-    }
+    if (rawTraffic) setExchanges(rawTraffic);
 
     if (rawFindings) {
       setFindings(
@@ -711,6 +717,7 @@ export function App() {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
+    let refreshTimer: number | undefined;
 
     void (async () => {
       if (isTauriRuntime()) {
@@ -763,13 +770,18 @@ export function App() {
               ].slice(-60),
             );
           }
-          void refreshLiveWorkspace();
+          // A proxied browser emits dozens of events per page; coalesce them into one refresh.
+          refreshTimer ??= window.setTimeout(() => {
+            refreshTimer = undefined;
+            void refreshLiveWorkspace();
+          }, 250);
         },
       );
     })();
 
     return () => {
       active = false;
+      window.clearTimeout(refreshTimer);
       unlisten?.();
     };
   }, [refreshLiveWorkspace]);
@@ -780,6 +792,7 @@ export function App() {
         await invokeNative("stop_proxy_session");
         setProxyAddr(null);
         setInterceptEnabled(false);
+        setPendingIntercepts([]);
         showToast("MITM proxy stopped");
         return;
       }
@@ -793,6 +806,38 @@ export function App() {
       showToast(`Proxy error: ${String(err)}`, "error");
     }
   }, [proxyAddr, showToast]);
+
+  const scopeHost = scopeHosts[0];
+  const defaultTargetUrl =
+    labBaseUrl ??
+    (scopeHost ? `${guessScheme(scopeHost)}://${scopeHost}` : "http://127.0.0.1:3000");
+
+  const handleOpenBrowser = useCallback(async () => {
+    if (openingBrowser) {
+      return;
+    }
+    setOpeningBrowser(true);
+    try {
+      const result = await invokeNative<{
+        browser: string;
+        proxy_addr: string;
+        profile_dir: string;
+      }>("open_testing_browser", {
+        startUrl: parseHttpUrl(defaultTargetUrl) ? defaultTargetUrl : null,
+      });
+      if (!result) {
+        showToast("Opening a testing browser runs inside Penta.app.");
+        return;
+      }
+      setProxyAddr(result.proxy_addr);
+      showToast(`Opened ${result.browser} through ${result.proxy_addr}`);
+      await refreshLiveWorkspace();
+    } catch (err) {
+      showToast(String(err), "error");
+    } finally {
+      setOpeningBrowser(false);
+    }
+  }, [defaultTargetUrl, openingBrowser, refreshLiveWorkspace, showToast]);
 
   const handleStartLab = useCallback(async () => {
     try {
@@ -853,7 +898,7 @@ export function App() {
       ",": "settings",
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) {
+      if (workspaceDialog || !(e.metaKey || e.ctrlKey) || e.altKey) {
         return;
       }
       const key = e.key.toLowerCase();
@@ -887,7 +932,40 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab]);
+  }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab, workspaceDialog]);
+
+  const workspaceActions = useMemo<PaletteAction[]>(() => {
+    const group = "Workspaces";
+    return [
+      {
+        id: "workspace-new",
+        group,
+        label: "New workspace…",
+        icon: <AddIcon size={14} />,
+        run: () => setWorkspaceDialog("create"),
+      },
+      {
+        id: "workspace-open",
+        group,
+        label: "Open workspace…",
+        icon: <Home2Icon size={14} />,
+        run: () => setWorkspaceDialog("open"),
+      },
+      ...(workspaceCatalog?.recent ?? [])
+        .filter((entry) => entry.path !== workspaceCatalog?.current)
+        .map(({ path, name }) => ({
+          id: `workspace-recent:${path}`,
+          group,
+          label: `Open recent: ${name}`,
+          keywords: path,
+          run: () => {
+            void openWorkspace(path).catch((err) =>
+              showToast(`Could not open ${name}: ${String(err)}`, "error"),
+            );
+          },
+        })),
+    ];
+  }, [showToast, workspaceCatalog]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const renderIcon = (kind: PaneKind) => {
@@ -933,6 +1011,14 @@ export function App() {
         run: () => void handleToggleProxy(),
       },
       {
+        id: "act-open-testing-browser",
+        group: "Workspace & Daemons",
+        label: "Open testing browser",
+        keywords: "chrome chromium proxy intercept http",
+        icon: <PlayIcon size={14} />,
+        run: () => void handleOpenBrowser(),
+      },
+      {
         id: "act-lab",
         group: "Workspace & Daemons",
         label: labBaseUrl ? "Assess Practice Lab" : "Start Practice Lab",
@@ -957,7 +1043,7 @@ export function App() {
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
     ];
-    return [...openViews, ...splitRight, ...splitDown, ...controls];
+    return [...openViews, ...workspaceActions, ...splitRight, ...splitDown, ...controls];
   }, [
     splitFocusedWith,
     openBlockInNewTab,
@@ -965,9 +1051,11 @@ export function App() {
     labBaseUrl,
     theme,
     handleToggleProxy,
+    handleOpenBrowser,
     handleStartLab,
     handleRunAssessment,
     setTheme,
+    workspaceActions,
   ]);
 
   const handleSaveNotes = async () => {
@@ -975,16 +1063,67 @@ export function App() {
     setNotesSavedLabel("Saved");
   };
 
-  const handleSaveScope = async (allow: string[], deny: string[], allowLoopback: boolean) => {
-    setScopeHosts(allow);
-    setDenyHosts(deny);
-    setAllowLoopbackLab(allowLoopback);
-    await invokeNative("update_scope_config", {
-      allowHosts: allow,
-      denyHosts: deny,
-      allowLoopbackLab: allowLoopback,
-    });
-  };
+  const handleSaveScope = useCallback(
+    async (allow: string[], deny: string[], allowLoopback: boolean) => {
+      if (!isTauriRuntime()) throw new Error("Open the desktop app to update the proxy scope.");
+      await invokeNative("update_scope_config", {
+        allowHosts: allow,
+        denyHosts: deny,
+        allowLoopbackLab: allowLoopback,
+      });
+      setScopeHosts(allow);
+      setDenyHosts(deny);
+      setAllowLoopbackLab(allowLoopback);
+    },
+    [],
+  );
+
+  useLayoutEffect(
+    () =>
+      registerWorkbenchMessageActions({
+        openRepeater: (request, sourcePaneId) => {
+          setRepeaterSeed(request);
+          splitFocusedWith("repeater", "horizontal", sourcePaneId);
+        },
+        openComparer: (seed) => {
+          setComparerSeed(seed);
+          openBlockInNewTab("comparer");
+        },
+        openDecoder: (text) => {
+          setDecoderSeed(text);
+          openBlockInNewTab("decoder");
+        },
+        openIntruder: (request) => {
+          setIntruderSeed(request);
+          openBlockInNewTab("intruder");
+        },
+        changeScope: async (host, add) => {
+          const matches = (entry: string) => entry.toLowerCase() === host.toLowerCase();
+          const present = scopeHosts.some(matches);
+          if (present !== add) {
+            const allow = add
+              ? [...scopeHosts, host]
+              : scopeHosts.filter((entry) => !matches(entry));
+            await handleSaveScope(allow, denyHosts, allowLoopbackLab);
+          }
+          showToast(add ? `${host} is in the allow list` : `${host} is not in the allow list`);
+        },
+        copyText: async (text, notice) => {
+          if (!navigator.clipboard) throw new Error("The clipboard is unavailable.");
+          await navigator.clipboard.writeText(text);
+          showToast(notice);
+        },
+      }),
+    [
+      allowLoopbackLab,
+      denyHosts,
+      handleSaveScope,
+      openBlockInNewTab,
+      scopeHosts,
+      showToast,
+      splitFocusedWith,
+    ],
+  );
 
   const handleStoreVaultRole = async (role: string, headerName: string, secretValue: string) => {
     const updated = await invokeNative<VaultRoleItem[]>("store_vault_role_secret", {
@@ -1013,15 +1152,15 @@ export function App() {
     }
   };
 
-  const handleResolveIntercept = async (
-    id: number,
-    resolution:
-      | { action: "forward" }
-      | { action: "drop"; status_code: number; reason: string }
-      | { action: "modify"; path?: string; headers: Record<string, string>; body_utf8: string },
-  ) => {
-    await invokeNative("resolve_intercept", { id, resolution });
+  const handleResolveIntercept = async (id: number, resolution: InterceptResolution) => {
+    const resolved = await invokeNative<boolean>("resolve_intercept", { id, resolution });
+    if (resolved === null) {
+      throw new Error("Live interception runs inside Penta.app.");
+    }
     await refreshLiveWorkspace();
+    if (!resolved) {
+      showToast(`Intercept #${id} is no longer pending.`, "error");
+    }
   };
 
   const handleUpsertRewriteRule = async (rule: RewriteRuleItem) => {
@@ -1048,9 +1187,6 @@ export function App() {
     sendCommandToTerminal(`penta plugin add ${plugin.id}`);
   };
 
-  const defaultTargetUrl =
-    labBaseUrl ?? (scopeHosts[0] ? `http://${scopeHosts[0]}` : "http://127.0.0.1:3000");
-
   const renderLeaf = (pane: LeafPane, isTabActive: boolean, focused: boolean) => {
     switch (pane.kind) {
       case "terminal":
@@ -1061,33 +1197,21 @@ export function App() {
         return (
           <TrafficPane
             section={pane.kind}
+            isTabActive={isTabActive}
             exchanges={exchanges}
             pendingIntercepts={pendingIntercepts}
             rewriteRules={rewriteRules}
             wsFrames={wsFrames}
             interceptEnabled={interceptEnabled}
+            proxyAddr={proxyAddr}
+            openingBrowser={openingBrowser}
+            onOpenBrowser={() => void handleOpenBrowser()}
             defaultTargetUrl={defaultTargetUrl}
             spinnerStyle={appearance.spinnerStyle}
             repeaterSeed={repeaterSeed}
             onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
-            onOpenInRepeater={(method, url) => {
-              setRepeaterSeed({ method, url });
-              splitFocusedWith("repeater", "horizontal", pane.id);
-            }}
-            onSendToDecoder={(text) => {
-              setDecoderSeed(text);
-              openBlockInNewTab("decoder");
-            }}
-            onSendToComparer={(left) => {
-              setComparerSeed({ left });
-              openBlockInNewTab("comparer");
-            }}
-            onSendToIntruder={(method, url) => {
-              setIntruderSeed({ method, url });
-              openBlockInNewTab("intruder");
-            }}
             onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
-            onResolveIntercept={(id, res) => void handleResolveIntercept(id, res)}
+            onResolveIntercept={handleResolveIntercept}
             onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
             onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
             onRefreshTraffic={() => void refreshLiveWorkspace()}
@@ -1125,10 +1249,6 @@ export function App() {
           <FindingsPane
             findings={findings}
             onSendToTerminal={sendCommandToTerminal}
-            onOpenInRepeater={(method, url) => {
-              setRepeaterSeed({ method, url });
-              splitFocusedWith("repeater", "horizontal", pane.id);
-            }}
             onStartLab={() => void handleStartLab()}
             onRefreshFindings={() => void refreshLiveWorkspace()}
           />
@@ -1141,10 +1261,6 @@ export function App() {
             explorationNodes={explorationNodes}
             explorationEdges={explorationEdges}
             onRefreshGraphs={() => void refreshLiveWorkspace()}
-            onOpenInRepeater={(method, url) => {
-              setRepeaterSeed({ method, url });
-              splitFocusedWith("repeater", "horizontal", pane.id);
-            }}
           />
         );
       case "agent":
@@ -1205,7 +1321,7 @@ export function App() {
             vaultRoles={vaultRoles}
             llmConfig={llmConfig}
             workspaceDir={workspaceDir}
-            onSaveScope={(a, d, l) => void handleSaveScope(a, d, l)}
+            onSaveScope={handleSaveScope}
             onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
             onChangeLlmConfig={setLlmConfig}
           />
@@ -1499,15 +1615,50 @@ export function App() {
           <button
             type="button"
             className="tern-session-badge"
-            title={
-              scopeHosts.length > 0
-                ? `Scope: ${scopeHosts.join(", ")} (click for Settings)`
-                : "Workspace & Scope Settings (⌘,)"
-            }
-            onClick={() => openBlockInNewTab("settings")}
+            title={workspaceDir}
+            aria-label={`Switch workspace: ${workspaceName}`}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(contextMenu?.trigger)}
+            onClick={(event) => {
+              const element = event.currentTarget;
+              if (contextMenu?.trigger?.element === element) {
+                setContextMenu(null);
+                element.focus();
+                return;
+              }
+              const { left, bottom } = element.getBoundingClientRect();
+              element.focus();
+              setAddMenuOpen(false);
+              setContextMenu({
+                x: left,
+                y: bottom,
+                trigger: { element, label: "Switch workspace" },
+                entries: [
+                  ...workspaceActions.map(
+                    (action): ContextMenuEntry => ({
+                      type: "item",
+                      id: action.id,
+                      label: action.label,
+                      title: action.keywords,
+                      icon: action.icon,
+                      onSelect: action.run,
+                    }),
+                  ),
+                  { type: "sep", id: "workspace-menu-settings" },
+                  {
+                    type: "item",
+                    id: "workspace-settings",
+                    label: "Workspace & Scope Settings",
+                    icon: <SettingsIcon size={14} />,
+                    shortcut: "⌘,",
+                    onSelect: () => openBlockInNewTab("settings"),
+                  },
+                ],
+              });
+            }}
           >
             <Home2Icon size={15} style={{ color: "var(--ink-secondary)" }} />
-            <span>{scopeHosts[0] ?? "Default"}</span>
+            <span>{workspaceName}</span>
           </button>
 
           <span className="tern-vsep" aria-hidden="true" />
@@ -1808,7 +1959,18 @@ export function App() {
                   }
                   onClosePane={(paneId) => handleClosePane(tab.id, paneId)}
                   onContextMenuPane={(pane, e) => openPaneContextMenu(tab.id, leavesCount, pane, e)}
-                  renderLeaf={(pane, focused) => renderLeaf(pane, isActive, focused)}
+                  renderLeaf={(pane, focused) => (
+                    <MessageActionsProvider
+                      paneId={pane.id}
+                      openMenu={setContextMenu}
+                      onError={(error) => showToast(error, "error")}
+                      resolve={(ref) =>
+                        resolveMessage(ref, { exchanges, intercepts: pendingIntercepts })
+                      }
+                    >
+                      {renderLeaf(pane, isActive, focused)}
+                    </MessageActionsProvider>
+                  )}
                 />
               </PaneErrorBoundary>
             </div>
@@ -1835,6 +1997,10 @@ export function App() {
         actions={paletteActions}
         onClose={() => setPaletteOpen(false)}
       />
+
+      {workspaceDialog && (
+        <WorkspacePathDialog mode={workspaceDialog} onClose={() => setWorkspaceDialog(null)} />
+      )}
 
       <ApprovalModal
         approval={approval}

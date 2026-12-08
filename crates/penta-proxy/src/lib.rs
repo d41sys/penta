@@ -31,18 +31,22 @@ pub mod ws_workbench;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
-use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use penta_core::{
+    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, TrafficTool,
+    WorkspaceStore,
+};
+use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
 use rustls::pki_types::ServerName;
 use serde_json::json;
@@ -76,7 +80,7 @@ pub use audit_config::{
     action_risk_for_method, apply_payload_relocation, is_forbidden_hop_by_hop_header,
     validate_custom_header_name,
 };
-pub use ca::{CaError, WorkspaceCa};
+pub use ca::{CA_CERT_FILE, CaError, WorkspaceCa};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{DiffLine, DiffOp, DiffResult, compute_text_diff};
 pub use crawler::{
@@ -216,6 +220,14 @@ pub async fn connect_upstream_tls(
 ) -> Result<TlsStream<TcpStream>, std::io::Error> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    connect_tls_with_roots(tcp, host, root_store).await
+}
+
+async fn connect_tls_with_roots(
+    tcp: TcpStream,
+    host: &str,
+    root_store: rustls::RootCertStore,
+) -> Result<TlsStream<TcpStream>, std::io::Error> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -234,6 +246,14 @@ pub async fn connect_upstream_tls(
 pub struct ProxyStartOptions {
     pub vault_broker: Option<AgentVaultBroker>,
     pub pipeline: ProxyPipelineControls,
+    /// Directory holding a persistent CA ([`WorkspaceCa::load_or_generate`]); `None` mints a
+    /// throwaway CA for this run.
+    pub ca_dir: Option<PathBuf>,
+    /// Forward out-of-scope traffic untouched (blind CONNECT tunnel, plain HTTP relay) instead of
+    /// refusing it. Only in-scope traffic is decrypted, intercepted, rewritten, and recorded.
+    pub passthrough_out_of_scope: bool,
+    #[cfg(test)]
+    test_upstream_roots: Option<rustls::RootCertStore>,
 }
 
 impl ProxyStartOptions {
@@ -248,12 +268,24 @@ impl ProxyStartOptions {
         self.pipeline = pipeline;
         self
     }
+
+    #[must_use]
+    pub fn with_ca_dir(mut self, dir: PathBuf) -> Self {
+        self.ca_dir = Some(dir);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_passthrough_out_of_scope(mut self, enabled: bool) -> Self {
+        self.passthrough_out_of_scope = enabled;
+        self
+    }
 }
 
 #[derive(Debug)]
 struct ProxyState {
     config: ProxyConfig,
-    policy: ScopePolicy,
+    policy: Arc<RwLock<Arc<ScopePolicy>>>,
     resolver: PinnedResolver,
     store: WorkspaceStore,
     blobs: BlobStore,
@@ -263,6 +295,20 @@ struct ProxyState {
     intercept: InterceptController,
     vault_broker: Option<AgentVaultBroker>,
     pipeline: ProxyPipelineControls,
+    passthrough_out_of_scope: bool,
+    #[cfg(test)]
+    test_upstream_roots: Option<rustls::RootCertStore>,
+}
+
+impl ProxyState {
+    fn scope_snapshot(&self) -> Arc<ScopePolicy> {
+        Arc::clone(
+            &self
+                .policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 /// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
@@ -270,13 +316,26 @@ struct ProxyState {
 pub struct RunningProxy {
     pub addr: SocketAddr,
     pub ca_pem: String,
+    /// Chromium `--ignore-certificate-errors-spki-list` value for this proxy's CA.
+    pub ca_spki_sha256: String,
     pub rewrite: RewriteEngine,
     pub intercept: InterceptController,
     pub pipeline: ProxyPipelineControls,
+    policy: Arc<RwLock<Arc<ScopePolicy>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl RunningProxy {
+    /// Replace the scope for new requests without restarting the listener.
+    /// Requests resumed from interception revalidate against the current scope.
+    pub fn update_scope(&self, policy: ScopePolicy) {
+        let policy = Arc::new(policy);
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
     pub fn shutdown(mut self) {
         self.intercept.set_enabled(false);
         if let Some(tx) = self.shutdown_tx.take() {
@@ -329,7 +388,7 @@ pub async fn start_proxy_with_vault(
         workspace_name,
         ProxyStartOptions {
             vault_broker,
-            pipeline: ProxyPipelineControls::default(),
+            ..ProxyStartOptions::default()
         },
     )
     .await
@@ -353,8 +412,8 @@ pub async fn start_proxy_with_pipeline(
         bus,
         workspace_name,
         ProxyStartOptions {
-            vault_broker: None,
             pipeline,
+            ..ProxyStartOptions::default()
         },
     )
     .await
@@ -372,8 +431,12 @@ pub async fn start_proxy_with_options(
 ) -> Result<RunningProxy, ProxyError> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let ca = WorkspaceCa::generate(workspace_name)?;
+    let ca = match &options.ca_dir {
+        Some(dir) => WorkspaceCa::load_or_generate(dir, workspace_name)?,
+        None => WorkspaceCa::generate(workspace_name)?,
+    };
     let ca_pem = ca.ca_cert_pem().to_string();
+    let ca_spki_sha256 = ca.spki_sha256_base64();
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
 
     let rewrite = RewriteEngine::new();
@@ -386,10 +449,11 @@ pub async fn start_proxy_with_options(
     }
     let intercept = InterceptController::new(bus.clone());
     let pipeline = options.pipeline;
+    let policy = Arc::new(RwLock::new(Arc::new(policy)));
 
     let state = Arc::new(ProxyState {
         config,
-        policy,
+        policy: Arc::clone(&policy),
         resolver,
         store,
         blobs,
@@ -399,6 +463,9 @@ pub async fn start_proxy_with_options(
         intercept: intercept.clone(),
         vault_broker: options.vault_broker,
         pipeline: pipeline.clone(),
+        passthrough_out_of_scope: options.passthrough_out_of_scope,
+        #[cfg(test)]
+        test_upstream_roots: options.test_upstream_roots,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -429,9 +496,11 @@ pub async fn start_proxy_with_options(
     Ok(RunningProxy {
         addr,
         ca_pem,
+        ca_spki_sha256,
         rewrite,
         intercept,
         pipeline,
+        policy,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -464,7 +533,18 @@ async fn forward_http_request(
         };
 
     let host_port = format!("{host}:{port}");
-    let decision = check_proxy_target(&state.policy, &host_port, &method_str);
+    let initial_policy = state.scope_snapshot();
+    // A CONNECT already chose MITM for this host; only plain HTTP is routed here.
+    if state.passthrough_out_of_scope && mitm_host.is_none() && !initial_policy.in_scope(&host_port)
+    {
+        let upstream =
+            match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
+                Ok(stream) => stream,
+                Err(resp) => return resp,
+            };
+        return passthrough_http(req, upstream, &host_port, &path_and_query).await;
+    }
+    let decision = check_proxy_target(&initial_policy, &host_port, &method_str);
     match decision {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -482,7 +562,7 @@ async fn forward_http_request(
     };
     let pinned_addrs = match state
         .resolver
-        .resolve_and_pin(&state.policy, &host, port, risk)
+        .resolve_and_pin(&initial_policy, &host, port, risk)
         .await
     {
         Ok(addrs) => addrs,
@@ -570,11 +650,17 @@ async fn forward_http_request(
     {
         InterceptResolution::Forward => {}
         InterceptResolution::Modify {
+            method,
             path,
             headers,
             body_utf8,
             ..
         } => {
+            if let Some(m) = method
+                && !m.trim().is_empty()
+            {
+                method_str = m.trim().to_string();
+            }
             if let Some(p) = path
                 && !p.is_empty()
             {
@@ -627,13 +713,28 @@ async fn forward_http_request(
     req_bytes = hook_req.body;
     full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
-    // Re-evaluate ScopePolicy (including passive_only_lock) after hook/rewrite/intercept mutations
-    match check_proxy_target(&state.policy, &host_port, &method_str) {
+    // Interception may outlast a scope change, and request hooks can change the method.
+    let policy = state.scope_snapshot();
+    match check_proxy_target(&policy, &host_port, &method_str) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
         }
     }
+    if !Arc::ptr_eq(&initial_policy, &policy)
+        && let Some(addr) = pinned_addrs
+            .iter()
+            .find(|addr| !policy.is_dial_ip_allowed(addr.ip()))
+    {
+        return denied_response(
+            &DnsPinError::ForbiddenIp {
+                host,
+                ip: addr.ip(),
+            }
+            .to_string(),
+        );
+    }
+    drop(initial_policy);
 
     // 2b. Zero-Leak Agent Vault Proxy boundary credential injection (live MITM traffic)
     let vault_injected = if let Some(ref broker) = state.vault_broker {
@@ -643,7 +744,7 @@ async fn forward_http_request(
             &full_target_url,
             &req_headers_map,
             &req_bytes,
-            &state.policy,
+            &policy,
             Some(&state.bus),
         ) {
             Ok(inj) => Some(inj),
@@ -707,7 +808,7 @@ async fn forward_http_request(
         }
         let pinned_proxy_addr = match state
             .pipeline
-            .resolve_and_pin_upstream_proxy(&state.resolver, &state.policy, proxy_entry)
+            .resolve_and_pin_upstream_proxy(&state.resolver, &policy, proxy_entry)
             .await
         {
             Ok(addr) => addr,
@@ -770,7 +871,15 @@ async fn forward_http_request(
     };
 
     let upstream_resp = if upstream_tls {
-        let tls = match connect_upstream_tls(stream, &host).await {
+        #[cfg(test)]
+        let tls = if let Some(roots) = &state.test_upstream_roots {
+            connect_tls_with_roots(stream, &host, roots.clone()).await
+        } else {
+            connect_upstream_tls(stream, &host).await
+        };
+        #[cfg(not(test))]
+        let tls = connect_upstream_tls(stream, &host).await;
+        let tls = match tls {
             Ok(s) => s,
             Err(err) => {
                 return error_response(
@@ -841,7 +950,6 @@ async fn forward_http_request(
             Err(_) => Vec::new(),
         }
     } else {
-        const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
         if resp_headers_map.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("content-length")
                 && v.trim()
@@ -982,6 +1090,8 @@ async fn forward_http_request(
             .unwrap_or_else(|_| "{}".to_string()),
         response_headers_json: serde_json::to_string(&resp_headers_map)
             .unwrap_or_else(|_| "{}".to_string()),
+        scheme: TrafficScheme::from_scheme(scheme_str),
+        tool: TrafficTool::Proxy,
     };
     let req_enc = req_headers_map
         .iter()
@@ -1060,7 +1170,7 @@ async fn forward_http_request(
         };
         state
             .pipeline
-            .record_suite_exchange(ToolSource::Proxy, &exchange, &state.policy, None);
+            .record_suite_exchange(ToolSource::Proxy, &exchange, &policy, None);
     }
 
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
@@ -1127,7 +1237,7 @@ async fn handle_websocket_upgrade(
             tls,
             raw_handshake,
             state,
-            host_port,
+            (host_port, TrafficScheme::Https),
             path_and_query,
             req_headers_map,
         )
@@ -1138,7 +1248,7 @@ async fn handle_websocket_upgrade(
             tcp,
             raw_handshake,
             state,
-            host_port,
+            (host_port, TrafficScheme::Http),
             path_and_query,
             req_headers_map,
         )
@@ -1151,7 +1261,7 @@ async fn complete_ws_tunnel<S>(
     mut upstream: S,
     raw_handshake: String,
     state: Arc<ProxyState>,
-    host_port: &str,
+    (host_port, scheme): (&str, TrafficScheme),
     path_and_query: &str,
     req_headers_map: BTreeMap<String, String>,
 ) -> Response<Full<Bytes>>
@@ -1218,6 +1328,8 @@ where
                     .unwrap_or_else(|_| "{}".to_string()),
                 response_headers_json: serde_json::to_string(&resp_headers)
                     .unwrap_or_else(|_| "{}".to_string()),
+                scheme,
+                tool: TrafficTool::Proxy,
             },
             "",
             "websocket-upgrade",
@@ -1313,7 +1425,14 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     let port = authority.port_u16().unwrap_or(443);
     let host_port = format!("{host}:{port}");
 
-    match state.policy.evaluate_host(&host_port, ActionRisk::Active) {
+    let policy = state.scope_snapshot();
+    if state.passthrough_out_of_scope && !policy.in_scope(&host_port) {
+        return match connect_passthrough(&state, &policy, &host, port, &host_port).await {
+            Ok(upstream) => tunnel_connect(req, upstream),
+            Err(resp) => resp,
+        };
+    }
+    match policy.evaluate_host(&host_port, ActionRisk::Active) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
@@ -1357,6 +1476,128 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         }
     });
 
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "connect response failed")
+        })
+}
+
+/// Dial an out-of-scope target for passthrough. Out of scope is not a licence to bypass the
+/// operator's explicit blocks: denylist and asset-intercept rules still refuse, and with an
+/// upstream/Tor proxy configured a direct dial would leak the real address, so it refuses too.
+async fn connect_passthrough(
+    state: &ProxyState,
+    policy: &ScopePolicy,
+    host: &str,
+    port: u16,
+    host_port: &str,
+) -> Result<TcpStream, Response<Full<Bytes>>> {
+    if policy.denies(host_port) {
+        return Err(denied_response(&format!(
+            "target '{host_port}' matches workspace denylist"
+        )));
+    }
+    if state
+        .pipeline
+        .upstream_proxies
+        .as_ref()
+        .is_some_and(|pool| !pool.is_empty())
+    {
+        return Err(denied_response(&format!(
+            "'{host_port}' is out of scope; out-of-scope passthrough is off while an upstream proxy is configured"
+        )));
+    }
+    state
+        .pipeline
+        .check_asset_intercept(host_port, None)
+        .map_err(|reason| denied_response(&reason))?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+        .await
+        .map_err(|err| {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("DNS resolution failed for '{host}': {err}"),
+            )
+        })?
+        .collect();
+    for addr in &addrs {
+        state
+            .pipeline
+            .check_asset_intercept(host_port, Some(addr.ip()))
+            .map_err(|reason| denied_response(&reason))?;
+    }
+    TcpStream::connect(addrs.as_slice()).await.map_err(|err| {
+        error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream connect failed: {err}"),
+        )
+    })
+}
+
+/// Relay an out-of-scope plain-HTTP request untouched: no recording, intercept, or rewrite.
+async fn passthrough_http(
+    req: Request<Incoming>,
+    stream: TcpStream,
+    host_port: &str,
+    path_and_query: &str,
+) -> Response<Full<Bytes>> {
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream HTTP handshake failed: {err}"),
+            );
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let (mut parts, body) = req.into_parts();
+    parts.uri = match path_and_query.parse::<Uri>() {
+        Ok(uri) => uri,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    parts.headers.remove("proxy-connection");
+    parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
+    if !parts.headers.contains_key(hyper::header::HOST)
+        && let Ok(value) = hyper::header::HeaderValue::from_str(host_port)
+    {
+        parts.headers.insert(hyper::header::HOST, value);
+    }
+    let resp = match sender.send_request(Request::from_parts(parts, body)).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream request failed: {err}"),
+            );
+        }
+    };
+    let (parts, body) = resp.into_parts();
+    match Limited::new(body, MAX_PROXY_RESPONSE_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => Response::from_parts(parts, Full::new(collected.to_bytes())),
+        Err(err) => error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream response failed: {err}"),
+        ),
+    }
+}
+
+/// Blind TCP tunnel for an out-of-scope CONNECT: TLS stays end to end and nothing is recorded.
+fn tunnel_connect(req: Request<Incoming>, mut upstream: TcpStream) -> Response<Full<Bytes>> {
+    tokio::spawn(async move {
+        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+            let mut client = TokioIo::new(upgraded);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+    });
     Response::builder()
         .status(StatusCode::OK)
         .body(Full::new(Bytes::new()))
@@ -1502,6 +1743,7 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 }
 
 pub(crate) const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum BoundedBodyError {
@@ -1552,6 +1794,10 @@ fn now_ms() -> i64 {
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "../tests/traffic_provenance/mod.rs"]
+mod traffic_provenance;
 
 #[cfg(test)]
 mod tests {
@@ -1656,9 +1902,29 @@ mod tests {
         tokio::spawn(async move {
             for _ in 0..2 {
                 if let Ok((mut sock, _)) = upstream.accept().await {
+                    // Read the head plus any Content-Length body: the proxy may write them in separate segments.
+                    let mut req = Vec::new();
                     let mut buf = [0_u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        req.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            if n == 0 {
+                                break;
+                            }
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+                        let body_len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if n == 0 || req.len() >= head_end + 4 + body_len {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req).into_owned();
                     let body = format!("ECHO:{req_str}");
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1753,16 +2019,18 @@ mod tests {
         assert!(running.intercept.resolve(
             pending[0].id,
             InterceptResolution::Modify {
+                method: Some("PUT".to_string()),
                 path: Some("/tampered".to_string()),
                 status_code: None,
                 headers: mod_headers,
-                body_utf8: String::new(),
+                body_utf8: "edited=1".to_string(),
             },
         ));
 
         let intercepted_resp = client_task.await?.unwrap_or_default();
-        assert!(intercepted_resp.contains("/tampered"));
+        assert!(intercepted_resp.contains("PUT /tampered"));
         assert!(intercepted_resp.contains("modified"));
+        assert!(intercepted_resp.contains("edited=1"));
 
         running.shutdown();
         let _ = fs::remove_dir_all(&dir);

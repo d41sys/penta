@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import type { UiLocale } from "../lib/appearance";
 import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
+import { type MessageSelection, trafficMessage } from "../lib/messageActions";
 import type { DiffResultItem, TrafficExchangeItem } from "../lib/types";
+import { useMessageActions } from "./MessageContextMenu";
 import { PlayIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
@@ -18,6 +20,11 @@ export interface SideBySideDiffRow {
   rightLine: number | null;
   rightText: string;
   rightKind: "equal" | "added" | "empty";
+}
+
+interface CompareInput {
+  text: string;
+  selection?: MessageSelection;
 }
 
 interface Props {
@@ -121,12 +128,15 @@ export function ComparerPane({
   initialLayout = "unified",
   initialDiff = null,
 }: Props) {
-  const [leftText, setLeftText] = useState(
-    'HTTP/1.1 200 OK\nX-Role: user_a\n{"invoice_id": 101, "owner": "alice"}',
-  );
-  const [rightText, setRightText] = useState(
-    'HTTP/1.1 200 OK\nX-Role: user_b\n{"invoice_id": 101, "owner": "alice", "leaked": true}',
-  );
+  const { bind } = useMessageActions();
+  const [left, setLeft] = useState<CompareInput>({
+    text: 'HTTP/1.1 200 OK\nX-Role: user_a\n{"invoice_id": 101, "owner": "alice"}',
+  });
+  const [right, setRight] = useState<CompareInput>({
+    text: 'HTTP/1.1 200 OK\nX-Role: user_b\n{"invoice_id": 101, "owner": "alice", "leaked": true}',
+  });
+  const leftText = left.text;
+  const rightText = right.text;
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [diffLayout, setDiffLayout] = useState<DiffLayout>(initialLayout);
   const [diff, setDiff] = useState<DiffResultItem | null>(initialDiff);
@@ -137,10 +147,10 @@ export function ComparerPane({
       return;
     }
     if (seed.left !== undefined) {
-      setLeftText(seed.left);
+      setLeft({ text: seed.left });
     }
     if (seed.right !== undefined) {
-      setRightText(seed.right);
+      setRight({ text: seed.right });
     }
     onConsumeSeed?.();
   }, [seed, onConsumeSeed]);
@@ -174,12 +184,12 @@ export function ComparerPane({
     if (!found) {
       return;
     }
-    const content = found.responseRaw || found.requestRaw;
-    if (side === "left") {
-      setLeftText(content);
-    } else {
-      setRightText(content);
-    }
+    const input = {
+      text: found.responseRaw || found.requestRaw,
+      selection: trafficMessage(found.id, found.responseRaw ? "response" : "request"),
+    };
+    if (side === "left") setLeft(input);
+    else setRight(input);
   };
 
   return (
@@ -261,14 +271,16 @@ export function ComparerPane({
           className="wb-textarea mono"
           rows={5}
           value={leftText}
-          onChange={(e) => setLeftText(e.target.value)}
+          {...bind(left.selection ?? null)}
+          onChange={(e) => setLeft({ text: e.target.value })}
         />
         <textarea
           aria-label="Comparer right input"
           className="wb-textarea mono"
           rows={5}
           value={rightText}
-          onChange={(e) => setRightText(e.target.value)}
+          {...bind(right.selection ?? null)}
+          onChange={(e) => setRight({ text: e.target.value })}
         />
       </div>
 

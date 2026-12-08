@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::replay::{ReplayRequest, replay_request};
+use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::suite::ToolSource;
 
 pub const MAX_INTRUDER_REQUESTS: usize = 200;
 
@@ -654,7 +655,19 @@ pub async fn run_intruder_batch(
             headers,
             body: body.into_bytes(),
         };
-        match replay_request(&req, policy, store, blobs, bus).await {
+        match replay_with_options(
+            &req,
+            policy,
+            store,
+            ReplayOptions {
+                blobs,
+                bus,
+                tool_source: ToolSource::Intruder,
+                ..ReplayOptions::default()
+            },
+        )
+        .await
+        {
             Ok(resp) => {
                 if !host.is_empty() {
                     pacer.record_status(&host, resp.status_code);

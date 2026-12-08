@@ -1,3 +1,4 @@
+import { buildRawRequest, buildRawResponse, parseHeaderJson } from "./rawHttp";
 import type {
   CustomToolExecutionRequest,
   CustomToolExecutionResult,
@@ -8,6 +9,8 @@ import type {
   PluginItem,
   TrafficEntry,
   TrafficExchangeItem,
+  TrafficScheme,
+  TrafficTool,
 } from "./types";
 
 declare global {
@@ -52,6 +55,8 @@ interface NativeTrafficDetail {
     host: string;
     path: string;
     status_code: number;
+    scheme?: TrafficScheme;
+    tool?: TrafficTool;
     request_headers_json: string;
     response_headers_json: string;
   };
@@ -59,21 +64,46 @@ interface NativeTrafficDetail {
   response_body: string;
 }
 
+function toTrafficExchange({
+  record,
+  request_body,
+  response_body,
+}: NativeTrafficDetail): TrafficEntry {
+  const requestHeaders = parseHeaderJson(record.request_headers_json);
+  return {
+    id: record.id,
+    method: record.method,
+    host: record.host,
+    path: record.path,
+    statusCode: record.status_code,
+    scheme: record.scheme,
+    tool: record.tool,
+    requestHeaders,
+    requestBody: request_body,
+    requestRaw: buildRawRequest({
+      method: record.method,
+      path: record.path,
+      hostPort: record.host,
+      headers: requestHeaders,
+      body: request_body,
+    }),
+    responseRaw: buildRawResponse({
+      statusCode: record.status_code,
+      headers: parseHeaderJson(record.response_headers_json),
+      body: response_body,
+    }),
+    headersJson: record.response_headers_json,
+  };
+}
+
 export async function listTraffic(limit = 100): Promise<TrafficEntry[] | null> {
   const rows = await invokeNative<NativeTrafficDetail[]>("list_traffic", { limit });
-  if (!rows) {
-    return null;
-  }
-  return rows.map((item) => ({
-    id: item.record.id,
-    method: item.record.method,
-    host: item.record.host,
-    path: item.record.path,
-    statusCode: item.record.status_code,
-    requestRaw: `${item.record.method} ${item.record.path}\n${item.record.request_headers_json}\n\n${item.request_body}`,
-    responseRaw: `HTTP ${item.record.status_code}\n${item.record.response_headers_json}\n\n${item.response_body}`,
-    headersJson: item.record.response_headers_json,
-  }));
+  return rows?.map(toTrafficExchange) ?? null;
+}
+
+export async function findTraffic(id: number): Promise<TrafficEntry | null> {
+  const row = await invokeNative<NativeTrafficDetail | null>("get_traffic", { id });
+  return row ? toTrafficExchange(row) : null;
 }
 
 export async function executeCustomTool(

@@ -10,7 +10,10 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use penta_core::{Actor, BlobStore, EventBus, EventKind, TrafficRecord, WorkspaceStore};
+use penta_core::{
+    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, TrafficTool,
+    WorkspaceStore,
+};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
 use serde::{Deserialize, Serialize};
@@ -580,6 +583,16 @@ pub async fn replay_with_options(
             .unwrap_or_else(|_| "{}".to_string()),
         response_headers_json: serde_json::to_string(&resp_headers)
             .unwrap_or_else(|_| "{}".to_string()),
+        scheme: TrafficScheme::from_scheme(&scheme),
+        tool: match &options.tool_source {
+            ToolSource::Proxy => TrafficTool::Proxy,
+            ToolSource::Repeater => TrafficTool::Repeater,
+            ToolSource::Intruder => TrafficTool::Intruder,
+            ToolSource::Scanner => TrafficTool::Scanner,
+            ToolSource::Crawler => TrafficTool::Crawler,
+            ToolSource::Agent => TrafficTool::Agent,
+            ToolSource::Race | ToolSource::Plugin(_) => TrafficTool::Unknown,
+        },
     };
     let traffic_id = store
         .record_traffic_with_fts(&record, &String::from_utf8_lossy(&working_body), &body_utf8)

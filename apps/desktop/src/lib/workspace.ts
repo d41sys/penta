@@ -1,4 +1,10 @@
+import { invokeNative, isTauriRuntime } from "./ipc";
 import type { PluginItem } from "./types";
+
+export async function openWorkspace(dir: string): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("Open Penta.app to switch workspaces.");
+  await invokeNative("open_workspace", { dir });
+}
 
 export function formatScopeBadge(hosts: readonly string[]): string {
   const cleaned = hosts.map((host) => host.trim()).filter(Boolean);

@@ -151,6 +151,7 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
         response_blob_hash: None,
         request_headers_json: r#"{"X-Role":"viewer"}"#.to_string(),
         response_headers_json: r#"{"Content-Type":"application/problem+json"}"#.to_string(),
+        ..TrafficRecord::default()
     };
     let from_traffic =
         HttpExchange::from_traffic_record(&traffic_rec, true, Vec::new(), Vec::new());

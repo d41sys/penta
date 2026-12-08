@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invokeNative, listTraffic } from "../lib/ipc";
+import { trafficMessage } from "../lib/messageActions";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -14,13 +15,8 @@ import type {
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
-import {
-  AddIcon,
-  ArrowRightUpIcon,
-  CopyIcon,
-  DownloadMinimalisticIcon,
-  RefreshIcon,
-} from "./PentaIcons";
+import { useMessageActions } from "./MessageContextMenu";
+import { AddIcon, CopyIcon, DownloadMinimalisticIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
@@ -28,7 +24,6 @@ import { SlidingSeg } from "./SlidingSeg";
 interface Props {
   findings: FindingItem[];
   onSendToTerminal: (cmd: string) => void;
-  onOpenInRepeater: (method: string, url: string) => void;
   onStartLab: () => void;
   onRefreshFindings?: () => void;
   trafficHistory?: TrafficEntry[];
@@ -187,12 +182,12 @@ function severityDotClass(sev: FindingItem["severity"]): string {
 export function FindingsPane({
   findings,
   onSendToTerminal,
-  onOpenInRepeater,
   onStartLab,
   onRefreshFindings,
   trafficHistory,
   initialView = "findings",
 }: Props) {
+  const { bind, openMenu } = useMessageActions();
   const [view, setView] = useState<FindingsView>(initialView);
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
@@ -1162,19 +1157,6 @@ export function FindingsPane({
                               <RefreshIcon size={12} />
                               {retestBusy ? "Retesting…" : "Retest"}
                             </button>
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => {
-                                const req = extractRequestFromPoc(selected.pocCurl);
-                                if (req) {
-                                  onOpenInRepeater(req.method, req.url);
-                                }
-                              }}
-                            >
-                              <ArrowRightUpIcon size={12} />
-                              Repeater
-                            </button>
                           </div>
                         )}
                       </div>
@@ -1308,11 +1290,24 @@ export function FindingsPane({
 
                         {evidenceList.length > 0 && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                            {evidenceList.map((ev) => (
-                              <RuneBadge key={ev.id} variant="accent" mono>
-                                Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
-                              </RuneBadge>
-                            ))}
+                            {evidenceList.map((ev) => {
+                              const evidence = {
+                                ...trafficMessage(ev.traffic_id, "response"),
+                                analysisOnly: true,
+                              };
+                              return (
+                                <button
+                                  key={ev.id}
+                                  type="button"
+                                  className="wb-btn wb-btn-xs mono"
+                                  title="Message actions"
+                                  {...bind(evidence)}
+                                  onClick={(event) => openMenu(event, evidence)}
+                                >
+                                  Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

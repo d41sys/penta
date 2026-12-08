@@ -2742,6 +2742,7 @@ mod tests {
             response_blob_hash: Some(resp_hash),
             request_headers_json: "{}".to_string(),
             response_headers_json: r#"{"content-type":"application/octet-stream"}"#.to_string(),
+            ..penta_core::TrafficRecord::default()
         })?;
 
         // 3. Export ALL 6 formats through the redaction gate and assert zero leakage + deduplication

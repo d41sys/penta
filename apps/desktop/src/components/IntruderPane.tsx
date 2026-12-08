@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import type { UiLocale } from "../lib/appearance";
 import { type I18nKey, tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
+import { trafficMessage } from "../lib/messageActions";
+import type { RawRequest } from "../lib/rawHttp";
 import type { IntruderRunItem } from "../lib/types";
+import { useMessageActions } from "./MessageContextMenu";
 import { PlayIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
@@ -37,9 +40,25 @@ export const INTRUDER_MODES: ReadonlyArray<{
   },
 ];
 
+/** Recomputed per request by the native sender, so a seeded value would be stale. */
+const FRAMING_HEADERS: Record<string, true> = {
+  "content-length": true,
+  "transfer-encoding": true,
+  connection: true,
+};
+
+function parseHeaderLines(text: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon > 0) headers[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+  }
+  return headers;
+}
+
 interface Props {
   defaultTargetUrl: string;
-  seed?: { method: string; url: string } | null;
+  seed?: RawRequest | null;
   onConsumeSeed?: () => void;
   onRefreshTraffic?: () => void;
   locale?: UiLocale;
@@ -118,9 +137,11 @@ export function IntruderPane({
   locale = "en",
   initialMode = "sniper",
 }: Props) {
+  const { bind, openMenu } = useMessageActions();
   const [method, setMethod] = useState("GET");
   const [urlTemplate, setUrlTemplate] = useState(`${defaultTargetUrl}/api/invoices/§101§`);
   const [bodyTemplate, setBodyTemplate] = useState("");
+  const [headersText, setHeadersText] = useState("");
   const [mode, setMode] = useState<IntruderAttackMode>(initialMode);
   const [presets, setPresets] = useState<Record<string, string[]>>(DEFAULT_PRESETS);
   const [selectedPreset, setSelectedPreset] = useState("numeric_1_20");
@@ -155,6 +176,13 @@ export function IntruderPane({
     }
     setMethod(seed.method);
     setUrlTemplate(seed.url.includes("§") ? seed.url : `${seed.url}§1§`);
+    setHeadersText(
+      Object.entries(seed.headers)
+        .filter(([name]) => !FRAMING_HEADERS[name.toLowerCase()])
+        .map(([name, value]) => `${name}: ${value}`)
+        .join("\n"),
+    );
+    setBodyTemplate(seed.body);
     onConsumeSeed?.();
   }, [seed, onConsumeSeed]);
 
@@ -186,7 +214,7 @@ export function IntruderPane({
         config: {
           method,
           url_template: urlTemplate,
-          headers: {},
+          headers: parseHeaderLines(headersText),
           body_template: bodyTemplate,
           mode,
           payload_lists: [payloads],
@@ -205,7 +233,6 @@ export function IntruderPane({
           status_code: idx === 1 ? 403 : 200,
           response_bytes: idx === 1 ? 64 : 248,
           duration_ms: 14 + idx * 3,
-          traffic_id: idx + 1,
           anomaly: idx === 1,
           error: null,
         }));
@@ -349,6 +376,14 @@ export function IntruderPane({
             />
           </div>
           <textarea
+            aria-label="Intruder headers"
+            className="wb-textarea mono"
+            rows={4}
+            value={headersText}
+            onChange={(e) => setHeadersText(e.target.value)}
+            placeholder="Cookie: session=…"
+          />
+          <textarea
             aria-label="Intruder body template"
             className="wb-textarea mono"
             rows={4}
@@ -379,29 +414,45 @@ export function IntruderPane({
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((r) => (
-                <tr key={r.index}>
-                  <td className="mono">{r.index}</td>
-                  <td className="mono" style={{ fontWeight: 600 }}>
-                    {r.payloads.join(", ")}
-                  </td>
-                  <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                    {r.url}
-                  </td>
-                  <td className="mono">{r.status_code ?? "ERR"}</td>
-                  <td className="mono">{r.response_bytes}</td>
-                  <td className="mono">{r.duration_ms}ms</td>
-                  <td>
-                    {r.error ? (
-                      <RuneBadge variant="danger">blocked</RuneBadge>
-                    ) : r.anomaly ? (
-                      <RuneBadge variant="warn">anomaly</RuneBadge>
-                    ) : (
-                      <RuneBadge variant="neutral">baseline</RuneBadge>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {result.rows.map((r) => {
+                const evidence = r.traffic_id
+                  ? { ...trafficMessage(r.traffic_id, "response"), analysisOnly: true }
+                  : null;
+                return (
+                  <tr key={r.index} {...bind(evidence)}>
+                    <td className="mono">{r.index}</td>
+                    <td className="mono" style={{ fontWeight: 600 }}>
+                      {r.payloads.join(", ")}
+                    </td>
+                    <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      {evidence ? (
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs mono"
+                          title="Message actions"
+                          onClick={(event) => openMenu(event, evidence)}
+                        >
+                          {r.url}
+                        </button>
+                      ) : (
+                        r.url
+                      )}
+                    </td>
+                    <td className="mono">{r.status_code ?? "ERR"}</td>
+                    <td className="mono">{r.response_bytes}</td>
+                    <td className="mono">{r.duration_ms}ms</td>
+                    <td>
+                      {r.error ? (
+                        <RuneBadge variant="danger">blocked</RuneBadge>
+                      ) : r.anomaly ? (
+                        <RuneBadge variant="warn">anomaly</RuneBadge>
+                      ) : (
+                        <RuneBadge variant="neutral">baseline</RuneBadge>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

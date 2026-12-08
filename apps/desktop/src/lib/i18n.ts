@@ -158,8 +158,10 @@ const EN_DICT = {
   "settings.restoreArchive": "Restore Archive",
   "settings.restoreArchiveLabel": "Restore workspace archive",
   "settings.restoreArchiveDesc":
-    "Extract and verify a checksum-signed .tar.gz workspace archive into the active workspace.",
+    "Verify the .tar.gz archive and extract it to a new or empty directory.",
   "settings.restoreArchivePlaceholder": "/path/to/penta-archive.tar.gz",
+  "settings.restoreDestination": "Destination directory",
+  "settings.openRestoredWorkspace": "Open restored workspace",
   "settings.compactGc": "Compact & GC",
   "settings.verifyIntegrity": "Verify integrity",
 
@@ -412,8 +414,10 @@ const VI_DICT: Record<I18nKey, string> = {
   "settings.restoreArchive": "Khôi phục bản lưu trữ",
   "settings.restoreArchiveLabel": "Khôi phục bản lưu trữ không gian làm việc",
   "settings.restoreArchiveDesc":
-    "Giải nén và xác minh bản lưu trữ .tar.gz có chữ ký kiểm tra vào không gian làm việc hiện tại.",
+    "Xác minh bản lưu trữ .tar.gz và giải nén vào một thư mục mới hoặc trống.",
   "settings.restoreArchivePlaceholder": "/duong-dan/den/penta-archive.tar.gz",
+  "settings.restoreDestination": "Thư mục đích",
+  "settings.openRestoredWorkspace": "Mở không gian làm việc đã khôi phục",
   "settings.compactGc": "Nén & Dọn rác",
   "settings.verifyIntegrity": "Kiểm tra toàn vẹn",
 

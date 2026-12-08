@@ -13,6 +13,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import { type MessageSelection, trafficMessage } from "../lib/messageActions";
 import type {
   AssetEnrichmentItem,
   GraphEdgeData,
@@ -22,6 +23,7 @@ import type {
   SiteMapHostItem,
 } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { useMessageActions } from "./MessageContextMenu";
 import {
   AddIcon,
   LockKeyholeIcon,
@@ -35,10 +37,17 @@ import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
 
-export interface RepeaterSeed {
+interface RepeaterSeed {
   method: string;
   url: string;
   body?: string;
+}
+
+function endpointMessage({ method, url, body }: RepeaterSeed): MessageSelection {
+  return {
+    ref: { kind: "raw", request: { method, url, headers: {}, body: body ?? "" } },
+    side: "request",
+  };
 }
 
 export interface SiteMapPathNode {
@@ -48,6 +57,7 @@ export interface SiteMapPathNode {
   methods: string[];
   findingCount: number;
   endpointCount: number;
+  latestTrafficId?: number;
   sampleBody?: string;
   nodeIds: string[];
   children: SiteMapPathNode[];
@@ -81,8 +91,6 @@ interface Props {
   explorationNodes: GraphNodeData[];
   explorationEdges: GraphEdgeData[];
   onRefreshGraphs: () => void;
-  onOpenInRepeater?: (method: string, url: string) => void;
-  onSeedRepeater?: (seed: RepeaterSeed) => void;
   initialView?: DualGraphView;
 }
 
@@ -111,6 +119,7 @@ interface ParsedNodeMetadata {
   body?: string;
   inScope?: boolean;
   findingCount: number;
+  latestTrafficId?: number;
   assetId?: string;
 }
 
@@ -178,6 +187,7 @@ function parseNodeMetadata(raw?: string): ParsedNodeMetadata {
     } else if (Array.isArray(parsed.findings)) {
       findingCount = parsed.findings.length;
     }
+    const trafficId = parsed.latest_traffic_id ?? parsed.traffic_id;
 
     return {
       url: readStringField(parsed, ["url", "target", "endpoint", "endpoint_url"]),
@@ -188,6 +198,10 @@ function parseNodeMetadata(raw?: string): ParsedNodeMetadata {
       body: readStringField(parsed, ["sample_body", "sampleBody", "body"]),
       inScope,
       findingCount,
+      latestTrafficId:
+        typeof trafficId === "number" && Number.isSafeInteger(trafficId) && trafficId > 0
+          ? trafficId
+          : undefined,
       assetId: readStringField(parsed, ["assetId", "asset_id"]),
     };
   } catch {
@@ -257,6 +271,7 @@ interface MutablePathNode {
   ownMethods: Set<string>;
   ownFindingCount: number;
   ownEndpointCount: number;
+  latestTrafficId?: number;
   sampleBody?: string;
   nodeIds: string[];
   children: Map<string, MutablePathNode>;
@@ -359,6 +374,7 @@ function finalizePathNode(node: MutablePathNode): SiteMapPathNode {
     methods: Array.from(methodSet).sort((a, b) => a.localeCompare(b)),
     findingCount,
     endpointCount,
+    latestTrafficId: node.latestTrafficId,
     sampleBody: node.sampleBody,
     nodeIds: node.nodeIds,
     children,
@@ -463,6 +479,9 @@ export function buildHierarchicalSiteMap(nodes: GraphNodeData[]): SiteMapOriginG
     }
     leaf.ownEndpointCount += 1;
     leaf.ownFindingCount += meta.findingCount;
+    if (meta.latestTrafficId !== undefined && meta.latestTrafficId > (leaf.latestTrafficId ?? 0)) {
+      leaf.latestTrafficId = meta.latestTrafficId;
+    }
     leaf.nodeIds.push(node.id);
     if (meta.body && !leaf.sampleBody) {
       leaf.sampleBody = meta.body;
@@ -563,13 +582,12 @@ function SiteMapTreeBranch({
   nodes,
   depth,
   parentLabel,
-  onSeedRepeater,
 }: {
   nodes: SiteMapPathNode[];
   depth: number;
   parentLabel: string;
-  onSeedRepeater?: (seed: RepeaterSeed) => void;
 }) {
+  const { bind, run } = useMessageActions();
   if (nodes.length === 0) {
     return null;
   }
@@ -587,9 +605,11 @@ function SiteMapTreeBranch({
         const hasChildren = node.children.length > 0;
         const primaryMethod = node.methods[0] ?? "GET";
         const isActionableEndpoint = node.nodeIds.length > 0 || !hasChildren;
+        const selection = node.latestTrafficId ? trafficMessage(node.latestTrafficId) : null;
         return (
           <li key={node.fullPath} style={{ marginTop: 4 }}>
             <div
+              {...bind(selection)}
               className="wb-toolbar-group"
               style={{
                 justifyContent: "space-between",
@@ -613,17 +633,21 @@ function SiteMapTreeBranch({
                   </RuneBadge>
                 )}
               </div>
-              {onSeedRepeater && isActionableEndpoint && (
+              {isActionableEndpoint && (
                 <button
                   type="button"
                   className="wb-btn wb-btn-xs"
                   aria-label={`Send ${primaryMethod} ${node.url} to Repeater`}
                   onClick={() =>
-                    onSeedRepeater({
-                      method: primaryMethod,
-                      url: node.url,
-                      body: node.sampleBody,
-                    })
+                    run(
+                      "repeater",
+                      selection ??
+                        endpointMessage({
+                          method: primaryMethod,
+                          url: node.url,
+                          body: node.sampleBody,
+                        }),
+                    )
                   }
                 >
                   <SendSquareIcon size={12} aria-hidden="true" />
@@ -636,7 +660,6 @@ function SiteMapTreeBranch({
                 nodes={node.children}
                 depth={depth + 1}
                 parentLabel={node.fullPath}
-                onSeedRepeater={onSeedRepeater}
               />
             )}
           </li>
@@ -725,10 +748,9 @@ export function DualGraphPane({
   explorationNodes,
   explorationEdges,
   onRefreshGraphs,
-  onOpenInRepeater,
-  onSeedRepeater,
   initialView = "asset",
 }: Props) {
+  const { bind, openMenu, run } = useMessageActions();
   const [graphView, setGraphView] = useState<DualGraphView>(initialView);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [customNodes, setCustomNodes] = useState<Record<"asset" | "exploration", GraphNodeData[]>>({
@@ -773,18 +795,6 @@ export function DualGraphPane({
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
-  const canSeedRepeater = Boolean(onSeedRepeater || onOpenInRepeater);
-  const handleSeedRepeater = useCallback(
-    (seed: RepeaterSeed) => {
-      if (onSeedRepeater) {
-        onSeedRepeater(seed);
-      } else if (onOpenInRepeater) {
-        onOpenInRepeater(seed.method, seed.url);
-      }
-    },
-    [onOpenInRepeater, onSeedRepeater],
-  );
-
   const hierarchicalSiteMap = useMemo(() => {
     const liveNodes: GraphNodeData[] = [];
     for (const hostEntry of siteMap) {
@@ -801,6 +811,7 @@ export function DualGraphPane({
           metadata: JSON.stringify({
             url: buildSiteMapEndpointUrl(hostEntry.host, ep.path),
             methods: ep.methods,
+            latest_traffic_id: ep.latest_traffic_id,
           }),
         });
       }
@@ -1024,6 +1035,8 @@ export function DualGraphPane({
 
   const allItems = [...serverItems, ...userNodes];
   const selectedNode = allItems.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedTrafficId = parseNodeMetadata(selectedNode?.metadata).latestTrafficId;
+  const selectedMessage = selectedTrafficId ? trafficMessage(selectedTrafficId) : null;
   const selectedNodeSeed = selectedNode
     ? extractRepeaterSeed(selectedNode, hierarchicalSiteMap[0]?.origin)
     : null;
@@ -1269,7 +1282,6 @@ export function DualGraphPane({
                       nodes={originGroup.children}
                       depth={2}
                       parentLabel={originGroup.origin}
-                      onSeedRepeater={canSeedRepeater ? handleSeedRepeater : undefined}
                     />
                   </li>
                 ))}
@@ -1384,23 +1396,24 @@ export function DualGraphPane({
                     </td>
                     <td className="mono">{ep.url}</td>
                     <td style={{ textAlign: "right" }}>
-                      {canSeedRepeater && (
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          aria-label={`Send ${ep.method} ${ep.url} to Repeater`}
-                          onClick={() =>
-                            handleSeedRepeater({
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs"
+                        aria-label={`Send ${ep.method} ${ep.url} to Repeater`}
+                        onClick={() =>
+                          run(
+                            "repeater",
+                            endpointMessage({
                               method: ep.method,
                               url: ep.url,
-                              body: ep.sample_body || undefined,
-                            })
-                          }
-                        >
-                          <SendSquareIcon size={12} aria-hidden="true" />
-                          Send to Repeater
-                        </button>
-                      )}
+                              body: ep.sample_body,
+                            }),
+                          )
+                        }
+                      >
+                        <SendSquareIcon size={12} aria-hidden="true" />
+                        Send to Repeater
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -1502,7 +1515,7 @@ export function DualGraphPane({
           )}
         </div>
       ) : (
-        <div className="wb-graph-canvas">
+        <div className="wb-graph-canvas" {...bind(selectedMessage)}>
           <div className="wb-graph-legend">
             <span className="wb-graph-legend-item">
               <span className="wb-dot accent" />
@@ -1533,6 +1546,15 @@ export function DualGraphPane({
             onEdgesChange={onEdgesChange}
             onConnect={handleConnect}
             onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
+            onNodeContextMenu={(event, node) => {
+              const trafficId = parseNodeMetadata(
+                allItems.find(({ id }) => id === node.id)?.metadata,
+              ).latestTrafficId;
+              if (trafficId) {
+                setSelectedNodeId(node.id);
+                openMenu(event, trafficMessage(trafficId));
+              }
+            }}
             onPaneClick={() => setSelectedNodeId(null)}
             proOptions={{ hideAttribution: true }}
             fitView={nodes.length > 0}
@@ -1549,12 +1571,22 @@ export function DualGraphPane({
                   {selectedNode.kind.toLowerCase()}
                 </RuneBadge>
                 <div className="wb-toolbar-group">
-                  {canSeedRepeater && selectedNodeSeed && (
+                  {(selectedMessage || selectedNodeSeed) && (
                     <button
                       type="button"
                       className="wb-btn wb-btn-xs"
-                      aria-label={`Send ${selectedNodeSeed.method} ${selectedNodeSeed.url} to Repeater`}
-                      onClick={() => handleSeedRepeater(selectedNodeSeed)}
+                      aria-label={
+                        selectedNodeSeed
+                          ? `Send ${selectedNodeSeed.method} ${selectedNodeSeed.url} to Repeater`
+                          : "Send captured request to Repeater"
+                      }
+                      onClick={() =>
+                        run(
+                          "repeater",
+                          selectedMessage ??
+                            (selectedNodeSeed && endpointMessage(selectedNodeSeed)),
+                        )
+                      }
                     >
                       <SendSquareIcon size={12} aria-hidden="true" />
                       Send to Repeater

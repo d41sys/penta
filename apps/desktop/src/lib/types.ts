@@ -1,3 +1,5 @@
+import type { RawRequest } from "./rawHttp";
+
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
 export type ThemeMode = "dark" | "light";
 export type PaneKind =
@@ -58,6 +60,19 @@ export interface PluginItem {
   ephemeralSupported: boolean;
 }
 
+export type TrafficScheme = "http" | "https" | "unknown";
+export type TrafficTool =
+  | "proxy"
+  | "repeater"
+  | "intruder"
+  | "scanner"
+  | "crawler"
+  | "sequencer"
+  | "discovery"
+  | "import"
+  | "agent"
+  | "unknown";
+
 export interface TrafficExchangeItem {
   id: number;
   method: string;
@@ -66,10 +81,16 @@ export interface TrafficExchangeItem {
   statusCode: number;
   requestRaw: string;
   responseRaw: string;
+  scheme?: TrafficScheme;
+  tool?: TrafficTool;
+  requestHeaders?: Record<string, string>;
+  requestBody?: string;
   headersJson?: string;
 }
 
 export type TrafficEntry = TrafficExchangeItem;
+
+export type RepeaterRequest = RawRequest;
 
 export interface FindingItem {
   id: string;
@@ -133,16 +154,26 @@ export interface AgentToolTrace {
   detail?: string;
 }
 
-export interface PendingInterceptItem {
+export type PendingInterceptItem = {
   id: number;
-  phase: "request" | "response";
   method: string;
   host: string;
   path: string;
-  status_code?: number;
   headers: Record<string, string>;
   body_utf8: string;
-}
+} & ({ phase: "request" } | { phase: "response"; status_code: number });
+
+export type InterceptResolution =
+  | { action: "forward" }
+  | { action: "drop"; status_code: number; reason: string }
+  | {
+      action: "modify";
+      method?: string;
+      path?: string;
+      status_code?: number;
+      headers: Record<string, string>;
+      body_utf8: string;
+    };
 
 export interface ReplayResponseItem {
   traffic_id: number;
@@ -225,8 +256,14 @@ export interface PtyEnsurePayload {
   existed: boolean;
 }
 
+export interface WorkspaceCatalog {
+  current: string;
+  recent: { path: string; name: string; opened_at_ms: number }[];
+}
+
 export interface WorkspaceInfoPayload {
   workspace_dir: string;
+  workspace_name: string;
   allow_hosts: string[];
   deny_hosts: string[];
   allow_loopback_lab: boolean;

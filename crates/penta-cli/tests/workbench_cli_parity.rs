@@ -84,6 +84,7 @@ fn storage_purge_by_host_all_and_invalid_flag_combinations()
             response_blob_hash: None,
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         },
         "",
         "alpha-secret-token-1",
@@ -100,6 +101,7 @@ fn storage_purge_by_host_all_and_invalid_flag_combinations()
             response_blob_hash: None,
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         },
         "cart=1",
         "alpha-secret-token-2",
@@ -116,6 +118,7 @@ fn storage_purge_by_host_all_and_invalid_flag_combinations()
             response_blob_hash: None,
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         },
         "",
         "beta-preserved-body",
@@ -228,6 +231,7 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
             response_blob_hash: Some(kept_hash.clone()),
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         },
         "",
         "keep",
@@ -244,6 +248,7 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
             response_blob_hash: Some(orphan_2_hash.clone()),
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         },
         "",
         "drop",

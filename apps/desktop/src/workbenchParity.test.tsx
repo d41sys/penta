@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApprovalModal, extractSafeCommandPrefix } from "./components/ApprovalModal";
 import { buildSideBySideRows, ComparerPane, previewDiff } from "./components/ComparerPane";
 import { DocsNotesPane } from "./components/DocsNotesPane";
@@ -11,7 +11,6 @@ import {
 import { isFailedAlertDelivery, SettingsPane } from "./components/SettingsPane";
 import {
   ANNOTATION_COLORS,
-  buildRepeaterRawRequest,
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
   normalizeAnnotationColor,
@@ -365,6 +364,8 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
     );
 
     expect(html).toContain('id="penta-restore-archive-path"');
+    expect(html).toContain("Destination directory");
+    expect(html).not.toContain("into the active workspace");
     expect(html).toContain("Restore Archive");
     expect(html).toContain('aria-label="Retry alert delivery 11 for SecOps Slack"');
     expect(html).not.toContain('aria-label="Retry alert delivery 12 for Audit Webhook"');
@@ -401,11 +402,14 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
     rewriteRules: [],
     wsFrames: [],
     interceptEnabled: false,
+    isTabActive: true,
+    proxyAddr: null,
+    openingBrowser: false,
+    onOpenBrowser: () => {},
     defaultTargetUrl: "http://127.0.0.1:3000",
     spinnerStyle: "orbit" as const,
     repeaterSeed: null,
     onConsumeRepeaterSeed: () => {},
-    onOpenInRepeater: () => {},
     onToggleIntercept: () => {},
     onResolveIntercept: () => {},
     onUpsertRewriteRule: () => {},
@@ -434,32 +438,83 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
       expect(code).not.toContain("super-secret");
       expect(code).toContain("<REDACTED>");
     }
-
-    expect(
-      buildRepeaterRawRequest("POST", "http://127.0.0.1:3000/api/test", "Bearer tok", '{"a":1}'),
-    ).toContain("POST http://127.0.0.1:3000/api/test HTTP/1.1");
   });
 
   it("renders Repeater Copy as Code, Send to Decoder, and Send to Comparer controls", () => {
-    const withCallbacks = renderToStaticMarkup(
+    const html = renderToStaticMarkup(<TrafficPane {...baseProps} section="repeater" />);
+    expect(html).toContain('aria-label="Repeater code language"');
+    expect(html).toContain('aria-label="Raw HTTP request"');
+    expect(html).toContain("GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n");
+    expect(html).toContain("Session &amp; Macros");
+    expect(html).toContain("Copy as Code");
+    expect(html).toContain("Send to Decoder");
+    expect(html).toContain("Send to Comparer");
+  });
+
+  it("restores a legacy Repeater draft without losing its URL, authorization, or body", () => {
+    const legacy = [
+      {
+        id: "rep-1",
+        name: "Saved draft",
+        method: "PUT",
+        url: "https://example.com:8443/messages?id=2",
+        authHeader: "Bearer legacy-token",
+        body: "old draft body",
+      },
+    ];
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) =>
+          key === "penta-repeater-tabs-v1" ? JSON.stringify(legacy) : null,
+      },
+    });
+    try {
+      const html = renderToStaticMarkup(<TrafficPane {...baseProps} section="repeater" />);
+      expect(html).toContain("Saved draft");
+      expect(html).toContain('value="https://example.com:8443"');
+      expect(html).toContain(
+        "PUT /messages?id=2 HTTP/1.1\nHost: example.com:8443\nAuthorization: Bearer legacy-token\n\nold draft body",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows complete editable request and response messages in the intercept queue", () => {
+    const html = renderToStaticMarkup(
       <TrafficPane
         {...baseProps}
-        section="repeater"
-        onSendToDecoder={() => {}}
-        onSendToComparer={() => {}}
+        section="intercept"
+        pendingIntercepts={[
+          {
+            id: 1,
+            phase: "request",
+            method: "POST",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            headers: { Cookie: "theme=dark", "Content-Type": "text/plain" },
+            body_utf8: "draft message",
+          },
+          {
+            id: 2,
+            phase: "response",
+            method: "POST",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            status_code: 201,
+            headers: { "Set-Cookie": "theme=dark\nlang=en" },
+            body_utf8: "message created",
+          },
+        ]}
       />,
     );
-    expect(withCallbacks).toContain('aria-label="Repeater code language"');
-    expect(withCallbacks).toContain("Copy as Code");
-    expect(withCallbacks).toContain("Send to Decoder");
-    expect(withCallbacks).toContain("Send to Comparer");
-
-    const withoutCallbacks = renderToStaticMarkup(
-      <TrafficPane {...baseProps} section="repeater" />,
+    expect(html).toContain(
+      "POST /message HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: theme=dark\nContent-Type: text/plain\n\ndraft message",
     );
-    expect(withoutCallbacks).toContain("Copy as Code");
-    expect(withoutCallbacks).not.toContain("Send to Decoder");
-    expect(withoutCallbacks).not.toContain("Send to Comparer");
+    expect(html).toContain(
+      "HTTP/1.1 201 Created\nSet-Cookie: theme=dark\nSet-Cookie: lang=en\n\nmessage created",
+    );
+    expect(html.match(/Send to Repeater/g)).toHaveLength(1);
   });
 
   it("renders HTTP History Color Tag selector and Purge Host alongside Purge All", () => {

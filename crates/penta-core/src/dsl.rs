@@ -634,6 +634,7 @@ mod tests {
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             },
             TrafficRecord {
                 id: 7,
@@ -646,6 +647,7 @@ mod tests {
                 response_blob_hash: None,
                 request_headers_json: "{}".to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             },
         ];
         let map = build_site_map(&traffic);

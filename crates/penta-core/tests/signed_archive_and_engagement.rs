@@ -108,6 +108,7 @@ fn real_workspace_sqlite_exports_verifies_and_restores_all_rows_intact()
             response_blob_hash: Some(resp_hash.clone()),
             request_headers_json: r#"{"authorization":"[redacted]"}"#.to_string(),
             response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+            ..TrafficRecord::default()
         },
         std::str::from_utf8(req_body)?,
         std::str::from_utf8(resp_body)?,
