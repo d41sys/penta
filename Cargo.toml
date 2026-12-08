@@ -63,6 +63,7 @@ cvss = { version = "3.0", features = ["v4", "serde"] }
 keyring = "4.2"
 time = "0.3"
 x509-parser = "0.18"
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

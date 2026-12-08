@@ -622,8 +622,16 @@ struct HostEvalResult {
     not_in_allowlist_only: bool,
 }
 
+/// Lowercase a `host[:port]` and drop the DNS root dot, so `Example.com.:443` and
+/// `example.com:443` are the same target.
 fn normalize_host_rule(raw: &str) -> String {
-    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+    let lower = raw.trim().to_ascii_lowercase();
+    if rule_has_port(&lower)
+        && let Some((host, port)) = lower.rsplit_once(':')
+    {
+        return format!("{}:{port}", host.trim_end_matches('.'));
+    }
+    lower.trim_end_matches('.').to_string()
 }
 
 fn rule_has_port(rule: &str) -> bool {
@@ -690,6 +698,29 @@ fn port_of(host: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_root_dot_does_not_bypass_the_denylist() {
+        let operator =
+            ScopePolicy::new(vec![], vec!["ads.example".to_string()], false).for_operator();
+        assert!(operator.denies("ads.example.:443"));
+        assert!(!operator.in_scope("ADS.example.:443"));
+        for url in [
+            "http://ads.example./",
+            "https://ads.example.:8443/x",
+            "wss://user@ads.example./",
+        ] {
+            assert!(!operator.url_in_scope(url), "{url} in scope");
+            assert!(
+                matches!(
+                    operator.evaluate_url(url, ActionRisk::Passive),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{url} not denied"
+            );
+        }
+        assert!(operator.url_in_scope("https://other.example./"));
+    }
 
     #[test]
     fn strip_port_preserves_bare_ipv6_and_unwraps_bracketed_ipv6() {
