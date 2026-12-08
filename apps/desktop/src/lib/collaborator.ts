@@ -8,6 +8,19 @@ export interface CollaboratorSettings {
   /** URL that reaches the listener root through a tunnel or DNS name; empty when unused. */
   public_base_url: string;
   cleared_through_id: number;
+  dns_bind_address: string;
+  dns_port: number;
+  /** Zone the DNS catcher answers for; payload hosts are `<identifier>.<zone>`. Empty: none. */
+  dns_zone: string;
+  /** IPv4 address `A` answers carry; empty uses this machine's address. */
+  dns_answer_ip: string;
+}
+
+interface DnsCatcherStatus {
+  listen_addr: string;
+  zone: string;
+  hits_total: number;
+  network_exposed: boolean;
 }
 
 export interface CollaboratorStatus {
@@ -19,11 +32,15 @@ export interface CollaboratorStatus {
   settings: CollaboratorSettings;
   /** Payload URLs are `<payload_base>/<identifier>`. */
   payload_base: string;
+  /** Null while the DNS catcher is stopped. */
+  dns: DnsCatcherStatus | null;
 }
 
 export interface CollaboratorPayload {
   identifier: string;
   url: string;
+  /** `<identifier>.<zone>` when a DNS zone is configured. */
+  dns_host: string | null;
   created_at_ms: number;
 }
 
@@ -56,6 +73,10 @@ export const DEFAULT_COLLABORATOR_SETTINGS: CollaboratorSettings = {
   port: 8799,
   public_base_url: "",
   cleared_through_id: 0,
+  dns_bind_address: "127.0.0.1",
+  dns_port: 8853,
+  dns_zone: "",
+  dns_answer_ip: "",
 };
 
 export const COLLABORATOR_POLL_MS = 2_000;
@@ -64,7 +85,10 @@ export const COLLABORATOR_INTERACTION_LIMIT = 500;
 /** Window event the app answers by opening the Collaborator pane. */
 export const OPEN_COLLABORATOR_EVENT = "penta:open-collaborator";
 
+/** `MAX_GENERATE_PER_CALL` on the native side. */
 const MAX_PAYLOADS_PER_BATCH = 100;
+/** The native side remembers this many identifiers; older ones stop being attributed. */
+export const MAX_REMEMBERED_PAYLOADS = 500;
 
 /** Whether binding to `address` keeps the listener reachable from this machine only. */
 export function isLoopbackAddress(address: string): boolean {
@@ -140,8 +164,50 @@ export function networkCallbackUrl(status: CollaboratorStatus): string | null {
   return `http://${status.reachable_addr}/cb/`;
 }
 
+/** Whether a recorded interaction is a DNS lookup rather than an HTTP request. */
+export function isDnsInteraction(interaction: CollaboratorInteraction): boolean {
+  return interaction.label === "dns";
+}
+
+/** Record type of a DNS lookup (`A`, `AAAA`, `TXT`, …). */
+export function dnsQueryType(interaction: CollaboratorInteraction): string {
+  const stored = callbackHeaders(interaction.headers_json).find(([name]) => name === "qtype");
+  return stored?.[1] ?? interaction.method.replace(/^DNS\s+/, "");
+}
+
+export type CollaboratorPayloadFormat = "url" | "dns";
+
+/** Payload strings for Intruder: each payload's URL or DNS host wrapped in `prefix`/`suffix`. */
+export function collaboratorPayloadLines(
+  payloads: readonly CollaboratorPayload[],
+  format: CollaboratorPayloadFormat,
+  prefix: string,
+  suffix: string,
+): string[] {
+  return payloads.flatMap((p) => {
+    const value = format === "dns" ? p.dns_host : p.url;
+    return value ? [`${prefix}${value}${suffix}`] : [];
+  });
+}
+
 export function generatePayloads(count: number): Promise<CollaboratorPayload[] | null> {
   return invokeNative<CollaboratorPayload[]>("collaborator_generate", { count });
+}
+
+/**
+ * Generate `count` payloads (1 to {@link MAX_REMEMBERED_PAYLOADS}), calling the native side as
+ * often as its per-call cap requires. Null outside the desktop app.
+ */
+export async function generatePayloadBatches(count: number): Promise<CollaboratorPayload[] | null> {
+  const total = Math.min(Math.max(Math.floor(count) || 1, 1), MAX_REMEMBERED_PAYLOADS);
+  const all: CollaboratorPayload[] = [];
+  while (all.length < total) {
+    const batch = await generatePayloads(Math.min(total - all.length, MAX_PAYLOADS_PER_BATCH));
+    if (!batch) return null;
+    if (batch.length === 0) break;
+    all.push(...batch);
+  }
+  return all;
 }
 
 /**

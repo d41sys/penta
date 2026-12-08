@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -17,6 +17,7 @@ import type {
   SmartDecodeItem,
 } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { JwtAttackPanel } from "./jwt/JwtAttackPanel";
 import { AddIcon, CopyIcon, MagnifierIcon, PlayIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
@@ -180,6 +181,13 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   const [jwtInput, setJwtInput] = useState(SAMPLE_JWT);
   const [jwtResult, setJwtResult] = useState<JwtInspectionItem | null>(null);
   const [jwtError, setJwtError] = useState<string | null>(null);
+
+  const handleAttackSeed = useCallback((token: string) => {
+    setJwtInput(token);
+    setJwtResult(null);
+    setJwtError(null);
+    setView("jwt");
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -386,7 +394,7 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
         )}
       </div>
 
-      {view === "pipeline" ? (
+      {view === "pipeline" && (
         <div
           className="wb-scroll"
           style={{
@@ -586,99 +594,103 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             </div>
           )}
         </div>
-      ) : (
-        <div
-          className="wb-scroll"
-          style={{
-            padding: "var(--space-md)",
-            display: "flex",
-            flexDirection: "column",
-            gap: "var(--space-sm)",
-          }}
-        >
-          <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-            <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-              JWT token (raw or Bearer prefix)
-            </span>
-            <textarea
-              aria-label="JWT token input"
-              className="wb-textarea mono"
-              rows={3}
-              value={jwtInput}
-              onChange={(e) => setJwtInput(e.target.value)}
-            />
-          </label>
-
-          {jwtError && (
-            <RuneCallout tone="danger" description={jwtError} onDismiss={() => setJwtError(null)} />
-          )}
-
-          {jwtResult && (
-            <>
-              <div className="wb-toolbar-group">
-                <RuneBadge
-                  variant={isInsecureJwtAlgorithm(jwtResult.algorithm) ? "danger" : "accent"}
-                  mono
-                >
-                  alg: {jwtResult.algorithm}
-                </RuneBadge>
-                <RuneBadge variant={jwtResult.expired ? "warn" : "neutral"} mono>
-                  {jwtResult.expired === null || jwtResult.expired === undefined
-                    ? "exp: none"
-                    : jwtResult.expired
-                      ? "expired"
-                      : "active"}
-                </RuneBadge>
-                <RuneBadge variant={jwtResult.findings.length > 0 ? "warn" : "ok"} mono>
-                  {jwtResult.findings.length} audit checks flagged
-                </RuneBadge>
-              </div>
-
-              {jwtResult.findings.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-                  {jwtResult.findings.map((f) => (
-                    <RuneCallout
-                      key={f.code}
-                      tone={f.severity === "high" ? "danger" : "warn"}
-                      title={`${f.code} (${f.severity})`}
-                      description={f.message}
-                    />
-                  ))}
-                </div>
-              )}
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: "var(--space-sm)",
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-                    Header JSON
-                  </span>
-                  <CodeViewer
-                    code={JSON.stringify(jwtResult.header_json, null, 2)}
-                    language="json"
-                    showLineNumbers={false}
-                  />
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-                    Payload Claims JSON
-                  </span>
-                  <CodeViewer
-                    code={JSON.stringify(jwtResult.payload_json, null, 2)}
-                    language="json"
-                    showLineNumbers={false}
-                  />
-                </div>
-              </div>
-            </>
-          )}
-        </div>
       )}
+      {/* Kept mounted so forged variants, the target request and attack seeds survive view switches. */}
+      <div
+        className="wb-scroll"
+        style={{
+          padding: "var(--space-md)",
+          display: view === "jwt" ? "flex" : "none",
+          flexDirection: "column",
+          gap: "var(--space-sm)",
+        }}
+      >
+        <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+            JWT token (raw or Bearer prefix)
+          </span>
+          <textarea
+            aria-label="JWT token input"
+            className="wb-textarea mono"
+            rows={3}
+            value={jwtInput}
+            onChange={(e) => setJwtInput(e.target.value)}
+          />
+        </label>
+
+        {jwtError && (
+          <RuneCallout tone="danger" description={jwtError} onDismiss={() => setJwtError(null)} />
+        )}
+
+        {jwtResult && (
+          <>
+            <div className="wb-toolbar-group">
+              <RuneBadge
+                variant={isInsecureJwtAlgorithm(jwtResult.algorithm) ? "danger" : "accent"}
+                mono
+              >
+                alg: {jwtResult.algorithm}
+              </RuneBadge>
+              <RuneBadge variant={jwtResult.expired ? "warn" : "neutral"} mono>
+                {jwtResult.expired === null || jwtResult.expired === undefined
+                  ? "exp: none"
+                  : jwtResult.expired
+                    ? "expired"
+                    : "active"}
+              </RuneBadge>
+              <RuneBadge variant={jwtResult.findings.length > 0 ? "warn" : "ok"} mono>
+                {jwtResult.findings.length} audit checks flagged
+              </RuneBadge>
+            </div>
+
+            {jwtResult.findings.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                {jwtResult.findings.map((f) => (
+                  <RuneCallout
+                    key={f.code}
+                    tone={f.severity === "high" ? "danger" : "warn"}
+                    title={`${f.code} (${f.severity})`}
+                    description={f.message}
+                  />
+                ))}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: "var(--space-sm)",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                  Header JSON
+                </span>
+                <CodeViewer
+                  code={JSON.stringify(jwtResult.header_json, null, 2)}
+                  language="json"
+                  showLineNumbers={false}
+                />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+                <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                  Payload Claims JSON
+                </span>
+                <CodeViewer
+                  code={JSON.stringify(jwtResult.payload_json, null, 2)}
+                  language="json"
+                  showLineNumbers={false}
+                />
+              </div>
+            </div>
+          </>
+        )}
+        <JwtAttackPanel
+          token={jwtInput.trim().replace(/^Bearer\s+/i, "")}
+          onSeed={handleAttackSeed}
+        />
+      </div>
     </div>
   );
 }

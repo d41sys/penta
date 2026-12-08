@@ -9,6 +9,7 @@ import {
   describeFilter,
   FILTER_TOOLS,
   type FilterPreset,
+  filterExpressionError,
   HISTORY_COLUMNS,
   type HistoryFilter,
   loadColumns,
@@ -38,6 +39,7 @@ import {
 import { ProSelect } from "../ProSelect";
 import { RuneBadge } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
+import { FilterExpressionBar } from "./FilterExpressionBar";
 import { HttpMessageView, type InspectorMode } from "./HttpMessageView";
 import { exchangeToRow, TrafficGrid, useTrafficQuery } from "./TrafficGrid";
 import {
@@ -117,9 +119,6 @@ export function HistoryPane({
   onConsumeQuerySeed,
 }: HistoryPaneProps) {
   const { run } = useMessageActions();
-  const [searchMode, setSearchMode] = useState<"text" | "httpql">("text");
-  const [httpql, setHttpql] = useState("");
-  const [httpqlIds, setHttpqlIds] = useState<number[] | null>(null);
   const [filter, setFilter] = useState<HistoryFilter>(defaultHistoryFilter);
   const [debouncedFilter, setDebouncedFilter] = useState<HistoryFilter>(filter);
   const [sort, setSort] = useState<TrafficSort>(DEFAULT_SORT);
@@ -140,7 +139,6 @@ export function HistoryPane({
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
   const [notice, setNotice] = useState<TrafficNotice | null>(null);
-  const searchSeqRef = useRef(0);
   const historyFilterInputRef = useRef<HTMLInputElement | null>(null);
 
   const showNotice = useCallback((text: string, tone: NoticeTone = "info") => {
@@ -157,11 +155,7 @@ export function HistoryPane({
     setPresets(storage ? loadPresets(storage, workspaceName) : []);
   }, [workspaceName]);
 
-  const nativeQuery = useMemo(
-    () =>
-      toNativeQuery(debouncedFilter, searchMode === "httpql" && httpql.trim() ? httpqlIds : null),
-    [debouncedFilter, searchMode, httpql, httpqlIds],
-  );
+  const nativeQuery = useMemo(() => toNativeQuery(debouncedFilter), [debouncedFilter]);
   const fallbackRows = useMemo(() => exchanges.map(exchangeToRow), [exchanges]);
   const { rows, total, error, loadMore, refresh } = useTrafficQuery(
     nativeQuery,
@@ -169,8 +163,11 @@ export function HistoryPane({
     fallbackRows,
   );
 
+  const expressionError = filterExpressionError(error);
   useEffect(() => {
-    if (error) setNotice({ text: `Traffic query failed: ${error}`, tone: "warn" });
+    if (error && !filterExpressionError(error)) {
+      setNotice({ text: `Traffic query failed: ${error}`, tone: "warn" });
+    }
   }, [error]);
 
   const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
@@ -229,35 +226,14 @@ export function HistoryPane({
     [],
   );
 
-  const applyHttpql = useCallback((q: string) => {
-    setHttpql(q);
-    const seq = ++searchSeqRef.current;
-    if (!q.trim()) {
-      setHttpqlIds(null);
-      return;
-    }
-    void invokeNative<number[]>("search_traffic_httpql_cmd", { query: q, limit: 10_000 })
-      .then((ids) => {
-        if (seq === searchSeqRef.current && ids) setHttpqlIds(ids);
-      })
-      .catch(() => {
-        // Keep the previous result while the HTTPQL expression is incomplete.
-      });
-  }, []);
-
   useEffect(() => {
     if (querySeed === null) return;
-    setSearchMode("httpql");
-    applyHttpql(querySeed);
+    setFilter((f) => ({ ...f, expression: querySeed.trim() }));
     onConsumeQuerySeed?.();
-  }, [querySeed, applyHttpql, onConsumeQuerySeed]);
+  }, [querySeed, onConsumeQuerySeed]);
 
-  const searchText = searchMode === "httpql" ? httpql : filter.search;
+  const searchText = filter.search;
   const updateFilter = (patch: Partial<HistoryFilter>) => setFilter((f) => ({ ...f, ...patch }));
-  const clearSearch = () => {
-    if (searchMode === "httpql") applyHttpql("");
-    else updateFilter({ search: "" });
-  };
 
   useEffect(() => {
     if (!isTabActive) return;
@@ -280,18 +256,12 @@ export function HistoryPane({
         (!isEditableTarget || target === historyFilterInputRef.current)
       ) {
         e.preventDefault();
-        if (searchMode === "httpql") {
-          searchSeqRef.current += 1;
-          setHttpql("");
-          setHttpqlIds(null);
-        } else {
-          setFilter((f) => ({ ...f, search: "" }));
-        }
+        setFilter((f) => ({ ...f, search: "" }));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isTabActive, searchText, searchMode]);
+  }, [isTabActive, searchText]);
 
   const setColumnsPersisted = (next: SortColumn[]) => {
     const normalized = normalizeColumns(next);
@@ -410,8 +380,7 @@ export function HistoryPane({
     parseExtensionList(filter.hideExtensions).join(" ") ===
     parseExtensionList(STATIC_EXTENSIONS).join(" ");
   const writeOnly = filter.methods.join(",") === WRITE_METHODS.join(",");
-  const nothingCaptured =
-    total === 0 && rows.length === 0 && filterSummary.length === 0 && !httpql.trim();
+  const nothingCaptured = total === 0 && rows.length === 0 && filterSummary.length === 0;
 
   const chip = (active: boolean, label: string, onClick: () => void, title?: string) => (
     <button
@@ -443,42 +412,23 @@ export function HistoryPane({
           style={{ width: "100%", justifyContent: "space-between", flexWrap: "wrap", rowGap: 6 }}
         >
           <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 260 }}>
-            <SlidingSeg activeKey={searchMode}>
-              <button
-                type="button"
-                className={`wb-seg-btn ${searchMode === "text" ? "active" : ""}`}
-                onClick={() => setSearchMode("text")}
-              >
-                Text
-              </button>
-              <button
-                type="button"
-                className={`wb-seg-btn ${searchMode === "httpql" ? "active" : ""}`}
-                onClick={() => setSearchMode("httpql")}
-              >
-                HTTPQL
-              </button>
-            </SlidingSeg>
             <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
             <input
               ref={historyFilterInputRef}
-              aria-label="Search traffic text or HTTPQL"
+              aria-label="Search traffic text"
               title={tr(locale, "traffic.filterShortcutHint")}
               value={searchText}
-              onChange={(e) => {
-                if (searchMode === "httpql") applyHttpql(e.target.value);
-                else updateFilter({ search: e.target.value });
-              }}
-              placeholder={
-                searchMode === "httpql"
-                  ? "req.method=POST AND resp.code>=400"
-                  : tr(locale, "history.search")
-              }
+              onChange={(e) => updateFilter({ search: e.target.value })}
+              placeholder={tr(locale, "history.search")}
               className="wb-input mono"
               style={{ flex: 1, maxWidth: 360 }}
             />
             {searchText && (
-              <button type="button" className="wb-btn wb-btn-xs" onClick={clearSearch}>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                onClick={() => updateFilter({ search: "" })}
+              >
                 ✕
               </button>
             )}
@@ -519,6 +469,12 @@ export function HistoryPane({
             )}
           </div>
         </div>
+        <FilterExpressionBar
+          value={filter.expression}
+          onApply={(expression) => updateFilter({ expression })}
+          error={expressionError}
+          workspaceName={workspaceName}
+        />
 
         {panel === "filter" && (
           <fieldset

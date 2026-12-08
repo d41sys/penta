@@ -1,13 +1,17 @@
 //! Collaborator: listener settings, payload identifiers and recorded interactions for Penta's own
-//! HTTP callback catcher. The catcher itself lives in `penta_proxy::oast`; callbacks are stored in
-//! the workspace `oast_callbacks` table and attributed to generated identifiers when listed.
+//! HTTP and DNS callback catchers (`penta_proxy::oast`, `penta_proxy::oast_dns`). Callbacks are
+//! stored in the workspace `oast_callbacks` table and attributed to generated identifiers when
+//! listed; a DNS payload is `<identifier>.<zone>`.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use penta_core::{OastCallbackRecord, WorkspaceStore};
+use penta_proxy::oast_dns::{
+    RunningDnsCatcher, default_answer_ip, normalize_dns_zone, start_dns_catcher,
+};
 use penta_proxy::{
     RunningOastCatcher, attribute_oast_callback, generate_oast_identifier, reachable_callback_addr,
     start_oast_catcher,
@@ -34,6 +38,13 @@ pub struct CollaboratorSettings {
     pub public_base_url: String,
     /// Interactions with ids up to this one are hidden by "Clear view".
     pub cleared_through_id: i64,
+    pub dns_bind_address: String,
+    pub dns_port: u16,
+    /// Zone the DNS catcher answers for; payload hosts are `<identifier>.<zone>`. Empty: no DNS
+    /// payloads.
+    pub dns_zone: String,
+    /// IPv4 address `A` answers carry; empty uses this machine's address.
+    pub dns_answer_ip: String,
 }
 
 impl Default for CollaboratorSettings {
@@ -43,8 +54,20 @@ impl Default for CollaboratorSettings {
             port: 8799,
             public_base_url: String::new(),
             cleared_through_id: 0,
+            dns_bind_address: "127.0.0.1".to_string(),
+            dns_port: 8853,
+            dns_zone: String::new(),
+            dns_answer_ip: String::new(),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DnsCatcherStatus {
+    pub listen_addr: String,
+    pub zone: String,
+    pub hits_total: u64,
+    pub network_exposed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,12 +87,16 @@ pub struct CollaboratorStatus {
     pub settings: CollaboratorSettings,
     /// Payload URLs are `<payload_base>/<identifier>`.
     pub payload_base: String,
+    /// The DNS catcher, when running.
+    pub dns: Option<DnsCatcherStatus>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CollaboratorPayload {
     pub identifier: String,
     pub url: String,
+    /// `<identifier>.<zone>` when a DNS zone is configured.
+    pub dns_host: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -77,6 +104,7 @@ pub struct CollaboratorPayload {
 pub struct CollaboratorIdentifierRow {
     pub identifier: String,
     pub url: String,
+    pub dns_host: Option<String>,
     pub created_at_ms: i64,
     pub hits: usize,
     pub last_hit_ms: Option<i64>,
@@ -167,9 +195,24 @@ fn payload_base(settings: &CollaboratorSettings, catcher: Option<&RunningOastCat
     )
 }
 
-fn status_of(store: &WorkspaceStore, catcher: Option<&RunningOastCatcher>) -> CollaboratorStatus {
+/// Payload host for `identifier` under the configured DNS zone.
+fn dns_host(settings: &CollaboratorSettings, identifier: &str) -> Option<String> {
+    (!settings.dns_zone.is_empty()).then(|| format!("{identifier}.{}", settings.dns_zone))
+}
+
+fn status_of(
+    store: &WorkspaceStore,
+    catcher: Option<&RunningOastCatcher>,
+    dns: Option<&RunningDnsCatcher>,
+) -> CollaboratorStatus {
     let settings = load_settings(store);
     CollaboratorStatus {
+        dns: dns.map(|d| DnsCatcherStatus {
+            listen_addr: d.listen_addr.to_string(),
+            zone: d.zone.clone(),
+            hits_total: d.hits_total.load(Ordering::Relaxed),
+            network_exposed: !d.listen_addr.ip().is_loopback(),
+        }),
         running: catcher.is_some(),
         listen_addr: catcher.map(|c| c.listen_addr.to_string()),
         reachable_addr: catcher.map(|c| c.reachable_addr.to_string()),
@@ -189,12 +232,23 @@ pub(crate) async fn collaborator_callback_base(state: &DesktopState) -> Option<S
     Some(payload_base(&load_settings(&state.store), Some(catcher)))
 }
 
+/// Zone of the running DNS catcher, for out-of-band probes that use DNS lookups.
+pub(crate) async fn collaborator_dns_zone(state: &DesktopState) -> Option<String> {
+    state
+        .active_oast_dns
+        .lock()
+        .await
+        .as_ref()
+        .map(|d| d.zone.clone())
+}
+
 fn snapshot(
     store: &WorkspaceStore,
     catcher: Option<&RunningOastCatcher>,
+    dns: Option<&RunningDnsCatcher>,
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
-    let status = status_of(store, catcher);
+    let status = status_of(store, catcher, dns);
     let generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
     let callbacks = store
         .list_oast_callbacks(HIT_COUNT_WINDOW)
@@ -225,6 +279,7 @@ fn snapshot(
             CollaboratorIdentifierRow {
                 identifier: g.identifier.clone(),
                 url: format!("{}/{}", status.payload_base, g.identifier),
+                dns_host: dns_host(&status.settings, &g.identifier),
                 created_at_ms: g.created_at_ms,
                 hits: count.unwrap_or(0),
                 last_hit_ms: last,
@@ -244,7 +299,8 @@ fn generate(
     count: usize,
 ) -> Result<Vec<CollaboratorPayload>, String> {
     let count = count.clamp(1, MAX_GENERATE_PER_CALL);
-    let base = payload_base(&load_settings(store), catcher);
+    let settings = load_settings(store);
+    let base = payload_base(&settings, catcher);
     let mut generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
     let created_at_ms = now_ms();
     let fresh: Vec<GeneratedIdentifier> = (0..count)
@@ -261,6 +317,7 @@ fn generate(
         .into_iter()
         .map(|g| CollaboratorPayload {
             url: format!("{base}/{}", g.identifier),
+            dns_host: dns_host(&settings, &g.identifier),
             identifier: g.identifier,
             created_at_ms: g.created_at_ms,
         })
@@ -271,8 +328,13 @@ fn generate(
 pub async fn collaborator_status(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<CollaboratorStatus, String> {
-    let guard = state.active_oast.lock().await;
-    Ok(status_of(&state.store, guard.as_ref()))
+    current_status(&state).await
+}
+
+async fn current_status(state: &DesktopState) -> Result<CollaboratorStatus, String> {
+    let http = state.active_oast.lock().await;
+    let dns = state.active_oast_dns.lock().await;
+    Ok(status_of(&state.store, http.as_ref(), dns.as_ref()))
 }
 
 /// (Re)start the listener on `bind_address:port`. A non-loopback address needs
@@ -305,7 +367,8 @@ pub async fn collaborator_start(
     .await?;
     save_json(&state.store, SETTINGS_KV, &settings)?;
     *guard = Some(catcher);
-    Ok(status_of(&state.store, guard.as_ref()))
+    drop(guard);
+    current_status(&state).await
 }
 
 #[tauri::command]
@@ -316,7 +379,67 @@ pub async fn collaborator_stop(
     if let Some(mut catcher) = guard.take() {
         catcher.shutdown();
     }
-    Ok(status_of(&state.store, None))
+    drop(guard);
+    current_status(&state).await
+}
+
+/// (Re)start the DNS catcher for `zone` on UDP `bind_address:port`. A non-loopback address
+/// needs `allow_network`. To receive lookups from the internet, the zone's NS record must point
+/// at this host and the catcher must listen on port 53.
+#[tauri::command]
+pub async fn collaborator_dns_start(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    bind_address: String,
+    port: u16,
+    zone: String,
+    answer_ip: String,
+    allow_network: bool,
+) -> Result<CollaboratorStatus, String> {
+    let mut settings = load_settings(&state.store);
+    settings.dns_bind_address = bind_address.trim().to_string();
+    settings.dns_port = port;
+    settings.dns_zone = normalize_dns_zone(&zone)?;
+    settings.dns_answer_ip = answer_ip.trim().to_string();
+    let addr = listen_socket(&CollaboratorSettings {
+        bind_address: settings.dns_bind_address.clone(),
+        port,
+        ..CollaboratorSettings::default()
+    })?;
+    let answer = if settings.dns_answer_ip.is_empty() {
+        default_answer_ip(addr.ip())
+    } else {
+        settings
+            .dns_answer_ip
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("'{}' is not an IPv4 address", settings.dns_answer_ip))?
+    };
+    let mut guard = state.active_oast_dns.lock().await;
+    if let Some(mut previous) = guard.take() {
+        previous.shutdown();
+    }
+    let catcher = start_dns_catcher(
+        &addr.to_string(),
+        allow_network,
+        &settings.dns_zone,
+        answer,
+        state.store.clone(),
+        state.bus.clone(),
+    )
+    .await?;
+    save_json(&state.store, SETTINGS_KV, &settings)?;
+    *guard = Some(catcher);
+    drop(guard);
+    current_status(&state).await
+}
+
+#[tauri::command]
+pub async fn collaborator_dns_stop(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> Result<CollaboratorStatus, String> {
+    if let Some(mut catcher) = state.active_oast_dns.lock().await.take() {
+        catcher.shutdown();
+    }
+    current_status(&state).await
 }
 
 /// Change the public base URL without restarting the listener.
@@ -328,8 +451,7 @@ pub async fn collaborator_set_public_base(
     let mut settings = load_settings(&state.store);
     settings.public_base_url = normalize_public_base(&public_base_url)?;
     save_json(&state.store, SETTINGS_KV, &settings)?;
-    let guard = state.active_oast.lock().await;
-    Ok(status_of(&state.store, guard.as_ref()))
+    current_status(&state).await
 }
 
 #[tauri::command]
@@ -346,8 +468,9 @@ pub async fn collaborator_poll(
     state: tauri::State<'_, Arc<DesktopState>>,
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
-    let guard = state.active_oast.lock().await;
-    snapshot(&state.store, guard.as_ref(), limit)
+    let http = state.active_oast.lock().await;
+    let dns = state.active_oast_dns.lock().await;
+    snapshot(&state.store, http.as_ref(), dns.as_ref(), limit)
 }
 
 /// Hide every interaction recorded so far; the records stay in the workspace.
@@ -421,7 +544,7 @@ mod tests {
                 ..CollaboratorSettings::default()
             },
         )?;
-        let snap = snapshot(&store, Some(&catcher), 50)?;
+        let snap = snapshot(&store, Some(&catcher), None, 50)?;
         assert_eq!(snap.status.payload_base, "https://cb.example.test/cb");
         let row = |id: &str| snap.identifiers.iter().find(|r| r.identifier == id);
         assert_eq!(row(&payloads[1].identifier).map(|r| r.hits), Some(1));
@@ -432,6 +555,58 @@ mod tests {
             Some(payloads[1].identifier.as_str())
         );
         catcher.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_lookups_of_generated_hosts_are_attributed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        save_json(
+            &store,
+            SETTINGS_KV,
+            &CollaboratorSettings {
+                dns_zone: "oast.example.test".to_string(),
+                ..CollaboratorSettings::default()
+            },
+        )?;
+        let dns = start_dns_catcher(
+            "127.0.0.1:0",
+            false,
+            "oast.example.test",
+            Ipv4Addr::LOCALHOST,
+            store.clone(),
+            EventBus::new(),
+        )
+        .await?;
+        let payloads = generate(&store, None, 1)?;
+        let host = payloads[0].dns_host.clone().ok_or("no dns host")?;
+        assert_eq!(
+            host,
+            format!("{}.oast.example.test", payloads[0].identifier)
+        );
+
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in host.split('.') {
+            query.push(u8::try_from(label.len())?);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        sock.send_to(&query, dns.listen_addr).await?;
+        let mut buf = [0_u8; 512];
+        sock.recv(&mut buf).await?;
+
+        let snap = snapshot(&store, None, Some(&dns), 50)?;
+        assert_eq!(snap.identifiers[0].hits, 1);
+        assert_eq!(
+            snap.interactions[0].matched_identifier.as_deref(),
+            Some(payloads[0].identifier.as_str())
+        );
+        assert_eq!(
+            snap.status.dns.as_ref().map(|d| d.zone.as_str()),
+            Some("oast.example.test")
+        );
         Ok(())
     }
 

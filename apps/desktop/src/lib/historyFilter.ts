@@ -64,6 +64,8 @@ export interface HistoryFilter {
   /** Empty = any (or no) annotation color. */
   colors: string[];
   hasNote: boolean;
+  /** Filter-as-code expression evaluated by the store; empty = none. */
+  expression: string;
 }
 
 export function defaultHistoryFilter(): HistoryFilter {
@@ -83,6 +85,7 @@ export function defaultHistoryFilter(): HistoryFilter {
     methods: [],
     colors: [],
     hasNote: false,
+    expression: "",
   };
 }
 
@@ -101,6 +104,7 @@ export interface NativeTrafficQueryFilter {
   methods: string[];
   colors: string[];
   has_note: boolean;
+  expression: string | null;
 }
 
 export type SortColumn =
@@ -182,6 +186,7 @@ export function toNativeQuery(
       methods: [...filter.methods],
       colors: [...filter.colors],
       has_note: filter.hasNote,
+      expression: filter.expression.trim() || null,
     },
   };
 }
@@ -212,6 +217,7 @@ export function describeFilter(filter: HistoryFilter): string[] {
   if (filter.methods.length > 0) parts.push(filter.methods.join("/"));
   if (filter.colors.length > 0) parts.push(`color ${filter.colors.join("/")}`);
   if (filter.hasNote) parts.push("has note");
+  if (filter.expression.trim()) parts.push(`code: ${filter.expression.trim()}`);
   return parts;
 }
 
@@ -376,6 +382,7 @@ function normalizeFilter(raw: unknown): HistoryFilter {
       ? r.colors.filter((c): c is string => typeof c === "string")
       : [],
     hasNote: bool("hasNote"),
+    expression: str("expression"),
   };
 }
 
@@ -414,5 +421,71 @@ export function deletePreset(
 ): FilterPreset[] {
   const next = presets.filter((p) => p.name !== name);
   storage.setItem(presetStorageKey(workspaceName), JSON.stringify(next));
+  return next;
+}
+
+// ---- Filter as code ------------------------------------------------------------------
+
+/** The store rejects a bad expression with a message carrying this prefix. */
+const FILTER_ERROR_PREFIX = "filter: ";
+
+/** The expression error inside a traffic query failure, or null for any other failure. */
+export function filterExpressionError(error: string | null): string | null {
+  return error?.startsWith(FILTER_ERROR_PREFIX) ? error.slice(FILTER_ERROR_PREFIX.length) : null;
+}
+
+export interface SavedFilterExpression {
+  name: string;
+  expression: string;
+}
+
+function expressionStorageKey(workspaceName: string): string {
+  return `penta.traffic.filterExpressions.${workspaceName || "default"}`;
+}
+
+export function loadSavedExpressions(
+  storage: KeyValueStorage,
+  workspaceName: string,
+): SavedFilterExpression[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      storage.getItem(expressionStorageKey(workspaceName)) ?? "[]",
+    );
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (p): p is SavedFilterExpression =>
+          typeof p === "object" &&
+          p !== null &&
+          typeof p.name === "string" &&
+          p.name !== "" &&
+          typeof p.expression === "string",
+      )
+      .map((p) => ({ name: p.name, expression: p.expression }));
+  } catch {
+    return [];
+  }
+}
+
+/** Insert or replace (by name) a saved expression and persist the list; returns the new list. */
+export function saveExpression(
+  storage: KeyValueStorage,
+  workspaceName: string,
+  saved: SavedFilterExpression[],
+  entry: SavedFilterExpression,
+): SavedFilterExpression[] {
+  const next = [...saved.filter((s) => s.name !== entry.name), entry];
+  storage.setItem(expressionStorageKey(workspaceName), JSON.stringify(next));
+  return next;
+}
+
+export function deleteSavedExpression(
+  storage: KeyValueStorage,
+  workspaceName: string,
+  saved: SavedFilterExpression[],
+  name: string,
+): SavedFilterExpression[] {
+  const next = saved.filter((s) => s.name !== name);
+  storage.setItem(expressionStorageKey(workspaceName), JSON.stringify(next));
   return next;
 }

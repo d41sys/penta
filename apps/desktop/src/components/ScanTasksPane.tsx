@@ -43,7 +43,9 @@ import { ApiScanFields } from "./scans/ApiScanFields";
 import { BrowserCrawlFields } from "./scans/BrowserCrawlFields";
 import { BrowserCrawlReportView } from "./scans/BrowserCrawlReportView";
 import { DesyncScanFields } from "./scans/DesyncScanFields";
+import { DiscoveredParamList } from "./scans/DiscoveredParamList";
 import { EndpointFindingList } from "./scans/EndpointFindingList";
+import { ParamDiscoveryFields } from "./scans/ParamDiscoveryFields";
 import { SEVERITY_VARIANT, useProofExchange } from "./scans/shared";
 import { HttpMessageView } from "./traffic/HttpMessageView";
 
@@ -56,6 +58,7 @@ const KIND_LABEL: Record<ScanKind, string> = {
   discovery: "Content discovery",
   api: "API",
   desync: "Request smuggling",
+  param_discovery: "Parameter discovery",
 };
 
 const STRATEGY_HELP: Record<AuditStrategy, string> = {
@@ -309,7 +312,9 @@ function NewScanForm({
   const apiHeaders = useMemo(() => parseHeaderLines(apiHeadersText), [apiHeadersText]);
   const isApi = draft.kind === "api";
   const isDesync = draft.kind === "desync";
-  const needsSeeds = draft.kind !== "audit" && !isApi && !isDesync;
+  const isParams = draft.kind === "param_discovery";
+  const needsRequests = draft.kind === "audit" || isDesync || isParams;
+  const needsSeeds = !needsRequests && !isApi;
   const crawls = draft.kind === "crawl" || draft.kind === "crawl_and_audit";
   const browserCrawls = draft.kind === "browser_crawl" || draft.kind === "browser_crawl_and_audit";
   const audits =
@@ -333,6 +338,8 @@ function NewScanForm({
     onChange({ ...draft, api: { ...draft.api, ...patch } });
   const setDesync = (patch: Partial<ScanTaskSpec["desync"]>) =>
     onChange({ ...draft, desync: { ...draft.desync, ...patch } });
+  const setParams = (patch: Partial<ScanTaskSpec["params"]>) =>
+    onChange({ ...draft, params: { ...draft.params, ...patch } });
   const setCrawl = (patch: Partial<ScanTaskSpec["crawl"]>) =>
     onChange({ ...draft, crawl: { ...draft.crawl, ...patch } });
   const setBrowser = (patch: Partial<ScanTaskSpec["browser"]>) =>
@@ -374,6 +381,10 @@ function NewScanForm({
             baseUrl: draft.api.baseUrl.trim(),
             headers: apiHeaders.headers,
           },
+          params: {
+            ...draft.params,
+            extraWords: draft.params.extraWords.map((w) => w.trim()).filter(Boolean),
+          },
         });
       }}
     >
@@ -386,7 +397,10 @@ function NewScanForm({
               type="radio"
               name="scan-kind"
               checked={draft.kind === kind}
-              disabled={(kind === "audit" || kind === "desync") && auditTargets === 0}
+              disabled={
+                (kind === "audit" || kind === "desync" || kind === "param_discovery") &&
+                auditTargets === 0
+              }
               onChange={() => set({ kind })}
             />
             {kind === "api" ? "API definition" : KIND_LABEL[kind]}
@@ -432,6 +446,12 @@ function NewScanForm({
           desync={draft.desync}
           selectedRequests={auditTargets}
           onChange={setDesync}
+        />
+      ) : isParams ? (
+        <ParamDiscoveryFields
+          params={draft.params}
+          selectedRequests={auditTargets}
+          onChange={setParams}
         />
       ) : (
         <p className="wb-muted">
@@ -541,6 +561,9 @@ function NewScanForm({
                 onChange={(on) => toggleCheck(check.id, on)}
               />
             ))}
+            <span className="wb-muted">
+              Enabled active custom checks (Extensions → Checks) run in every audit.
+            </span>
           </fieldset>
           <div className="wb-row-wrap">
             <NumField
@@ -568,7 +591,7 @@ function NewScanForm({
             </label>
           </div>
           <Check
-            label="Out-of-band probes via the OAST catcher"
+            label="Out-of-band probes (needs the HTTP or DNS callback catcher)"
             checked={draft.useOast}
             onChange={(useOast) => set({ useOast })}
           />
@@ -682,7 +705,7 @@ function TaskDetail({
           )}
           <RuneBadge variant={STATE_VARIANT[current.state]}>{current.state}</RuneBadge>
           <span className="wb-muted mono">
-            {current.kind === "discovery"
+            {current.kind === "discovery" || current.kind === "param_discovery"
               ? `${current.pathsFound} found · `
               : current.kind !== "audit" &&
                 current.kind !== "api" &&
@@ -776,7 +799,9 @@ function TaskDetail({
                     ? "Log"
                     : name === "browser"
                       ? `Browser (${current.pagesCrawled} pages)`
-                      : "Crawl"}
+                      : name === "params"
+                        ? `Parameters (${current.pathsFound})`
+                        : "Crawl"}
           </button>
         ))}
       </div>
@@ -813,6 +838,7 @@ function TaskDetail({
         </div>
       )}
       {tab === "found" && <DiscoveredList items={detail?.discovered ?? []} />}
+      {tab === "params" && <DiscoveredParamList params={detail?.params ?? []} />}
       {tab === "browser" && <BrowserCrawlReportView report={detail?.browser ?? null} />}
       {tab === "crawl" && (
         <div className="wb-scroll mono" style={{ padding: 8, fontSize: "var(--text-xs)" }}>
@@ -827,7 +853,7 @@ function TaskDetail({
   );
 }
 
-type DetailTab = "endpoint" | "browser" | "issues" | "found" | "log" | "crawl";
+type DetailTab = "endpoint" | "browser" | "issues" | "found" | "params" | "log" | "crawl";
 const AUDIT_TABS: DetailTab[] = ["issues", "log", "crawl"];
 const TABS: Record<ScanKind, DetailTab[]> = {
   crawl: AUDIT_TABS,
@@ -838,6 +864,7 @@ const TABS: Record<ScanKind, DetailTab[]> = {
   discovery: ["found", "log"],
   api: ["endpoint", "issues", "log"],
   desync: ["endpoint", "log"],
+  param_discovery: ["params", "log"],
 };
 /** Label of the endpoint-findings tab, for kinds that have one. */
 const FINDINGS_LABEL: Record<ScanKind, string> = {
@@ -847,6 +874,7 @@ const FINDINGS_LABEL: Record<ScanKind, string> = {
   discovery: "Findings",
   api: "API findings",
   desync: "Smuggling findings",
+  param_discovery: "Findings",
   browser_crawl: "DOM findings",
   browser_crawl_and_audit: "DOM findings",
 };
@@ -956,6 +984,9 @@ function IssueList({
         <div className="wb-split-v" style={{ gridTemplateRows: "auto minmax(0, 1fr)" }}>
           <div className="wb-stack" style={{ padding: 8 }}>
             <div>{issue.detail}</div>
+            {issue.check === "custom" && issue.customId && (
+              <div className="wb-muted">Custom check {issue.customId}</div>
+            )}
             <div className="mono">
               <span className="wb-muted">Payload </span>
               {issue.payload}

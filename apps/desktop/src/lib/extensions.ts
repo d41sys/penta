@@ -1,5 +1,7 @@
 import { invokeNative } from "./ipc";
 import { type ResolvedMessage, registerMessageAction } from "./messageActions";
+import { buildRawRequest, guessScheme, parseHttpUrl, parseRawRequest } from "./rawHttp";
+import type { AuditIssue } from "./scanTasks";
 
 export interface ScriptRecord {
   id: string;
@@ -167,4 +169,98 @@ export async function listCheckResults(runId: number | null): Promise<CheckMatch
 
 export async function clearCheckResults(runId: number | null): Promise<number> {
   return (await invokeNative<number>("clear_custom_check_results", { runId })) ?? 0;
+}
+
+/** Request shape the backend sends as-is (same as `repeater_race`). */
+interface WireRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  bodyUtf8: string;
+}
+
+/** One probe an active check sent from the test bench. */
+interface ActiveCheckStep {
+  insertionPoint: string | null;
+  payload: string;
+  method: string;
+  url: string;
+  status: number | null;
+  length: number;
+  matched: boolean;
+  evidence: string;
+  trafficId: number | null;
+}
+
+export interface ActiveCheckReport {
+  baselineStatus: number | null;
+  baselineMatched: boolean;
+  steps: ActiveCheckStep[];
+  issues: AuditIssue[];
+  requestsSent: number;
+}
+
+/** A template with a top-level `active:` section sends its own requests instead of reading history. */
+export function isActiveTemplate(yaml: string): boolean {
+  return /^active:/m.test(yaml);
+}
+
+export async function getSampleActiveCheck(): Promise<string> {
+  return requireDesktop(await invokeNative<string>("get_sample_active_check"));
+}
+
+export async function testActiveCheck(
+  yamlText: string,
+  request: WireRequest,
+  testHeaders: string[],
+): Promise<ActiveCheckReport> {
+  return requireDesktop(
+    await invokeNative<ActiveCheckReport>("test_active_check", { yamlText, request, testHeaders }),
+  );
+}
+
+/** Bench request text: a raw HTTP request plus the origin it goes to when the request line has only a path. */
+export interface BenchRequestDraft {
+  raw: string;
+  target: string;
+}
+
+export function benchDraftFrom(request: {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+}): BenchRequestDraft | null {
+  const url = parseHttpUrl(request.url);
+  if (!url) return null;
+  return {
+    raw: buildRawRequest({
+      method: request.method || "GET",
+      path: `${url.pathname}${url.search}`,
+      hostPort: url.host,
+      headers: request.headers,
+      body: request.body,
+    }),
+    target: url.origin,
+  };
+}
+
+/**
+ * Throws a user-facing message when the raw request or the target origin is unusable. A blank
+ * target falls back to the request's Host header.
+ */
+export function wireRequestFromDraft({ raw, target }: BenchRequestDraft): WireRequest {
+  const { method, path, url, headers, body } = parseRawRequest(raw);
+  if (url) return { method, url, headers, bodyUtf8: body };
+  const host = Object.entries(headers).find(([name]) => name.toLowerCase() === "host")?.[1];
+  const fallback = !target.trim() && host ? `${guessScheme(host)}://${host}` : target;
+  const origin = /^https?:\/\/[^/?#\\]+(?=\/?$)/i.exec(fallback.trim())?.[0];
+  const base = origin ? parseHttpUrl(origin) : null;
+  if (!base || base.username || base.password) {
+    throw new Error("Enter a target origin like https://example.com:8443.");
+  }
+  if (!path.startsWith("/")) {
+    throw new Error("Start the request path with /, or include a complete HTTP or HTTPS URL.");
+  }
+  return { method, url: `${base.origin}${path}`, headers, bodyUtf8: body };
 }

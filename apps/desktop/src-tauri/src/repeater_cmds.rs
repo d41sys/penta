@@ -217,13 +217,28 @@ fn strip_framing_headers(headers: &mut BTreeMap<String, String>) {
     });
 }
 
+/// A request as the frontend edits it (Repeater tab, race group, JWT attack, check bench).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RaceRequest {
+pub(crate) struct WireRequest {
     method: String,
     url: String,
     headers: BTreeMap<String, String>,
     body_utf8: String,
+}
+
+impl WireRequest {
+    /// The request for engines that set their own framing headers.
+    pub(crate) fn into_audit(self) -> penta_proxy::active::AuditRequest {
+        let mut headers = self.headers;
+        strip_framing_headers(&mut headers);
+        penta_proxy::active::AuditRequest {
+            method: self.method,
+            url: self.url,
+            headers,
+            body: self.body_utf8,
+        }
+    }
 }
 
 /// Send `requests` (2-32) on separate HTTP/1.1 connections and release their last bytes
@@ -231,7 +246,7 @@ pub(crate) struct RaceRequest {
 #[tauri::command]
 pub(crate) async fn repeater_race(
     state: tauri::State<'_, Arc<DesktopState>>,
-    requests: Vec<RaceRequest>,
+    requests: Vec<WireRequest>,
     timeout_ms: Option<u64>,
 ) -> Result<LastByteRaceReport, String> {
     let policy = state.scope.lock().await.for_operator();

@@ -9,11 +9,15 @@ use std::time::Instant;
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use penta_core::{BlobStore, WorkspaceStore};
 use penta_plugins::run_luau_http_hook;
+use penta_proxy::active::{CustomCheckTestReport, test_custom_check};
+use penta_proxy::intruder::{AttackContext, AttackControl};
+use penta_proxy::templates::{AuditTemplate, sample_active_template_yaml};
 use penta_proxy::{evaluate_yaml_template, parse_yaml_template};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
+use crate::repeater_cmds::WireRequest;
 use crate::{DesktopState, now_ms, traffic_detail_from};
 
 const SCRIPTS_KV: &str = "extensibility_scripts";
@@ -397,9 +401,13 @@ pub(crate) fn start_custom_check_run(
         .into_iter()
         .filter(|t| wanted.contains(t.id.as_str()))
         .map(|t| parse_yaml_template(&t.yaml_text).map_err(|e| format!("Check '{}': {e}", t.name)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        // Active checks send probes during scans; their matchers describe probe responses.
+        .filter(|t| t.active.is_none())
+        .collect::<Vec<_>>();
     if templates.is_empty() {
-        return Err("The selected checks no longer exist.".into());
+        return Err("None of the selected checks is passive; active checks run in scans.".into());
     }
     let id = next_run_id();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -652,5 +660,58 @@ mod tests {
         .expect("run");
         assert_eq!(output.output["url"], "https://shop.test/a");
         assert_eq!(output.output["n"], 3);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Active custom checks
+
+/// Enabled custom checks with an `active` section, for active audits.
+pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> Vec<AuditTemplate> {
+    store
+        .list_audit_templates()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| parse_yaml_template(&t.yaml_text).ok())
+        .filter(|t| t.active.is_some())
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) fn get_sample_active_check() -> String {
+    sample_active_template_yaml().to_string()
+}
+
+/// Test bench: run an active check (saved or not) against one request; every probe is listed
+/// and lands in History, but nothing is stored as a finding.
+#[tauri::command]
+pub(crate) async fn test_active_check(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    yaml_text: String,
+    request: WireRequest,
+    test_headers: Option<Vec<String>>,
+) -> Result<CustomCheckTestReport, String> {
+    let tpl = parse_yaml_template(&yaml_text)?;
+    let policy = state.scope.lock().await.for_operator();
+    let pacer = state.pacer.lock().await.clone();
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &state.store,
+        blobs: Some(&state.blobs),
+        bus: Some(&state.bus),
+    };
+    let report = test_custom_check(
+        &tpl,
+        &request.into_audit(),
+        &test_headers.unwrap_or_default(),
+        ctx,
+        &AttackControl::default(),
+    )
+    .await;
+    match report.error {
+        Some(error) => Err(error),
+        None => Ok(report),
     }
 }

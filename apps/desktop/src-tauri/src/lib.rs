@@ -30,8 +30,8 @@ use penta_core::{
     TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent, WorkspaceLayout,
     WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
-    load_manifest, render_alert_payload, restore_workspace_archive,
+    export_traffic_har, export_workspace_archive, filter_assets_dsl, load_manifest,
+    render_alert_payload, restore_workspace_archive,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
@@ -72,6 +72,7 @@ mod extensibility_cmds;
 mod history_cmds;
 mod intercept_cmds;
 mod issues_cmds;
+mod jwt_cmds;
 mod organizer_cmds;
 mod poc_cmds;
 mod proxy_cmds;
@@ -1672,6 +1673,7 @@ struct DesktopState {
     active_proxy: Mutex<Option<RunningProxy>>,
     active_socks5: Mutex<Option<RunningSocks5Proxy>>,
     active_oast: Mutex<Option<RunningOastCatcher>>,
+    active_oast_dns: Mutex<Option<penta_proxy::oast_dns::RunningDnsCatcher>>,
     llm_breakers: BreakerRegistry,
     pacer: Mutex<EgressPacer>,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
@@ -2589,6 +2591,26 @@ async fn upsert_rewrite_rule(
             updated_at_ms: now_ms(),
         })
         .map_err(|e| e.to_string())
+}
+
+/// Workspace variables for `{{name}}` placeholders in match & replace rules.
+#[tauri::command]
+fn get_rewrite_variables(
+    state: tauri::State<'_, Arc<DesktopState>>,
+) -> std::collections::BTreeMap<String, String> {
+    penta_proxy::load_rewrite_variables(&state.store)
+}
+
+#[tauri::command]
+async fn set_rewrite_variables(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    variables: std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    penta_proxy::save_rewrite_variables(&state.store, &variables)?;
+    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
+        proxy.rewrite.set_variables(variables);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4917,23 +4939,6 @@ fn list_recent_events_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Vec<Wor
 }
 
 #[tauri::command]
-fn search_traffic_httpql_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    query: String,
-    limit: usize,
-) -> Result<Vec<i64>, String> {
-    let recs = state
-        .store
-        .list_traffic(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
-        .map_err(|e| e.to_string())?;
-    let anns = state
-        .store
-        .list_traffic_annotations()
-        .map_err(|e| e.to_string())?;
-    filter_traffic_httpql(&recs, &anns, &query).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn list_traffic_annotations_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Vec<TrafficAnnotationRecord>, String> {
@@ -5530,6 +5535,7 @@ pub fn run() {
         active_proxy: Mutex::new(None),
         active_socks5: Mutex::new(None),
         active_oast: Mutex::new(None),
+        active_oast_dns: Mutex::new(None),
         llm_breakers,
         pacer: Mutex::new(EgressPacer::from_profile(init_noise)),
         pty_sessions: Mutex::new(BTreeMap::new()),
@@ -5585,6 +5591,8 @@ pub fn run() {
             intercept_cmds::clear_intercept_history,
             upsert_rewrite_rule,
             list_rewrite_rules,
+            get_rewrite_variables,
+            set_rewrite_variables,
             delete_rewrite_rule,
             run_lab_assessment,
             run_autonomous_agent,
@@ -5607,6 +5615,8 @@ pub fn run() {
             collaborator_cmds::collaborator_status,
             collaborator_cmds::collaborator_start,
             collaborator_cmds::collaborator_stop,
+            collaborator_cmds::collaborator_dns_start,
+            collaborator_cmds::collaborator_dns_stop,
             collaborator_cmds::collaborator_set_public_base,
             collaborator_cmds::collaborator_generate,
             collaborator_cmds::collaborator_poll,
@@ -5766,6 +5776,10 @@ pub fn run() {
             extensibility_cmds::list_custom_check_results,
             extensibility_cmds::clear_custom_check_results,
             extensibility_cmds::list_check_hosts,
+            extensibility_cmds::get_sample_active_check,
+            extensibility_cmds::test_active_check,
+            jwt_cmds::jwt_forge,
+            jwt_cmds::jwt_attack,
             poc_cmds::open_poc_in_testing_browser,
             compute_text_diff_cmd,
             call_remote_mcp_tool_cmd,
@@ -5776,7 +5790,6 @@ pub fn run() {
             list_rsi_lessons_cmd,
             upsert_rsi_lesson_cmd,
             list_recent_events_cmd,
-            search_traffic_httpql_cmd,
             list_traffic_annotations_cmd,
             upsert_traffic_annotation_cmd,
             analyze_token_entropy_cmd,

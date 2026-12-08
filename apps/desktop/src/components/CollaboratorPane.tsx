@@ -6,8 +6,10 @@ import {
   type CollaboratorStatus,
   callbackHeaders,
   DEFAULT_COLLABORATOR_SETTINGS,
+  dnsQueryType,
   filterInteractions,
   generatePayloads,
+  isDnsInteraction,
   isLoopbackAddress,
   networkCallbackUrl,
   normalizePublicBase,
@@ -32,6 +34,11 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
   const [portText, setPortText] = useState(String(DEFAULT_COLLABORATOR_SETTINGS.port));
   const [publicBase, setPublicBase] = useState("");
   const [confirmNetwork, setConfirmNetwork] = useState(false);
+  const [dnsBind, setDnsBind] = useState(DEFAULT_COLLABORATOR_SETTINGS.dns_bind_address);
+  const [dnsPortText, setDnsPortText] = useState(String(DEFAULT_COLLABORATOR_SETTINGS.dns_port));
+  const [dnsZone, setDnsZone] = useState("");
+  const [dnsAnswerIp, setDnsAnswerIp] = useState("");
+  const [confirmDnsNetwork, setConfirmDnsNetwork] = useState(false);
   const [countText, setCountText] = useState("1");
   const [autoPoll, setAutoPoll] = useState(true);
   const [filter, setFilter] = useState("");
@@ -43,6 +50,10 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
     setBindAddress(status.settings.bind_address);
     setPortText(String(status.settings.port));
     setPublicBase(status.settings.public_base_url);
+    setDnsBind(status.settings.dns_bind_address);
+    setDnsPortText(String(status.settings.dns_port));
+    setDnsZone(status.settings.dns_zone);
+    setDnsAnswerIp(status.settings.dns_answer_ip);
   }, []);
 
   const poll = useCallback(async () => {
@@ -139,6 +150,40 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
       await poll();
     });
 
+  const startDns = (allowNetwork: boolean) =>
+    run(async () => {
+      const port = parsePort(dnsPortText);
+      if (port === null) throw new Error("DNS port must be a number from 1 to 65535.");
+      if (!dnsZone.trim()) throw new Error("Enter the DNS zone the catcher answers for.");
+      if (!isLoopbackAddress(dnsBind) && !allowNetwork) {
+        setConfirmDnsNetwork(true);
+        return;
+      }
+      setConfirmDnsNetwork(false);
+      const next = await invokeNative<CollaboratorStatus>("collaborator_dns_start", {
+        bindAddress: dnsBind,
+        port,
+        zone: dnsZone,
+        answerIp: dnsAnswerIp,
+        allowNetwork,
+      });
+      if (next) {
+        applySettings(next);
+        setNotice({
+          text: `DNS catcher listening on ${next.dns?.listen_addr ?? ""} for ${next.dns?.zone ?? ""}`,
+          tone: "ok",
+        });
+      }
+      await poll();
+    });
+
+  const stopDns = () =>
+    run(async () => {
+      await invokeNative("collaborator_dns_stop");
+      setNotice({ text: "DNS catcher stopped", tone: "info" });
+      await poll();
+    });
+
   const savePublicBase = () =>
     run(async () => {
       const base = normalizePublicBase(publicBase);
@@ -156,11 +201,16 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
       await poll();
     });
 
-  const generate = () =>
+  const generate = (format: "url" | "dns") =>
     run(async () => {
       const created = await generatePayloads(payloadCount(countText));
       if (!created?.length) return;
-      copy(created.map((p) => p.url).join("\n"), `${created.length} payload URL(s)`);
+      if (format === "dns") {
+        const hosts = created.flatMap((p) => (p.dns_host ? [p.dns_host] : []));
+        copy(hosts.join("\n"), `${hosts.length} DNS host(s)`);
+      } else {
+        copy(created.map((p) => p.url).join("\n"), `${created.length} payload URL(s)`);
+      }
       await poll();
     });
 
@@ -309,6 +359,109 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
           </span>
 
           <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
+            {sideLabel(
+              "DNS catcher",
+              "Answers lookups for <identifier>.<zone> and records each one.",
+            )}
+            {status?.dns ? (
+              <RuneBadge variant="ok">running</RuneBadge>
+            ) : (
+              <RuneBadge variant="subtle">stopped</RuneBadge>
+            )}
+            {status?.dns?.network_exposed && <RuneBadge variant="warn">network</RuneBadge>}
+            <span className="mono wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+              {status?.dns
+                ? `Listening on ${status.dns.listen_addr} for zone ${status.dns.zone} · ${status.dns.hits_total} lookup(s)`
+                : "Not listening"}
+            </span>
+          </div>
+          <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
+            <input
+              aria-label="DNS zone"
+              className="wb-input mono"
+              style={{ minWidth: 200, flex: 1 }}
+              value={dnsZone}
+              onChange={(e) => setDnsZone(e.target.value.trim())}
+              placeholder="oast.example.com"
+            />
+            <input
+              aria-label="DNS bind address"
+              className="wb-input mono"
+              style={{ width: 130 }}
+              value={dnsBind}
+              onChange={(e) => {
+                setConfirmDnsNetwork(false);
+                setDnsBind(e.target.value.trim());
+              }}
+              placeholder="127.0.0.1"
+            />
+            <input
+              aria-label="DNS port"
+              className="wb-input mono"
+              style={{ width: 80 }}
+              inputMode="numeric"
+              value={dnsPortText}
+              onChange={(e) => setDnsPortText(e.target.value.trim())}
+            />
+            <input
+              aria-label="DNS answer IP"
+              className="wb-input mono"
+              style={{ width: 130 }}
+              value={dnsAnswerIp}
+              onChange={(e) => setDnsAnswerIp(e.target.value.trim())}
+              placeholder="auto"
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              disabled={busy}
+              onClick={() => void startDns(false)}
+            >
+              {status?.dns ? "Restart" : "Start"}
+            </button>
+            {status?.dns && (
+              <button
+                type="button"
+                className="wb-btn wb-btn-danger"
+                disabled={busy}
+                onClick={() => void stopDns()}
+              >
+                Stop
+              </button>
+            )}
+          </div>
+          <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+            For lookups from the internet, delegate the zone to this host (an NS record pointing
+            here) and listen on UDP port 53, which needs elevated privileges. A loopback address
+            with port 8853 is for local testing.
+          </span>
+          {confirmDnsNetwork && (
+            <RuneCallout
+              tone="warn"
+              title="Expose the DNS catcher to the network?"
+              description={`Any host that can reach ${dnsBind}:${dnsPortText} over UDP can write interaction records into this workspace. Only do this for authorized tests where the target must look up names served by this machine.`}
+              onDismiss={() => setConfirmDnsNetwork(false)}
+            >
+              <div className="wb-toolbar-group">
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-danger"
+                  onClick={() => void startDns(true)}
+                >
+                  Allow network access
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn"
+                  onClick={() => setConfirmDnsNetwork(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </RuneCallout>
+          )}
+
+          <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
             {sideLabel("Payloads", "Each identifier is unique; hits are attributed to it.")}
             <input
               aria-label="Number of payloads"
@@ -322,10 +475,20 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               type="button"
               className="wb-btn wb-btn-primary"
               disabled={busy}
-              onClick={() => void generate()}
+              onClick={() => void generate("url")}
             >
               Generate and copy
             </button>
+            {status?.settings.dns_zone && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={busy}
+                onClick={() => void generate("dns")}
+              >
+                Generate and copy DNS
+              </button>
+            )}
             {(snapshot?.identifiers.length ?? 0) > 0 && (
               <button
                 type="button"
@@ -348,6 +511,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                 <thead>
                   <tr>
                     <th>Identifier</th>
+                    <th>DNS host</th>
                     <th>Created</th>
                     <th>Hits</th>
                     <th>Last hit</th>
@@ -358,6 +522,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                   {snapshot?.identifiers.map((row) => (
                     <tr key={row.identifier}>
                       <td className="mono">{row.identifier}</td>
+                      <td className="mono">{row.dns_host ?? ""}</td>
                       <td>{formatTime(row.created_at_ms)}</td>
                       <td>
                         {row.hits > 0 ? <RuneBadge variant="accent">{row.hits}</RuneBadge> : 0}
@@ -381,6 +546,16 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                             <CopyIcon size={12} />
                             ID
                           </button>
+                          {row.dns_host && (
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={() => copy(row.dns_host ?? "", row.dns_host ?? "")}
+                            >
+                              <CopyIcon size={12} />
+                              DNS
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -391,7 +566,10 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
           )}
 
           <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
-            {sideLabel("Interactions", "Requests the listener received, newest first.")}
+            {sideLabel(
+              "Interactions",
+              "Requests and DNS lookups the catchers received, newest first.",
+            )}
             <RuneSwitch
               checked={autoPoll}
               ariaLabel="Poll automatically"
@@ -428,9 +606,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
             <div className="wb-empty">
               <strong>No interactions</strong>
               <span>
-                {status?.running
-                  ? "Requests to a payload URL show up here."
-                  : "Start the listener, then use a payload URL in the request you are testing."}
+                {status?.running || status?.dns
+                  ? "Requests to a payload URL and lookups of a payload host show up here."
+                  : "Start the listener or the DNS catcher, then use a payload in the request you are testing."}
               </span>
             </div>
           ) : (
@@ -466,7 +644,42 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                   </tbody>
                 </table>
               </div>
-              {selected && (
+              {selected && isDnsInteraction(selected) && (
+                <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
+                  <strong className="mono" style={{ fontSize: "var(--text-sm)" }}>
+                    {selected.method} {selected.path}
+                  </strong>
+                  <table className="wb-table">
+                    <tbody>
+                      <tr>
+                        <td>Query type</td>
+                        <td className="mono">{dnsQueryType(selected)}</td>
+                      </tr>
+                      <tr>
+                        <td>Name</td>
+                        <td className="mono" style={{ wordBreak: "break-all" }}>
+                          {selected.path}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>Resolver</td>
+                        <td className="mono">{selected.remote_addr}</td>
+                      </tr>
+                      <tr>
+                        <td>Time</td>
+                        <td>{new Date(selected.timestamp_ms).toLocaleString()}</td>
+                      </tr>
+                      {selected.matched_identifier && (
+                        <tr>
+                          <td>Payload</td>
+                          <td className="mono">{selected.matched_identifier}</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {selected && !isDnsInteraction(selected) && (
                 <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
                   <strong className="mono" style={{ fontSize: "var(--text-sm)" }}>
                     {selected.method} {selected.path}

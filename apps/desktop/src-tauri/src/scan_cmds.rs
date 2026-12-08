@@ -27,6 +27,9 @@ use penta_proxy::discovery::{
     DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery,
 };
 use penta_proxy::intruder::{AttackContext, AttackControl};
+use penta_proxy::param_miner::{
+    DiscoveredParam, ParamMinerConfig, ParamMinerEvent, run_param_miner,
+};
 use penta_proxy::replay::ReplayRequest;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -52,6 +55,8 @@ pub enum ScanKind {
     BrowserCrawl,
     /// Browser crawl, then audit the pages, forms and XHR/fetch calls it found.
     BrowserCrawlAndAudit,
+    /// Guess hidden query, header and body parameters of the selected requests.
+    ParamDiscovery,
 }
 
 /// API scan settings: endpoints come from `spec` (OpenAPI/Swagger/GraphQL) and the selected
@@ -147,6 +152,8 @@ pub struct ScanTaskSpec {
     pub desync: DesyncOptions,
     #[serde(default)]
     pub browser: BrowserCrawlConfig,
+    #[serde(default)]
+    pub params: ParamMinerConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -200,6 +207,7 @@ pub struct ScanTaskDetail {
     pub discovered: Vec<DiscoveredPath>,
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
+    pub params: Vec<DiscoveredParam>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +239,7 @@ struct TaskEntry {
     discovered: Vec<DiscoveredPath>,
     endpoint_findings: Vec<EndpointFinding>,
     browser: Option<BrowserCrawlReport>,
+    params: Vec<DiscoveredParam>,
     running: bool,
     log_seq: u64,
 }
@@ -651,15 +660,73 @@ async fn run_task(
         });
     }
 
+    if spec.kind == ScanKind::ParamDiscovery {
+        update(&app, id, |e| {
+            e.summary.items_total = requests.len();
+            e.log(
+                "info",
+                format!(
+                    "Guessing hidden parameters on {} request(s)",
+                    requests.len()
+                ),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        let report = run_param_miner(
+            &requests,
+            &spec.params,
+            ctx,
+            &control,
+            |event| match event {
+                ParamMinerEvent::Item { index, total, url } => update(&app, id, |e| {
+                    e.summary.items_done = index;
+                    e.summary.items_total = total;
+                    e.summary.current_url = Some(url.clone());
+                    e.log("debug", format!("[{}/{total}] {url}", index + 1));
+                }),
+                ParamMinerEvent::Found { param } => update(&app, id, |e| {
+                    e.log(
+                        "issue",
+                        format!(
+                            "{:?} parameter `{}` on {} {} ({})",
+                            param.location, param.name, param.method, param.url, param.reason
+                        ),
+                    );
+                    e.summary.paths_found += 1;
+                    e.params.push(param.clone());
+                }),
+                ParamMinerEvent::Progress { requests_sent } => update(&app, id, |e| {
+                    e.summary.requests_sent = requests_sent;
+                }),
+            },
+        )
+        .await;
+        update(&app, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
+            if let Some(error) = &report.error {
+                e.log("error", error.clone());
+            }
+        });
+    }
+
     let audits = matches!(
         spec.kind,
         ScanKind::CrawlAndAudit | ScanKind::Audit | ScanKind::BrowserCrawlAndAudit
     ) || (spec.kind == ScanKind::Api && spec.api.active_audit);
     if audits && !control.is_stopped() {
         let mut audit = spec.audit.clone();
+        audit.custom_checks = crate::extensibility_cmds::enabled_active_checks(&state.store);
         if spec.use_oast {
             audit.oast_callback_base =
                 crate::collaborator_cmds::collaborator_callback_base(&state).await;
+            audit.oast_dns_zone = crate::collaborator_cmds::collaborator_dns_zone(&state).await;
         }
         update(&app, id, |e| {
             e.summary.state = ScanState::Auditing;
@@ -672,10 +739,11 @@ async fn run_task(
                     audit.strategy
                 ),
             );
-            if spec.use_oast && audit.oast_callback_base.is_none() {
+            if spec.use_oast && audit.oast_callback_base.is_none() && audit.oast_dns_zone.is_none()
+            {
                 e.log(
                     "warn",
-                    "Out-of-band probes skipped: the callback catcher is not running",
+                    "Out-of-band probes skipped: neither the HTTP nor the DNS callback catcher is running",
                 );
             }
         });
@@ -927,7 +995,7 @@ fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>
 fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> Result<u64, String> {
     let selected = !spec.traffic_ids.is_empty() || !spec.requests.is_empty();
     match spec.kind {
-        ScanKind::Audit | ScanKind::Desync if !selected => {
+        ScanKind::Audit | ScanKind::Desync | ScanKind::ParamDiscovery if !selected => {
             return Err("Select at least one request to scan.".into());
         }
         ScanKind::Api if !selected && spec.api.spec.trim().is_empty() => {
@@ -970,7 +1038,9 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
         },
         kind: spec.kind,
         state: match spec.kind {
-            ScanKind::Audit | ScanKind::Api | ScanKind::Desync => ScanState::Auditing,
+            ScanKind::Audit | ScanKind::Api | ScanKind::Desync | ScanKind::ParamDiscovery => {
+                ScanState::Auditing
+            }
             ScanKind::Discovery => ScanState::Discovering,
             ScanKind::Crawl
             | ScanKind::CrawlAndAudit
@@ -1011,6 +1081,7 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
                 crawl: None,
                 discovered: Vec::new(),
                 endpoint_findings: Vec::new(),
+                params: Vec::new(),
                 browser: None,
                 running: true,
                 log_seq: 0,
@@ -1058,6 +1129,7 @@ pub(crate) fn get_scan_task(task_id: u64) -> Option<ScanTaskDetail> {
         crawl: e.crawl.clone(),
         discovered: e.discovered.clone(),
         endpoint_findings: e.endpoint_findings.clone(),
+        params: e.params.clone(),
         browser: e.browser.clone(),
     })
 }

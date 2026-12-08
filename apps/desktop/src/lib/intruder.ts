@@ -1,3 +1,4 @@
+import type { CollaboratorInteraction } from "./collaborator";
 import { parseHttpUrl, parseRawRequest, type RawRequest } from "./rawHttp";
 
 export type IntruderAttackMode = "sniper" | "battering_ram" | "pitchfork" | "cluster_bomb";
@@ -368,9 +369,54 @@ export function parseDraft(json: string): IntruderDraft {
   return draft;
 }
 
-export type ResultSortKey = "index" | "status" | "length" | "time" | "payload";
+export type ResultSortKey = "index" | "status" | "length" | "time" | "payload" | "oast";
 
-export function sortRows(rows: readonly IntruderRow[], key: ResultSortKey, descending: boolean) {
+/** Words of a payload that could be a Collaborator identifier (lowercase base-36 runs). */
+function identifierCandidates(payload: string): string[] {
+  return payload.toLowerCase().split(/[^a-z0-9]+/);
+}
+
+/** Whether any row carries one of `identifiers`, i.e. the attack used Collaborator payloads. */
+export function usesCollaboratorPayloads(
+  rows: readonly IntruderRow[],
+  identifiers: ReadonlySet<string>,
+): boolean {
+  if (identifiers.size === 0) return false;
+  return rows.some((row) =>
+    row.payloads.some((p) => identifierCandidates(p).some((word) => identifiers.has(word))),
+  );
+}
+
+/**
+ * Out-of-band interactions per row index: how many interactions name an identifier that occurs in
+ * any of the row's payloads. Rows without hits are absent.
+ */
+export function oastHitCounts(
+  rows: readonly IntruderRow[],
+  interactions: readonly CollaboratorInteraction[],
+): Map<number, number> {
+  const hitsPerIdentifier = new Map<string, number>();
+  for (const { matched_identifier: id } of interactions) {
+    if (id) hitsPerIdentifier.set(id, (hitsPerIdentifier.get(id) ?? 0) + 1);
+  }
+  const counts = new Map<number, number>();
+  if (hitsPerIdentifier.size === 0) return counts;
+  for (const row of rows) {
+    let total = 0;
+    for (const [id, hits] of hitsPerIdentifier) {
+      if (row.payloads.some((p) => p.includes(id))) total += hits;
+    }
+    if (total > 0) counts.set(row.index, total);
+  }
+  return counts;
+}
+
+export function sortRows(
+  rows: readonly IntruderRow[],
+  key: ResultSortKey,
+  descending: boolean,
+  oastHits: ReadonlyMap<number, number> = new Map(),
+) {
   const value = (row: IntruderRow): number | string => {
     switch (key) {
       case "index":
@@ -383,6 +429,8 @@ export function sortRows(rows: readonly IntruderRow[], key: ResultSortKey, desce
         return row.duration_ms;
       case "payload":
         return row.payloads.join("\u0000");
+      case "oast":
+        return oastHits.get(row.index) ?? 0;
     }
   };
   const sorted = [...rows].sort((a, b) => {

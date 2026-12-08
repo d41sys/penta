@@ -22,7 +22,10 @@ pub mod encoding;
 pub mod enrich;
 pub mod intercept;
 pub mod intruder;
+pub mod jwt_attack;
 pub mod oast;
+pub mod oast_dns;
+pub mod param_miner;
 pub mod passive;
 pub mod payloads;
 pub mod race;
@@ -30,6 +33,7 @@ mod raw_http;
 pub mod replay;
 pub mod rewrite;
 pub mod routing;
+pub mod sca;
 pub mod sequencer;
 pub mod session;
 pub mod session_rules;
@@ -156,7 +160,7 @@ pub use replay::{
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
-    RewriteTraceEntry,
+    RewriteTraceEntry, load_rewrite_variables, save_rewrite_variables,
 };
 pub use routing::{
     HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule,
@@ -521,6 +525,7 @@ pub async fn start_proxy_with_options(
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
 
     let rewrite = RewriteEngine::new();
+    rewrite.set_variables(load_rewrite_variables(&store));
     if let Ok(persisted) = store.list_rewrite_rules() {
         for entry in persisted {
             if let Ok(rule) = serde_json::from_str::<RewriteRule>(&entry.rule_json) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { CollaboratorInteraction } from "./collaborator";
 import {
   addMarker,
   autoMarkers,
@@ -10,9 +11,11 @@ import {
   markerCount,
   mergeRows,
   newPayloadSet,
+  oastHitCounts,
   parseDraft,
   rowsToCsv,
   sortRows,
+  usesCollaboratorPayloads,
 } from "./intruder";
 
 function row(index: number, patch: Partial<IntruderRow> = {}): IntruderRow {
@@ -148,5 +151,56 @@ describe("results", () => {
     const draft = defaultDraft("http://x");
     expect(parseDraft(JSON.stringify(draft))).toEqual(draft);
     expect(() => parseDraft('{"version":2,"raw":"","sets":[]}')).toThrow(/version 1/);
+  });
+});
+
+describe("OAST hits", () => {
+  const interaction = (id: number, matched: string | null): CollaboratorInteraction => ({
+    id,
+    token: matched ?? "root",
+    label: matched ? "dns" : "",
+    method: "DNS A",
+    path: matched ? `${matched}.oast.test` : "/",
+    headers_json: '{"qtype":"A"}',
+    body_preview: "",
+    remote_addr: "127.0.0.1:5353",
+    timestamp_ms: 0,
+    matched_identifier: matched,
+  });
+
+  const rows = [
+    row(0, { payloads: [] }),
+    row(1, { payloads: ["nslookup aaa111.oast.test"] }),
+    row(2, { payloads: ["http://127.0.0.1:8799/cb/bbb222", "x"] }),
+    row(3, { payloads: ["plain"] }),
+  ];
+
+  it("counts interactions whose identifier occurs in a row's payloads", () => {
+    const hits = oastHitCounts(rows, [
+      interaction(1, "aaa111"),
+      interaction(2, "aaa111"),
+      interaction(3, "bbb222"),
+      interaction(4, null),
+      interaction(5, "zzz999"),
+    ]);
+    expect([...hits]).toEqual([
+      [1, 2],
+      [2, 1],
+    ]);
+    expect(oastHitCounts(rows, [interaction(1, null)]).size).toBe(0);
+  });
+
+  it("sorts by OAST hits", () => {
+    const hits = new Map([
+      [1, 2],
+      [2, 5],
+    ]);
+    expect(sortRows(rows, "oast", true, hits).map((r) => r.index)).toEqual([2, 1, 3, 0]);
+  });
+
+  it("detects attacks that carry known identifiers", () => {
+    expect(usesCollaboratorPayloads(rows, new Set(["bbb222"]))).toBe(true);
+    expect(usesCollaboratorPayloads(rows, new Set(["ccc333"]))).toBe(false);
+    expect(usesCollaboratorPayloads(rows, new Set())).toBe(false);
   });
 });

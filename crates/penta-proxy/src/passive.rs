@@ -475,7 +475,41 @@ pub fn analyze_response_with_context(
         }
     }
 
-    // 8. Infisical-class 3-stage Secret & PII/DSPM passive leak detection (cached singleton)
+    // 8. Known-vulnerable JavaScript libraries (script names, CDN paths, banners, script tags)
+    for lib in crate::sca::detect_libraries(path, &content_type, resp_body_text) {
+        let advisories = crate::sca::advisories_for(&lib.name, &lib.version);
+        if advisories.is_empty() {
+            continue;
+        }
+        let severity = if advisories.iter().any(|a| a.severity == "high") {
+            "high"
+        } else {
+            "medium"
+        };
+        let details: Vec<String> = advisories
+            .iter()
+            .map(|a| format!("{} ({}; fixed in {})", a.id, a.summary, a.fixed))
+            .collect();
+        push(
+            &mut out,
+            &format!("PASSIVE-SCA-{}", lib.name.to_ascii_uppercase()),
+            severity,
+            &format!(
+                "Vulnerable JavaScript library: {} {}",
+                lib.name, lib.version
+            ),
+            format!(
+                "{} {} detected from {} `{}`. Known issues: {}",
+                lib.name,
+                lib.version,
+                lib.source,
+                lib.evidence,
+                details.join("; ")
+            ),
+        );
+    }
+
+    // 9. Infisical-class 3-stage Secret & PII/DSPM passive leak detection (cached singleton)
     let location = format!("{host}{path}");
     for hit in secret_scanner().scan_text(
         resp_body_text,
@@ -721,6 +755,36 @@ pub fn parse_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulnerable_js_libraries_raise_one_alert_each() {
+        let html = BTreeMap::from([("Content-Type".to_string(), "text/html".to_string())]);
+        let alerts = analyze_response(
+            Some(1),
+            "shop.test",
+            "/",
+            &html,
+            r#"<script src="/js/jquery-1.8.3.min.js"></script><script src="/js/lodash-4.17.21.min.js"></script><script src="/npm/handlebars@4.0.11/h.js"></script>"#,
+            0,
+        );
+        let sca: Vec<(&str, &str)> = alerts
+            .iter()
+            .filter(|a| a.rule_id.starts_with("PASSIVE-SCA-"))
+            .map(|a| (a.rule_id.as_str(), a.severity.as_str()))
+            .collect();
+        assert_eq!(
+            sca,
+            [
+                ("PASSIVE-SCA-JQUERY", "medium"),
+                ("PASSIVE-SCA-HANDLEBARS", "high")
+            ],
+            "lodash 4.17.21 has no listed advisory"
+        );
+        let jq = alerts.iter().find(|a| a.rule_id == "PASSIVE-SCA-JQUERY");
+        assert!(jq.is_some_and(
+            |a| a.evidence.contains("CVE-2019-11358") && a.evidence.contains("fixed in 3.4.0")
+        ));
+    }
 
     #[test]
     fn passive_scanner_detects_cors_cookie_headers_and_sse() {

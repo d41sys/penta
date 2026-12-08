@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  type BenchRequestDraft,
+  benchDraftFrom,
   type CheckMatch,
   type CheckRunSummary,
   CUSTOM_CHECK_EVENT,
   clearCheckResults,
   currentScriptTarget,
   deleteScript,
+  getSampleActiveCheck,
+  isActiveTemplate,
   listCheckHosts,
   listCheckResults,
   listCheckRuns,
@@ -23,6 +27,7 @@ import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
 import { historyQueryForNode } from "../lib/siteMap";
 import type { AuditTemplateItem } from "../lib/types";
+import { ActiveCheckBench } from "./checks/ActiveCheckBench";
 import { MessageMenuButton } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
 
@@ -283,6 +288,10 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
   const [limit, setLimit] = useState(DEFAULT_LIMIT);
   const [runs, setRuns] = useState<CheckRunSummary[]>([]);
   const [results, setResults] = useState<CheckMatch[]>([]);
+  const [benchSeed, setBenchSeed] = useState<BenchRequestDraft | null>(() => {
+    const target = currentScriptTarget();
+    return target ? benchDraftFrom(target) : null;
+  });
 
   const reloadTemplates = useCallback(async () => {
     setTemplates((await invokeNative<AuditTemplateItem[]>("list_audit_templates_cmd")) ?? []);
@@ -299,6 +308,15 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
     void reloadResults();
     void listCheckHosts().then(setHosts);
   }, [reloadTemplates, reloadResults]);
+
+  useEffect(() => {
+    const onTarget = (event: Event) => {
+      const draft = benchDraftFrom((event as CustomEvent<ScriptMessage>).detail);
+      if (draft) setBenchSeed(draft);
+    };
+    window.addEventListener(SCRIPT_TARGET_EVENT, onTarget);
+    return () => window.removeEventListener(SCRIPT_TARGET_EVENT, onTarget);
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -357,6 +375,11 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
     () => new Map(templates.map((t) => [t.id, t.name] as const)),
     [templates],
   );
+  const activeIds = useMemo(
+    () => new Set(templates.filter((t) => isActiveTemplate(t.yaml_text)).map((t) => t.id)),
+    [templates],
+  );
+  const chosenActive = [...chosen].filter((id) => activeIds.has(id)).length;
 
   return (
     <div className="wb-split-h" style={{ flex: 1, minHeight: 0 }}>
@@ -374,6 +397,11 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
                 />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{tpl.name}</span>
               </label>
+              {activeIds.has(tpl.id) && (
+                <RuneBadge variant="accent" mono>
+                  Active
+                </RuneBadge>
+              )}
               <RuneBadge>{tpl.severity}</RuneBadge>
               <button
                 type="button"
@@ -396,17 +424,31 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
               </button>
             </div>
           ))}
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
-            onClick={() =>
-              void invokeNative<string>("get_sample_audit_template_cmd").then((yaml) =>
-                setEditing({ yaml: yaml ?? "", id: null }),
-              )
-            }
-          >
-            New check
-          </button>
+          <div className="wb-toolbar-group">
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              onClick={() =>
+                void invokeNative<string>("get_sample_audit_template_cmd").then((yaml) =>
+                  setEditing({ yaml: yaml ?? "", id: null }),
+                )
+              }
+            >
+              New check
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              onClick={() =>
+                void getSampleActiveCheck().then(
+                  (yaml) => setEditing({ yaml, id: null }),
+                  (err) => onNotify(String(err), "error"),
+                )
+              }
+            >
+              Insert active sample
+            </button>
+          </div>
         </fieldset>
         <fieldset className="wb-field" style={{ border: 0, margin: 0 }}>
           <legend>Hosts (none selected = all)</legend>
@@ -452,7 +494,15 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
             </button>
           )}
         </div>
-        <p className="wb-muted">Checks read saved responses only; nothing is sent.</p>
+        <p className="wb-muted">
+          Checks read saved responses only; nothing is sent. Active checks are skipped here: they
+          run in every audit scan, and the test bench tries one on a single request.
+        </p>
+        {chosenActive > 0 && (
+          <p className="wb-muted" aria-live="polite">
+            {chosenActive} selected active check{chosenActive === 1 ? "" : "s"} will be skipped.
+          </p>
+        )}
       </div>
       <div className="wb-stack" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         {editing ? (
@@ -465,6 +515,11 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
               onChange={(e) => setEditing({ ...editing, yaml: e.target.value })}
               style={{ flex: 1, resize: "none", fontFamily: "var(--font-mono)" }}
             />
+            {isActiveTemplate(editing.yaml) && (
+              <div className="wb-scroll" style={{ maxHeight: "55%", padding: "var(--space-sm)" }}>
+                <ActiveCheckBench yamlText={editing.yaml} seed={benchSeed} />
+              </div>
+            )}
             <div className="wb-toolbar">
               <button
                 type="button"

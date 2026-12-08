@@ -62,6 +62,7 @@ import { PentaSpinner } from "../PentaSpinner";
 import { ProSelect } from "../ProSelect";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
+import { CurlImportDialog } from "./CurlImportDialog";
 import { HttpMessageView, type InspectorMode } from "./HttpMessageView";
 import {
   computeJsonRoleFieldDiff,
@@ -290,6 +291,7 @@ export function RepeaterPane({
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
   const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | "race" | null>(null);
   const [raceCount, setRaceCount] = useState(10);
+  const [curlImportOpen, setCurlImportOpen] = useState(false);
   const [tabMenu, setTabMenu] = useState<ContextMenuState | null>(null);
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const inFlightSendRef = useRef<string | null>(null);
@@ -391,10 +393,10 @@ export function RepeaterPane({
     }
   }, [repRaw]);
 
-  const handleAddRepTab = () => {
+  const handleAddRepTab = (request?: RepeaterRequest) => {
     const n = nextRepTabRef.current++;
     const tab = createRepeaterTab(n, defaultTargetUrl);
-    setRepTabs((prev) => [...prev, tab]);
+    setRepTabs((prev) => [...prev, request ? { ...tab, ...draftFromRequest(request) } : tab]);
     setActiveRepTabId(tab.id);
     setRepEditTab("raw");
   };
@@ -945,12 +947,28 @@ export function RepeaterPane({
           type="button"
           className="pro-rep-tab"
           aria-label="New repeater request tab"
-          onClick={handleAddRepTab}
+          onClick={() => handleAddRepTab()}
         >
           <AddIcon size={12} />
           <span>New</span>
         </button>
+        <button
+          type="button"
+          className="pro-rep-tab"
+          title="Paste a curl command (bash, cmd or Firefox) into a new tab"
+          onClick={() => setCurlImportOpen(true)}
+        >
+          <span>From cURL…</span>
+        </button>
       </div>
+      <CurlImportDialog
+        open={curlImportOpen}
+        onClose={() => setCurlImportOpen(false)}
+        onImport={(request) => {
+          setCurlImportOpen(false);
+          handleAddRepTab(request);
+        }}
+      />
       <ContextMenu menu={tabMenu} onClose={() => setTabMenu(null)} />
 
       <div

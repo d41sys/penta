@@ -58,6 +58,7 @@ import { SettingsPane } from "./components/SettingsPane";
 import { OutOfScopeCapturePrompt, SiteMapPane } from "./components/SiteMapPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
+import { CurlImportDialog } from "./components/traffic/CurlImportDialog";
 import { HistoryPane } from "./components/traffic/HistoryPane";
 import { InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
@@ -82,6 +83,7 @@ import {
   listTraffic,
   STARTER_PLUGINS,
 } from "./lib/ipc";
+import { registerJwtAttackMessageAction } from "./lib/jwt";
 import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
 import { registerOrganizerMessageAction } from "./lib/organizer";
 import { registerPocMessageActions } from "./lib/poc";
@@ -89,6 +91,7 @@ import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
 import {
   registerApiScanMessageAction,
   registerDesyncScanMessageAction,
+  registerParamDiscoveryMessageAction,
   registerScanMessageAction,
 } from "./lib/scanTasks";
 import {
@@ -206,6 +209,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [discoverOpen, setDiscoverOpen] = useState(shouldShowDiscoverOnLaunch);
+  const [curlImportOpen, setCurlImportOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1113,6 +1117,13 @@ export function App() {
         run: () => void handleToggleIntercept(!interceptEnabled),
       },
       {
+        id: "act-import-curl",
+        group: "Workspace & Daemons",
+        label: "Import cURL into Repeater",
+        keywords: "curl paste copy as curl repeater import request",
+        run: () => setCurlImportOpen(true),
+      },
+      {
         id: "act-lab",
         group: "Workspace & Daemons",
         label: labBaseUrl ? "Assess Practice Lab" : "Start Practice Lab",
@@ -1262,12 +1273,19 @@ export function App() {
     const unregisterScan = registerScanMessageAction(openScans);
     const unregisterApi = registerApiScanMessageAction(openScans);
     const unregisterDesync = registerDesyncScanMessageAction(openScans);
+    const unregisterParams = registerParamDiscoveryMessageAction(openScans);
     return () => {
       unregisterScan();
       unregisterApi();
       unregisterDesync();
+      unregisterParams();
     };
   }, [openBlockInNewTab]);
+
+  useLayoutEffect(
+    () => registerJwtAttackMessageAction(() => openBlockInNewTab("decoder")),
+    [openBlockInNewTab],
+  );
 
   useLayoutEffect(
     () => registerAuthzMessageAction(() => openBlockInNewTab("authz"), showToast),
@@ -1409,7 +1427,7 @@ export function App() {
           />
         );
       case "logger":
-        return <LoggerPane isTabActive={isTabActive} />;
+        return <LoggerPane isTabActive={isTabActive} workspaceName={workspaceName} />;
       case "websockets":
         return <WebSocketsPane />;
       case "comparer":
@@ -2226,6 +2244,16 @@ export function App() {
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
         shortcuts={keyboardShortcuts}
+      />
+
+      <CurlImportDialog
+        open={curlImportOpen}
+        onClose={() => setCurlImportOpen(false)}
+        onImport={(request) => {
+          setCurlImportOpen(false);
+          setRepeaterSeed(request);
+          splitFocusedWith("repeater", "horizontal");
+        }}
       />
 
       <DiscoverGuide

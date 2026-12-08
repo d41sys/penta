@@ -1,5 +1,11 @@
-//! Safe Declarative YAML Audit Templates (Nuclei/OWASP ZAP-style passive matcher rules)
-//! with ReDoS-bounded regex compilation (`size_limit = 256 KiB`).
+//! Safe Declarative YAML Audit Templates (Nuclei/OWASP ZAP-style matcher rules) with
+//! ReDoS-bounded regex compilation (`size_limit = 256 KiB`).
+//!
+//! A template without `active` is passive: its matchers run over recorded responses. With an
+//! `active` section it sends probes during an active audit and its matchers run over the probe
+//! responses. Placeholders: `{{base}}` (the insertion point's original value), `{{path}}` (the
+//! request path), `{{random}}` (a fresh token per probe, also usable in word matchers to require
+//! reflection).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -24,6 +30,118 @@ pub struct AuditTemplate {
     #[serde(default = "default_and")]
     pub condition: String,
     pub matchers: Vec<TemplateMatcher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ActiveSpec>,
+}
+
+const MAX_ACTIVE_PROBES: usize = 20;
+const MAX_ACTIVE_VALUE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveScope {
+    /// `payloads` replace each insertion point's value, one probe per payload.
+    #[default]
+    InsertionPoint,
+    /// `requests` are sent once per audited request.
+    Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSpec {
+    #[serde(default)]
+    pub scope: ActiveScope,
+    #[serde(default)]
+    pub payloads: Vec<String>,
+    #[serde(default)]
+    pub requests: Vec<ActiveRequestSpec>,
+    /// Skip when the unmodified response already matches (default true).
+    #[serde(default = "default_true")]
+    pub baseline_must_not_match: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRequestSpec {
+    /// Defaults to the audited request's method.
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Absolute path (`/.git/config`) or one built from `{{path}}`; may carry a query.
+    pub path: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Replaces the body when set.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl AuditTemplate {
+    /// Copy with `{{random}}` in word and header matchers replaced by `random`.
+    #[must_use]
+    pub fn with_random(&self, random: &str) -> Self {
+        let mut out = self.clone();
+        for m in &mut out.matchers {
+            match m {
+                TemplateMatcher::Word { words, .. } => {
+                    for w in words {
+                        *w = w.replace("{{random}}", random);
+                    }
+                }
+                TemplateMatcher::Header { contains, .. } => {
+                    *contains = contains.replace("{{random}}", random);
+                }
+                TemplateMatcher::Status { .. } | TemplateMatcher::Regex { .. } => {}
+            }
+        }
+        out
+    }
+}
+
+fn validate_active(spec: &ActiveSpec) -> Result<(), String> {
+    let too_long = |v: &str| v.len() > MAX_ACTIVE_VALUE_BYTES;
+    match spec.scope {
+        ActiveScope::InsertionPoint => {
+            if spec.payloads.is_empty() || spec.payloads.len() > MAX_ACTIVE_PROBES {
+                return Err(format!(
+                    "An insertion_point check needs 1 to {MAX_ACTIVE_PROBES} payloads"
+                ));
+            }
+            if spec.payloads.iter().any(|p| too_long(p)) {
+                return Err(format!(
+                    "Payloads are limited to {MAX_ACTIVE_VALUE_BYTES} bytes"
+                ));
+            }
+        }
+        ActiveScope::Request => {
+            if spec.requests.is_empty() || spec.requests.len() > MAX_ACTIVE_PROBES {
+                return Err(format!(
+                    "A request check needs 1 to {MAX_ACTIVE_PROBES} requests"
+                ));
+            }
+            for r in &spec.requests {
+                if !r.path.starts_with('/') && !r.path.starts_with("{{path}}") {
+                    return Err(format!(
+                        "Request path '{}' must start with / or {{{{path}}}}",
+                        r.path
+                    ));
+                }
+                if too_long(&r.path) || r.body.as_deref().is_some_and(too_long) {
+                    return Err(format!(
+                        "Request paths and bodies are limited to {MAX_ACTIVE_VALUE_BYTES} bytes"
+                    ));
+                }
+                if let Some(m) = &r.method
+                    && (m.is_empty() || !m.bytes().all(|b| b.is_ascii_alphabetic()))
+                {
+                    return Err(format!("Invalid method '{m}'"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn default_medium() -> String {
@@ -64,6 +182,12 @@ pub struct TemplateEvalResult {
 }
 
 fn validate_template(tpl: &AuditTemplate) -> Result<(), String> {
+    if let Some(active) = &tpl.active {
+        validate_active(active)?;
+        if tpl.matchers.is_empty() {
+            return Err("An active check needs at least one matcher".into());
+        }
+    }
     let cond = tpl.condition.trim();
     if !cond.eq_ignore_ascii_case("and") && !cond.eq_ignore_ascii_case("or") {
         return Err(format!(
@@ -252,6 +376,12 @@ fn select_part<'a>(
             "Unsupported matcher part '{other}'; expected 'body', 'header', 'headers', or 'all'"
         )),
     }
+}
+
+/// Starter active check: a marker per insertion point that must come back in a debug block.
+#[must_use]
+pub fn sample_active_template_yaml() -> &'static str {
+    "id: reflected-debug-param\nname: Debug parameter reflects input\nseverity: low\ndescription: Each insertion point gets a marker; the check fires when it comes back inside a debug block.\ncondition: and\nactive:\n  scope: insertion_point\n  payloads:\n    - \"{{random}}\"\nmatchers:\n  - type: word\n    part: body\n    words:\n      - \"debug: {{random}}\"\n"
 }
 
 /// Built-in starter YAML template for operator customization.

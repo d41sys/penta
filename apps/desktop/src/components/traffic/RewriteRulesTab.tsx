@@ -1,8 +1,166 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { invokeNative } from "../../lib/ipc";
+import {
+  REWRITE_BUILTIN_VARIABLES,
+  type RewriteVariableRow,
+  validateRewriteVariables,
+} from "../../lib/rewriteVariables";
 import type { RewriteRuleItem } from "../../lib/types";
 import { AddIcon, TrashBinMinimalisticIcon } from "../PentaIcons";
 import { ProSelect } from "../ProSelect";
 import type { ShowNotice } from "./trafficShared";
+
+type VariableDraft = RewriteVariableRow & { key: number };
+
+/** Workspace variables usable as `{{name}}` in header values and regex replacements. */
+function RewriteVariablesSection({
+  showNotice,
+  onNamesChange,
+}: {
+  showNotice: ShowNotice;
+  onNamesChange: (names: string[]) => void;
+}) {
+  const [rows, setRows] = useState<VariableDraft[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const nextKey = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    void invokeNative<Record<string, string>>("get_rewrite_variables")
+      .then((vars) => {
+        if (!active || !vars) return;
+        setRows(
+          Object.entries(vars).map(([name, value]) => ({ key: nextKey.current++, name, value })),
+        );
+        onNamesChange(Object.keys(vars));
+      })
+      .catch((err) => {
+        if (active) setError(`Failed to load variables: ${String(err)}`);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onNamesChange]);
+
+  const edit = (next: VariableDraft[]) => {
+    setRows(next);
+    setDirty(true);
+    setError(null);
+  };
+
+  const handleSave = async () => {
+    const result = validateRewriteVariables(
+      rows.map((r) => ({ name: r.name.trim(), value: r.value })),
+    );
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    try {
+      await invokeNative("set_rewrite_variables", { variables: result.variables });
+      setDirty(false);
+      onNamesChange(Object.keys(result.variables));
+      showNotice(`Saved ${rows.length} rewrite variable${rows.length === 1 ? "" : "s"}.`, "info");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  return (
+    <section
+      aria-label="Rewrite variables"
+      style={{
+        padding: "var(--space-sm) var(--space-md)",
+        borderBottom: "1px solid var(--border-subtle)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-xs)",
+      }}
+    >
+      <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
+        <strong>Variables</strong>
+        <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
+          <button
+            type="button"
+            className="wb-btn wb-btn-xs"
+            onClick={() => edit([...rows, { key: nextKey.current++, name: "", value: "" }])}
+          >
+            <AddIcon size={13} />
+            Add variable
+          </button>
+          <button
+            type="button"
+            className="wb-btn wb-btn-xs wb-btn-primary"
+            disabled={!dirty}
+            onClick={() => void handleSave()}
+          >
+            Save variables
+          </button>
+        </div>
+      </div>
+      {rows.length > 0 && (
+        <table className="wb-table">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Value</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.key}>
+                <td>
+                  <input
+                    aria-label="Variable name"
+                    className="wb-input mono"
+                    style={{ width: "100%" }}
+                    value={row.name}
+                    placeholder="api_key"
+                    onChange={(e) =>
+                      edit(
+                        rows.map((r) => (r.key === row.key ? { ...r, name: e.target.value } : r)),
+                      )
+                    }
+                  />
+                </td>
+                <td>
+                  <input
+                    aria-label={`Value of ${row.name || "variable"}`}
+                    className="wb-input mono"
+                    style={{ width: "100%" }}
+                    value={row.value}
+                    onChange={(e) =>
+                      edit(
+                        rows.map((r) => (r.key === row.key ? { ...r, value: e.target.value } : r)),
+                      )
+                    }
+                  />
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                    aria-label={`Remove variable ${row.name}`}
+                    onClick={() => edit(rows.filter((r) => r.key !== row.key))}
+                  >
+                    <TrashBinMinimalisticIcon size={13} />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {error && (
+        <span role="alert" style={{ fontSize: "var(--text-2xs)", color: "var(--danger)" }}>
+          {error}
+        </span>
+      )}
+    </section>
+  );
+}
 
 /** Rule draft state, owned by InterceptPane so it survives switching sub-tabs. */
 export function useRewriteRuleForm() {
@@ -78,8 +236,14 @@ export function RewriteRulesTab({
     showNotice(`Saved rewrite rule "${ruleName.trim()}".`, "info");
   };
 
+  const [variableNames, setVariableNames] = useState<string[]>([]);
+  const placeholders = [...variableNames, ...REWRITE_BUILTIN_VARIABLES]
+    .map((n) => `{{${n}}}`)
+    .join(" ");
+
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
+      <RewriteVariablesSection showNotice={showNotice} onNamesChange={setVariableNames} />
       <div
         style={{
           padding: "var(--space-sm) var(--space-md)",
@@ -139,6 +303,17 @@ export function RewriteRulesTab({
           <AddIcon size={14} />
           Add
         </button>
+      </div>
+      <div
+        className="mono"
+        style={{
+          padding: "4px var(--space-md)",
+          borderBottom: "1px solid var(--border-subtle)",
+          fontSize: "var(--text-2xs)",
+          color: "var(--ink-muted)",
+        }}
+      >
+        Value / replacement placeholders: {placeholders}. Unknown names stay literal.
       </div>
 
       {rewriteRules.length === 0 ? (

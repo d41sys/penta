@@ -7,6 +7,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
+use super::traffic_filter::{ExchangeView, FilterExpr};
 use super::{
     MAX_QUERY_LIMIT, StoreError, TrafficRecord, TrafficTool, WorkspaceStore, clamp_query_limit,
     map_traffic_row, truncate_fts_body,
@@ -149,6 +150,8 @@ pub struct TrafficQueryFilter {
     /// Annotation colors to keep.
     pub colors: Vec<String>,
     pub has_note: bool,
+    /// Filter expression (see `traffic_filter`), applied after the other filters.
+    pub expression: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +280,13 @@ impl WorkspaceStore {
             }
             _ => None,
         };
+        let expression = match filter.expression.as_deref().map(str::trim) {
+            Some(src) if !src.is_empty() => Some(
+                FilterExpr::parse(src)
+                    .map_err(|e| StoreError::InvalidInput(format!("filter: {e}")))?,
+            ),
+            _ => None,
+        };
         let (where_sql, args) = filter_sql(filter);
         let direction = if sort.descending { "DESC" } else { "ASC" };
         let order_sql = format!("{} {direction}, t.id {direction}", sort.column.sql());
@@ -286,7 +296,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let Some((pattern, negate)) = search else {
+        if search.is_none() && expression.is_none() {
             let total: i64 = conn.query_row(
                 &format!("SELECT COUNT(*) {QUERY_FROM} {where_sql}"),
                 rusqlite::params_from_iter(args.iter()),
@@ -309,18 +319,44 @@ impl WorkspaceStore {
                 rows,
                 total: u64::try_from(total).unwrap_or(0),
             });
-        };
+        }
 
-        let ordered_ids = {
+        let ordered = {
             let mut stmt = conn.prepare(&format!(
-                "SELECT t.id {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
+                "SELECT t.id, t.method, t.host, t.path, t.scheme, t.status_code, t.response_length,
+                    t.mime_type, t.page_title, t.extension, t.tool, t.duration_ms, {HAS_PARAMS_SQL},
+                    COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
+                    COALESCE(a.tags_json, '')
+                 {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
             ))?;
-            stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| row.get(0))?
-                .collect::<Result<Vec<i64>, _>>()?
+            stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                Ok(RowFields {
+                    id: row.get(0)?,
+                    method: row.get(1)?,
+                    host: row.get(2)?,
+                    path: row.get(3)?,
+                    scheme: row.get(4)?,
+                    status: row.get(5)?,
+                    length: row.get(6)?,
+                    mime: row.get(7)?,
+                    title: row.get(8)?,
+                    ext: row.get(9)?,
+                    tool: row.get(10)?,
+                    duration: row.get(11)?,
+                    params: row.get::<_, i64>(12)? != 0,
+                    color: row.get(13)?,
+                    note: row.get(14)?,
+                    bookmarked: row.get::<_, i64>(15)? != 0,
+                    tags: row.get(16)?,
+                })
+            })?
+            .collect::<Result<Vec<RowFields>, _>>()?
         };
-        let candidates: HashSet<i64> = ordered_ids.iter().copied().collect();
-        let mut matched = HashSet::new();
-        {
+        let candidates: HashSet<i64> = ordered.iter().map(|r| r.id).collect();
+        let needs_text = expression.as_ref().is_some_and(FilterExpr::needs_text);
+        let mut search_hits = HashSet::new();
+        let mut texts: HashMap<i64, [String; 4]> = HashMap::new();
+        if search.is_some() || needs_text {
             let mut stmt = conn.prepare(
                 "SELECT traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text
                  FROM traffic_fts",
@@ -328,14 +364,60 @@ impl WorkspaceStore {
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
-                if candidates.contains(&id) && fts_row_matches(row, &pattern)? {
-                    matched.insert(id);
+                if !candidates.contains(&id) {
+                    continue;
+                }
+                if let Some((pattern, _)) = &search
+                    && fts_row_matches(row, pattern)?
+                {
+                    search_hits.insert(id);
+                }
+                if needs_text {
+                    let text = |i: usize| -> rusqlite::Result<String> {
+                        Ok(row.get::<_, Option<String>>(i)?.unwrap_or_default())
+                    };
+                    texts.insert(id, [text(4)?, text(5)?, text(6)?, text(7)?]);
                 }
             }
         }
-        let kept: Vec<i64> = ordered_ids
-            .into_iter()
-            .filter(|id| matched.contains(id) != negate)
+        let kept: Vec<i64> = ordered
+            .iter()
+            .filter(|r| {
+                search
+                    .as_ref()
+                    .is_none_or(|(_, negate)| search_hits.contains(&r.id) != *negate)
+            })
+            .filter(|r| {
+                expression.as_ref().is_none_or(|expr| {
+                    let [rh, sh, rb, sb] = texts.get(&r.id).map_or(EMPTY_TEXTS, |t| {
+                        [t[0].as_str(), t[1].as_str(), t[2].as_str(), t[3].as_str()]
+                    });
+                    expr.matches(&ExchangeView {
+                        id: r.id,
+                        method: &r.method,
+                        host: &r.host,
+                        path: &r.path,
+                        scheme: &r.scheme,
+                        status: r.status,
+                        length: r.length,
+                        mime: &r.mime,
+                        title: &r.title,
+                        ext: &r.ext,
+                        tool: &r.tool,
+                        duration: r.duration,
+                        params: r.params,
+                        color: &r.color,
+                        note: &r.note,
+                        bookmarked: r.bookmarked,
+                        tags: &r.tags,
+                        req_headers: rh,
+                        resp_headers: sh,
+                        req_body: rb,
+                        resp_body: sb,
+                    })
+                })
+            })
+            .map(|r| r.id)
             .collect();
         let page_ids: Vec<i64> = kept
             .iter()
@@ -359,6 +441,29 @@ impl WorkspaceStore {
             total: u64::try_from(kept.len()).unwrap_or(u64::MAX),
         })
     }
+}
+
+const EMPTY_TEXTS: [&str; 4] = ["", "", "", ""];
+
+/// Exchange columns a filter expression can read.
+struct RowFields {
+    id: i64,
+    method: String,
+    host: String,
+    path: String,
+    scheme: String,
+    status: i64,
+    length: Option<i64>,
+    mime: String,
+    title: String,
+    ext: String,
+    tool: String,
+    duration: Option<i64>,
+    params: bool,
+    color: String,
+    note: String,
+    bookmarked: bool,
+    tags: String,
 }
 
 fn map_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficQueryRow> {
@@ -1004,6 +1109,38 @@ mod tests {
         assert!(matches!(
             search("(unclosed", true, false, false),
             Err(StoreError::InvalidInput(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_expressions_combine_with_search_and_read_indexed_text() -> Result<(), StoreError> {
+        let store = seeded()?;
+        let run = |expression: &str, search: Option<&str>| {
+            query(
+                &store,
+                TrafficQueryFilter {
+                    expression: Some(expression.to_string()),
+                    search: search.map(|term| TrafficSearch {
+                        term: term.to_string(),
+                        ..TrafficSearch::default()
+                    }),
+                    ..TrafficQueryFilter::default()
+                },
+            )
+        };
+        assert_eq!(ids(&run(r#"host == "cdn.other""#, None)?), vec![4]);
+        assert_eq!(ids(&run(r"path matches /users\?id=\d+/", None)?), vec![3]);
+        assert_eq!(
+            ids(&run(r#"not host contains "shop.test""#, None)?),
+            vec![4]
+        );
+        assert_eq!(ids(&run("id < 5", Some("secret-token"))?), vec![2]);
+        assert_eq!(run(r#"req.headers contains "x-trace""#, None)?.total, 6);
+        assert_eq!(run(r#"resp.headers contains "x-trace""#, None)?.total, 0);
+        assert!(matches!(
+            run("stauts == 200", None),
+            Err(StoreError::InvalidInput(e)) if e.contains("unknown field")
         ));
         Ok(())
     }

@@ -12,6 +12,7 @@ import {
   progressPercent,
   registerApiScanMessageAction,
   registerDesyncScanMessageAction,
+  registerParamDiscoveryMessageAction,
   type ScanTaskSpec,
   type ScanTaskSummary,
   scanDraftProblem,
@@ -159,6 +160,37 @@ describe("request smuggling drafts", () => {
   });
 });
 
+describe("parameter discovery drafts", () => {
+  it("defaults to every location, the built-in list, batches of 48 and 3000 requests", () => {
+    expect(defaultSpec("param_discovery").params).toEqual({
+      query: true,
+      headers: true,
+      body: true,
+      extraWords: [],
+      batchSize: 48,
+      maxRequests: 3000,
+    });
+  });
+
+  it("needs selected requests, one location and batch/request limits in range", () => {
+    const empty = defaultSpec("param_discovery");
+    expect(scanDraftProblem(empty, 3)).toBe("Select requests to scan first.");
+    const selected = {
+      ...empty,
+      requests: [{ method: "GET", url: "https://a.test/", headers: {}, body: "" }],
+    };
+    expect(scanDraftProblem(selected, 0)).toBeNull();
+    const withParams = (patch: Partial<ScanTaskSpec["params"]>) =>
+      scanDraftProblem({ ...selected, params: { ...selected.params, ...patch } }, 0);
+    expect(withParams({ query: false, headers: false, body: false })).toMatch(/at least one/);
+    expect(withParams({ query: false, headers: false })).toBeNull();
+    expect(withParams({ batchSize: 0 })).toMatch(/batch size/);
+    expect(withParams({ batchSize: 129 })).toMatch(/batch size/);
+    expect(withParams({ maxRequests: 0 })).toMatch(/Max requests/);
+    expect(withParams({ maxRequests: Number.NaN })).toMatch(/Max requests/);
+  });
+});
+
 describe("browser crawl drafts", () => {
   it("defaults to 50 pages, depth 3, a 15 s page timeout, no clicking and DOM hooks on", () => {
     expect(defaultSpec("browser_crawl").browser).toEqual({
@@ -265,6 +297,30 @@ describe("request smuggling message action", () => {
     const draft = takePendingScanDraft();
     expect(draft?.kind).toBe("desync");
     expect(draft?.trafficIds).toEqual([5]);
+    expect(openScans).toHaveBeenCalledOnce();
+  });
+});
+
+describe("parameter discovery message action", () => {
+  let unregister: (() => void) | undefined;
+  afterEach(() => {
+    unregister?.();
+    takePendingScanDraft();
+  });
+
+  it("hands a traffic row to the Scans pane as a parameter discovery draft", async () => {
+    const openScans = vi.fn();
+    unregister = registerParamDiscoveryMessageAction(openScans);
+    const selection: MessageSelection = { ref: { kind: "traffic", id: 9 }, side: "request" };
+    const action = messageActionsFor(selection).find((a) => a.id === "param_discovery");
+    expect(action?.label).toBe("Guess hidden parameters…");
+    expect(messageActionsFor({ ...selection, analysisOnly: true })).not.toContainEqual(
+      expect.objectContaining({ id: "param_discovery" }),
+    );
+    await action?.run(selection, { url: "https://shop.test/search" });
+    const draft = takePendingScanDraft();
+    expect(draft?.kind).toBe("param_discovery");
+    expect(draft?.trafficIds).toEqual([9]);
     expect(openScans).toHaveBeenCalledOnce();
   });
 });

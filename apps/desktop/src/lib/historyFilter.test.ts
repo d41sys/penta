@@ -4,11 +4,15 @@ import {
   DEFAULT_HISTORY_COLUMNS,
   defaultHistoryFilter,
   deletePreset,
+  deleteSavedExpression,
   describeFilter,
+  filterExpressionError,
   loadPresets,
+  loadSavedExpressions,
   nextSort,
   normalizeColumns,
   parseExtensionList,
+  saveExpression,
   savePreset,
   type TrafficQueryRow,
   toNativeQuery,
@@ -86,6 +90,13 @@ describe("toNativeQuery", () => {
 
   it("sends no search when the term is empty", () => {
     expect(toNativeQuery(defaultHistoryFilter()).filter.search).toBeNull();
+  });
+
+  it("sends a trimmed expression, or null when blank", () => {
+    const query = (expression: string) =>
+      toNativeQuery({ ...defaultHistoryFilter(), expression }).filter.expression;
+    expect(query("  status >= 500 ")).toBe("status >= 500");
+    expect(query("   ")).toBeNull();
   });
 });
 
@@ -171,5 +182,40 @@ describe("filter presets", () => {
     });
     storage.setItem("penta.history.presets.shop", "{not json");
     expect(loadPresets(storage, "shop")).toEqual([]);
+  });
+});
+
+describe("filterExpressionError", () => {
+  it("extracts the expression error and ignores other failures", () => {
+    expect(filterExpressionError("filter: unknown field 'stauts' at column 1")).toBe(
+      "unknown field 'stauts' at column 1",
+    );
+    expect(filterExpressionError("database is locked")).toBeNull();
+    expect(filterExpressionError(null)).toBeNull();
+  });
+});
+
+describe("saved filter expressions", () => {
+  it("saves, replaces by name, keeps workspaces apart and deletes", () => {
+    const storage = memoryStorage();
+    let saved = saveExpression(storage, "shop", [], { name: "5xx", expression: "status >= 500" });
+    saved = saveExpression(storage, "shop", saved, { name: "5xx", expression: "status >= 501" });
+    expect(loadSavedExpressions(storage, "shop")).toEqual([
+      { name: "5xx", expression: "status >= 501" },
+    ]);
+    expect(loadSavedExpressions(storage, "other")).toEqual([]);
+    expect(deleteSavedExpression(storage, "shop", saved, "5xx")).toEqual([]);
+    expect(loadSavedExpressions(storage, "shop")).toEqual([]);
+  });
+
+  it("drops malformed stored entries", () => {
+    const storage = memoryStorage();
+    storage.setItem(
+      "penta.traffic.filterExpressions.shop",
+      JSON.stringify([{ name: "ok", expression: "id > 1" }, { name: "", expression: "x" }, 3]),
+    );
+    expect(loadSavedExpressions(storage, "shop")).toEqual([{ name: "ok", expression: "id > 1" }]);
+    storage.setItem("penta.traffic.filterExpressions.shop", "{bad");
+    expect(loadSavedExpressions(storage, "shop")).toEqual([]);
   });
 });

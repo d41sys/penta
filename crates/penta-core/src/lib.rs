@@ -11,7 +11,6 @@ pub mod export;
 pub mod fingerprint;
 pub mod graph;
 pub mod har;
-pub mod httpql;
 pub mod js_deobf;
 pub mod notify;
 pub mod re_llm_packet;
@@ -65,7 +64,6 @@ pub use graph::{
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
-pub use httpql::{HttpqlError, filter_traffic_httpql};
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,

@@ -21,7 +21,9 @@ use crate::static_re::{EvidenceKind, StaticTriageReport};
 
 mod ws_history;
 pub use ws_history::{NewWsConnection, WebSocketFrameRecord, WsConnectionRecord};
+mod traffic_filter;
 mod traffic_query;
+pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
     MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
     TrafficSort, TrafficSortColumn,

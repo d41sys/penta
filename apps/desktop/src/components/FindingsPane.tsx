@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { offerAgentAttachment } from "../lib/agentTasks";
+import {
+  type BenchRequestDraft,
+  benchDraftFrom,
+  getSampleActiveCheck,
+  isActiveTemplate,
+} from "../lib/extensions";
 import { findTraffic, invokeNative, isTauriRuntime, listTraffic } from "../lib/ipc";
 import {
   groupIssues,
@@ -17,7 +23,7 @@ import {
   triageLabel,
 } from "../lib/issues";
 import { trafficMessage } from "../lib/messageActions";
-import { buildTrafficUrl } from "../lib/rawHttp";
+import { buildTrafficUrl, parseHttpUrl } from "../lib/rawHttp";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -31,6 +37,7 @@ import type {
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
+import { ActiveCheckBench } from "./checks/ActiveCheckBench";
 import { IssueEvidence } from "./findings/IssueEvidence";
 import { IssueGroupRows } from "./findings/IssueGroupRows";
 import { useMessageActions } from "./MessageContextMenu";
@@ -235,6 +242,8 @@ export function FindingsPane({
   const [selectedTrafficId, setSelectedTrafficId] = useState<string>("");
   const [fetchedTraffic, setFetchedTraffic] = useState<TrafficEntry[]>([]);
   const [tplEvalResult, setTplEvalResult] = useState<TemplateEvalItem | null>(null);
+  const [tplBenchSeed, setTplBenchSeed] = useState<BenchRequestDraft | null>(null);
+  const tplActive = isActiveTemplate(tplYaml);
 
   const availableTraffic = trafficHistory ?? fetchedTraffic;
 
@@ -401,6 +410,16 @@ export function FindingsPane({
     setTplHeaders(formatted.headers);
     setTplSampleBody(formatted.bodyPreview);
     setTplRequestSummary(formatted.requestSummary);
+    setTplBenchSeed(
+      entry.requestRaw
+        ? { raw: entry.requestRaw, target: parseHttpUrl(buildTrafficUrl(entry))?.origin ?? "" }
+        : benchDraftFrom({
+            method: entry.method,
+            url: buildTrafficUrl(entry),
+            headers: entry.requestHeaders ?? {},
+            body: entry.requestBody ?? "",
+          }),
+    );
     setTplEvalResult(null);
   };
 
@@ -855,36 +874,56 @@ export function FindingsPane({
           >
             <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
               <strong style={{ fontSize: "var(--text-sm)" }}>
-                Declarative YAML Passive Audit Templates
+                Declarative YAML Audit Templates
               </strong>
               <div className="wb-toolbar-group">
                 <button
                   type="button"
                   className="wb-btn"
-                  onClick={async () => {
-                    try {
-                      const res = await invokeNative<TemplateEvalItem>("test_audit_template_cmd", {
-                        yamlText: tplYaml,
-                        statusCode: tplStatusCode,
-                        respHeaders: tplHeaders,
-                        respBody: tplSampleBody,
-                      });
-                      setTplEvalResult(
-                        res ?? {
-                          template_id: "exposed-debug-banner",
-                          name: "Debug Mode Indicator",
-                          severity: "medium",
-                          matched: tplSampleBody.includes("Werkzeug"),
-                          evidence: "Matched word Werkzeug Debugger",
-                        },
-                      );
-                    } catch (err) {
-                      setExportNotice(`Template error: ${String(err)}`);
-                    }
-                  }}
+                  onClick={() =>
+                    void getSampleActiveCheck().then(
+                      (yaml) => {
+                        setTplYaml(yaml);
+                        setTplEvalResult(null);
+                      },
+                      (err) => setExportNotice(String(err)),
+                    )
+                  }
                 >
-                  Test Template
+                  Insert active sample
                 </button>
+                {!tplActive && (
+                  <button
+                    type="button"
+                    className="wb-btn"
+                    onClick={async () => {
+                      try {
+                        const res = await invokeNative<TemplateEvalItem>(
+                          "test_audit_template_cmd",
+                          {
+                            yamlText: tplYaml,
+                            statusCode: tplStatusCode,
+                            respHeaders: tplHeaders,
+                            respBody: tplSampleBody,
+                          },
+                        );
+                        setTplEvalResult(
+                          res ?? {
+                            template_id: "exposed-debug-banner",
+                            name: "Debug Mode Indicator",
+                            severity: "medium",
+                            matched: tplSampleBody.includes("Werkzeug"),
+                            evidence: "Matched word Werkzeug Debugger",
+                          },
+                        );
+                      } catch (err) {
+                        setExportNotice(`Template error: ${String(err)}`);
+                      }
+                    }}
+                  >
+                    Test Template
+                  </button>
+                )}
                 <button
                   type="button"
                   className="wb-btn wb-btn-primary"
@@ -954,19 +993,25 @@ export function FindingsPane({
                     {tplRequestSummary} · {Object.keys(tplHeaders).length} header(s)
                   </div>
                 )}
-                <textarea
-                  aria-label="Sample HTTP response body for template test"
-                  className="wb-textarea mono"
-                  rows={5}
-                  value={tplSampleBody}
-                  onChange={(e) => setTplSampleBody(e.target.value)}
-                />
-                {tplEvalResult && (
-                  <RuneCallout
-                    tone={tplEvalResult.matched ? "warn" : "info"}
-                    title={`${tplEvalResult.template_id}: ${tplEvalResult.matched ? "MATCHED" : "NO MATCH"}`}
-                    description={tplEvalResult.evidence}
-                  />
+                {tplActive ? (
+                  <ActiveCheckBench yamlText={tplYaml} seed={tplBenchSeed} />
+                ) : (
+                  <>
+                    <textarea
+                      aria-label="Sample HTTP response body for template test"
+                      className="wb-textarea mono"
+                      rows={5}
+                      value={tplSampleBody}
+                      onChange={(e) => setTplSampleBody(e.target.value)}
+                    />
+                    {tplEvalResult && (
+                      <RuneCallout
+                        tone={tplEvalResult.matched ? "warn" : "info"}
+                        title={`${tplEvalResult.template_id}: ${tplEvalResult.matched ? "MATCHED" : "NO MATCH"}`}
+                        description={tplEvalResult.evidence}
+                      />
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -984,7 +1029,14 @@ export function FindingsPane({
                   {templates.map((t) => (
                     <tr key={t.id}>
                       <td className="mono">{t.id}</td>
-                      <td>{t.name}</td>
+                      <td>
+                        {t.name}{" "}
+                        {isActiveTemplate(t.yaml_text) && (
+                          <RuneBadge variant="accent" mono>
+                            Active
+                          </RuneBadge>
+                        )}
+                      </td>
                       <td>
                         <RuneBadge variant="warn" mono>
                           {t.severity}

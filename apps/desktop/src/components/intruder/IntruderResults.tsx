@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
+import { COLLABORATOR_INTERACTION_LIMIT, type CollaboratorSnapshot } from "../../lib/collaborator";
 import {
   filterRows,
   type GrepSettings,
   type IntruderRow,
   isFlagged,
+  oastHitCounts,
   type ResultSortKey,
   rowsToCsv,
   sortRows,
+  usesCollaboratorPayloads,
 } from "../../lib/intruder";
-import { findTraffic } from "../../lib/ipc";
+import { findTraffic, invokeNative, isTauriRuntime } from "../../lib/ipc";
 import { trafficMessage } from "../../lib/messageActions";
 import type { TrafficEntry } from "../../lib/types";
 import { useMessageActions } from "../MessageContextMenu";
@@ -23,6 +26,14 @@ const SORT_COLUMNS: Array<{ key: ResultSortKey; label: string }> = [
   { key: "length", label: "Length" },
   { key: "time", label: "Time" },
 ];
+
+const OAST_POLL_MS = 3_000;
+
+function pollCollaborator(): Promise<CollaboratorSnapshot | null> {
+  return invokeNative<CollaboratorSnapshot>("collaborator_poll", {
+    limit: COLLABORATOR_INTERACTION_LIMIT,
+  });
+}
 
 function downloadText(name: string, text: string, type: string) {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -41,10 +52,58 @@ export function IntruderResults({ rows, grep }: { rows: IntruderRow[]; grep: Gre
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [exchange, setExchange] = useState<TrafficEntry | null>(null);
+  const [collaborator, setCollaborator] = useState<CollaboratorSnapshot | null>(null);
+
+  // One poll learns which identifiers exist; keep polling only if this attack carries them.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    void pollCollaborator()
+      .then((next) => {
+        if (active && next) setCollaborator(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const identifiers = useMemo(
+    () => new Set(collaborator?.identifiers.map((row) => row.identifier)),
+    [collaborator?.identifiers],
+  );
+  const usesOast = useMemo(() => usesCollaboratorPayloads(rows, identifiers), [rows, identifiers]);
+
+  useEffect(() => {
+    if (!usesOast) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void pollCollaborator()
+        .then((next) => {
+          if (active && next) setCollaborator(next);
+        })
+        .catch(() => undefined);
+    }, OAST_POLL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [usesOast]);
+
+  const oastHits = useMemo(
+    () =>
+      usesOast && collaborator
+        ? oastHitCounts(rows, collaborator.interactions)
+        : new Map<number, number>(),
+    [usesOast, rows, collaborator],
+  );
+  const columns = usesOast
+    ? [...SORT_COLUMNS, { key: "oast" as const, label: "OAST" }]
+    : SORT_COLUMNS;
 
   const visible = useMemo(
-    () => sortRows(filterRows(rows, { text, onlyFlagged }), sortKey, descending),
-    [rows, text, onlyFlagged, sortKey, descending],
+    () => sortRows(filterRows(rows, { text, onlyFlagged }), sortKey, descending, oastHits),
+    [rows, text, onlyFlagged, sortKey, descending, oastHits],
   );
   const selectedRow = rows.find((row) => row.index === selected) ?? null;
   const trafficId = selectedRow?.traffic_id ?? null;
@@ -99,7 +158,7 @@ export function IntruderResults({ rows, grep }: { rows: IntruderRow[]; grep: Gre
           <table className="wb-table">
             <thead>
               <tr>
-                {SORT_COLUMNS.map((col) => (
+                {columns.map((col) => (
                   <th
                     key={col.key}
                     aria-sort={
@@ -147,6 +206,13 @@ export function IntruderResults({ rows, grep }: { rows: IntruderRow[]; grep: Gre
                     <td className="mono">{row.status_code ?? "ERR"}</td>
                     <td className="mono">{row.response_bytes}</td>
                     <td className="mono">{row.duration_ms}ms</td>
+                    {usesOast && (
+                      <td className="mono">
+                        {oastHits.get(row.index) ? (
+                          <RuneBadge variant="accent">{oastHits.get(row.index)}</RuneBadge>
+                        ) : null}
+                      </td>
+                    )}
                     <td>
                       {row.error ? (
                         <RuneBadge variant="danger">

@@ -12,7 +12,9 @@ import {
   type ProcessingRule,
   type ProcessingRuleKind,
 } from "../../lib/intruder";
+import { isTauriRuntime } from "../../lib/ipc";
 import { ProSelect } from "../ProSelect";
+import { CollaboratorGenerator } from "./CollaboratorGenerator";
 import { Check, LinesField, NumField, TextField } from "./fields";
 
 const SOURCE_LABELS: Record<PayloadSourceType, string> = {
@@ -244,6 +246,13 @@ function SourceFields({
             onChange={(items) => onChange({ ...source, items })}
             presets={presets}
           />
+          {isTauriRuntime() && (
+            <CollaboratorGenerator
+              onAdd={(lines) =>
+                onChange({ ...source, items: [...source.items.filter((i) => i !== ""), ...lines] })
+              }
+            />
+          )}
           <LinesField
             label="Payloads (one per line)"
             lines={source.items}

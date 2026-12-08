@@ -44,6 +44,8 @@ export type SinkId =
   | "authz"
   | "api_scan"
   | "desync_scan"
+  | "param_discovery"
+  | "jwt_attack"
   | "agent";
 
 export interface ResolvedMessage {

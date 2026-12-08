@@ -10,7 +10,8 @@ export type ScanKind =
   | "audit"
   | "discovery"
   | "api"
-  | "desync";
+  | "desync"
+  | "param_discovery";
 type ScanState =
   | "crawling"
   | "discovering"
@@ -31,7 +32,10 @@ export type CheckId =
   | "open_redirect"
   | "header_injection"
   | "xxe_file"
-  | "out_of_band";
+  | "out_of_band"
+  | "cache_poisoning"
+  /** Issue from an enabled active custom check; `AuditIssue.customId` names the template. */
+  | "custom";
 type InsertionKind = "query" | "form" | "json" | "xml" | "cookie" | "header" | "path_segment";
 
 export const CHECKS: Array<{ id: CheckId; label: string }> = [
@@ -46,6 +50,7 @@ export const CHECKS: Array<{ id: CheckId; label: string }> = [
   { id: "header_injection", label: "Response header injection" },
   { id: "xxe_file", label: "XML external entities" },
   { id: "out_of_band", label: "Out-of-band callbacks (needs OAST catcher)" },
+  { id: "cache_poisoning", label: "Web cache poisoning (unkeyed headers/params)" },
 ];
 
 interface AuditRequest {
@@ -97,6 +102,14 @@ export interface ScanTaskSpec {
     probeTeCl: boolean;
     probeCl0: boolean;
   };
+  params: {
+    query: boolean;
+    headers: boolean;
+    body: boolean;
+    extraWords: string[];
+    batchSize: number;
+    maxRequests: number;
+  };
   browser: {
     maxPages: number;
     maxDepth: number;
@@ -136,6 +149,8 @@ export interface AuditIssue {
   detail: string;
   traffic_ids: number[];
   finding_id: string | null;
+  /** Template id, for issues from custom checks (`check === "custom"`). */
+  customId?: string;
 }
 
 interface ScanLogLine {
@@ -154,6 +169,7 @@ export interface ScanTaskDetail {
   discovered: DiscoveredPath[];
   endpointFindings: EndpointFinding[];
   browser: BrowserCrawlReport | null;
+  params: DiscoveredParam[];
 }
 
 export interface BrowserCrawlReport {
@@ -197,6 +213,16 @@ export interface DiscoveredPath {
   traffic_id: number;
 }
 
+export interface DiscoveredParam {
+  method: string;
+  url: string;
+  location: "query" | "header" | "form" | "json";
+  name: string;
+  reason: "reflected" | "status" | "length";
+  detail: string;
+  trafficId: number;
+}
+
 export type ScanEvent =
   | { kind: "updated"; task: ScanTaskSummary }
   | { kind: "issue"; task_id: number; issue: AuditIssue }
@@ -234,6 +260,14 @@ export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
       activeAudit: false,
     },
     desync: { timeoutMs: 8_000, probeClTe: true, probeTeCl: true, probeCl0: true },
+    params: {
+      query: true,
+      headers: true,
+      body: true,
+      extraWords: [],
+      batchSize: 48,
+      maxRequests: 3_000,
+    },
     browser: {
       maxPages: 50,
       maxDepth: 3,
@@ -262,6 +296,16 @@ export function scanDraftProblem(spec: ScanTaskSpec, seedCount: number): string 
     if (!(spec.desync.timeoutMs >= 1_000)) return "The timeout must be at least 1000 ms.";
     const { probeClTe, probeTeCl, probeCl0 } = spec.desync;
     return probeClTe || probeTeCl || probeCl0 ? null : "Pick at least one probe.";
+  }
+  if (spec.kind === "param_discovery") {
+    if (selected === 0) return "Select requests to scan first.";
+    const { query, headers, body, batchSize, maxRequests } = spec.params;
+    if (!(query || headers || body)) return "Pick at least one place to guess parameters in.";
+    if (!(batchSize >= 1 && batchSize <= 128)) return "The batch size must be between 1 and 128.";
+    if (!(maxRequests >= 1 && maxRequests <= 20_000)) {
+      return "Max requests must be between 1 and 20000.";
+    }
+    return null;
   }
   return seedCount > 0 ? null : "Add at least one http(s) URL.";
 }
@@ -462,6 +506,23 @@ export function registerDesyncScanMessageAction(openScans: () => void): () => vo
     run: (selection, message) => {
       const draft = defaultSpec("desync");
       draft.name = `Smuggling ${message.url}`;
+      seedSelection(draft, selection, message.request);
+      offerDraft(draft);
+      openScans();
+    },
+  });
+}
+
+/** "Guess hidden parameters": opens the Scans pane with a parameter discovery draft. */
+export function registerParamDiscoveryMessageAction(openScans: () => void): () => void {
+  return registerMessageAction({
+    id: "param_discovery",
+    label: "Guess hidden parameters…",
+    group: "send",
+    accepts: acceptsRequest,
+    run: (selection, message) => {
+      const draft = defaultSpec("param_discovery");
+      draft.name = `Parameters ${message.url}`;
       seedSelection(draft, selection, message.request);
       offerDraft(draft);
       openScans();

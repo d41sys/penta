@@ -1,8 +1,14 @@
 //! Compiled HTTP match & rewrite rule engine with per-exchange execution traces.
+//!
+//! Header values and regex replacements may use `{{name}}` variables: workspace variables set by
+//! the operator, and built-ins computed per exchange: `{{timestamp}}` (Unix seconds),
+//! `{{timestamp_ms}}`, `{{uuid}}` (random v4), `{{random}}` (16 hex chars). Unknown names stay
+//! as written.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use penta_core::WorkspaceStore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -221,16 +227,147 @@ impl CompiledRule {
     }
 }
 
+/// Workspace KV key of the operator's rewrite variables (JSON object).
+pub const REWRITE_VARIABLES_KV: &str = "rewrite_variables_json";
+const MAX_VARIABLES: usize = 200;
+const MAX_VARIABLE_VALUE_BYTES: usize = 8 * 1024;
+const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
+
+/// Check names (`[A-Za-z_][A-Za-z0-9_]*`, at most 64, not a built-in), count and value sizes.
+pub fn validate_rewrite_variables(vars: &BTreeMap<String, String>) -> Result<(), String> {
+    if vars.len() > MAX_VARIABLES {
+        return Err(format!("At most {MAX_VARIABLES} variables"));
+    }
+    for (name, value) in vars {
+        let mut chars = name.chars();
+        let valid = name.len() <= 64
+            && chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!(
+                "Variable name '{name}' must be letters, digits and _, starting with a letter or _"
+            ));
+        }
+        if BUILTIN_VARIABLES.contains(&name.as_str()) {
+            return Err(format!("'{name}' is a built-in variable"));
+        }
+        if value.len() > MAX_VARIABLE_VALUE_BYTES {
+            return Err(format!(
+                "Variable '{name}' is longer than {MAX_VARIABLE_VALUE_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn load_rewrite_variables(store: &WorkspaceStore) -> BTreeMap<String, String> {
+    store
+        .get_kv(REWRITE_VARIABLES_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_rewrite_variables(
+    store: &WorkspaceStore,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_rewrite_variables(vars)?;
+    let raw = serde_json::to_string(vars).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    store
+        .set_kv(REWRITE_VARIABLES_KV, &raw, now)
+        .map_err(|e| e.to_string())
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0_u8; N];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut out);
+    out
+}
+
+/// Replace `{{name}}` with workspace or built-in values. With `escape_dollar`, substituted
+/// values have `$` doubled so a regex replacement treats them literally.
+fn expand(template: &str, vars: &BTreeMap<String, String>, escape_dollar: bool) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let value = match name {
+            "timestamp" => Some(now.as_secs().to_string()),
+            "timestamp_ms" => Some(now.as_millis().to_string()),
+            "uuid" => {
+                let mut b = random_bytes::<16>();
+                b[6] = (b[6] & 0x0f) | 0x40;
+                b[8] = (b[8] & 0x3f) | 0x80;
+                let h = hex::encode(b);
+                Some(format!(
+                    "{}-{}-{}-{}-{}",
+                    &h[..8],
+                    &h[8..12],
+                    &h[12..16],
+                    &h[16..20],
+                    &h[20..]
+                ))
+            }
+            "random" => Some(hex::encode(random_bytes::<8>())),
+            other => vars.get(other).cloned(),
+        };
+        match value {
+            Some(v) if escape_dollar => out.push_str(&v.replace('$', "$$")),
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Thread-safe compiled rewrite engine shared by the proxy server and Desktop/CLI controllers.
 #[derive(Debug, Clone, Default)]
 pub struct RewriteEngine {
     rules: Arc<RwLock<Vec<CompiledRule>>>,
+    variables: Arc<RwLock<BTreeMap<String, String>>>,
 }
 
 impl RewriteEngine {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replace the workspace variables used by `{{name}}` placeholders.
+    pub fn set_variables(&self, vars: BTreeMap<String, String>) {
+        *self
+            .variables
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = vars;
+    }
+
+    fn variables(&self) -> BTreeMap<String, String> {
+        self.variables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn upsert_rule(&self, rule: RewriteRule) -> Result<(), RewriteError> {
@@ -285,12 +422,13 @@ impl RewriteEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut trace = Vec::new();
+        let vars = self.variables();
         for rule in &rules {
             if !rule.matches(RewritePhase::Request, method, host, path, None) {
                 continue;
             }
             for action in &rule.actions {
-                if let Some(desc) = apply_action(action, path, headers, body, None) {
+                if let Some(desc) = apply_action(action, &vars, path, headers, body, None) {
                     trace.push(RewriteTraceEntry {
                         rule_id: rule.raw.id.clone(),
                         rule_name: rule.raw.name.clone(),
@@ -319,6 +457,7 @@ impl RewriteEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut trace = Vec::new();
+        let vars = self.variables();
         let mut dummy_path = path.to_string();
         for rule in &rules {
             if !rule.matches(RewritePhase::Response, method, host, path, Some(*status)) {
@@ -326,7 +465,7 @@ impl RewriteEngine {
             }
             for action in &rule.actions {
                 if let Some(desc) =
-                    apply_action(action, &mut dummy_path, headers, body, Some(status))
+                    apply_action(action, &vars, &mut dummy_path, headers, body, Some(status))
                 {
                     trace.push(RewriteTraceEntry {
                         rule_id: rule.raw.id.clone(),
@@ -343,6 +482,7 @@ impl RewriteEngine {
 
 fn apply_action(
     action: &CompiledAction,
+    vars: &BTreeMap<String, String>,
     path: &mut String,
     headers: &mut BTreeMap<String, String>,
     body: &mut Vec<u8>,
@@ -350,6 +490,7 @@ fn apply_action(
 ) -> Option<String> {
     match action {
         CompiledAction::SetHeader { name, value } => {
+            let value = &expand(value, vars, false);
             if !is_valid_header_name(name) || !is_valid_header_value(value) {
                 return None;
             }
@@ -378,6 +519,7 @@ fn apply_action(
             removed.then(|| format!("removed header {name}"))
         }
         CompiledAction::ReplacePathRegex { regex, replacement } => {
+            let replacement = expand(replacement, vars, true);
             let updated = regex.replace_all(path, replacement.as_str());
             if updated.as_ref() != path.as_str() {
                 *path = updated.into_owned();
@@ -388,6 +530,7 @@ fn apply_action(
         }
         CompiledAction::ReplaceBodyRegex { regex, replacement } => {
             if let Ok(text) = std::str::from_utf8(body) {
+                let replacement = expand(replacement, vars, true);
                 let updated = regex.replace_all(text, replacement.as_str());
                 if updated.as_ref() != text {
                     *body = updated.into_owned().into_bytes();
@@ -486,6 +629,56 @@ mod tests {
                 value: value.to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn variables_expand_in_headers_and_replacements() -> Result<(), RewriteError> {
+        let engine = RewriteEngine::new();
+        engine.set_variables(BTreeMap::from([
+            ("token".to_string(), "abc$1".to_string()),
+            ("evil".to_string(), "x\r\ny".to_string()),
+        ]));
+        engine.upsert_rule(set_header_rule("h", "Authorization", "Bearer {{token}}"))?;
+        engine.upsert_rule(set_header_rule("u", "X-Request-Id", "{{uuid}}"))?;
+        engine.upsert_rule(set_header_rule("t", "X-Ts", "{{timestamp}} {{missing}}"))?;
+        engine.upsert_rule(set_header_rule("e", "X-Evil", "{{evil}}"))?;
+        engine.upsert_rule(RewriteRule {
+            actions: vec![RewriteAction::ReplaceBodyRegex {
+                pattern: "(user)=\\w+".to_string(),
+                replacement: "$1={{token}}".to_string(),
+            }],
+            ..set_header_rule("b", "X", "y")
+        })?;
+        let mut path = "/".to_string();
+        let mut headers = BTreeMap::new();
+        let mut body = b"user=bob".to_vec();
+        engine.apply_request("POST", "h", &mut path, &mut headers, &mut body);
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer abc$1")
+        );
+        let id = headers.get("X-Request-Id").cloned().unwrap_or_default();
+        assert_eq!((id.len(), &id[14..15]), (36, "4"), "{id}");
+        let ts = headers.get("X-Ts").cloned().unwrap_or_default();
+        assert!(ts.ends_with(" {{missing}}") && ts.len() > 12, "{ts}");
+        assert!(
+            !headers.contains_key("X-Evil"),
+            "a CR/LF variable must not inject a header"
+        );
+        assert_eq!(
+            body, b"user=abc$1",
+            "variable $ is literal, $1 still expands"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variable_names_are_validated() {
+        let vars = |k: &str| BTreeMap::from([(k.to_string(), "v".to_string())]);
+        assert!(validate_rewrite_variables(&vars("api_key2")).is_ok());
+        assert!(validate_rewrite_variables(&vars("2x")).is_err());
+        assert!(validate_rewrite_variables(&vars("a-b")).is_err());
+        assert!(validate_rewrite_variables(&vars("uuid")).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@ import {
   DEFAULT_SORT,
   defaultHistoryFilter,
   FILTER_TOOLS,
+  filterExpressionError,
   HISTORY_COLUMNS,
   loadColumns,
   normalizeColumns,
@@ -17,6 +18,7 @@ import { findTraffic } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
 import type { TrafficExchangeItem, TrafficTool } from "../lib/types";
 import { MessageMenuButton } from "./MessageContextMenu";
+import { FilterExpressionBar } from "./traffic/FilterExpressionBar";
 import { HttpMessageView, type InspectorMode } from "./traffic/HttpMessageView";
 import { TrafficGrid, useTrafficQuery } from "./traffic/TrafficGrid";
 
@@ -27,8 +29,16 @@ function readStorage(): Storage | null {
 }
 
 /** Every request from every tool as it is recorded, newest first. */
-export function LoggerPane({ isTabActive }: { isTabActive: boolean }) {
+export function LoggerPane({
+  isTabActive,
+  workspaceName = "",
+}: {
+  isTabActive: boolean;
+  /** Saved filter expressions are kept per workspace. */
+  workspaceName?: string;
+}) {
   const [tools, setTools] = useState<TrafficTool[]>([]);
+  const [expression, setExpression] = useState("");
   const [sort, setSort] = useState<TrafficSort>(DEFAULT_SORT);
   const [columns, setColumns] = useState<SortColumn[]>(() =>
     loadColumns(readStorage(), "logger", DEFAULT_LOGGER_COLUMNS),
@@ -40,8 +50,13 @@ export function LoggerPane({ isTabActive }: { isTabActive: boolean }) {
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
 
-  const query = useMemo(() => toNativeQuery({ ...defaultHistoryFilter(), tools }), [tools]);
+  const query = useMemo(
+    () => toNativeQuery({ ...defaultHistoryFilter(), tools, expression }),
+    [tools, expression],
+  );
   const { rows, total, error, loadMore } = useTrafficQuery(query, sort, NO_ROWS);
+  const expressionError = filterExpressionError(error);
+  const queryError = expressionError ? null : error;
   const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
   const selectedRowId = selectedRow?.record.id ?? null;
 
@@ -118,6 +133,12 @@ export function LoggerPane({ isTabActive }: { isTabActive: boolean }) {
         >
           {rows.length} / {total}
         </span>
+        <FilterExpressionBar
+          value={expression}
+          onApply={setExpression}
+          error={expressionError}
+          workspaceName={workspaceName}
+        />
         {showColumns && (
           <fieldset
             className="wb-toolbar-group"
@@ -147,13 +168,17 @@ export function LoggerPane({ isTabActive }: { isTabActive: boolean }) {
         )}
       </div>
 
-      {(error || detailError) && (
+      {(queryError || detailError) && (
         <div className="wb-empty" role="alert" style={{ flex: "none", padding: "6px" }}>
-          <span>{error ? `Traffic query failed: ${error}` : detailError}</span>
+          <span>{queryError ? `Traffic query failed: ${queryError}` : detailError}</span>
         </div>
       )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && (expression || tools.length > 0) ? (
+        <div className="wb-empty">
+          <strong>No requests match the filter</strong>
+        </div>
+      ) : rows.length === 0 ? (
         <div className="wb-empty">
           <strong>No requests logged yet</strong>
           <span>
