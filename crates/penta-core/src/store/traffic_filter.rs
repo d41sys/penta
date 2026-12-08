@@ -346,7 +346,8 @@ fn compare(actual: &FieldValue<'_>, op: Op, value: &Value) -> bool {
 enum Token {
     Ident(String),
     Str(String),
-    Num(f64),
+    /// Parsed value plus the literal as written, used when compared as text.
+    Num(f64, String),
     Regex(String, String),
     Op(&'static str),
     LParen,
@@ -358,7 +359,7 @@ impl Token {
         match self {
             Self::Ident(s) => format!("'{s}'"),
             Self::Str(s) => format!("\"{s}\""),
-            Self::Num(n) => n.to_string(),
+            Self::Num(_, raw) => raw.clone(),
             Self::Regex(r, _) => format!("/{r}/"),
             Self::Op(o) => format!("'{o}'"),
             Self::LParen => "'('".into(),
@@ -476,7 +477,10 @@ fn tokenize(src: &str) -> Result<Vec<(Token, usize)>, String> {
             }
             let word: String = chars[start..i].iter().collect();
             out.push((
-                word.parse::<f64>().map_or(Token::Str(word), Token::Num),
+                match word.parse::<f64>() {
+                    Ok(n) => Token::Num(n, word),
+                    Err(_) => Token::Str(word),
+                },
                 col,
             ));
             continue;
@@ -511,7 +515,7 @@ fn tokenize(src: &str) -> Result<Vec<(Token, usize)>, String> {
             let n = text
                 .parse::<f64>()
                 .map_err(|_| format!("bad number '{text}' at column {col}"))?;
-            out.push((Token::Num(n), col));
+            out.push((Token::Num(n, text), col));
             continue;
         }
         if c.is_alphanumeric() || c == '_' {
@@ -686,12 +690,13 @@ impl Parser {
                 })?)
             }
             Token::Str(s) => Value::Text(s),
-            Token::Num(n) if field.numeric() => Value::Number(n),
-            Token::Num(n) if field.boolean() => Value::Bool(
-                bool_word(&n.to_string())
-                    .ok_or_else(|| format!("expected true or false at column {col}, found {n}"))?,
-            ),
-            Token::Num(n) => Value::Text(n.to_string()),
+            Token::Num(n, _) if field.numeric() => Value::Number(n),
+            Token::Num(_, raw) if field.boolean() => {
+                Value::Bool(bool_word(&raw).ok_or_else(|| {
+                    format!("expected true or false at column {col}, found {raw}")
+                })?)
+            }
+            Token::Num(_, raw) => Value::Text(raw),
             other => {
                 return Err(format!(
                     "expected a value at column {col}, found {}",
@@ -800,6 +805,16 @@ mod tests {
         assert!(eval_src("replay and idor")?);
         assert!(eval_src(r#""LOGIN" or nothing"#)?);
         assert!(!eval_src("nothing")?);
+        // Numbers compared as text keep their literal form: "1.10" must not become "1.1".
+        let lib = ExchangeView {
+            path: "/static/lib-1.1.js",
+            note: "id 007",
+            ..ExchangeView::default()
+        };
+        assert!(!FilterExpr::parse("path contains 1.10")?.matches(&lib));
+        assert!(FilterExpr::parse("path contains 1.1")?.matches(&lib));
+        assert!(FilterExpr::parse("note = 007")?.matches(&lib));
+        assert!(!FilterExpr::parse("note = 7.0")?.matches(&lib));
         Ok(())
     }
 

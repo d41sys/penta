@@ -1366,11 +1366,16 @@ async fn cache_poisoning(
     if !req.method.eq_ignore_ascii_case("GET") {
         return None;
     }
+    // Fresh cache keys and tokens per run, so a response cached by an earlier run cannot
+    // confirm this one.
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let busted = |tag: &str, extra: Option<(&str, &str)>| -> Option<String> {
         let mut url = Url::parse(&req.url).ok()?;
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("pntcb", &canary(&format!("cb{}{tag}", req.url)));
+            pairs.append_pair("pntcb", &canary(&format!("cb{run}{}{tag}", req.url)));
             if let Some((k, v)) = extra {
                 pairs.append_pair(k, v);
             }
@@ -1383,7 +1388,7 @@ async fn cache_poisoning(
         .collect();
     candidates.extend(UNKEYED_PARAMS.iter().map(|p| (InsertionKind::Query, *p)));
     for (kind, name) in candidates {
-        let token = canary(&format!("cp{}{name}", req.url));
+        let token = canary(&format!("cp{run}{}{name}", req.url));
         let host = format!("{token}.example");
         let mut poisoned = req.clone();
         let (value, clean_url) = match kind {

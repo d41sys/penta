@@ -3,7 +3,8 @@
 //! Libraries and versions are read from script file names and CDN paths (`jquery-1.8.3.min.js`,
 //! `/ajax/libs/jquery/1.8.3/`, `lodash@4.17.4`), from `<script src>` URLs in HTML, and from the
 //! license banners libraries ship in their builds. Versions are checked against a small built-in
-//! advisory list (Penta-authored from public CVE records).
+//! advisory list (Penta-authored from public CVE records; affected ranges cross-checked against
+//! NVD and the retire.js repository).
 
 use std::cmp::Ordering;
 use std::sync::LazyLock;
@@ -51,7 +52,15 @@ const ADVISORIES: &[Advisory] = &[
         id: "CVE-2015-9251",
         severity: "medium",
         summary: "XSS: cross-domain ajax responses with a text/javascript type are executed",
-        introduced: "0",
+        introduced: "1.4.0",
+        fixed: "1.12.0",
+    },
+    Advisory {
+        library: "jquery",
+        id: "CVE-2015-9251",
+        severity: "medium",
+        summary: "XSS: cross-domain ajax responses with a text/javascript type are executed",
+        introduced: "1.12.3",
         fixed: "3.0.0",
     },
     Advisory {
@@ -59,7 +68,7 @@ const ADVISORIES: &[Advisory] = &[
         id: "CVE-2019-11358",
         severity: "medium",
         summary: "Prototype pollution in jQuery.extend(true, ...)",
-        introduced: "0",
+        introduced: "1.1.4",
         fixed: "3.4.0",
     },
     Advisory {
@@ -144,10 +153,26 @@ const ADVISORIES: &[Advisory] = &[
     },
     Advisory {
         library: "bootstrap",
+        id: "CVE-2018-14040",
+        severity: "medium",
+        summary: "XSS in the data-parent attribute of collapse",
+        introduced: "4.0.0",
+        fixed: "4.1.2",
+    },
+    Advisory {
+        library: "bootstrap",
+        id: "CVE-2018-14042",
+        severity: "medium",
+        summary: "XSS in the data-container attribute of tooltip",
+        introduced: "4.0.0",
+        fixed: "4.1.2",
+    },
+    Advisory {
+        library: "bootstrap",
         id: "CVE-2019-8331",
         severity: "medium",
         summary: "XSS in the tooltip and popover data-template attribute",
-        introduced: "0",
+        introduced: "3.0.0",
         fixed: "3.4.1",
     },
     Advisory {
@@ -171,7 +196,7 @@ const ADVISORIES: &[Advisory] = &[
         id: "CVE-2020-8203",
         severity: "high",
         summary: "Prototype pollution in zipObjectDeep",
-        introduced: "0",
+        introduced: "3.7.0",
         fixed: "4.17.19",
     },
     Advisory {
@@ -188,6 +213,14 @@ const ADVISORIES: &[Advisory] = &[
         severity: "high",
         summary: "Prototype pollution leading to remote code execution in templates",
         introduced: "0",
+        fixed: "3.0.8",
+    },
+    Advisory {
+        library: "handlebars",
+        id: "CVE-2019-19919",
+        severity: "high",
+        summary: "Prototype pollution leading to remote code execution in templates",
+        introduced: "4.0.0",
         fixed: "4.3.0",
     },
     Advisory {
@@ -201,7 +234,7 @@ const ADVISORIES: &[Advisory] = &[
     Advisory {
         library: "moment",
         id: "CVE-2017-18214",
-        severity: "medium",
+        severity: "high",
         summary: "Regular expression denial of service when parsing dates",
         introduced: "0",
         fixed: "2.19.3",
@@ -209,7 +242,7 @@ const ADVISORIES: &[Advisory] = &[
     Advisory {
         library: "moment",
         id: "CVE-2022-24785",
-        severity: "medium",
+        severity: "high",
         summary: "Path traversal in locale loading with user-supplied locale names",
         introduced: "1.0.1",
         fixed: "2.29.2",
@@ -469,6 +502,17 @@ mod tests {
         assert!(ids("bootstrap", "3.4.1").is_empty());
         assert!(ids("bootstrap", "4.3.1").is_empty());
         assert_eq!(ids("lodash", "4.17.20"), ["CVE-2021-23337"]);
+        assert_eq!(
+            ids("jquery", "1.12.1"),
+            ["CVE-2019-11358", "CVE-2020-11022", "CVE-2020-11023"],
+            "CVE-2015-9251 was fixed in 1.12.0 and came back in 1.12.3"
+        );
+        assert!(
+            ids("handlebars", "3.0.8")
+                .iter()
+                .all(|id| *id != "CVE-2019-19919")
+        );
+        assert_eq!(ids("bootstrap", "4.1.1").len(), 3);
         assert!(
             ids("underscore", "1.3.1").is_empty(),
             "before the introduced version"
