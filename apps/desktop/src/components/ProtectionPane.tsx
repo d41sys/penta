@@ -7,11 +7,12 @@ import type {
   SecretScanHit,
 } from "../lib/types";
 import { LockKeyholeIcon, PlayIcon, ShieldCheckIcon, ShieldWarningIcon } from "./PentaIcons";
+import { PostureReviewPane } from "./PostureReviewPane";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
 
-type ProtectTab = "scanner" | "honeytokens" | "remediation";
+type ProtectTab = "scanner" | "honeytokens" | "remediation" | "posture";
 
 interface Props {
   initialTab?: ProtectTab;
@@ -189,11 +190,18 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
           >
             Living Remediation
           </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${tab === "posture" ? "active" : ""}`}
+            onClick={() => setTab("posture")}
+          >
+            Posture Review
+          </button>
         </SlidingSeg>
       </div>
 
       <div className="wb-scroll wb-panel-body">
-        {!inNativeRuntime && (
+        {!inNativeRuntime && tab !== "posture" && (
           <RuneCallout
             tone="warn"
             title="Browser preview mode"
@@ -209,6 +217,8 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
             onDismiss={() => setErrorMessage(null)}
           />
         )}
+
+        {tab === "posture" && <PostureReviewPane />}
 
         {tab === "scanner" && (
           <div className="wb-stack">

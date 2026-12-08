@@ -61,7 +61,7 @@ export const PANE_CATALOG: Array<{
   {
     kind: "protect",
     title: "Protect & Vault",
-    desc: "Infisical-class secret/PII gate, export redaction, honeytokens & remediation",
+    desc: "Posture review, secret/PII gate, export redaction, honeytokens & remediation",
   },
   {
     kind: "dashboard",
