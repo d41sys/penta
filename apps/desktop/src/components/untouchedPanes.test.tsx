@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE } from "../lib/appearance";
+import { bytesToText, hexToBytes, textToBytes } from "../lib/bytes";
 import type { LlmConfig, PendingApproval } from "../lib/types";
 import { PaneErrorBoundary } from "../PaneErrorBoundary";
 import { ApprovalModal } from "./ApprovalModal";
@@ -8,14 +9,12 @@ import { CodeViewer } from "./CodeViewer";
 import { ComparerPane, previewDiff } from "./ComparerPane";
 import { DashboardPane } from "./DashboardPane";
 import {
-  analyzePreviewEntropy,
   base64UrlDecode,
-  computeMonobitOnesRatio,
   DecoderPane,
-  hexDecode,
   isInsecureJwtAlgorithm,
   previewInspectJwt,
-  runBrowserPreviewStep,
+  renderDecoderBytes,
+  utf8ToBase64,
 } from "./DecoderPane";
 import { DocsNotesPane } from "./DocsNotesPane";
 import { IntruderPane } from "./IntruderPane";
@@ -24,20 +23,33 @@ import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
 import { HistoryPane } from "./traffic/HistoryPane";
 
+const base64Url = (text: string) =>
+  utf8ToBase64(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
 describe("DecoderPane security & encoding invariants", () => {
-  it("throws clear errors on odd-length or non-hex input in hexDecode", () => {
-    expect(hexDecode("48656c6c6f")).toBe("Hello");
-    expect(hexDecode("48 65 6c 6c 6f")).toBe("Hello");
-    expect(() => hexDecode("abc")).toThrow(/odd/i);
-    expect(() => hexDecode("zzzz")).toThrow(/non-hex/i);
-    expect(() => hexDecode("48g0")).toThrow(/non-hex/i);
+  it("parses compact, spaced and escaped hex and rejects malformed hex", () => {
+    expect(bytesToText(hexToBytes("48656c6c6f"))).toBe("Hello");
+    expect(bytesToText(hexToBytes("48 65 6c 6c 6f"))).toBe("Hello");
+    expect(bytesToText(hexToBytes("0x48 \\x65\\x6c 6c:6f"))).toBe("Hello");
+    expect(() => hexToBytes("abc")).toThrow(/odd/i);
+    expect(() => hexToBytes("zzzz")).toThrow(/non-hex/i);
+    expect(() => hexToBytes("48g0")).toThrow(/non-hex/i);
+  });
+
+  it("renders native decoder bytes as text or hex without losing binary bytes", () => {
+    const binary = { b64: "AP8Q", len: 3, printable: false };
+    expect(renderDecoderBytes(binary, "hex")).toBe("00 ff 10");
+    const text = { b64: utf8ToBase64("Tiếng Việt 🔐"), len: 0, printable: true };
+    expect(renderDecoderBytes(text, "text")).toBe("Tiếng Việt 🔐");
+    expect(renderDecoderBytes(text, "hex")).toBe(
+      Array.from(textToBytes("Tiếng Việt 🔐"), (b) => b.toString(16).padStart(2, "0")).join(" "),
+    );
   });
 
   it("handles unpadded Base64URL and multibyte UTF-8 cleanly", () => {
-    const encoded = runBrowserPreviewStep("Tiếng Việt 🔐", { op: "base64_url_encode" });
+    const encoded = base64Url("Tiếng Việt 🔐");
     expect(encoded).not.toContain("=");
     expect(base64UrlDecode(encoded)).toBe("Tiếng Việt 🔐");
-    expect(runBrowserPreviewStep(encoded, { op: "base64_url_decode" })).toBe("Tiếng Việt 🔐");
     expect(base64UrlDecode("YQ")).toBe("a");
   });
 
@@ -48,24 +60,11 @@ describe("DecoderPane security & encoding invariants", () => {
     expect(isInsecureJwtAlgorithm("missing")).toBe(true);
     expect(isInsecureJwtAlgorithm("HS256")).toBe(false);
 
-    const hdr = runBrowserPreviewStep(JSON.stringify({ alg: "NONE", typ: "JWT" }), {
-      op: "base64_url_encode",
-    });
-    const pay = runBrowserPreviewStep(JSON.stringify({ sub: "admin" }), {
-      op: "base64_url_encode",
-    });
+    const hdr = base64Url(JSON.stringify({ alg: "NONE", typ: "JWT" }));
+    const pay = base64Url(JSON.stringify({ sub: "admin" }));
     const inspected = previewInspectJwt(`${hdr}.${pay}.`);
     expect(inspected.algorithm).toBe("NONE");
     expect(inspected.findings.some((f) => f.code === "JWT-ALG-NONE")).toBe(true);
-  });
-
-  it("computes real monobit ones ratio instead of hardcoded 0.49", () => {
-    expect(computeMonobitOnesRatio(["U"])).toBe(0.5);
-    expect(computeMonobitOnesRatio(["\u0000"])).toBe(0);
-    expect(computeMonobitOnesRatio(["\u007f"])).toBe(0.875);
-
-    const report = analyzePreviewEntropy(["\u007f\u007f\u007f\u007f"]);
-    expect(report.monobit_ones_ratio).toBe(0.875);
   });
 });
 

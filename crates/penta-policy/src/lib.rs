@@ -30,7 +30,10 @@ pub use sandbox::{
     SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
     render_macos_seatbelt_profile, run_sandboxed_command,
 };
-pub use scope::{ActionRisk, PolicyDecision, ScopePolicy};
+pub use scope::{
+    ActionRisk, PolicyDecision, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
+    ScopeRuleKind, ScopeRuleSpec,
+};
 pub use shell_ast::{
     ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
     parse_shell_commands,

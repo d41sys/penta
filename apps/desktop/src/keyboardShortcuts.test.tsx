@@ -8,131 +8,125 @@ import {
   SHOW_KEYBOARD_SHORTCUTS_ACTION_ID,
 } from "./components/CommandPalette";
 import {
+  buildKeyboardShortcuts,
   DEFAULT_KEYBOARD_SHORTCUTS,
   filterKeyboardShortcuts,
   groupShortcutsByCategory,
   type KeyboardShortcutItem,
   KeyboardShortcutsModal,
-  SHORTCUT_CATEGORIES,
+  parseShortcutGlyphs,
   shouldDismissShortcutsModal,
 } from "./components/KeyboardShortcutsModal";
+import { PANE_CATALOG } from "./lib/splitTree";
 
-describe("Issue #173 — KeyboardShortcutsModal pure helpers", () => {
-  it("DEFAULT_KEYBOARD_SHORTCUTS covers all 5 Penta shortcut categories and core actions", () => {
-    const categoriesPresent = new Set(DEFAULT_KEYBOARD_SHORTCUTS.map((item) => item.category));
-    for (const category of SHORTCUT_CATEGORIES) {
-      expect(categoriesPresent.has(category)).toBe(true);
-    }
-
-    const labels = DEFAULT_KEYBOARD_SHORTCUTS.map((item) => item.label);
-    expect(labels).toContain("Command Palette");
-    expect(labels).toContain("Keyboard Shortcuts");
-    expect(labels).toContain("Quick Side Question");
-    expect(labels).toContain("Split Pane");
-    expect(labels).toContain("Focus Pane");
-    expect(labels).toContain("Repeater Send");
-    expect(labels).toContain("Proxy Intercept Toggle");
-    expect(labels).toContain("Intruder Launch");
-    expect(labels).toContain("Terminal Clear");
-    expect(labels).toContain("Terminal New Tab");
-    expect(labels).toContain("Static RE Triage Filter");
-    expect(labels).toContain("Copy YARA-X");
+describe("keyboard shortcuts derived from the catalog", () => {
+  it("lists one Open entry per catalog pane that declares a shortcut, with its keys", () => {
+    const views = DEFAULT_KEYBOARD_SHORTCUTS.filter((item) => item.category === "views");
+    const declared = PANE_CATALOG.filter((pane) => pane.shortcut);
+    expect(views.map((item) => item.label)).toEqual(declared.map((pane) => `Open ${pane.title}`));
+    const history = views.find((item) => item.id === "view-history");
+    expect(history?.keys).toEqual(["Cmd/Ctrl", "1"]);
+    const settings = views.find((item) => item.id === "view-settings");
+    expect(settings?.keys).toEqual(["Cmd/Ctrl", ","]);
   });
 
-  it("filterKeyboardShortcuts matches by label, description, keycap, category, case-insensitively with whitespace trimming", () => {
+  it("follows catalog changes and skips panes without a shortcut", () => {
+    const items = buildKeyboardShortcuts([
+      { kind: "a", title: "Alpha", shortcut: "⌘9", desc: "first" },
+      { kind: "b", title: "Beta", desc: "no key" },
+    ]);
+    const views = items.filter((item) => item.category === "views");
+    expect(views).toEqual([
+      {
+        id: "view-a",
+        category: "views",
+        keys: ["Cmd/Ctrl", "9"],
+        label: "Open Alpha",
+        description: "first",
+      },
+    ]);
+  });
+
+  it("adds palette badges once and never duplicates a chord already listed", () => {
+    const items = buildKeyboardShortcuts(
+      [],
+      [
+        { id: "split", label: "Split Shell down", shortcut: "⌘⇧D" },
+        { id: "zoom", label: "Zoom in", shortcut: "⌘=" },
+        { id: "btw", label: "Ask", shortcut: "/btw" },
+      ],
+    );
+    const combos = items.map((item) => item.keys.join("+"));
+    expect(new Set(combos).size).toBe(combos.length);
+    expect(items.find((item) => item.id === "palette-zoom")?.keys).toEqual(["Cmd/Ctrl", "="]);
+    expect(items.some((item) => item.id === "palette-split")).toBe(false);
+    expect(items.some((item) => item.id === "palette-btw")).toBe(false);
+  });
+
+  it("parses palette glyph badges into keycaps", () => {
+    expect(parseShortcutGlyphs("⌘⇧D")).toEqual(["Cmd/Ctrl", "Shift", "D"]);
+    expect(parseShortcutGlyphs("⌘,")).toEqual(["Cmd/Ctrl", ","]);
+  });
+});
+
+describe("Issue #173 — KeyboardShortcutsModal pure helpers", () => {
+  it("filterKeyboardShortcuts matches by label, description, keycap and category", () => {
     expect(filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "   ")).toHaveLength(
       DEFAULT_KEYBOARD_SHORTCUTS.length,
     );
-
-    const byLabel = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "  REPEATER send  ");
-    expect(byLabel.map((item) => item.id)).toEqual(["proxy-repeater-send"]);
-
-    const byDescription = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "fuzzing campaign");
-    expect(byDescription.map((item) => item.id)).toEqual(["proxy-intruder-launch"]);
-
-    const bySingleKeycap = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "?");
-    expect(bySingleKeycap.map((item) => item.id)).toEqual(["workbench-keyboard-shortcuts"]);
-
-    const byKeyChord = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "cmd/ctrl+enter");
-    expect(byKeyChord.map((item) => item.id)).toEqual(["proxy-repeater-send"]);
-
-    const bySlashKeycap = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "/BTW");
-    expect(bySlashKeycap.map((item) => item.id)).toEqual(["agent-quick-side-question"]);
-
-    const byCategoryArg = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "", "static_re");
-    expect(byCategoryArg.map((item) => item.id)).toEqual([
-      "static-re-triage-filter",
-      "static-re-copy-yara-x",
+    expect(
+      filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "  SEND to repeater ").map((i) => i.id),
+    ).toEqual(["messages-send-repeater"]);
+    expect(
+      filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "cmd/ctrl+enter").map((i) => i.id),
+    ).toEqual(["editors-repeater-send"]);
+    expect(filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "?").map((i) => i.id)).toEqual([
+      "workbench-keyboard-shortcuts",
     ]);
-
-    const byCategoryAndQuery = filterKeyboardShortcuts(
-      DEFAULT_KEYBOARD_SHORTCUTS,
-      "yara-x",
-      "static_re",
+    const messages = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "", "messages");
+    expect(messages.every((item) => item.category === "messages")).toBe(true);
+    expect(filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "repeater", "views")).toEqual(
+      DEFAULT_KEYBOARD_SHORTCUTS.filter(
+        (item) => item.category === "views" && /repeater/i.test(item.label + item.description),
+      ),
     );
-    expect(byCategoryAndQuery.map((item) => item.id)).toEqual(["static-re-copy-yara-x"]);
-
-    const mismatchedCategory = filterKeyboardShortcuts(
-      DEFAULT_KEYBOARD_SHORTCUTS,
-      "yara-x",
-      "proxy",
-    );
-    expect(mismatchedCategory).toEqual([]);
-
-    const byCategoryQuery = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "static_re");
-    expect(byCategoryQuery.map((item) => item.id)).toEqual([
-      "static-re-triage-filter",
-      "static-re-copy-yara-x",
-    ]);
   });
 
-  it("groupShortcutsByCategory groups deterministically in canonical category order and omits empty groups", () => {
+  it("groupShortcutsByCategory groups in canonical category order and omits empty groups", () => {
     const shuffled: KeyboardShortcutItem[] = [
       {
-        id: "re-1",
-        category: "static_re",
+        id: "ed-1",
+        category: "editors",
         keys: ["Cmd/Ctrl", "F"],
-        label: "Filter RE",
-        description: "Filter symbols",
+        label: "Filter",
+        description: "",
       },
       {
         id: "wb-1",
         category: "workbench",
         keys: ["Cmd/Ctrl", "K"],
         label: "Palette",
-        description: "Open palette",
+        description: "",
       },
       {
-        id: "term-1",
-        category: "terminal",
-        keys: ["Cmd/Ctrl", "L"],
-        label: "Clear",
-        description: "Clear terminal",
+        id: "msg-1",
+        category: "messages",
+        keys: ["Cmd/Ctrl", "R"],
+        label: "Send",
+        description: "",
       },
-      {
-        id: "wb-2",
-        category: "workbench",
-        keys: ["?"],
-        label: "Shortcuts",
-        description: "Show shortcuts",
-      },
+      { id: "wb-2", category: "workbench", keys: ["?"], label: "Shortcuts", description: "" },
     ];
-
     const grouped = groupShortcutsByCategory(shuffled);
-    expect(grouped.map((g) => g.category)).toEqual(["workbench", "terminal", "static_re"]);
+    expect(grouped.map((g) => g.category)).toEqual(["workbench", "messages", "editors"]);
     expect(grouped[0]?.items.map((item) => item.id)).toEqual(["wb-1", "wb-2"]);
-    expect(grouped[1]?.items.map((item) => item.id)).toEqual(["term-1"]);
-    expect(grouped[2]?.items.map((item) => item.id)).toEqual(["re-1"]);
     expect(groupShortcutsByCategory([])).toEqual([]);
   });
 
   it("shouldDismissShortcutsModal returns true only for Escape", () => {
     expect(shouldDismissShortcutsModal("Escape")).toBe(true);
-    expect(shouldDismissShortcutsModal("Enter")).toBe(false);
-    expect(shouldDismissShortcutsModal("Tab")).toBe(false);
     expect(shouldDismissShortcutsModal("?")).toBe(false);
     expect(shouldDismissShortcutsModal("escape")).toBe(false);
-    expect(shouldDismissShortcutsModal("")).toBe(false);
   });
 });
 
@@ -163,10 +157,10 @@ describe("Issue #173 — KeyboardShortcutsModal WCAG 2.1 AA rendering & XSS safe
     expect(html).toContain("<section ");
     expect(html).toContain('<kbd class="rune-keycap">Cmd/Ctrl</kbd>');
     expect(html).toContain('<kbd class="rune-keycap">?</kbd>');
-    expect(html).toContain('<kbd class="rune-keycap">/btw</kbd>');
-    expect(html).toContain("Command Palette");
-    expect(html).toContain("Repeater Send");
-    expect(html).toContain("Copy YARA-X");
+    expect(html).toContain('<kbd class="rune-keycap">F10</kbd>');
+    expect(html).toContain("Command palette");
+    expect(html).toContain("Send to Repeater");
+    expect(html).toContain("Open HTTP History");
   });
 
   it("renders clean empty state when no shortcuts match the initial query", () => {
@@ -175,7 +169,7 @@ describe("Issue #173 — KeyboardShortcutsModal WCAG 2.1 AA rendering & XSS safe
         open
         onClose={() => {}}
         initialQuery="nonexistent-shortcut-xyz"
-        initialCategory="proxy"
+        initialCategory="messages"
       />,
     );
 

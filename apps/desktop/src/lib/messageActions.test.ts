@@ -40,6 +40,7 @@ function mountActions() {
   const openComparer = vi.fn();
   const openDecoder = vi.fn();
   const openIntruder = vi.fn();
+  const openSequencer = vi.fn();
   const copyText = vi.fn();
   const changeScope = vi.fn();
   unregister = registerWorkbenchMessageActions({
@@ -47,6 +48,7 @@ function mountActions() {
     openComparer,
     openDecoder,
     openIntruder,
+    openSequencer,
     copyText,
     changeScope,
   });
@@ -56,7 +58,15 @@ function mountActions() {
     request_body: "two lines\nwith trailing space \n",
     response_body: "created\n",
   });
-  return { openRepeater, openComparer, openDecoder, openIntruder, copyText, changeScope };
+  return {
+    openRepeater,
+    openComparer,
+    openDecoder,
+    openIntruder,
+    openSequencer,
+    copyText,
+    changeScope,
+  };
 }
 
 describe("HTTP message actions", () => {
@@ -72,6 +82,17 @@ describe("HTTP message actions", () => {
         "Content-Type": "text/plain",
         "X-Request-Id": "fixture-42",
       },
+      body: "two lines\nwith trailing space \n",
+    });
+  });
+
+  it("sends a history row to Sequencer as a replayable request", async () => {
+    const { openSequencer } = mountActions();
+    await runMessageAction("sequencer", historyRow);
+    expect(openSequencer).toHaveBeenCalledOnce();
+    expect(openSequencer.mock.lastCall?.[0]).toMatchObject({
+      method: "POST",
+      url: "https://example.test:9443/preview?lang=en",
       body: "two lines\nwith trailing space \n",
     });
   });
@@ -122,6 +143,7 @@ describe("HTTP message actions", () => {
       "intruder",
       "comparer",
       "decoder",
+      "sequencer",
       "scope_add",
       "scope_remove",
       "copy_url",

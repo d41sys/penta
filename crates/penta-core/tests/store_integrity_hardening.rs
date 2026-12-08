@@ -192,6 +192,9 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         opcode: "text".to_string(),
         payload_preview: "hi".to_string(),
         payload_blob_hash: Some("hash_ws_1".to_string()),
+        connection_id: None,
+        payload_len: None,
+        edited: false,
     })?;
     store.record_finding_retest(
         "F-1",
@@ -403,6 +406,9 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
         opcode: "text".to_string(),
         payload_preview: "ws".to_string(),
         payload_blob_hash: Some(ws_hash.clone()),
+        connection_id: None,
+        payload_len: None,
+        edited: false,
     })?;
     store.record_finding_retest(
         "F-INT-1",

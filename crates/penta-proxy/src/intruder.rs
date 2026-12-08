@@ -251,7 +251,7 @@ impl AttackControl {
     }
 
     /// Wait while paused; `false` once stopped.
-    async fn proceed(&self) -> bool {
+    pub(crate) async fn proceed(&self) -> bool {
         loop {
             let woken = self.wake.notified();
             tokio::pin!(woken);

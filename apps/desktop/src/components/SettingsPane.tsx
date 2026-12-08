@@ -25,7 +25,6 @@ import type {
   LlmPoolProfileItem,
   NoiseProfileName,
   NoiseProfileSpecItem,
-  ProxyPoolItem,
   Socks5StatusItem,
   StorageGcSummaryItem,
   VaultRoleItem,
@@ -41,7 +40,11 @@ import {
 } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
+import { ProxyListenerSettings } from "./ProxyListenerSettings";
+import { RestApiSettings } from "./RestApiSettings";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { SettingsSearch } from "./SettingsSearch";
+import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
 
 const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
@@ -151,9 +154,6 @@ export function SettingsPane({
   const [restoredWorkspace, setRestoredWorkspace] = useState<string | null>(null);
   const [openingRestoredWorkspace, setOpeningRestoredWorkspace] = useState(false);
   const [restoringArchive, setRestoringArchive] = useState(false);
-  const [proxyPool, setProxyPool] = useState<ProxyPoolItem[]>([]);
-  const [proxyLabel, setProxyLabel] = useState("");
-  const [proxyAddr, setProxyAddr] = useState("socks5://127.0.0.1:9050");
   const [identity, setIdentity] = useState<AssessmentIdentityItem>({
     enabled: false,
     engagement_ref: "ENG-2026-01",
@@ -173,7 +173,6 @@ export function SettingsPane({
         invokeNative<AlertDeliveryItem[]>("list_alert_deliveries_cmd", { limit: 20 }),
         invokeNative<AssetInterceptRuleItem[]>("list_asset_intercept_rules_cmd"),
         invokeNative<HostPaceStatsItem[]>("get_noise_host_stats"),
-        invokeNative<ProxyPoolItem[]>("list_proxy_pool_cmd"),
         invokeNative<AssessmentIdentityItem>("get_assessment_identity_cmd"),
       ]);
       if (!active) {
@@ -190,7 +189,6 @@ export function SettingsPane({
         deliveriesRes,
         assetRulesRes,
         paceRes,
-        proxyPoolRes,
         identityRes,
       ] = results;
 
@@ -271,14 +269,6 @@ export function SettingsPane({
         }
       } else {
         failures.push(`host pace stats (${String(paceRes.reason)})`);
-      }
-
-      if (proxyPoolRes.status === "fulfilled") {
-        if (proxyPoolRes.value) {
-          setProxyPool(proxyPoolRes.value);
-        }
-      } else {
-        failures.push(`proxy pool (${String(proxyPoolRes.reason)})`);
       }
 
       if (identityRes.status === "fulfilled") {
@@ -752,9 +742,12 @@ export function SettingsPane({
     }
   };
 
+  const settingsRootRef = useRef<HTMLDivElement | null>(null);
+
   return (
     <div className="pro-settings-wrap">
-      <div className="pro-settings-inner">
+      <div className="pro-settings-inner" ref={settingsRootRef}>
+        <SettingsSearch containerRef={settingsRootRef} />
         {statusNotice && (
           <RuneCallout
             tone={statusNotice.tone}
@@ -763,7 +756,7 @@ export function SettingsPane({
           />
         )}
 
-        <section>
+        <section data-settings-section="appearance">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
             <p className="pro-section-desc">
@@ -1050,7 +1043,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="scope">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
             <p className="pro-section-desc">
@@ -1112,6 +1105,8 @@ export function SettingsPane({
               />
             </div>
 
+            <OutOfScopeRecordingSetting />
+
             <div className="pro-row-footer">
               <span className="pro-footer-status mono">
                 <ShieldCheckIcon size={14} />
@@ -1130,7 +1125,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="vault">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.credentialVault")}</h2>
             <p className="pro-section-desc">
@@ -1220,7 +1215,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="agent">
           <div className="pro-section-head">
             <h2 className="pro-section-title">Autonomous Agent</h2>
             <p className="pro-section-desc">
@@ -1302,7 +1297,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="noise">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.noiseGovernor")}</h2>
             <p className="pro-section-desc">
@@ -1574,7 +1569,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="llm-alerts">
           <div className="pro-section-head">
             <h2 className="pro-section-title">LLM Failover Pool &amp; Outbound Alerts</h2>
             <p className="pro-section-desc">
@@ -1828,7 +1823,7 @@ export function SettingsPane({
           </div>
         </section>
 
-        <section>
+        <section data-settings-section="storage">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.workspaceStorage")}</h2>
             <p className="pro-section-desc">
@@ -1970,106 +1965,7 @@ export function SettingsPane({
               )}
             </div>
 
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Upstream Proxy Pool</span>
-                <span className="pro-row-hint">
-                  Register canonical http://, https://, or socks5:// upstream proxies with masked
-                  credentials.
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-              >
-                <input
-                  aria-label="Upstream proxy label"
-                  className="wb-input"
-                  style={{ width: 140 }}
-                  value={proxyLabel}
-                  onChange={(e) => setProxyLabel(e.target.value)}
-                  placeholder="Corp / Tor"
-                />
-                <input
-                  aria-label="Upstream proxy URL"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 200 }}
-                  value={proxyAddr}
-                  onChange={(e) => setProxyAddr(e.target.value)}
-                  placeholder="socks5://127.0.0.1:9050"
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!proxyAddr.trim()}
-                  onClick={async () => {
-                    try {
-                      const id = nextLocalId("px");
-                      const saved = await invokeNative<ProxyPoolItem>("upsert_proxy_pool_cmd", {
-                        id,
-                        label: proxyLabel.trim() || "Upstream",
-                        address: proxyAddr.trim(),
-                        active: true,
-                      });
-                      const rec: ProxyPoolItem = saved ?? {
-                        id,
-                        label: proxyLabel.trim() || "Upstream",
-                        scheme: proxyAddr.split("://")[0] ?? "http",
-                        address: proxyAddr.trim(),
-                        enabled: true,
-                        active: true,
-                        last_check_ok: false,
-                        egress_ip: "",
-                        updated_at_ms: Date.now(),
-                      };
-                      setProxyPool((prev) => [rec, ...prev.map((p) => ({ ...p, active: false }))]);
-                      setProxyLabel("");
-                      showStatus(`Saved upstream proxy ${rec.label} (${rec.address}).`, "ok");
-                    } catch (err) {
-                      showStatus(`Invalid upstream proxy URL: ${String(err)}`, "danger");
-                    }
-                  }}
-                >
-                  <AddIcon size={13} />
-                  Add proxy
-                </button>
-              </div>
-              {proxyPool.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {proxyPool.map((p) => (
-                    <div
-                      key={p.id}
-                      className="wb-toolbar-group"
-                      style={{ justifyContent: "space-between" }}
-                    >
-                      <div className="wb-toolbar-group">
-                        <RuneBadge variant={p.active ? "ok" : "subtle"} mono>
-                          {p.active ? "active" : p.scheme}
-                        </RuneBadge>
-                        <span style={{ fontWeight: 500 }}>{p.label}</span>
-                        <code className="penta-inline-code">{p.address}</code>
-                      </div>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
-                        aria-label={`Delete proxy ${p.label}`}
-                        onClick={async () => {
-                          try {
-                            await invokeNative("delete_proxy_pool_cmd", { id: p.id });
-                            setProxyPool((prev) => prev.filter((x) => x.id !== p.id));
-                            showStatus(`Removed upstream proxy ${p.label}.`, "ok");
-                          } catch (err) {
-                            showStatus(`Failed to delete proxy: ${String(err)}`, "danger");
-                          }
-                        }}
-                      >
-                        <TrashBinMinimalisticIcon size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <ProxyListenerSettings workspaceDir={workspaceDir} onStatus={showStatus} />
 
             <div className="pro-row pro-row-stack">
               <div className="pro-row-meta">
@@ -2130,6 +2026,17 @@ export function SettingsPane({
               </div>
             </div>
           </div>
+        </section>
+
+        <section data-settings-section="rest-api">
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">REST API</h2>
+            <p className="pro-section-desc">
+              Let scripts and CI jobs on this machine read history and issues, edit scope and start
+              scans over HTTP.
+            </p>
+          </div>
+          <RestApiSettings onStatus={showStatus} />
         </section>
       </div>
     </div>

@@ -25,10 +25,10 @@ use penta_core::{
     CustomToolRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
     HoneytokenRow, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
-    OastCallbackRecord, PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord,
-    SearchableAsset, SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord,
-    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent,
-    WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
+    PassiveAlertRecord, PersistedRewriteRule, RsiLessonRecord, SearchableAsset,
+    SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord,
+    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent, WorkspaceLayout,
+    WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
     export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
     load_manifest, render_alert_payload, restore_workspace_archive,
@@ -43,23 +43,20 @@ use penta_plugins::{
 use penta_policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
     EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
-    ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
+    ScopePolicy, ScopeRule, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
     parse_shell_commands, run_sandboxed_command, score_command_risk, validate_always_allow_prefix,
-    validate_upstream_proxy_url,
 };
 use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
-    DecoderPipelineResult, DecoderStep, DiffResult, EntropyReport, InterceptResolution,
-    IntruderAttack, IntruderPreview, IntruderRow, IntruderRunResult, JwtInspectionResult,
-    PendingIntercept, ProxyConfig, ProxyStartOptions, ReplayRequest, ReplayResponse, RewriteRule,
-    RoleDiffResult, RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang,
-    TemplateEvalResult, WorkspaceCa, analyze_token_samples, builtin_intruder_presets,
-    compute_text_diff, decode_body_for_text, diff_role_replay, dispatch_alert_channel,
-    dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template, execute_auth_macro,
-    generate_request_snippet, import_api_schema, inspect_jwt, parse_yaml_template,
-    preview_intruder_attack, replay_request, run_decoder_pipeline, run_intruder_attack,
-    sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy_with_options,
-    start_socks5_proxy,
+    DiffResult, EntropyReport, InterceptResolution, IntruderAttack, IntruderPreview, IntruderRow,
+    IntruderRunResult, JwtInspectionResult, PendingIntercept, ProxyConfig, ProxyStartOptions,
+    ReplayRequest, ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher, RunningProxy,
+    RunningSocks5Proxy, SnippetLang, TemplateEvalResult, analyze_token_samples,
+    builtin_intruder_presets, compute_text_diff, decode_body_for_text, diff_role_replay,
+    dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template,
+    execute_auth_macro, generate_request_snippet, import_api_schema, inspect_jwt,
+    parse_yaml_template, preview_intruder_attack, replay_request, run_intruder_attack,
+    sample_audit_template_yaml, start_proxy_with_options, start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::{Deserialize, Serialize};
@@ -67,7 +64,21 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
+mod analysis_cmds;
+mod collaborator_cmds;
+mod extensibility_cmds;
+mod history_cmds;
+mod intercept_cmds;
+mod issues_cmds;
+mod organizer_cmds;
+mod poc_cmds;
+mod proxy_cmds;
+mod repeater_cmds;
+mod rest_api;
+mod scan_cmds;
+mod target_cmds;
 mod workspace_catalog;
+mod ws_cmds;
 
 use workspace_catalog::{
     DesktopWorkspace, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
@@ -1553,6 +1564,8 @@ struct StoredScope {
     allow: Vec<String>,
     deny: Vec<String>,
     allow_loopback_lab: bool,
+    #[serde(default)]
+    rules: Vec<ScopeRule>,
 }
 
 /// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
@@ -1565,7 +1578,7 @@ fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePoli
         .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
     {
         Some(saved) => rebuild_scope_preserving_safety(
-            &base,
+            &base.with_rules(saved.rules),
             saved.allow,
             saved.deny,
             saved.allow_loopback_lab,
@@ -1574,6 +1587,20 @@ fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePoli
     }
 }
 
+fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+    let saved = StoredScope {
+        allow: scope.allow_hosts().to_vec(),
+        deny: scope.deny_hosts().to_vec(),
+        allow_loopback_lab: scope.allow_loopback_lab(),
+        rules: scope.rules().to_vec(),
+    };
+    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    store
+        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .map_err(|e| e.to_string())
+}
+
+/// Replace the host lists; the passive-only lock and advanced rules of `current` are kept.
 fn rebuild_scope_preserving_safety(
     current: &ScopePolicy,
     allow_hosts: Vec<String>,
@@ -1592,11 +1619,21 @@ fn rebuild_scope_preserving_safety(
         .collect();
     ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab)
         .with_passive_only_lock(current.passive_only_lock())
+        .with_rules(current.rules().to_vec())
 }
 
+/// The lab session narrows scope to the lab host. Operator exclude rules still apply (they
+/// only narrow it further); include rules are dropped because they would widen it.
 fn scope_for_lab_session(current: &ScopePolicy, lab_scope_host: String) -> ScopePolicy {
+    let excludes = current
+        .rules()
+        .iter()
+        .filter(|rule| rule.spec().kind == penta_policy::ScopeRuleKind::Exclude)
+        .cloned()
+        .collect();
     ScopePolicy::new(vec![lab_scope_host], current.deny_hosts().to_vec(), true)
         .with_passive_only_lock(current.passive_only_lock())
+        .with_rules(excludes)
 }
 
 #[derive(Debug)]
@@ -1842,18 +1879,9 @@ async fn update_scope_config(
             allow_loopback_lab,
         );
         if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-            proxy.update_scope(scope_guard.for_operator());
+            proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
         }
-        let saved = StoredScope {
-            allow: scope_guard.allow_hosts().to_vec(),
-            deny: scope_guard.deny_hosts().to_vec(),
-            allow_loopback_lab: scope_guard.allow_loopback_lab(),
-        };
-        let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-        state
-            .store
-            .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
-            .map_err(|e| e.to_string())?;
+        save_desktop_scope(&state.store, &scope_guard)?;
     }
     state.bus.publish(
         Actor::Operator,
@@ -2285,7 +2313,7 @@ async fn start_lab_session(
         let mut scope_guard = state.scope.lock().await;
         *scope_guard = scope_for_lab_session(&scope_guard, scope_host.clone());
         if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-            proxy.update_scope(scope_guard.for_operator());
+            proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
         }
     }
 
@@ -2340,11 +2368,20 @@ async fn start_lab_session(
     })
 }
 
-/// Start (or restart) the browser proxy. Operator scope: out-of-scope hosts pass through
-/// untouched, and the CA is stored in the workspace so browsers keep trusting it.
-async fn launch_proxy(state: &DesktopState, raw_addr: &str) -> Result<ProxyLaunchResult, String> {
-    let validated_addr = validate_loopback_listen_addr(raw_addr)?;
-    let scope = state.scope.lock().await.for_operator();
+/// Start (or restart) the browser proxy on `listen_override` (loopback only) or the saved
+/// listener address. Operator scope: out-of-scope hosts pass through untouched, and the CA is
+/// stored outside the workspace so browsers keep trusting it.
+async fn launch_proxy(
+    state: &DesktopState,
+    listen_override: Option<&str>,
+) -> Result<ProxyLaunchResult, String> {
+    let listener = proxy_cmds::load_listener_settings(state)?;
+    let validated_addr = match listen_override {
+        Some(raw) => validate_loopback_listen_addr(raw)?,
+        None => listener.listen_addr()?,
+    };
+    let routing = proxy_cmds::listener_routing(&state.workspace_dir, &listener)?;
+    let scope = target_cmds::proxy_scope(&state.store, &*state.scope.lock().await);
     let cfg = ProxyConfig {
         listen_addr: validated_addr.to_string(),
         ..ProxyConfig::default()
@@ -2362,11 +2399,13 @@ async fn launch_proxy(state: &DesktopState, raw_addr: &str) -> Result<ProxyLaunc
         state.bus.clone(),
         "penta-desktop",
         ProxyStartOptions::default()
-            .with_ca_dir(proxy_ca_dir(&state.workspace_dir))
-            .with_passthrough_out_of_scope(true),
+            .with_ca_dir(proxy_cmds::proxy_ca_dir(&state.workspace_dir))
+            .with_passthrough_out_of_scope(true)
+            .with_routing(routing),
     )
     .await
     .map_err(|e| e.to_string())?;
+    intercept_cmds::restore_intercept_rules(&state.workspace_dir, &running.intercept);
 
     let res = ProxyLaunchResult {
         listen_addr: running.addr.to_string(),
@@ -2376,38 +2415,12 @@ async fn launch_proxy(state: &DesktopState, raw_addr: &str) -> Result<ProxyLaunc
     Ok(res)
 }
 
-/// The proxy CA is shared by every workspace so a manually trusted certificate survives workspace switches.
-fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
-    desktop_config_path().map_or_else(
-        || workspace_dir.join("proxy-ca"),
-        |config| config.with_file_name("proxy-ca"),
-    )
-}
-
 #[tauri::command]
 async fn start_proxy_session(
     state: tauri::State<'_, Arc<DesktopState>>,
     listen_addr: Option<String>,
 ) -> Result<ProxyLaunchResult, String> {
-    launch_proxy(&state, listen_addr.as_deref().unwrap_or(DEFAULT_PROXY_ADDR)).await
-}
-
-const DEFAULT_PROXY_ADDR: &str = "127.0.0.1:8788";
-
-#[derive(Debug, Serialize)]
-pub struct ProxyCaPayload {
-    pub pem: String,
-    pub path: String,
-}
-
-#[tauri::command]
-fn get_proxy_ca(state: tauri::State<'_, Arc<DesktopState>>) -> Result<ProxyCaPayload, String> {
-    let dir = proxy_ca_dir(&state.workspace_dir);
-    let ca = WorkspaceCa::load_or_generate(&dir, "penta-desktop").map_err(|e| e.to_string())?;
-    Ok(ProxyCaPayload {
-        pem: ca.ca_cert_pem().to_string(),
-        path: dir.join(penta_proxy::CA_CERT_FILE).display().to_string(),
-    })
+    launch_proxy(&state, listen_addr.as_deref()).await
 }
 
 #[derive(Debug, Serialize)]
@@ -2500,14 +2513,17 @@ async fn open_testing_browser(
         })?;
     let needs_proxy = state.active_proxy.lock().await.is_none();
     if needs_proxy {
-        launch_proxy(&state, DEFAULT_PROXY_ADDR).await?;
+        launch_proxy(&state, None).await?;
     }
     let (proxy_addr, spki) = {
         let guard = state.active_proxy.lock().await;
         let proxy = guard
             .as_ref()
             .ok_or_else(|| "proxy is not running".to_string())?;
-        (proxy.addr.to_string(), proxy.ca_spki_sha256.clone())
+        (
+            proxy_cmds::client_proxy_addr(proxy.addr),
+            proxy.ca_spki_sha256.clone(),
+        )
     };
     let start_url = start_url
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
@@ -3015,92 +3031,6 @@ async fn run_autonomous_agent(
         }
     }
     outcome
-}
-
-#[tauri::command]
-async fn replay_http_request(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    method: String,
-    url: String,
-    headers: BTreeMap<String, String>,
-    body_utf8: String,
-) -> Result<ReplayResponse, String> {
-    let policy = state.scope.lock().await.for_operator();
-    let pacer = state.pacer.lock().await.clone();
-    let host_opt: Option<String> = url
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
-        .filter(|h| !h.is_empty());
-    if let Some(ref host) = host_opt {
-        pacer.acquire(host).await;
-    }
-
-    // Apply any enabled persisted Luau request tamper hooks before replay
-    let mut final_method = method;
-    let mut final_headers = headers;
-    let mut final_body = body_utf8;
-    if let Ok(hooks) = state.store.list_luau_hooks() {
-        for hook in hooks
-            .into_iter()
-            .filter(|h| h.enabled && h.phase == "request")
-        {
-            let payload = json!({
-                "method": final_method,
-                "url": url,
-                "headers": final_headers,
-                "body": final_body,
-            });
-            if let Ok(mutated) = run_luau_http_hook(&hook.script, "on_request", &payload) {
-                if let Some(m) = mutated["method"].as_str() {
-                    final_method = m.to_string();
-                }
-                if let Some(b) = mutated["body"].as_str() {
-                    final_body = b.to_string();
-                }
-                if let Some(hobj) = mutated["headers"].as_object() {
-                    let mut next_h = BTreeMap::new();
-                    for (k, v) in hobj {
-                        if let Some(vs) = v.as_str() {
-                            next_h.insert(k.clone(), vs.to_string());
-                        }
-                    }
-                    final_headers = next_h;
-                }
-            }
-        }
-    }
-
-    // The raw editor may carry stale framing headers; hyper recomputes them from the body.
-    final_headers.retain(|name, _| {
-        ![
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "proxy-connection",
-        ]
-        .iter()
-        .any(|h| name.eq_ignore_ascii_case(h))
-    });
-    let req = ReplayRequest {
-        method: final_method,
-        url,
-        headers: final_headers,
-        body: final_body.into_bytes(),
-    };
-    let resp = replay_request(
-        &req,
-        &policy,
-        &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(ref host) = host_opt {
-        pacer.record_status(host, resp.status_code);
-    }
-    Ok(resp)
 }
 
 #[tauri::command]
@@ -4661,11 +4591,6 @@ fn delete_workspace_file_cmd(
 }
 
 #[tauri::command]
-fn run_decoder_pipeline_cmd(input: String, steps: Vec<DecoderStep>) -> DecoderPipelineResult {
-    run_decoder_pipeline(&input, &steps)
-}
-
-#[tauri::command]
 fn inspect_jwt_cmd(token: String) -> Result<JwtInspectionResult, String> {
     inspect_jwt(&token)
 }
@@ -5054,84 +4979,6 @@ fn analyze_token_entropy_cmd(samples: Vec<String>) -> EntropyReport {
     analyze_token_samples(&samples)
 }
 
-#[derive(Debug, Serialize)]
-pub struct OastStatusPayload {
-    pub running: bool,
-    pub listen_addr: Option<String>,
-    pub sample_url: Option<String>,
-    pub hits_total: u64,
-}
-
-#[tauri::command]
-async fn get_oast_status_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<OastStatusPayload, String> {
-    let guard = state.active_oast.lock().await;
-    if let Some(c) = guard.as_ref() {
-        Ok(OastStatusPayload {
-            running: true,
-            listen_addr: Some(c.listen_addr.to_string()),
-            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
-            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
-        })
-    } else {
-        Ok(OastStatusPayload {
-            running: false,
-            listen_addr: None,
-            sample_url: None,
-            hits_total: 0,
-        })
-    }
-}
-
-#[tauri::command]
-async fn start_oast_catcher_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    bind_addr: Option<String>,
-) -> Result<OastStatusPayload, String> {
-    let mut guard = state.active_oast.lock().await;
-    if let Some(c) = guard.as_ref() {
-        return Ok(OastStatusPayload {
-            running: true,
-            listen_addr: Some(c.listen_addr.to_string()),
-            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
-            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
-        });
-    }
-    let addr = bind_addr.unwrap_or_else(|| "127.0.0.1:8799".to_string());
-    let catcher =
-        start_loopback_oast_catcher(&addr, state.store.clone(), state.bus.clone()).await?;
-    let payload = OastStatusPayload {
-        running: true,
-        listen_addr: Some(catcher.listen_addr.to_string()),
-        sample_url: Some(catcher.callback_url(&format!("probe-{}", now_ms() % 10000))),
-        hits_total: 0,
-    };
-    *guard = Some(catcher);
-    Ok(payload)
-}
-
-#[tauri::command]
-async fn stop_oast_catcher_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Result<bool, String> {
-    let mut guard = state.active_oast.lock().await;
-    if let Some(mut c) = guard.take() {
-        c.shutdown();
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-#[tauri::command]
-fn list_oast_callbacks_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    limit: usize,
-) -> Result<Vec<OastCallbackRecord>, String> {
-    state
-        .store
-        .list_oast_callbacks(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
-        .map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 fn generate_request_snippet_cmd(
     method: String,
@@ -5448,51 +5295,6 @@ fn restore_workspace_archive_cmd(
 }
 
 #[tauri::command]
-fn list_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<ProxyPoolRecord>, String> {
-    state.store.list_proxy_pool().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn upsert_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-    label: String,
-    address: String,
-    active: bool,
-) -> Result<ProxyPoolRecord, String> {
-    let (scheme, masked) = validate_upstream_proxy_url(&address)?;
-    let rec = ProxyPoolRecord {
-        id,
-        label,
-        scheme,
-        address: masked,
-        enabled: true,
-        active,
-        last_check_ok: false,
-        egress_ip: String::new(),
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_proxy_pool_entry(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
-#[tauri::command]
-fn delete_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-) -> Result<bool, String> {
-    state
-        .store
-        .delete_proxy_pool_entry(&id)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn get_assessment_identity_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<AssessmentIdentity, String> {
@@ -5770,17 +5572,28 @@ pub fn run() {
             start_lab_session,
             start_proxy_session,
             open_testing_browser,
-            get_proxy_ca,
+            proxy_cmds::get_proxy_ca,
+            proxy_cmds::export_proxy_ca,
+            proxy_cmds::regenerate_proxy_ca,
+            proxy_cmds::get_proxy_listener_settings,
+            proxy_cmds::save_proxy_listener_settings,
             stop_proxy_session,
             set_intercept_enabled,
             list_pending_intercepts,
             resolve_intercept,
+            intercept_cmds::get_intercept_state,
+            intercept_cmds::set_intercept_phase_enabled,
+            intercept_cmds::set_intercept_rules,
+            intercept_cmds::add_intercept_quick_exclusion,
+            intercept_cmds::resolve_all_intercepts,
+            intercept_cmds::clear_intercept_history,
             upsert_rewrite_rule,
             list_rewrite_rules,
             delete_rewrite_rule,
             run_lab_assessment,
             run_autonomous_agent,
-            replay_http_request,
+            repeater_cmds::repeater_send,
+            repeater_cmds::repeater_cancel,
             diff_auth_roles_request,
             pty_ensure,
             pty_spawn,
@@ -5793,8 +5606,49 @@ pub fn run() {
             load_dual_graphs,
             list_traffic,
             get_traffic,
+            history_cmds::query_traffic_cmd,
+            collaborator_cmds::collaborator_status,
+            collaborator_cmds::collaborator_start,
+            collaborator_cmds::collaborator_stop,
+            collaborator_cmds::collaborator_set_public_base,
+            collaborator_cmds::collaborator_generate,
+            collaborator_cmds::collaborator_poll,
+            collaborator_cmds::collaborator_clear_view,
+            collaborator_cmds::collaborator_forget_identifiers,
+            issues_cmds::list_issues,
+            issues_cmds::set_issues_triage_state,
+            issues_cmds::delete_issues,
+            issues_cmds::save_issue_report,
+            issues_cmds::list_session_rules,
+            issues_cmds::save_session_rules,
+            organizer_cmds::organizer_list_collections,
+            organizer_cmds::organizer_create_collection,
+            organizer_cmds::organizer_rename_collection,
+            organizer_cmds::organizer_delete_collection,
+            organizer_cmds::organizer_clear_collection,
+            organizer_cmds::organizer_stash,
+            organizer_cmds::organizer_list_items,
+            organizer_cmds::organizer_get_item,
+            organizer_cmds::organizer_update_item,
+            organizer_cmds::organizer_move_items,
+            organizer_cmds::organizer_delete_items,
             search_traffic_fts,
             list_ws_frames,
+            ws_cmds::list_ws_connections,
+            ws_cmds::list_ws_connection_frames,
+            ws_cmds::get_ws_frame_detail,
+            ws_cmds::get_ws_intercept_state,
+            ws_cmds::set_ws_intercept,
+            ws_cmds::forward_ws_frame,
+            ws_cmds::drop_ws_frame,
+            ws_cmds::forward_all_ws_frames,
+            ws_cmds::get_ws_rewrite_rules,
+            ws_cmds::set_ws_rewrite_rules,
+            ws_cmds::ws_repeater_template,
+            ws_cmds::open_ws_repeater_session,
+            ws_cmds::send_ws_repeater_frame,
+            ws_cmds::close_ws_repeater_session,
+            ws_cmds::list_ws_repeater_sessions,
             export_traffic_har_json,
             export_findings_report,
             verify_workspace_integrity,
@@ -5853,19 +5707,52 @@ pub fn run() {
             promote_passive_alert_cmd,
             search_assets_dsl_cmd,
             get_site_map_cmd,
+            target_cmds::list_site_map_rows,
+            target_cmds::get_scope_rules,
+            target_cmds::set_scope_rules,
+            target_cmds::get_scope_capture_status,
+            target_cmds::set_record_out_of_scope,
             import_api_schema_cmd,
             ingest_scan_output_cmd,
             list_workspace_files_cmd,
             read_workspace_file_cmd,
             write_workspace_file_cmd,
             delete_workspace_file_cmd,
-            run_decoder_pipeline_cmd,
+            analysis_cmds::run_decoder_pipeline_cmd,
+            analysis_cmds::smart_decode_cmd,
+            analysis_cmds::compute_word_diff_cmd,
+            analysis_cmds::compute_byte_diff_cmd,
+            analysis_cmds::start_sequencer_capture_cmd,
+            analysis_cmds::stop_sequencer_capture_cmd,
             inspect_jwt_cmd,
             list_intruder_presets_cmd,
             preview_intruder_attack_cmd,
             start_intruder_attack,
             control_intruder_attack,
             get_intruder_attack,
+            scan_cmds::start_scan_task,
+            scan_cmds::list_scan_tasks,
+            scan_cmds::get_scan_task,
+            scan_cmds::control_scan_task,
+            scan_cmds::rename_scan_task,
+            scan_cmds::delete_scan_task,
+            scan_cmds::rerun_scan_task,
+            rest_api::get_rest_api_status,
+            rest_api::set_rest_api_enabled,
+            rest_api::regenerate_rest_api_key,
+            rest_api::resume_rest_api,
+            extensibility_cmds::list_scripts,
+            extensibility_cmds::save_script,
+            extensibility_cmds::delete_script,
+            extensibility_cmds::run_script,
+            extensibility_cmds::start_custom_check_run,
+            extensibility_cmds::list_custom_check_runs,
+            extensibility_cmds::stop_custom_check_run,
+            extensibility_cmds::list_custom_check_results,
+            extensibility_cmds::clear_custom_check_results,
+            extensibility_cmds::list_check_hosts,
+            poc_cmds::host_poc_page,
+            poc_cmds::open_poc_in_testing_browser,
             compute_text_diff_cmd,
             call_remote_mcp_tool_cmd,
             get_workspace_analytics_cmd,
@@ -5879,10 +5766,6 @@ pub fn run() {
             list_traffic_annotations_cmd,
             upsert_traffic_annotation_cmd,
             analyze_token_entropy_cmd,
-            get_oast_status_cmd,
-            start_oast_catcher_cmd,
-            stop_oast_catcher_cmd,
-            list_oast_callbacks_cmd,
             generate_request_snippet_cmd,
             get_sample_audit_template_cmd,
             list_audit_templates_cmd,
@@ -5903,9 +5786,6 @@ pub fn run() {
             execute_custom_tool_cmd,
             export_workspace_archive_cmd,
             restore_workspace_archive_cmd,
-            list_proxy_pool_cmd,
-            upsert_proxy_pool_cmd,
-            delete_proxy_pool_cmd,
             get_assessment_identity_cmd,
             save_assessment_identity_cmd,
             purge_traffic_cmd,
@@ -6614,6 +6494,28 @@ mod tests {
         assert_eq!(lab_scope.deny_hosts(), &["safety-plc.ot.local"]);
         assert!(lab_scope.allow_loopback_lab());
         assert!(lab_scope.passive_only_lock());
+
+        // Operator exclude rules survive into the lab session; include rules do not widen it.
+        let rule = |kind, host: &str, path: &str| {
+            penta_policy::ScopeRule::try_from(penta_policy::ScopeRuleSpec {
+                kind,
+                enabled: true,
+                protocol: penta_policy::ScopeProtocol::Any,
+                host: host.to_string(),
+                host_regex: false,
+                port: None,
+                path: path.to_string(),
+            })
+            .expect("valid rule")
+        };
+        let with_rules = locked.clone().with_rules(vec![
+            rule(penta_policy::ScopeRuleKind::Include, "other.test", ""),
+            rule(penta_policy::ScopeRuleKind::Exclude, "127.0.0.1", "/logout"),
+        ]);
+        let lab_scope = scope_for_lab_session(&with_rules, "127.0.0.1:41234".to_string());
+        assert!(lab_scope.url_in_scope("http://127.0.0.1:41234/shop"));
+        assert!(!lab_scope.url_in_scope("http://127.0.0.1:41234/logout"));
+        assert!(!lab_scope.url_in_scope("https://other.test/"));
 
         let _ = std::fs::remove_dir_all(&empty_ws);
     }

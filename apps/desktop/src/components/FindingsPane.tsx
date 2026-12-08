@@ -1,6 +1,22 @@
-import { useEffect, useRef, useState } from "react";
-import { invokeNative, listTraffic } from "../lib/ipc";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { findTraffic, invokeNative, isTauriRuntime, listTraffic } from "../lib/ipc";
+import {
+  groupIssues,
+  type IssueRecord,
+  issueLocation,
+  issueProofTrafficIds,
+  issuesFromFindings,
+  parseIssueSummary,
+  type ReportExchange,
+  type ReportFormat,
+  type ReportIssue,
+  renderReport,
+  reportFileName,
+  TRIAGE_STATES,
+  triageLabel,
+} from "../lib/issues";
 import { trafficMessage } from "../lib/messageActions";
+import { buildTrafficUrl } from "../lib/rawHttp";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -8,13 +24,14 @@ import type {
   FindingEvidenceItem,
   FindingItem,
   FindingRetestItem,
-  FindingTriageItem,
   PassiveAlertItem,
   TemplateEvalItem,
   TrafficEntry,
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
+import { IssueEvidence } from "./findings/IssueEvidence";
+import { IssueGroupRows } from "./findings/IssueGroupRows";
 import { useMessageActions } from "./MessageContextMenu";
 import { AddIcon, CopyIcon, DownloadMinimalisticIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
@@ -166,7 +183,7 @@ matchers:
       - "Werkzeug Debugger"
 `;
 
-function severityDotClass(sev: FindingItem["severity"]): string {
+function severityDotClass(sev: string): string {
   switch (sev) {
     case "critical":
       return "wb-dot err";
@@ -197,7 +214,10 @@ export function FindingsPane({
   const [retestBusy, setRetestBusy] = useState(false);
   const [fingerprint, setFingerprint] = useState<string | null>(null);
   const [passiveAlerts, setPassiveAlerts] = useState<PassiveAlertItem[]>([]);
-  const [triages, setTriages] = useState<Record<string, FindingTriageItem>>({});
+  const [issues, setIssues] = useState<IssueRecord[]>(() => issuesFromFindings(findings));
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [reportHosts, setReportHosts] = useState<Set<string>>(new Set());
+  const [reportBusy, setReportBusy] = useState(false);
   const [evidenceList, setEvidenceList] = useState<FindingEvidenceItem[]>([]);
   const [bindTrafficId, setBindTrafficId] = useState("1");
   const [bindPoeLevel, setBindPoeLevel] = useState("L2");
@@ -230,15 +250,30 @@ export function FindingsPane({
   const detailPaneRef = useRef<HTMLDivElement | null>(null);
 
   const counts = {
-    all: findings.length,
-    critical: findings.filter((f) => f.severity === "critical").length,
-    high: findings.filter((f) => f.severity === "high").length,
-    medium: findings.filter((f) => f.severity === "medium").length,
-    low: findings.filter((f) => f.severity === "low").length,
+    all: issues.length,
+    critical: issues.filter((f) => f.severity === "critical").length,
+    high: issues.filter((f) => f.severity === "high").length,
+    medium: issues.filter((f) => f.severity === "medium").length,
+    low: issues.filter((f) => f.severity === "low").length,
   };
 
-  const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
-  const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
+  const visible = sevFilter === "all" ? issues : issues.filter((f) => f.severity === sevFilter);
+  const groups = useMemo(() => groupIssues(visible), [visible]);
+  const ordered = groups.flatMap((g) => g.issues);
+  const selected = ordered.find((f) => f.id === selectedId) ?? ordered[0] ?? null;
+  const selectedFields = selected ? parseIssueSummary(selected.summary) : null;
+  const hosts = useMemo(
+    () => [...new Set(issues.map((i) => issueLocation(i).host))].sort(),
+    [issues],
+  );
+
+  const reloadIssues = async () => {
+    const rows = await invokeNative<IssueRecord[]>("list_issues");
+    if (rows) {
+      setIssues(rows);
+      setChecked((prev) => new Set(rows.filter((r) => prev.has(r.id)).map((r) => r.id)));
+    }
+  };
 
   useDirectionalSlide(viewBodyRef, view, ["findings", "passive", "templates", "coverage"], 28, 240);
 
@@ -266,7 +301,7 @@ export function FindingsPane({
   useDirectionalSlide(
     detailPaneRef,
     selected?.id ?? "",
-    visible.map((f) => f.id),
+    ordered.map((f) => f.id),
     22,
     220,
   );
@@ -277,7 +312,7 @@ export function FindingsPane({
       setFingerprint(null);
       return;
     }
-    const pocReq = extractRequestFromPoc(selected.pocCurl);
+    const pocReq = extractRequestFromPoc(selected.poc_script ?? "");
     void invokeNative<FindingRetestItem[]>("list_finding_retests", { findingId: selected.id }).then(
       (res) => {
         if (res) {
@@ -286,8 +321,8 @@ export function FindingsPane({
       },
     );
     void invokeNative<string>("compute_finding_fingerprint_cmd", {
-      vulnClass: selected.vulnClass,
-      asset: selected.assetId,
+      vulnClass: selected.vuln_class,
+      asset: selected.asset_id ?? "",
       pathOrUrl: pocReq?.url ?? selected.title,
     }).then((fp) => setFingerprint(fp));
     void invokeNative<FindingEvidenceItem[]>("list_finding_evidence_cmd", {
@@ -299,16 +334,16 @@ export function FindingsPane({
     });
   }, [selected]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload whenever the app's findings change
   useEffect(() => {
-    void invokeNative<FindingTriageItem[]>("list_finding_triages_cmd").then((res) => {
-      if (res) {
-        const map: Record<string, FindingTriageItem> = {};
-        for (const t of res) {
-          map[t.finding_id] = t;
-        }
-        setTriages(map);
-      }
-    });
+    if (isTauriRuntime()) {
+      void reloadIssues();
+    } else {
+      setIssues(issuesFromFindings(findings));
+    }
+  }, [findings]);
+
+  useEffect(() => {
     void invokeNative<PassiveAlertItem[]>("list_passive_alerts_cmd", { limit: 200 }).then((res) => {
       if (res) {
         setPassiveAlerts(res);
@@ -369,7 +404,7 @@ export function FindingsPane({
     if (!selected || retestBusy) {
       return;
     }
-    const req = extractRequestFromPoc(selected.pocCurl);
+    const req = extractRequestFromPoc(selected.poc_script ?? "");
     if (!req) {
       setExportNotice("Finding has no HTTP PoC URL to retest automatically.");
       return;
@@ -424,72 +459,155 @@ export function FindingsPane({
     setCovReason("");
   };
 
-  const handleExport = async (format: "md" | "sarif" | "csv" | "json" | "html") => {
+  const handleExport = async (format: "md" | "sarif" | "csv") => {
     const out = await invokeNative<string>("export_findings_multi_cmd", { format });
     const content =
       out ??
-      (format === "html"
-        ? `<!doctype html><html><body><h1>Penta Security Report</h1><p>Findings: ${findings.length}</p></body></html>`
-        : format === "sarif"
-          ? JSON.stringify(
-              {
-                version: "2.1.0",
-                runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
-              },
-              null,
-              2,
-            )
-          : format === "json"
-            ? JSON.stringify({ schema: "penta.findings.v1", findings }, null, 2)
-            : format === "csv"
-              ? [
-                  "id,title,severity,vuln_class,status",
-                  ...findings.map(
-                    (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
-                  ),
-                ].join("\n")
-              : findings
-                  .map(
-                    (f) =>
-                      `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
-                  )
-                  .join("\n\n"));
-
-    if (format === "html" && typeof window !== "undefined") {
-      const blob = new Blob([content], { type: "text/html" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "penta-executive-report.html";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } else if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(content);
-    }
+      (format === "sarif"
+        ? JSON.stringify(
+            {
+              version: "2.1.0",
+              runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
+            },
+            null,
+            2,
+          )
+        : format === "csv"
+          ? [
+              "id,title,severity,vuln_class,status",
+              ...findings.map(
+                (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
+              ),
+            ].join("\n")
+          : findings
+              .map(
+                (f) => `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
+              )
+              .join("\n\n"));
+    await navigator.clipboard.writeText(content);
     setExportNotice(
-      format === "html"
-        ? `Exported print-ready HTML Executive Report (${content.length} bytes).`
-        : `Copied ${format.toUpperCase()} report (${findings.length} findings, ${content.length} bytes).`,
+      `Copied ${format.toUpperCase()} export (${findings.length} findings, ${content.length} bytes).`,
     );
   };
 
-  const handleUpdateTriage = async (findingId: string, triageStatus: string, poeLevel: string) => {
-    const draft: FindingTriageItem = {
-      finding_id: findingId,
-      fingerprint: fingerprint ?? "",
-      poe_level: poeLevel,
-      triage_status: triageStatus,
-      verification_note: triages[findingId]?.verification_note ?? "",
-      updated_at_ms: Date.now(),
-    };
-    const saved = await invokeNative<FindingTriageItem>("upsert_finding_triage_cmd", {
-      findingId,
-      poeLevel,
-      triageStatus,
-      verificationNote: draft.verification_note,
+  /** Issues a report covers: the checked ones, else every issue on the chosen hosts. */
+  const reportScope =
+    checked.size > 0
+      ? issues.filter((i) => checked.has(i.id))
+      : issues.filter((i) => reportHosts.has(issueLocation(i).host));
+
+  const handleReport = async (format: ReportFormat) => {
+    if (reportScope.length === 0 || reportBusy) {
+      return;
+    }
+    setReportBusy(true);
+    try {
+      const cache = new Map<number, ReportExchange | null>();
+      const items: ReportIssue[] = [];
+      for (const issue of reportScope) {
+        const exchanges: ReportExchange[] = [];
+        for (const id of issueProofTrafficIds(issue)) {
+          if (!cache.has(id)) {
+            const entry = await findTraffic(id);
+            cache.set(
+              id,
+              entry && {
+                id,
+                method: entry.method,
+                url: buildTrafficUrl(entry),
+                statusCode: entry.statusCode,
+                request: entry.requestRaw,
+                response: entry.responseRaw,
+              },
+            );
+          }
+          const exchange = cache.get(id);
+          if (exchange) exchanges.push(exchange);
+        }
+        items.push({ issue, exchanges });
+      }
+      const info = await invokeNative<{ workspace_name: string }>("get_workspace_info");
+      const now = new Date();
+      const content = renderReport(format, items, {
+        title: "Penta security issues report",
+        workspace: info?.workspace_name ?? "workspace",
+        generatedAt: now,
+      });
+      const path = await invokeNative<string>("save_issue_report", {
+        fileName: reportFileName(format, now),
+        content,
+      });
+      setExportNotice(
+        path
+          ? `Saved ${format.toUpperCase()} report with ${items.length} issue(s) to ${path}`
+          : "Reports are written to the workspace reports/ folder by the desktop app.",
+      );
+    } catch (err) {
+      setExportNotice(`Report failed: ${String(err)}`);
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
+  const handleBulkTriage = async (state: string) => {
+    const ids = [...checked];
+    try {
+      const changed = await invokeNative<number>("set_issues_triage_state", {
+        ids,
+        triageState: state,
+      });
+      await reloadIssues();
+      setExportNotice(`Marked ${changed ?? 0} issue(s) as ${triageLabel(state)}.`);
+    } catch (err) {
+      setExportNotice(`Triage failed: ${String(err)}`);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = [...checked];
+    if (!window.confirm(`Delete ${ids.length} issue(s)? Their recorded traffic is kept.`)) {
+      return;
+    }
+    try {
+      const deleted = await invokeNative<number>("delete_issues", { ids });
+      setChecked(new Set());
+      await reloadIssues();
+      onRefreshFindings?.();
+      setExportNotice(`Deleted ${deleted ?? 0} issue(s).`);
+    } catch (err) {
+      setExportNotice(`Delete failed: ${String(err)}`);
+    }
+  };
+
+  const toggleChecked = (ids: string[], on: boolean) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (on) next.add(id);
+        else next.delete(id);
+      }
+      return next;
     });
-    setTriages((prev) => ({ ...prev, [findingId]: saved ?? draft }));
-    setExportNotice(`Updated triage to ${triageStatus} (${poeLevel}).`);
+  };
+
+  const handleUpdateTriage = async (issue: IssueRecord, triageStatus: string, poeLevel: string) => {
+    const findingId = issue.id;
+    try {
+      await invokeNative<unknown>("upsert_finding_triage_cmd", {
+        findingId,
+        poeLevel,
+        triageStatus,
+        verificationNote: issue.verification_note,
+      });
+      setIssues((prev) =>
+        prev.map((i) =>
+          i.id === findingId ? { ...i, triage_state: triageStatus, poe_level: poeLevel } : i,
+        ),
+      );
+      setExportNotice(`Updated triage to ${triageLabel(triageStatus)} (${poeLevel}).`);
+    } catch (err) {
+      setExportNotice(`Triage failed: ${String(err)}`);
+    }
   };
 
   const handleBindEvidence = async () => {
@@ -566,7 +684,7 @@ export function FindingsPane({
               className={`wb-seg-btn ${view === "findings" ? "active" : ""}`}
               onClick={() => setView("findings")}
             >
-              Findings ({findings.length})
+              Findings ({issues.length})
             </button>
             <button
               type="button"
@@ -608,25 +726,14 @@ export function FindingsPane({
         </div>
 
         <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn" onClick={() => void handleExport("html")}>
-            <DownloadMinimalisticIcon size={14} />
-            HTML
-          </button>
           <button
             type="button"
             className="wb-btn"
             disabled={findings.length === 0}
             onClick={() => void handleExport("csv")}
           >
+            <CopyIcon size={14} />
             CSV
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("json")}
-          >
-            JSON
           </button>
           <button
             type="button"
@@ -634,7 +741,7 @@ export function FindingsPane({
             disabled={findings.length === 0}
             onClick={() => void handleExport("md")}
           >
-            <DownloadMinimalisticIcon size={14} />
+            <CopyIcon size={14} />
             Markdown
           </button>
           <button
@@ -1022,7 +1129,84 @@ export function FindingsPane({
               ))}
             </div>
 
-            {findings.length === 0 ? (
+            {issues.length > 0 && (
+              <div className="wb-toolbar" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                <div className="wb-toolbar-group">
+                  <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+                    {checked.size} selected
+                  </span>
+                  {TRIAGE_STATES.filter((s) => s.value !== "duplicate").map((s) => (
+                    <button
+                      key={s.value}
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      disabled={checked.size === 0}
+                      onClick={() => void handleBulkTriage(s.value)}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-danger"
+                    disabled={checked.size === 0}
+                    onClick={() => void handleBulkDelete()}
+                  >
+                    Delete
+                  </button>
+                  {checked.size > 0 && (
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-ghost"
+                      onClick={() => setChecked(new Set())}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+                  {checked.size === 0 && (
+                    <>
+                      <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+                        Report hosts:
+                      </span>
+                      {hosts.map((host) => (
+                        <label key={host} className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                          <input
+                            type="checkbox"
+                            checked={reportHosts.has(host)}
+                            onChange={(e) =>
+                              setReportHosts((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(host);
+                                else next.delete(host);
+                                return next;
+                              })
+                            }
+                          />{" "}
+                          {host}
+                        </label>
+                      ))}
+                    </>
+                  )}
+                  {(["html", "xml", "json"] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      disabled={reportScope.length === 0 || reportBusy}
+                      title={`Save a ${format.toUpperCase()} report of ${reportScope.length} issue(s) to the workspace reports/ folder`}
+                      onClick={() => void handleReport(format)}
+                    >
+                      <DownloadMinimalisticIcon size={12} />
+                      {format.toUpperCase()} report
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {issues.length === 0 ? (
               <div className="wb-empty">
                 <strong>No verified findings in this workspace</strong>
                 <span>
@@ -1046,60 +1230,44 @@ export function FindingsPane({
                     <table className="wb-table" onMouseLeave={() => setHoveredId(null)}>
                       <thead>
                         <tr>
-                          <th>ID</th>
+                          <th>
+                            <input
+                              type="checkbox"
+                              aria-label="Select all shown issues"
+                              checked={
+                                ordered.length > 0 && ordered.every((i) => checked.has(i.id))
+                              }
+                              onChange={(e) =>
+                                toggleChecked(
+                                  ordered.map((i) => i.id),
+                                  e.target.checked,
+                                )
+                              }
+                            />
+                          </th>
                           <th>Severity</th>
-                          <th>Title</th>
-                          <th>Status</th>
+                          <th>Issue</th>
+                          <th>Triage</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {visible.map((f) => (
-                          <tr
-                            key={f.id}
-                            ref={(node) => {
+                        {groups.map((group) => (
+                          <IssueGroupRows
+                            key={group.type}
+                            group={group}
+                            checked={checked}
+                            selectedId={selected?.id ?? null}
+                            onToggle={toggleChecked}
+                            onSelect={setSelectedId}
+                            onHover={setHoveredId}
+                            rowRef={(id, node) => {
                               if (node) {
-                                rowRefs.current.set(f.id, node);
+                                rowRefs.current.set(id, node);
                               } else {
-                                rowRefs.current.delete(f.id);
+                                rowRefs.current.delete(id);
                               }
                             }}
-                            className={selected?.id === f.id ? "selected" : ""}
-                            onMouseEnter={() => setHoveredId(f.id)}
-                            onClick={() => setSelectedId(f.id)}
-                          >
-                            <td
-                              className="mono"
-                              style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}
-                            >
-                              {f.id}
-                            </td>
-                            <td style={{ whiteSpace: "nowrap" }}>
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "var(--space-xs)",
-                                }}
-                              >
-                                <span className={severityDotClass(f.severity)} />
-                                {f.severity}
-                              </span>
-                            </td>
-                            <td style={{ fontWeight: 500 }}>{f.title}</td>
-                            <td style={{ whiteSpace: "nowrap" }}>
-                              <RuneBadge
-                                variant={
-                                  f.status === "fixed"
-                                    ? "ok"
-                                    : f.status === "verified"
-                                      ? "info"
-                                      : "neutral"
-                                }
-                              >
-                                {f.status}
-                              </RuneBadge>
-                            </td>
-                          </tr>
+                          />
                         ))}
                       </tbody>
                     </table>
@@ -1132,21 +1300,27 @@ export function FindingsPane({
                             {selected.severity}
                           </RuneBadge>
                           <RuneBadge variant="subtle" mono>
-                            {selected.vulnClass}
+                            {selected.vuln_class}
+                          </RuneBadge>
+                          <RuneBadge variant="neutral">
+                            Confidence: {selectedFields?.confidence ?? "not stated"}
+                          </RuneBadge>
+                          <RuneBadge variant={selected.status === "fixed" ? "ok" : "neutral"}>
+                            reported: {selected.status}
                           </RuneBadge>
                           <RuneBadge
                             variant={
-                              selected.status === "fixed"
+                              selected.triage_state === "fixed"
                                 ? "ok"
-                                : selected.status === "verified"
-                                  ? "info"
+                                : selected.triage_state === "confirmed"
+                                  ? "danger"
                                   : "neutral"
                             }
                           >
-                            {selected.status}
+                            {triageLabel(selected.triage_state)}
                           </RuneBadge>
                         </div>
-                        {selected.pocCurl && extractRequestFromPoc(selected.pocCurl) && (
+                        {selected.poc_script && extractRequestFromPoc(selected.poc_script) && (
                           <div className="wb-toolbar-group">
                             <button
                               type="button"
@@ -1167,7 +1341,8 @@ export function FindingsPane({
                         className="mono"
                         style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}
                       >
-                        Asset: {selected.assetId}
+                        {selected.id} · {issueLocation(selected).host}
+                        {issueLocation(selected).path}
                         {fingerprint ? ` · fp:${fingerprint.slice(0, 12)}` : ""}
                       </div>
                       <p
@@ -1186,9 +1361,13 @@ export function FindingsPane({
                         })}
                       </p>
 
-                      {selected.pocCurl && (
+                      <div className="pro-card" style={{ padding: "var(--space-sm)" }}>
+                        <IssueEvidence issue={selected} />
+                      </div>
+
+                      {selected.poc_script && (
                         <CodeViewer
-                          code={selected.pocCurl}
+                          code={selected.poc_script}
                           language="bash"
                           label="Replayable PoC"
                           onPasteToTerminal={onSendToTerminal}
@@ -1214,35 +1393,24 @@ export function FindingsPane({
                           <div className="wb-toolbar-group">
                             <ProSelect
                               ariaLabel="Triage status"
-                              value={triages[selected.id]?.triage_status ?? "pending"}
-                              options={[
-                                { value: "pending", label: "Pending" },
-                                { value: "confirmed", label: "Confirmed" },
-                                { value: "fixed", label: "Fixed" },
-                                { value: "false_positive", label: "False positive" },
-                                { value: "duplicate", label: "Duplicate" },
-                              ]}
+                              value={selected.triage_state}
+                              options={TRIAGE_STATES.map((s) => ({
+                                value: s.value,
+                                label: s.label,
+                              }))}
                               onChange={(st) =>
-                                void handleUpdateTriage(
-                                  selected.id,
-                                  st,
-                                  triages[selected.id]?.poe_level ?? "L2",
-                                )
+                                void handleUpdateTriage(selected, st, selected.poe_level)
                               }
                             />
                             <ProSelect
                               ariaLabel="PoE level"
-                              value={triages[selected.id]?.poe_level ?? "L2"}
+                              value={selected.poe_level}
                               options={["L0", "L1", "L2", "L3", "L4"].map((lvl) => ({
                                 value: lvl,
                                 label: `PoE ${lvl}`,
                               }))}
                               onChange={(lvl) =>
-                                void handleUpdateTriage(
-                                  selected.id,
-                                  triages[selected.id]?.triage_status ?? "pending",
-                                  lvl,
-                                )
+                                void handleUpdateTriage(selected, selected.triage_state, lvl)
                               }
                             />
                           </div>

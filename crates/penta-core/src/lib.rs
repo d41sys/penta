@@ -98,13 +98,13 @@ pub use store::{
     FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
     FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
     LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
-    MAX_LLM_TELEMETRY_LIMIT, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
-    PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
-    PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary, ProxyPoolRecord,
-    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
-    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
-    TrafficScheme, TrafficSearchHit, TrafficTool, VaultSecretRow, WebSocketFrameRecord,
-    WorkflowRunRow, WorkspaceStore,
+    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
+    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
+    PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
+    ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord,
+    SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
+    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficTool, VaultSecretRow,
+    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
@@ -187,6 +187,10 @@ mod tests {
                 "0009_referential_integrity",
                 "0010_telemetry_and_binary_triage",
                 "0011_traffic_provenance",
+                "0012_traffic_history_columns",
+                "0013_websocket_connections",
+                "0015_organizer",
+                "0016_session_rules",
             ]
         );
 
@@ -333,6 +337,9 @@ mod tests {
             opcode: "text".to_string(),
             payload_preview: "hello ws".to_string(),
             payload_blob_hash: None,
+            connection_id: None,
+            payload_len: None,
+            edited: false,
         })?;
         assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);
 

@@ -134,3 +134,59 @@ async fn denylisted_host_is_refused_without_contacting_upstream() -> Result<(), 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn Error>> {
+    use penta_policy::{ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
+
+    let upstream = spawn_echo_upstream().await?;
+    let dir = std::env::temp_dir().join(format!("penta-passthrough-path-{}", std::process::id()));
+    let store = WorkspaceStore::open_in_memory()?;
+    let exclude_static = ScopeRule::try_from(ScopeRuleSpec {
+        kind: ScopeRuleKind::Exclude,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "127.0.0.1".to_string(),
+        host_regex: false,
+        port: None,
+        path: "/static/".to_string(),
+    })?;
+    let running = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![upstream.to_string()], vec![], false)
+            .for_operator()
+            .with_rules(vec![exclude_static]),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "passthrough-path",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+
+    for path in ["/static/app.js", "/api/users"] {
+        let mut client = TcpStream::connect(running.addr).await?;
+        client
+            .write_all(
+                format!("GET http://{upstream}{path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut out = String::new();
+        client.read_to_string(&mut out).await?;
+        assert!(out.contains(&format!("SAW GET {path} HTTP/1.1")), "{out}");
+    }
+
+    let recorded: Vec<String> = store
+        .list_traffic(10)?
+        .into_iter()
+        .map(|t| t.path)
+        .collect();
+    assert_eq!(recorded, vec!["/api/users".to_string()]);
+    running.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

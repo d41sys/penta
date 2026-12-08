@@ -19,6 +19,20 @@ use crate::graph::{
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
 
+mod ws_history;
+pub use ws_history::{NewWsConnection, WebSocketFrameRecord, WsConnectionRecord};
+mod traffic_query;
+pub use traffic_query::{
+    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
+    TrafficSort, TrafficSortColumn,
+};
+mod organizer;
+pub use organizer::{
+    NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
+    OrganizerItem, OrganizerStatus,
+};
+mod issues;
+
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS assets (
@@ -591,6 +605,19 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0009_NAME, MIGRATION_0009_SQL),
     (MIGRATION_0010_NAME, MIGRATION_0010_SQL),
     (MIGRATION_0011_NAME, MIGRATION_0011_SQL),
+    (
+        traffic_query::MIGRATION_0012_NAME,
+        traffic_query::MIGRATION_0012_SQL,
+    ),
+    (
+        ws_history::MIGRATION_0013_NAME,
+        ws_history::MIGRATION_0013_SQL,
+    ),
+    (
+        organizer::MIGRATION_0015_NAME,
+        organizer::MIGRATION_0015_SQL,
+    ),
+    (issues::MIGRATION_0016_NAME, issues::MIGRATION_0016_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -611,12 +638,14 @@ pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
 /// Hard upper bound for `list_binary_triage_reports` query results.
 pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
-const BLOB_REFERENCE_QUERIES: [&str; 5] = [
+const BLOB_REFERENCE_QUERIES: [&str; 7] = [
     "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
     "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
     "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
     "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
     "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
+    "SELECT request_blob_hash FROM organizer_items",
+    "SELECT response_blob_hash FROM organizer_items WHERE response_blob_hash IS NOT NULL",
 ];
 
 #[derive(Debug, Error)]
@@ -767,18 +796,6 @@ pub struct FindingRecord {
 pub struct TrafficSearchHit {
     pub record: TrafficRecord,
     pub matched_excerpt: String,
-}
-
-/// Persisted WebSocket frame metadata (raw bytes live in `BlobStore`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebSocketFrameRecord {
-    pub id: i64,
-    pub traffic_id: Option<i64>,
-    pub timestamp_ms: i64,
-    pub direction: String,
-    pub opcode: String,
-    pub payload_preview: String,
-    pub payload_blob_hash: Option<String>,
 }
 
 /// Persisted proxy rewrite rule record.
@@ -973,7 +990,10 @@ impl WorkspaceStore {
 
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
         for &(name, sql) in MIGRATIONS {
-            apply_migration(&mut conn, name, sql)?;
+            if apply_migration(&mut conn, name, sql)? && name == traffic_query::MIGRATION_0012_NAME
+            {
+                traffic_query::backfill_traffic_metadata(&mut conn)?;
+            }
         }
 
         Ok(Self {
@@ -1174,6 +1194,25 @@ impl WorkspaceStore {
         req_body_text: &str,
         resp_body_text: &str,
     ) -> Result<i64, StoreError> {
+        self.record_traffic_timed(record, req_body_text, resp_body_text, None)
+    }
+
+    /// Like [`Self::record_traffic_with_fts`], also storing how long the exchange took.
+    /// Response length, MIME class, page title and extension are derived here from the
+    /// response headers and body, so every tool gets the same History columns.
+    pub fn record_traffic_timed(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<i64, StoreError> {
+        let derived = traffic_query::derive_traffic_metadata(
+            &record.path,
+            record.status_code,
+            &record.response_headers_json,
+            Some(resp_body_text),
+        );
         let mut conn = self
             .conn
             .lock()
@@ -1182,8 +1221,9 @@ impl WorkspaceStore {
         tx.execute(
             "INSERT INTO traffic_exchanges
                 (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                 request_headers_json, response_headers_json, scheme, tool)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 request_headers_json, response_headers_json, scheme, tool,
+                 response_length, mime_type, page_title, duration_ms, extension)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 record.timestamp_ms,
                 record.method,
@@ -1196,6 +1236,11 @@ impl WorkspaceStore {
                 record.response_headers_json,
                 record.scheme.as_http_str().unwrap_or_default(),
                 record.tool.as_db_str(),
+                derived.response_length,
+                derived.mime_db_str(),
+                derived.page_title,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+                derived.extension,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1275,59 +1320,6 @@ impl WorkspaceStore {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn record_ws_frame(&self, frame: &WebSocketFrameRecord) -> Result<i64, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO websocket_frames (traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                frame.traffic_id,
-                frame.timestamp_ms,
-                frame.direction,
-                frame.opcode,
-                frame.payload_preview,
-                frame.payload_blob_hash,
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_ws_frames(
-        &self,
-        traffic_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<WebSocketFrameRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
-        let mut out = Vec::new();
-        if let Some(tid) = traffic_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
-                 FROM websocket_frames WHERE traffic_id = ?1 ORDER BY id ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![tid, lim], map_ws_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
-                 FROM websocket_frames ORDER BY id DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], map_ws_row)?;
-            for r in rows {
-                out.push(r?);
-            }
         }
         Ok(out)
     }
@@ -4816,7 +4808,8 @@ fn clamp_query_limit(limit: usize) -> i64 {
     i64::try_from(limit.min(MAX_QUERY_LIMIT)).unwrap_or(MAX_QUERY_LIMIT_I64)
 }
 
-fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), StoreError> {
+/// Apply `sql` once under `name`; returns whether it ran now (false when already recorded).
+fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<bool, StoreError> {
     let checksum = blake3::hash(sql.as_bytes()).to_hex().to_string();
     let tx = conn.transaction()?;
     let existing: Option<String> = tx
@@ -4833,7 +4826,7 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), S
                 name: name.to_string(),
             });
         }
-        return Ok(());
+        return Ok(false);
     }
 
     tx.execute_batch(sql)?;
@@ -4846,7 +4839,7 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), S
         params![name, checksum, now_ms],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
@@ -4864,18 +4857,6 @@ fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
         response_headers_json: row.get(9)?,
         scheme: row.get(10)?,
         tool: row.get(11)?,
-    })
-}
-
-fn map_ws_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSocketFrameRecord> {
-    Ok(WebSocketFrameRecord {
-        id: row.get(0)?,
-        traffic_id: row.get(1)?,
-        timestamp_ms: row.get(2)?,
-        direction: row.get(3)?,
-        opcode: row.get(4)?,
-        payload_preview: row.get(5)?,
-        payload_blob_hash: row.get(6)?,
     })
 }
 

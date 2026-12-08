@@ -20,6 +20,11 @@ export const PANE_CATALOG: Array<{
     desc: "Live request pause, rewrite rules, WebSockets",
   },
   {
+    kind: "websockets",
+    title: "WebSockets",
+    desc: "Connections & frames, frame intercept, match & replace, WebSocket Repeater",
+  },
+  {
     kind: "repeater",
     title: "Repeater",
     shortcut: "⌘3",
@@ -38,7 +43,47 @@ export const PANE_CATALOG: Array<{
   {
     kind: "comparer",
     title: "Comparer",
-    desc: "Visual line & payload diff across traffic or text",
+    desc: "Line, word and byte diff across traffic or text",
+  },
+  {
+    kind: "sequencer",
+    title: "Sequencer",
+    desc: "Capture tokens live or paste them; FIPS tests and entropy verdict",
+  },
+  {
+    kind: "logger",
+    title: "Logger",
+    desc: "Every request from every tool as it is recorded",
+  },
+  {
+    kind: "sitemap",
+    title: "Site Map",
+    desc: "Host and path tree of recorded traffic, scope rules",
+  },
+  {
+    kind: "scans",
+    title: "Scans",
+    desc: "Crawl and active audit tasks with live issues",
+  },
+  {
+    kind: "poc",
+    title: "CSRF & Clickjacking PoC",
+    desc: "Generate, edit and test PoC pages from captured requests",
+  },
+  {
+    kind: "organizer",
+    title: "Organizer",
+    desc: "Stashed requests in named collections, with status and notes",
+  },
+  {
+    kind: "collaborator",
+    title: "Collaborator",
+    desc: "Callback catcher: payload identifiers and out-of-band interactions",
+  },
+  {
+    kind: "sessions",
+    title: "Session Handling",
+    desc: "Ordered rules that keep scanner, intruder, repeater and sequencer requests logged in",
   },
   {
     kind: "findings",
@@ -73,6 +118,11 @@ export const PANE_CATALOG: Array<{
     title: "Tools & Guides",
     shortcut: "⌘7",
     desc: "Local $PATH tools, guides, and Remote MCP runner",
+  },
+  {
+    kind: "extensions",
+    title: "Extensions",
+    desc: "Luau script library and custom YAML checks over saved history",
   },
   {
     kind: "notes",

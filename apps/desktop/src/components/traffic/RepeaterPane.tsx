@@ -1,4 +1,12 @@
-import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { LoaderStyle, UiLocale } from "../../lib/appearance";
 import { tr } from "../../lib/i18n";
 import { invokeNative } from "../../lib/ipc";
@@ -9,18 +17,41 @@ import {
   parseHttpUrl,
   parseRawRequest,
 } from "../../lib/rawHttp";
+import {
+  canStepHistory,
+  contentLengthMismatch,
+  currentSnapshot,
+  EMPTY_HISTORY,
+  isHtmlResponse,
+  jumpHistory,
+  pushHistory,
+  type RedirectMode,
+  type RedirectStop,
+  type RepeaterHistory,
+  type RepeaterSnapshot,
+  sandboxedHtmlDocument,
+  syncContentLength,
+} from "../../lib/repeater";
 import type {
   AuthMacroItem,
   RepeaterRequest,
-  ReplayResponseItem,
   RoleDiffResponseItem,
   SessionCookieItem,
   SnippetLang,
   TrafficExchangeItem,
 } from "../../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../../lib/useFlipSlide";
+import { ContextMenu, type ContextMenuState } from "../ContextMenu";
 import { MessageMenuButton, useMessageActions } from "../MessageContextMenu";
-import { AddIcon, CloseIcon, CopyIcon, GitDiffIcon, PlayIcon, Radar2Icon } from "../PentaIcons";
+import {
+  AddIcon,
+  CloseCircleIcon,
+  CloseIcon,
+  CopyIcon,
+  GitDiffIcon,
+  PlayIcon,
+  Radar2Icon,
+} from "../PentaIcons";
 import { PentaSpinner } from "../PentaSpinner";
 import { ProSelect } from "../ProSelect";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
@@ -51,27 +82,53 @@ interface RepeaterPaneProps {
   locale?: UiLocale;
 }
 
-type RepeaterResMode = InspectorMode | "diff";
+type RepeaterResMode = InspectorMode | "render" | "diff";
 
 interface RepeaterDraft {
   id: string;
   name: string;
   target: string;
   raw: string;
+  redirectMode: RedirectMode;
+  autoContentLength: boolean;
 }
 
 interface RepeaterTabItem extends RepeaterDraft {
-  response: string;
-  meta: {
-    statusCode: number;
-    durationMs: number;
-    bytes: number;
-    trafficId: number;
-  } | null;
+  history: RepeaterHistory;
+  /** Hop of the shown send to display; null shows the last hop. */
+  hopIndex: number | null;
   roleDiffResult: RoleDiffResponseItem | null;
 }
 
+/** Native `repeater_send` result. */
+interface RepeaterSendResultItem {
+  hops: {
+    method: string;
+    url: string;
+    traffic_id: number;
+    status_code: number;
+    headers: Record<string, string>;
+    body_utf8: string;
+    body_len: number;
+    duration_ms: number;
+  }[];
+  stop: RedirectStop;
+  error: string | null;
+}
+
 const REPEATER_STORAGE_KEY = "penta-repeater-tabs-v1";
+
+const REDIRECT_OPTIONS: { value: RedirectMode; label: string }[] = [
+  { value: "never", label: "Redirects: never" },
+  { value: "same_host", label: "Redirects: same host" },
+  { value: "always", label: "Redirects: always" },
+];
+
+const STOP_NOTES: Partial<Record<RedirectStop, string>> = {
+  cross_host: "Stopped: the next redirect leaves this host",
+  hop_limit: "Stopped: redirect limit reached",
+  invalid_location: "Stopped: the Location header is not an HTTP URL",
+};
 
 function draftFromRequest({ method, url, headers, body }: RepeaterRequest) {
   const parts = /^(https?:\/\/([^/?#]+))([^#]*)/i.exec(url);
@@ -94,8 +151,10 @@ function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem
     id: `rep-${n}`,
     name: `Request ${n}`,
     ...draftFromRequest({ method: "GET", url: target, headers: {}, body: "" }),
-    response: "",
-    meta: null,
+    redirectMode: "never",
+    autoContentLength: true,
+    history: EMPTY_HISTORY,
+    hopIndex: null,
     roleDiffResult: null,
   };
 }
@@ -146,13 +205,31 @@ function loadRepeaterTabs(): RepeaterTabItem[] {
       } else {
         return [];
       }
+      const redirectMode =
+        REDIRECT_OPTIONS.find((o) => "redirectMode" in row && o.value === row.redirectMode)
+          ?.value ?? "never";
+      const autoContentLength = !("autoContentLength" in row) || row.autoContentLength !== false;
       return [
-        { id: row.id, name: row.name, ...draft, response: "", meta: null, roleDiffResult: null },
+        {
+          id: row.id,
+          name: row.name,
+          ...draft,
+          redirectMode,
+          autoContentLength,
+          history: EMPTY_HISTORY,
+          hopIndex: null,
+          roleDiffResult: null,
+        },
       ];
     });
   } catch {
     return [];
   }
+}
+
+function hopPath(url: string): string {
+  const parsed = parseHttpUrl(url);
+  return parsed ? `${parsed.host}${parsed.pathname}${parsed.search}` : url;
 }
 
 export function RepeaterPane({
@@ -193,19 +270,42 @@ export function RepeaterPane({
   const [repEditTab, setRepEditTab] = useState<"raw" | "session">("raw");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
   const [repAction, setRepAction] = useState<"send" | "probe" | "diff" | null>(null);
+  const [tabMenu, setTabMenu] = useState<ContextMenuState | null>(null);
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const inFlightSendRef = useRef<string | null>(null);
+  const draggedTabRef = useRef<string | null>(null);
+  const consumedSeedRef = useRef<RepeaterRequest | null>(null);
+  const rawEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
   const repBusy = repAction !== null;
 
   const activeRep = repTabs.find((t) => t.id === selectedRepTabId) ?? repTabs[0];
   const activeRepTabId = activeRep?.id ?? "";
   const repRaw = activeRep?.raw ?? "";
   const repTarget = activeRep?.target ?? "";
-  const repResponse = activeRep?.response ?? "";
-  const repMeta = activeRep?.meta ?? null;
+  const repHistory = activeRep?.history ?? EMPTY_HISTORY;
+  const snapshot = currentSnapshot(repHistory);
+  const hops = snapshot?.hops ?? [];
+  const shownHopIndex = Math.min(activeRep?.hopIndex ?? hops.length - 1, hops.length - 1);
+  const hop = hops[shownHopIndex];
   const roleDiffResult = activeRep?.roleDiffResult ?? null;
+  const repResponse = hop
+    ? buildRawResponse({ statusCode: hop.statusCode, headers: hop.headers, body: hop.body })
+    : snapshot?.error
+      ? `Request failed: ${snapshot.error}`
+      : "";
+  const htmlResponse = hop ? isHtmlResponse(hop.headers) : false;
+  const lengthMismatch = activeRep?.autoContentLength ? null : contentLengthMismatch(repRaw);
+  const chainNote = snapshot
+    ? snapshot.stop === "failed" && hops.length > 0
+      ? `Next redirect failed: ${snapshot.error ?? "unknown error"}`
+      : STOP_NOTES[snapshot.stop]
+    : undefined;
 
-  const updateActiveRep = (patch: Partial<RepeaterTabItem>) => {
-    setRepTabs((prev) => prev.map((t) => (t.id === activeRepTabId ? { ...t, ...patch } : t)));
+  const updateTab = (tabId: string, patch: Partial<RepeaterTabItem>) => {
+    setRepTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...patch } : t)));
   };
+  const updateActiveRep = (patch: Partial<RepeaterTabItem>) => updateTab(activeRepTabId, patch);
 
   const readRepeaterRequest = (): RepeaterRequest | null => {
     try {
@@ -232,8 +332,8 @@ export function RepeaterPane({
     const request = readRepeaterRequest();
     return request ? { ref: { kind: "raw", request }, side: "request", rawText: repRaw } : null;
   };
-  const repeaterResponseSelection = repMeta?.trafficId
-    ? { ...trafficMessage(repMeta.trafficId, "response"), rawText: repResponse }
+  const repeaterResponseSelection = hop
+    ? { ...trafficMessage(hop.trafficId, "response"), rawText: repResponse }
     : undefined;
 
   const sendOnShortcut = (e: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -242,6 +342,29 @@ export function RepeaterPane({
       void handleSendRepeater();
     }
   };
+
+  const handleRawChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    const typed = e.target.value;
+    const next = activeRep?.autoContentLength ? syncContentLength(typed) : typed;
+    if (next !== typed) {
+      // The header sits before the caret when the body is edited; keep the caret on its text.
+      const caret = e.target.selectionStart;
+      let prefix = 0;
+      while (prefix < typed.length && typed[prefix] === next[prefix]) {
+        prefix++;
+      }
+      pendingCaretRef.current = caret > prefix ? caret + next.length - typed.length : caret;
+    }
+    updateActiveRep({ raw: next });
+  };
+
+  useLayoutEffect(() => {
+    const caret = pendingCaretRef.current;
+    if (caret !== null && rawEditorRef.current?.value === repRaw) {
+      rawEditorRef.current.setSelectionRange(caret, caret);
+      pendingCaretRef.current = null;
+    }
+  }, [repRaw]);
 
   const handleAddRepTab = () => {
     const n = nextRepTabRef.current++;
@@ -262,30 +385,151 @@ export function RepeaterPane({
     }
   };
 
-  useEffect(() => {
-    if (!repeaterSeed) {
+  const handleCloseOtherTabs = (tabId: string) => {
+    setRepTabs((prev) => prev.filter((t) => t.id === tabId));
+    setActiveRepTabId(tabId);
+  };
+
+  const handleDuplicateTab = (tabId: string) => {
+    const source = repTabs.find((t) => t.id === tabId);
+    if (!source) {
       return;
     }
+    const copy: RepeaterTabItem = {
+      ...createRepeaterTab(nextRepTabRef.current++, defaultTargetUrl),
+      name: `${source.name} copy`,
+      target: source.target,
+      raw: source.raw,
+      redirectMode: source.redirectMode,
+      autoContentLength: source.autoContentLength,
+    };
+    setRepTabs((prev) => {
+      const at = prev.findIndex((t) => t.id === tabId) + 1;
+      return [...prev.slice(0, at), copy, ...prev.slice(at)];
+    });
+    setActiveRepTabId(copy.id);
+  };
+
+  const moveTab = (tabId: string, toIndex: number) => {
+    setRepTabs((prev) => {
+      const from = prev.findIndex((t) => t.id === tabId);
+      const tab = prev[from];
+      if (!tab || toIndex < 0 || toIndex >= prev.length || toIndex === from) {
+        return prev;
+      }
+      const rest = prev.filter((t) => t.id !== tabId);
+      return [...rest.slice(0, toIndex), tab, ...rest.slice(toIndex)];
+    });
+  };
+
+  const commitRename = (tabId: string, name: string) => {
+    const trimmed = name.trim();
+    if (trimmed) {
+      updateTab(tabId, { name: trimmed });
+    }
+    setRenamingTabId(null);
+  };
+
+  const openTabMenu = (event: ReactMouseEvent<HTMLElement>, tabId: string) => {
+    event.preventDefault();
+    const index = repTabs.findIndex((t) => t.id === tabId);
+    setTabMenu({
+      x: event.clientX,
+      y: event.clientY,
+      entries: [
+        { type: "item", id: "rename", label: "Rename", onSelect: () => setRenamingTabId(tabId) },
+        {
+          type: "item",
+          id: "duplicate",
+          label: "Duplicate",
+          onSelect: () => handleDuplicateTab(tabId),
+        },
+        {
+          type: "item",
+          id: "move-left",
+          label: "Move left",
+          disabled: index <= 0,
+          onSelect: () => moveTab(tabId, index - 1),
+        },
+        {
+          type: "item",
+          id: "move-right",
+          label: "Move right",
+          disabled: index >= repTabs.length - 1,
+          onSelect: () => moveTab(tabId, index + 1),
+        },
+        { type: "sep", id: "close-sep" },
+        {
+          type: "item",
+          id: "close",
+          label: "Close",
+          disabled: repTabs.length <= 1,
+          onSelect: () => handleCloseRepTab(tabId),
+        },
+        {
+          type: "item",
+          id: "close-others",
+          label: "Close others",
+          disabled: repTabs.length <= 1,
+          danger: true,
+          onSelect: () => handleCloseOtherTabs(tabId),
+        },
+      ],
+    });
+  };
+
+  const showHistoryEntry = (index: number) => {
     setRepTabs((prev) =>
-      prev.map((tab) =>
-        tab.id === activeRepTabId
-          ? {
-              ...tab,
-              ...draftFromRequest(repeaterSeed),
-              response: "",
-              meta: null,
-              roleDiffResult: null,
-            }
-          : tab,
-      ),
+      prev.map((t) => {
+        if (t.id !== activeRepTabId) {
+          return t;
+        }
+        const history = jumpHistory(t.history, index);
+        const entry = currentSnapshot(history);
+        return entry && history !== t.history
+          ? { ...t, history, hopIndex: null, raw: entry.raw, target: entry.target }
+          : t;
+      }),
     );
+  };
+
+  useEffect(() => {
+    if (!repeaterSeed || consumedSeedRef.current === repeaterSeed) {
+      return;
+    }
+    consumedSeedRef.current = repeaterSeed;
+    // Keep existing drafts: the seed replaces only an untouched tab, otherwise opens a new one.
+    const blank = createRepeaterTab(nextRepTabRef.current, defaultTargetUrl);
+    const active = repTabs.find((t) => t.id === activeRepTabId);
+    const untouched =
+      active &&
+      active.history.entries.length === 0 &&
+      active.raw === blank.raw &&
+      active.target === blank.target;
+    const seeded = draftFromRequest(repeaterSeed);
+    if (untouched) {
+      updateTab(active.id, { ...seeded, roleDiffResult: null });
+    } else {
+      nextRepTabRef.current++;
+      setRepTabs((prev) => [...prev, { ...blank, ...seeded }]);
+      setActiveRepTabId(blank.id);
+    }
     setRepEditTab("raw");
     onConsumeRepeaterSeed();
-  }, [repeaterSeed, activeRepTabId, onConsumeRepeaterSeed]);
+  });
 
   useEffect(() => {
     try {
-      const drafts = repTabs.map(({ id, name, target, raw }) => ({ id, name, target, raw }));
+      const drafts = repTabs.map(
+        ({ id, name, target, raw, redirectMode, autoContentLength }): RepeaterDraft => ({
+          id,
+          name,
+          target,
+          raw,
+          redirectMode,
+          autoContentLength,
+        }),
+      );
       window.localStorage.setItem(REPEATER_STORAGE_KEY, JSON.stringify(drafts));
     } catch {
       // Keep requests usable when local storage is unavailable or full.
@@ -345,7 +589,7 @@ export function RepeaterPane({
   useDirectionalSlide(repEditBodyRef, repEditTab, ["headers", "body", "session"], 22, 210);
 
   const handleSendRepeater = async () => {
-    if (repBusy) {
+    if (repBusy || !activeRep) {
       return;
     }
     const request = readRepeaterRequest();
@@ -353,34 +597,45 @@ export function RepeaterPane({
       return;
     }
     const { method, url, headers, body } = request;
-    const targetTabId = activeRepTabId;
+    const targetTabId = activeRep.id;
+    const requestId = `${targetTabId}:${Date.now()}`;
+    const sent = { sentAt: Date.now(), target: activeRep.target, raw: activeRep.raw };
+    const record = (entry: RepeaterSnapshot) =>
+      setRepTabs((prev) =>
+        prev.map((t) =>
+          t.id === targetTabId
+            ? { ...t, history: pushHistory(t.history, entry), hopIndex: null, roleDiffResult: null }
+            : t,
+        ),
+      );
+    inFlightSendRef.current = requestId;
     setRepAction("send");
     setNotice(null);
-    setRepTabs((prev) =>
-      prev.map((t) => (t.id === targetTabId ? { ...t, roleDiffResult: null } : t)),
-    );
     try {
-      const res = await invokeNative<ReplayResponseItem>("replay_http_request", {
+      const res = await invokeNative<RepeaterSendResultItem>("repeater_send", {
+        requestId,
         method,
         url,
         headers,
         bodyUtf8: body,
+        redirectMode: activeRep.redirectMode,
       });
       if (res) {
-        const meta = {
-          statusCode: res.status_code,
-          durationMs: res.duration_ms,
-          bytes: new TextEncoder().encode(res.body_utf8).length,
-          trafficId: res.traffic_id,
-        };
-        const response = buildRawResponse({
-          statusCode: res.status_code,
-          headers: res.headers,
-          body: res.body_utf8,
+        record({
+          ...sent,
+          hops: res.hops.map((h) => ({
+            method: h.method,
+            url: h.url,
+            trafficId: h.traffic_id,
+            statusCode: h.status_code,
+            headers: h.headers,
+            body: h.body_utf8,
+            bodyLen: h.body_len,
+            durationMs: h.duration_ms,
+          })),
+          stop: res.stop,
+          error: res.error,
         });
-        setRepTabs((prev) =>
-          prev.map((t) => (t.id === targetTabId ? { ...t, meta, response } : t)),
-        );
         if (repResMode === "diff") {
           setRepResMode("pretty");
         }
@@ -389,15 +644,20 @@ export function RepeaterPane({
         showNotice("HTTP replay runs inside Penta.app.");
       }
     } catch (err) {
-      setRepTabs((prev) =>
-        prev.map((t) =>
-          t.id === targetTabId
-            ? { ...t, meta: null, response: `Request blocked: ${String(err)}` }
-            : t,
-        ),
-      );
+      record({ ...sent, hops: [], stop: "failed", error: String(err) });
+      onRefreshTraffic();
     } finally {
+      inFlightSendRef.current = null;
       setRepAction(null);
+    }
+  };
+
+  const handleCancelSend = () => {
+    const requestId = inFlightSendRef.current;
+    if (requestId) {
+      invokeNative<boolean>("repeater_cancel", { requestId }).catch((err: unknown) =>
+        showNotice(`Cancel failed: ${String(err)}`, "danger"),
+      );
     }
   };
 
@@ -453,9 +713,7 @@ export function RepeaterPane({
         testRole: "user_a",
       });
       if (diff) {
-        setRepTabs((prev) =>
-          prev.map((t) => (t.id === targetTabId ? { ...t, roleDiffResult: diff } : t)),
-        );
+        updateTab(targetTabId, { roleDiffResult: diff });
         setRepResMode("diff");
         onRefreshTraffic();
       } else {
@@ -515,6 +773,17 @@ export function RepeaterPane({
     },
   );
 
+  const resModes: RepeaterResMode[] = [
+    "pretty",
+    "headers",
+    "raw",
+    "hex",
+    ...(htmlResponse ? (["render"] as const) : []),
+    ...(roleDiffResult ? (["diff"] as const) : []),
+  ];
+  const shownResMode: RepeaterResMode = resModes.includes(repResMode) ? repResMode : "pretty";
+  const totalMs = hops.reduce((sum, h) => sum + h.durationMs, 0);
+
   // Repeater section: saved replay tabs + zero-shift request bar + syntax-highlighted inspector & diff
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
@@ -527,22 +796,70 @@ export function RepeaterPane({
               key={tab.id}
               className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}
             >
-              <button
-                type="button"
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  padding: 0,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "var(--space-2xs)",
-                  cursor: "pointer",
-                }}
-                onClick={() => setActiveRepTabId(tab.id)}
-              >
-                <span className={`mono ${methodClass(method)}`}>{method}</span>
-                <span>{tab.name}</span>
-              </button>
+              {renamingTabId === tab.id ? (
+                <input
+                  aria-label="Tab name"
+                  className="wb-input"
+                  style={{ height: 20, width: 120, fontSize: "var(--text-xs)" }}
+                  defaultValue={tab.name}
+                  // biome-ignore lint/a11y/noAutofocus: the input appears only after the user asks to rename
+                  autoFocus
+                  onFocus={(e) => e.currentTarget.select()}
+                  onBlur={(e) => commitRename(tab.id, e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      commitRename(tab.id, e.currentTarget.value);
+                    } else if (e.key === "Escape") {
+                      e.currentTarget.value = tab.name;
+                      setRenamingTabId(null);
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "var(--space-2xs)",
+                    cursor: "pointer",
+                  }}
+                  title="Double-click to rename; right-click for tab actions"
+                  draggable
+                  onDragStart={(e) => {
+                    draggedTabRef.current = tab.id;
+                    e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(e) => {
+                    if (draggedTabRef.current) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const dragged = draggedTabRef.current;
+                    draggedTabRef.current = null;
+                    if (dragged) {
+                      e.preventDefault();
+                      moveTab(
+                        dragged,
+                        repTabs.findIndex((t) => t.id === tab.id),
+                      );
+                    }
+                  }}
+                  onDragEnd={() => {
+                    draggedTabRef.current = null;
+                  }}
+                  onContextMenu={(e) => openTabMenu(e, tab.id)}
+                  onClick={() => setActiveRepTabId(tab.id)}
+                  onDoubleClick={() => setRenamingTabId(tab.id)}
+                >
+                  <span className={`mono ${methodClass(method)}`}>{method}</span>
+                  <span>{tab.name}</span>
+                </button>
+              )}
               {repTabs.length > 1 && (
                 <button
                   type="button"
@@ -567,6 +884,7 @@ export function RepeaterPane({
           <span>New</span>
         </button>
       </div>
+      <ContextMenu menu={tabMenu} onClose={() => setTabMenu(null)} />
 
       <div
         className="wb-toolbar"
@@ -611,6 +929,75 @@ export function RepeaterPane({
               <PlayIcon size={13} />
             )}
             <span>{tr(locale, "action.send")}</span>
+          </button>
+          {repAction === "send" && (
+            <button
+              type="button"
+              className="wb-btn"
+              title="Stop waiting for this request; hops already answered stay in History"
+              onClick={handleCancelSend}
+            >
+              <CloseCircleIcon size={13} />
+              <span>Cancel</span>
+            </button>
+          )}
+          <div className="wb-toolbar-group">
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              aria-label="Previous send"
+              title="Previous send"
+              disabled={!canStepHistory(repHistory, -1)}
+              onClick={() => showHistoryEntry(repHistory.cursor - 1)}
+            >
+              ‹
+            </button>
+            {repHistory.entries.length > 0 && (
+              <ProSelect
+                ariaLabel="Send history"
+                value={String(repHistory.cursor)}
+                options={repHistory.entries.map((entry, index) => {
+                  const last = entry.hops[entry.hops.length - 1];
+                  const time = new Date(entry.sentAt).toLocaleTimeString();
+                  return {
+                    value: String(index),
+                    label: `#${index + 1} ${last ? `HTTP ${last.statusCode}` : "failed"} · ${time}`,
+                  };
+                })}
+                onChange={(v) => showHistoryEntry(Number(v))}
+              />
+            )}
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              aria-label="Next send"
+              title="Next send"
+              disabled={!canStepHistory(repHistory, 1)}
+              onClick={() => showHistoryEntry(repHistory.cursor + 1)}
+            >
+              ›
+            </button>
+          </div>
+          <ProSelect
+            ariaLabel="Redirect handling"
+            value={activeRep?.redirectMode ?? "never"}
+            options={REDIRECT_OPTIONS}
+            onChange={(v) => updateActiveRep({ redirectMode: v })}
+          />
+          <button
+            type="button"
+            className={`wb-btn ${activeRep?.autoContentLength ? "active" : ""}`}
+            aria-pressed={activeRep?.autoContentLength ?? false}
+            title="Rewrite the Content-Length header as the body is edited"
+            onClick={() =>
+              updateActiveRep(
+                activeRep?.autoContentLength
+                  ? { autoContentLength: false }
+                  : { autoContentLength: true, raw: syncContentLength(repRaw) },
+              )
+            }
+          >
+            <span>Auto Content-Length</span>
           </button>
           <button
             type="button"
@@ -693,7 +1080,14 @@ export function RepeaterPane({
       <div ref={repBodyRef} className="wb-split-h">
         <div className="wb-pane wb-pane-right-border">
           <div className="wb-pane-header">
-            <span>Request</span>
+            <div className="wb-toolbar-group" style={{ overflow: "hidden" }}>
+              <span>Request</span>
+              {lengthMismatch && (
+                <RuneBadge variant="warn" mono>
+                  Content-Length {lengthMismatch.declared} ≠ body {lengthMismatch.actual} B
+                </RuneBadge>
+              )}
+            </div>
             <SlidingSeg activeKey={repEditTab}>
               <button
                 type="button"
@@ -924,12 +1318,13 @@ export function RepeaterPane({
                 }}
               >
                 <textarea
+                  ref={rawEditorRef}
                   aria-label="Raw HTTP request"
                   className="wb-textarea"
                   style={{ flex: 1 }}
                   spellCheck={false}
                   value={repRaw}
-                  onChange={(e) => updateActiveRep({ raw: e.target.value })}
+                  onChange={handleRawChange}
                   onKeyDown={sendOnShortcut}
                 />
               </div>
@@ -941,27 +1336,32 @@ export function RepeaterPane({
           <div className="wb-pane-header wb-message-header">
             <div className="wb-toolbar-group" style={{ overflow: "hidden" }}>
               <span style={{ whiteSpace: "nowrap" }}>Response</span>
-              {repMeta && (
+              {hop && (
                 <>
                   <RuneBadge
                     variant={
-                      repMeta.statusCode >= 500
+                      hop.statusCode >= 500
                         ? "danger"
-                        : repMeta.statusCode >= 400
+                        : hop.statusCode >= 400
                           ? "warn"
-                          : repMeta.statusCode >= 300
+                          : hop.statusCode >= 300
                             ? "info"
                             : "ok"
                     }
                     mono
                   >
-                    HTTP {repMeta.statusCode}
+                    HTTP {hop.statusCode}
                   </RuneBadge>
                   <RuneBadge variant="subtle" mono>
-                    {repMeta.durationMs} ms
+                    {hop.durationMs} ms
                   </RuneBadge>
+                  {hops.length > 1 && (
+                    <RuneBadge variant="subtle" mono>
+                      chain {totalMs} ms
+                    </RuneBadge>
+                  )}
                   <RuneBadge variant="subtle" mono>
-                    {repMeta.bytes} B
+                    {hop.bodyLen} B
                   </RuneBadge>
                 </>
               )}
@@ -969,24 +1369,52 @@ export function RepeaterPane({
                 <MessageMenuButton selection={repeaterResponseSelection} />
               )}
             </div>
-            <SlidingSeg activeKey={repResMode} style={{ flexShrink: 0 }}>
-              {(roleDiffResult
-                ? (["pretty", "headers", "raw", "hex", "diff"] as const)
-                : (["pretty", "headers", "raw", "hex"] as const)
-              ).map((m) => (
+            <SlidingSeg activeKey={shownResMode} style={{ flexShrink: 0 }}>
+              {resModes.map((m) => (
                 <button
                   key={m}
                   type="button"
-                  className={`wb-seg-btn ${repResMode === m ? "active" : ""}`}
+                  className={`wb-seg-btn ${shownResMode === m ? "active" : ""}`}
                   onClick={() => setRepResMode(m)}
                 >
-                  {m === "diff" ? "Diff" : tr(locale, `traffic.mode.${m}`)}
+                  {m === "diff"
+                    ? "Diff"
+                    : m === "render"
+                      ? "Render"
+                      : tr(locale, `traffic.mode.${m}`)}
                 </button>
               ))}
             </SlidingSeg>
           </div>
 
-          {repResMode === "diff" && roleDiffResult ? (
+          {(hops.length > 1 || chainNote) && (
+            <div
+              className="wb-toolbar-group"
+              style={{ flexWrap: "wrap", padding: "4px var(--space-md)", rowGap: 4 }}
+            >
+              {hops.map((h, index) => (
+                <span key={h.trafficId} style={{ display: "inline-flex", gap: 4 }}>
+                  {index > 0 && <span aria-hidden="true">→</span>}
+                  <button
+                    type="button"
+                    className={`wb-btn wb-btn-xs mono ${index === shownHopIndex ? "active" : ""}`}
+                    aria-pressed={index === shownHopIndex}
+                    title={`${h.method} ${h.url}`}
+                    onClick={() => updateActiveRep({ hopIndex: index })}
+                  >
+                    {h.statusCode} {hopPath(h.url)}
+                  </button>
+                </span>
+              ))}
+              {chainNote && (
+                <RuneBadge variant="warn" mono>
+                  {chainNote}
+                </RuneBadge>
+              )}
+            </div>
+          )}
+
+          {shownResMode === "diff" && roleDiffResult ? (
             <div className="wb-pane" style={{ flex: 1, minHeight: 0 }}>
               {baselineExchange && testExchange && (
                 <JsonRoleDiffSummary
@@ -1030,11 +1458,19 @@ export function RepeaterPane({
                 </div>
               </div>
             </div>
+          ) : shownResMode === "render" && hop ? (
+            <iframe
+              title="Rendered HTML response (scripts disabled)"
+              sandbox=""
+              referrerPolicy="no-referrer"
+              srcDoc={sandboxedHtmlDocument(hop.body)}
+              style={{ flex: 1, minHeight: 0, width: "100%", border: "none", background: "#fff" }}
+            />
           ) : (
             <HttpMessageView
               selection={repeaterResponseSelection}
               raw={repResponse || null}
-              mode={repResMode === "diff" ? "pretty" : repResMode}
+              mode={shownResMode === "diff" || shownResMode === "render" ? "pretty" : shownResMode}
               emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
               locale={locale}
             />

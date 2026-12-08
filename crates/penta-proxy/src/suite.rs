@@ -748,6 +748,8 @@ pub enum ToolSource {
     Crawler,
     Agent,
     Race,
+    Discovery,
+    Sequencer,
     Plugin(String),
 }
 
@@ -763,6 +765,8 @@ impl ToolSource {
             Self::Crawler => "crawler",
             Self::Agent => "agent",
             Self::Race => "race",
+            Self::Discovery => "discovery",
+            Self::Sequencer => "sequencer",
             Self::Plugin(name) => name.as_str(),
         }
     }

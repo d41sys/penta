@@ -3822,6 +3822,7 @@ dependencies = [
  "cvss",
  "flate2",
  "petgraph",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

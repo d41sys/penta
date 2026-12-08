@@ -34,10 +34,13 @@ export type SinkId =
   | "sequencer"
   | "scanner"
   | "csrf_poc"
+  | "clickjack_poc"
   | "scope_add"
   | "scope_remove"
   | "copy_url"
-  | "copy_curl";
+  | "copy_curl"
+  | "collaborator"
+  | "run_script";
 
 export interface ResolvedMessage {
   url: string;
@@ -194,6 +197,7 @@ interface WorkbenchSinks {
   openComparer: (seed: Partial<Record<CompareSlot, string>>) => void;
   openDecoder: (text: string) => void;
   openIntruder: (request: RawRequest) => void;
+  openSequencer: (request: RawRequest) => void;
   changeScope: (host: string, add: boolean) => void | Promise<void>;
   copyText: (text: string, notice: string) => void | Promise<void>;
 }
@@ -235,6 +239,13 @@ export function registerWorkbenchMessageActions(sinks: WorkbenchSinks): () => vo
       accepts: hasSide,
       run: (selection, message) =>
         sinks.openDecoder(selection.text || selectedSideText(selection, message)),
+    },
+    {
+      id: "sequencer",
+      label: "Send to Sequencer",
+      group: "send",
+      accepts: hasRequest,
+      run: (_, message) => sinks.openSequencer(requireRequest(message)),
     },
   ];
   for (const [id, label, add] of [

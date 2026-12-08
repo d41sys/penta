@@ -28,6 +28,13 @@ const LEAF_CERT_VALIDITY_SECS: u64 = 390 * 86_400;
 pub const CA_CERT_FILE: &str = "penta-proxy-ca.pem";
 const CA_KEY_FILE: &str = "penta-proxy-ca.key.pem";
 
+/// Encoding for [`WorkspaceCa::export_certificate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaCertFormat {
+    Pem,
+    Der,
+}
+
 #[derive(Debug, Error)]
 pub enum CaError {
     #[error("certificate generation error: {0}")]
@@ -148,11 +155,31 @@ impl WorkspaceCa {
             );
         }
         let ca = Self::generate(workspace_name)?;
-        fs::create_dir_all(dir)?;
-        let mut key_file = owner_only_file(&key_path)?;
-        key_file.write_all(ca.ca_key.serialize_pem().as_bytes())?;
-        fs::write(&cert_path, &ca.ca_pem)?;
+        ca.store(dir)?;
         Ok(ca)
+    }
+
+    /// Replace the CA stored in `dir` with a new one. Every client that trusted the old CA must
+    /// trust the new certificate before intercepted HTTPS works again.
+    pub fn regenerate(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
+        let ca = Self::generate(workspace_name)?;
+        ca.store(dir)?;
+        Ok(ca)
+    }
+
+    /// Write key and certificate to temporary files first so a failed write never leaves a
+    /// certificate paired with the wrong key.
+    fn store(&self, dir: &Path) -> Result<(), CaError> {
+        fs::create_dir_all(dir)?;
+        let key_tmp = dir.join(format!("{CA_KEY_FILE}.tmp"));
+        let cert_tmp = dir.join(format!("{CA_CERT_FILE}.tmp"));
+        let mut key_file = owner_only_file(&key_tmp)?;
+        key_file.write_all(self.ca_key.serialize_pem().as_bytes())?;
+        key_file.sync_all()?;
+        fs::write(&cert_tmp, &self.ca_pem)?;
+        fs::rename(&key_tmp, dir.join(CA_KEY_FILE))?;
+        fs::rename(&cert_tmp, dir.join(CA_CERT_FILE))?;
+        Ok(())
     }
 
     fn from_pem(ca_pem: &str, key_pem: &str) -> Result<Self, CaError> {
@@ -180,6 +207,31 @@ impl WorkspaceCa {
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
+    }
+
+    /// The CA certificate in DER form, byte-identical to the certificate inside the PEM.
+    #[must_use]
+    pub fn ca_cert_der(&self) -> &[u8] {
+        self.ca_der.as_ref()
+    }
+
+    /// SHA-256 of the DER certificate as colon-separated uppercase hex, as browsers show it.
+    #[must_use]
+    pub fn fingerprint_sha256(&self) -> String {
+        Sha256::digest(self.ca_der.as_ref())
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    /// Write the public CA certificate (never the key) to `path`.
+    pub fn export_certificate(&self, path: &Path, format: CaCertFormat) -> Result<(), CaError> {
+        match format {
+            CaCertFormat::Pem => fs::write(path, &self.ca_pem)?,
+            CaCertFormat::Der => fs::write(path, self.ca_der.as_ref())?,
+        }
+        Ok(())
     }
 
     /// Return a cached or freshly minted `rustls::ServerConfig` for `host` signed by the workspace CA.

@@ -34,11 +34,24 @@ export function WebSocketsTab({
       <strong>No WebSocket or SSE frames captured</strong>
       <span>
         Proxied WebSocket upgrades (RFC 6455) and text/event-stream responses decode here
-        automatically.
+        automatically. Open the WebSockets pane (⌘K) for connections, frame intercept, match &
+        replace and the WebSocket Repeater.
       </span>
     </div>
   ) : (
     <div className="wb-scroll">
+      {wsFrames.length > 0 && (
+        <p
+          style={{
+            margin: 0,
+            padding: "var(--space-xs) var(--space-md)",
+            fontSize: "var(--text-xs)",
+          }}
+        >
+          Recent frames. Open the WebSockets pane (⌘K) to browse by connection, hold and edit
+          frames, add match & replace rules or resend from the Repeater.
+        </p>
+      )}
       {wsFrames.length > 0 && (
         <table className="wb-table">
           <thead>

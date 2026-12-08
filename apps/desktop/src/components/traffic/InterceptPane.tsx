@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { LoaderStyle } from "../../lib/appearance";
+import { pathExtension } from "../../lib/interceptRules";
 import { invokeNative } from "../../lib/ipc";
 import type { MessageSelection } from "../../lib/messageActions";
 import {
@@ -21,8 +22,8 @@ import { ArrowRightUpIcon, CloseCircleIcon, CopyIcon, PlayIcon } from "../PentaI
 import { PentaSpinner } from "../PentaSpinner";
 import { RuneCallout, RuneSwitch } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
+import { InterceptHistoryTab, InterceptRulesTab, useInterceptSettings } from "./InterceptRulesTab";
 import { LuauHooksTab, useLuauHooks } from "./LuauHooksTab";
-import { OastTab, useOastCatcher } from "./OastTab";
 import { RewriteRulesTab, useRewriteRuleForm } from "./RewriteRulesTab";
 import { type NoticeTone, type TrafficNotice, TrafficNoticeBanner } from "./trafficShared";
 import { useSseEvents, WebSocketsTab } from "./WebSocketsTab";
@@ -45,11 +46,14 @@ interface InterceptPaneProps {
 function InterceptQueueItem({
   item,
   onResolve,
+  onQuickExclude,
 }: {
   item: PendingInterceptItem;
   onResolve: InterceptPaneProps["onResolveIntercept"];
+  onQuickExclude: (id: number, kind: "host" | "extension") => Promise<void>;
 }) {
   const { bind, run } = useMessageActions();
+  const extension = pathExtension(item.path);
   const original = useMemo(() => {
     const content = { headers: item.headers, body: item.body_utf8 };
     return item.phase === "request"
@@ -154,6 +158,26 @@ function InterceptQueueItem({
               Send to Repeater
             </button>
           )}
+          <button
+            type="button"
+            className="wb-btn"
+            disabled={busy}
+            title="Add an exclude rule for this host and forward"
+            onClick={() => void onQuickExclude(item.id, "host")}
+          >
+            Don't intercept this host
+          </button>
+          {extension && (
+            <button
+              type="button"
+              className="wb-btn"
+              disabled={busy}
+              title={`Add an exclude rule for .${extension} files and forward`}
+              onClick={() => void onQuickExclude(item.id, "extension")}
+            >
+              Don't intercept .{extension}
+            </button>
+          )}
         </div>
       </div>
       <textarea
@@ -186,26 +210,27 @@ export function InterceptPane({
   onUpsertRewriteRule,
   onDeleteRewriteRule,
 }: InterceptPaneProps) {
-  const [interceptTab, setInterceptTab] = useState<"queue" | "rewrite" | "ws" | "luau" | "oast">(
-    "queue",
-  );
+  const [interceptTab, setInterceptTab] = useState<
+    "queue" | "rules" | "history" | "rewrite" | "ws" | "luau"
+  >("queue");
   const [caCertificate, setCaCertificate] = useState<{ pem: string; path: string } | null>(null);
   const [notice, setNotice] = useState<TrafficNotice | null>(null);
 
-  const showNotice = (text: string, tone: NoticeTone = "info") => {
+  const showNotice = useCallback((text: string, tone: NoticeTone = "info") => {
     setNotice({ text, tone });
-  };
+  }, []);
 
+  const settings = useInterceptSettings(pendingIntercepts, showNotice);
+  const responsesEnabled = settings.state.responses_enabled;
   const rewriteForm = useRewriteRuleForm();
   const sseEvents = useSseEvents(interceptTab === "ws", setNotice);
   const luau = useLuauHooks(interceptTab === "luau", setNotice);
-  const oast = useOastCatcher(interceptTab === "oast", setNotice);
   const interceptBodyRef = useRef<HTMLDivElement | null>(null);
 
   useDirectionalSlide(
     interceptBodyRef,
     interceptTab,
-    ["queue", "rewrite", "ws", "luau", "oast"],
+    ["queue", "rules", "history", "rewrite", "ws", "luau"],
     30,
     250,
   );
@@ -236,6 +261,20 @@ export function InterceptPane({
           </button>
           <button
             type="button"
+            className={`wb-seg-btn ${interceptTab === "rules" ? "active" : ""}`}
+            onClick={() => setInterceptTab("rules")}
+          >
+            Intercept rules ({settings.state.rules.length})
+          </button>
+          <button
+            type="button"
+            className={`wb-seg-btn ${interceptTab === "history" ? "active" : ""}`}
+            onClick={() => setInterceptTab("history")}
+          >
+            History ({settings.state.history.length})
+          </button>
+          <button
+            type="button"
             className={`wb-seg-btn ${interceptTab === "rewrite" ? "active" : ""}`}
             onClick={() => setInterceptTab("rewrite")}
           >
@@ -254,13 +293,6 @@ export function InterceptPane({
             onClick={() => setInterceptTab("luau")}
           >
             Luau Hooks
-          </button>
-          <button
-            type="button"
-            className={`wb-seg-btn ${interceptTab === "oast" ? "active" : ""}`}
-            onClick={() => setInterceptTab("oast")}
-          >
-            Loopback OAST ({oast.oastHits.length})
           </button>
         </SlidingSeg>
 
@@ -291,12 +323,25 @@ export function InterceptPane({
               color: interceptEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
             }}
           >
-            {interceptEnabled ? "Intercept active" : "Intercept off"}
+            Requests
           </span>
           <RuneSwitch
             checked={interceptEnabled}
             ariaLabel="Toggle live request intercept"
             onToggle={() => onToggleIntercept(!interceptEnabled)}
+          />
+          <span
+            style={{
+              fontSize: "var(--text-xs)",
+              color: responsesEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
+            }}
+          >
+            Responses
+          </span>
+          <RuneSwitch
+            checked={responsesEnabled}
+            ariaLabel="Toggle live response intercept"
+            onToggle={() => void settings.setResponsesEnabled(!responsesEnabled)}
           />
         </div>
       </div>
@@ -344,25 +389,50 @@ export function InterceptPane({
           (pendingIntercepts.length === 0 ? (
             <div className="wb-empty">
               <strong>
-                {interceptEnabled ? "Waiting for matching requests" : "Intercept is off"}
+                {interceptEnabled || responsesEnabled
+                  ? "Waiting for matching messages"
+                  : "Intercept is off"}
               </strong>
               <span>
-                {interceptEnabled
-                  ? "Proxied requests pause here so you can inspect, modify, forward, or drop them."
-                  : "Turn Intercept on, then browse in the browser opened with Open browser."}
+                {interceptEnabled || responsesEnabled
+                  ? "Proxied requests and responses that match your intercept rules pause here so you can inspect, edit, forward, or drop them."
+                  : "Turn on Requests or Responses, then browse in the browser opened with Open browser."}
               </span>
             </div>
           ) : (
             <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
+              <div className="wb-toolbar-group" style={{ marginBottom: "var(--space-sm)" }}>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-primary"
+                  onClick={() => void settings.resolveAll(false)}
+                >
+                  <PlayIcon size={13} />
+                  Forward all
+                </button>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-danger"
+                  onClick={() => void settings.resolveAll(true)}
+                >
+                  <CloseCircleIcon size={13} />
+                  Drop all
+                </button>
+              </div>
               {pendingIntercepts.map((item) => (
                 <InterceptQueueItem
                   key={`${item.id}:${item.phase}`}
                   item={item}
                   onResolve={onResolveIntercept}
+                  onQuickExclude={settings.quickExclude}
                 />
               ))}
             </div>
           ))}
+
+        {interceptTab === "rules" && <InterceptRulesTab settings={settings} />}
+
+        {interceptTab === "history" && <InterceptHistoryTab settings={settings} />}
 
         {interceptTab === "rewrite" && (
           <RewriteRulesTab
@@ -377,8 +447,6 @@ export function InterceptPane({
         {interceptTab === "ws" && <WebSocketsTab wsFrames={wsFrames} sseEvents={sseEvents} />}
 
         {interceptTab === "luau" && <LuauHooksTab {...luau} showNotice={showNotice} />}
-
-        {interceptTab === "oast" && <OastTab {...oast} showNotice={showNotice} />}
       </div>
     </div>
   );

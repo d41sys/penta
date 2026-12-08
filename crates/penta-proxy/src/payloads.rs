@@ -560,7 +560,9 @@ impl CompiledChain {
                 }
                 CompiledRule::Case(rule) => apply_case(&value, *rule),
                 CompiledRule::Encode(step) | CompiledRule::Decode(step) => {
-                    run_decoder_pipeline(&value, std::slice::from_ref(step)).final_output
+                    run_decoder_pipeline(value.as_bytes(), std::slice::from_ref(step))
+                        .final_output
+                        .into_text_lossy()
                 }
                 CompiledRule::Hash(algorithm) => hash_hex(*algorithm, value.as_bytes()),
                 CompiledRule::SkipIfMatches(re) => {

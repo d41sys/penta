@@ -1,12 +1,32 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { UiLocale } from "../../lib/appearance";
+import {
+  columnsStorageKey,
+  DEFAULT_HISTORY_COLUMNS,
+  DEFAULT_SORT,
+  defaultHistoryFilter,
+  deletePreset,
+  describeFilter,
+  FILTER_TOOLS,
+  type FilterPreset,
+  HISTORY_COLUMNS,
+  type HistoryFilter,
+  loadColumns,
+  loadPresets,
+  MIME_CLASSES,
+  normalizeColumns,
+  parseExtensionList,
+  type SortColumn,
+  STATUS_CLASSES,
+  savePreset,
+  type TrafficSort,
+  toggleIn,
+  toNativeQuery,
+} from "../../lib/historyFilter";
 import { type I18nKey, tr } from "../../lib/i18n";
-import { invokeNative } from "../../lib/ipc";
+import { findTraffic, invokeNative } from "../../lib/ipc";
 import { requestFromExchange, trafficMessage } from "../../lib/messageActions";
-import { buildTrafficUrl } from "../../lib/rawHttp";
 import type { SnippetLang, TrafficAnnotationItem, TrafficExchangeItem } from "../../lib/types";
-import { useFlipIndicator } from "../../lib/useFlipSlide";
 import { MessageMenuButton, useMessageActions } from "../MessageContextMenu";
 import {
   ArrowRightUpIcon,
@@ -17,13 +37,12 @@ import {
 } from "../PentaIcons";
 import { ProSelect } from "../ProSelect";
 import { RuneBadge } from "../RunePrimitives";
-import { SlidingChips } from "../SlidingChips";
 import { SlidingSeg } from "../SlidingSeg";
 import { HttpMessageView, type InspectorMode } from "./HttpMessageView";
+import { exchangeToRow, TrafficGrid, useTrafficQuery } from "./TrafficGrid";
 import {
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
-  methodClass,
   type NoticeTone,
   runPaneLoad,
   type TrafficNotice,
@@ -32,9 +51,15 @@ import {
 
 interface HistoryPaneProps {
   isTabActive: boolean;
+  /** Recently loaded exchanges: browser-preview rows and a detail cache for selected rows. */
   exchanges: TrafficExchangeItem[];
   onRefreshTraffic: () => void;
   locale?: UiLocale;
+  /** Saved filter presets are kept per workspace. */
+  workspaceName?: string;
+  /** HTTPQL expression to apply once (e.g. from the Site Map), then consumed. */
+  querySeed?: string | null;
+  onConsumeQuerySeed?: () => void;
 }
 
 export type AnnotationColor = "accent" | "danger" | "warn" | "ok" | "info";
@@ -73,24 +98,13 @@ export function resolveHistoryFilterShortcut(
   return "none";
 }
 
-type StatusChip = "all" | "2xx" | "4xx" | "5xx" | "write";
+const STATIC_EXTENSIONS = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
+const WRITE_METHODS = ["POST", "PUT", "PATCH", "DELETE"];
+const SEARCH_DEBOUNCE_MS = 200;
+const FIELDSET_RESET = { border: 0, margin: 0, padding: 0, minWidth: 0 } as const;
 
-const RE_STATIC_ASSET = /\.(?:png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|map)(?:\?|$)/i;
-
-function statusClass(code: number): string {
-  if (code >= 500) {
-    return "st-5xx";
-  }
-  if (code >= 400) {
-    return "st-4xx";
-  }
-  if (code >= 300) {
-    return "st-3xx";
-  }
-  if (code >= 200) {
-    return "st-2xx";
-  }
-  return "";
+function readStorage(): Storage | null {
+  return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
 }
 
 export function HistoryPane({
@@ -98,124 +112,115 @@ export function HistoryPane({
   exchanges,
   onRefreshTraffic,
   locale = "en",
+  workspaceName = "",
+  querySeed = null,
+  onConsumeQuerySeed,
 }: HistoryPaneProps) {
-  const { bind, openMenu, run } = useMessageActions();
-  const [searchMode, setSearchMode] = useState<"fts" | "httpql">("fts");
+  const { run } = useMessageActions();
+  const [searchMode, setSearchMode] = useState<"text" | "httpql">("text");
+  const [httpql, setHttpql] = useState("");
+  const [httpqlIds, setHttpqlIds] = useState<number[] | null>(null);
+  const [filter, setFilter] = useState<HistoryFilter>(defaultHistoryFilter);
+  const [debouncedFilter, setDebouncedFilter] = useState<HistoryFilter>(filter);
+  const [sort, setSort] = useState<TrafficSort>(DEFAULT_SORT);
+  const [columns, setColumns] = useState<SortColumn[]>(() =>
+    loadColumns(readStorage(), "history", DEFAULT_HISTORY_COLUMNS),
+  );
+  const [panel, setPanel] = useState<"none" | "filter" | "columns">("none");
+  const [presets, setPresets] = useState<FilterPreset[]>([]);
+  const [presetName, setPresetName] = useState("");
   const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
   const [annotations, setAnnotations] = useState<Record<number, TrafficAnnotationItem>>({});
   const [annColor, setAnnColor] = useState<AnnotationColor>("accent");
   const [annTagsText, setAnnTagsText] = useState("");
   const [annNoteText, setAnnNoteText] = useState("");
   const [purgeHost, setPurgeHost] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [statusChip, setStatusChip] = useState<StatusChip>("all");
-  const [hideStatic, setHideStatic] = useState(false);
-  const [ftsIds, setFtsIds] = useState<Set<number> | null>(null);
-  const [selectedId, setSelectedId] = useState<number>(0);
-  const [hoveredHttpId, setHoveredHttpId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [fetchedDetail, setFetchedDetail] = useState<TrafficExchangeItem | null>(null);
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
   const [notice, setNotice] = useState<TrafficNotice | null>(null);
   const searchSeqRef = useRef(0);
-
-  const showNotice = (text: string, tone: NoticeTone = "info") => {
-    setNotice({ text, tone });
-  };
-
-  const filtered = useMemo(() => {
-    let base = exchanges;
-    if (hideStatic) {
-      base = base.filter((e) => !RE_STATIC_ASSET.test(e.path));
-    }
-    if (ftsIds) {
-      base = base.filter((e) => ftsIds.has(e.id));
-    } else {
-      const q = searchQuery.trim().toLowerCase();
-      if (q) {
-        base = base.filter(
-          (e) =>
-            e.path.toLowerCase().includes(q) ||
-            e.host.toLowerCase().includes(q) ||
-            e.method.toLowerCase().includes(q) ||
-            e.requestRaw.toLowerCase().includes(q) ||
-            e.responseRaw.toLowerCase().includes(q),
-        );
-      }
-    }
-    if (statusChip === "2xx") {
-      return base.filter((e) => e.statusCode >= 200 && e.statusCode < 300);
-    }
-    if (statusChip === "4xx") {
-      return base.filter((e) => e.statusCode >= 400 && e.statusCode < 500);
-    }
-    if (statusChip === "5xx") {
-      return base.filter((e) => e.statusCode >= 500);
-    }
-    if (statusChip === "write") {
-      return base.filter((e) =>
-        ["POST", "PUT", "PATCH", "DELETE"].includes(e.method.toUpperCase()),
-      );
-    }
-    return base;
-  }, [exchanges, searchQuery, ftsIds, statusChip, hideStatic]);
-
-  const parentRef = useRef<HTMLDivElement | null>(null);
   const historyFilterInputRef = useRef<HTMLInputElement | null>(null);
-  const historyInnerRef = useRef<HTMLDivElement | null>(null);
-  const historyRowSliderRef = useRef<HTMLSpanElement | null>(null);
-  const historyRowHoverRef = useRef<HTMLSpanElement | null>(null);
-  const httpRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
-  const virtualizer = useVirtualizer({
-    count: filtered.length,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => 30,
-    overscan: 8,
-  });
 
-  const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
-  const selectedExchangeId = selected?.id ?? null;
-  const historyRequestSelection = selected ? trafficMessage(selected.id) : null;
-  const historyResponseSelection = selected?.responseRaw
-    ? trafficMessage(selected.id, "response")
-    : null;
+  const showNotice = useCallback((text: string, tone: NoticeTone = "info") => {
+    setNotice({ text, tone });
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedFilter(filter), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [filter]);
+
+  useEffect(() => {
+    const storage = readStorage();
+    setPresets(storage ? loadPresets(storage, workspaceName) : []);
+  }, [workspaceName]);
+
+  const nativeQuery = useMemo(
+    () =>
+      toNativeQuery(debouncedFilter, searchMode === "httpql" && httpql.trim() ? httpqlIds : null),
+    [debouncedFilter, searchMode, httpql, httpqlIds],
+  );
+  const fallbackRows = useMemo(() => exchanges.map(exchangeToRow), [exchanges]);
+  const { rows, total, error, loadMore, refresh } = useTrafficQuery(
+    nativeQuery,
+    sort,
+    fallbackRows,
+  );
+
+  useEffect(() => {
+    if (error) setNotice({ text: `Traffic query failed: ${error}`, tone: "warn" });
+  }, [error]);
+
+  const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
+  const selectedRowId = selectedRow?.record.id ?? null;
+  const cachedDetail = exchanges.find((e) => e.id === selectedRowId) ?? null;
+  const selected =
+    cachedDetail ?? (fetchedDetail?.id === selectedRowId ? fetchedDetail : null) ?? null;
+  const historyRequestSelection = selectedRowId !== null ? trafficMessage(selectedRowId) : null;
+  const historyResponseSelection =
+    selectedRowId !== null && (selectedRow?.record.status_code ?? 0) > 0
+      ? trafficMessage(selectedRowId, "response")
+      : null;
   const historyPreferredSelection = historyResponseSelection ?? historyRequestSelection;
 
   useEffect(() => {
-    if (selectedExchangeId === null) {
+    if (selectedRowId === null || cachedDetail) return;
+    let active = true;
+    void findTraffic(selectedRowId)
+      .then((detail) => {
+        if (active) setFetchedDetail(detail);
+      })
+      .catch((err) => {
+        if (active)
+          setNotice({ text: `Failed to load #${selectedRowId}: ${String(err)}`, tone: "warn" });
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRowId, cachedDetail]);
+
+  useEffect(() => {
+    if (selectedRowId === null) {
       setAnnColor("accent");
       setAnnTagsText("");
       setAnnNoteText("");
       return;
     }
-    const existing = annotations[selectedExchangeId];
+    const existing = annotations[selectedRowId];
     setAnnColor(normalizeAnnotationColor(existing?.color));
     setAnnTagsText(existing ? existing.tags.join(", ") : "");
     setAnnNoteText(existing?.note ?? "");
-  }, [selectedExchangeId, annotations]);
-
-  useFlipIndicator(historyInnerRef, historyRowSliderRef, {
-    activeKey: selected ? `${statusChip}:${hideStatic}:${selected.id}` : null,
-    getTarget: (el) => el.querySelector<HTMLElement>(".wb-http-row.selected"),
-    duration: 250,
-  });
-
-  useFlipIndicator(historyInnerRef, historyRowHoverRef, {
-    activeKey:
-      hoveredHttpId !== null && hoveredHttpId !== selected?.id
-        ? `${statusChip}:${hideStatic}:${hoveredHttpId}`
-        : null,
-    getTarget: () =>
-      hoveredHttpId !== null ? (httpRowRefs.current.get(hoveredHttpId) ?? null) : null,
-    duration: 190,
-  });
+  }, [selectedRowId, annotations]);
 
   useEffect(
     () =>
       runPaneLoad(async (isActive) => {
-        const rows = await invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd");
-        if (isActive() && rows) {
+        const list = await invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd");
+        if (isActive() && list) {
           const map: Record<number, TrafficAnnotationItem> = {};
-          for (const r of rows) {
+          for (const r of list) {
             map[r.traffic_id] = r;
           }
           setAnnotations(map);
@@ -224,10 +229,38 @@ export function HistoryPane({
     [],
   );
 
-  useEffect(() => {
-    if (!isTabActive) {
+  const applyHttpql = useCallback((q: string) => {
+    setHttpql(q);
+    const seq = ++searchSeqRef.current;
+    if (!q.trim()) {
+      setHttpqlIds(null);
       return;
     }
+    void invokeNative<number[]>("search_traffic_httpql_cmd", { query: q, limit: 10_000 })
+      .then((ids) => {
+        if (seq === searchSeqRef.current && ids) setHttpqlIds(ids);
+      })
+      .catch(() => {
+        // Keep the previous result while the HTTPQL expression is incomplete.
+      });
+  }, []);
+
+  useEffect(() => {
+    if (querySeed === null) return;
+    setSearchMode("httpql");
+    applyHttpql(querySeed);
+    onConsumeQuerySeed?.();
+  }, [querySeed, applyHttpql, onConsumeQuerySeed]);
+
+  const searchText = searchMode === "httpql" ? httpql : filter.search;
+  const updateFilter = (patch: Partial<HistoryFilter>) => setFilter((f) => ({ ...f, ...patch }));
+  const clearSearch = () => {
+    if (searchMode === "httpql") applyHttpql("");
+    else updateFilter({ search: "" });
+  };
+
+  useEffect(() => {
+    if (!isTabActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
@@ -237,75 +270,49 @@ export function HistoryPane({
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
-
-      const filterShortcut = resolveHistoryFilterShortcut(e, searchQuery.length > 0);
-      if (filterShortcut === "focus_filter") {
+      const shortcut = resolveHistoryFilterShortcut(e, searchText.length > 0);
+      if (shortcut === "focus_filter") {
         e.preventDefault();
         historyFilterInputRef.current?.focus();
         historyFilterInputRef.current?.select();
-        return;
-      }
-      if (
-        filterShortcut === "clear_filter" &&
+      } else if (
+        shortcut === "clear_filter" &&
         (!isEditableTarget || target === historyFilterInputRef.current)
       ) {
         e.preventDefault();
-        searchSeqRef.current += 1;
-        setSearchQuery("");
-        setFtsIds(null);
-        return;
-      }
-
-      if (isEditableTarget || filtered.length === 0) {
-        return;
-      }
-      const idx = filtered.findIndex((item) => item.id === selected?.id);
-      if (!e.metaKey && !e.ctrlKey && (e.key === "j" || e.key === "ArrowDown")) {
-        e.preventDefault();
-        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
-        if (next) {
-          setSelectedId(next.id);
-          httpRowRefs.current.get(next.id)?.focus();
-        }
-      } else if (!e.metaKey && !e.ctrlKey && (e.key === "k" || e.key === "ArrowUp")) {
-        e.preventDefault();
-        const prev = filtered[Math.max(0, idx - 1)];
-        if (prev) {
-          setSelectedId(prev.id);
-          httpRowRefs.current.get(prev.id)?.focus();
+        if (searchMode === "httpql") {
+          searchSeqRef.current += 1;
+          setHttpql("");
+          setHttpqlIds(null);
+        } else {
+          setFilter((f) => ({ ...f, search: "" }));
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isTabActive, filtered, selected, searchQuery]);
+  }, [isTabActive, searchText, searchMode]);
 
-  const handleFtsSearch = async (query: string) => {
-    setSearchQuery(query);
-    const seq = ++searchSeqRef.current;
-    if (!query.trim()) {
-      setFtsIds(null);
-      return;
-    }
-    try {
-      const hits = await invokeNative<Array<{ record: { id: number } }>>("search_traffic_fts", {
-        query,
-        limit: 250,
-      });
-      if (seq !== searchSeqRef.current) {
-        return;
-      }
-      if (hits) {
-        setFtsIds(new Set(hits.map((h) => h.record.id)));
-      } else {
-        setFtsIds(null);
-      }
-    } catch (err) {
-      if (seq === searchSeqRef.current) {
-        setFtsIds(null);
-        showNotice(`FTS traffic search failed: ${String(err)}`, "warn");
-      }
-    }
+  const setColumnsPersisted = (next: SortColumn[]) => {
+    const normalized = normalizeColumns(next);
+    setColumns(normalized);
+    readStorage()?.setItem(columnsStorageKey("history"), JSON.stringify(normalized));
+  };
+
+  const handleSavePreset = () => {
+    const name = presetName.trim();
+    const storage = readStorage();
+    if (!name || !storage) return;
+    setPresets(savePreset(storage, workspaceName, presets, { name, filter }));
+    showNotice(`Saved filter "${name}".`, "info");
+  };
+
+  const handleDeletePreset = () => {
+    const name = presetName.trim();
+    const storage = readStorage();
+    if (!name || !storage) return;
+    setPresets(deletePreset(storage, workspaceName, presets, name));
+    setPresetName("");
   };
 
   const handleExportHar = async () => {
@@ -336,16 +343,14 @@ export function HistoryPane({
     bookmarked?: boolean;
     color?: AnnotationColor;
   }) => {
-    if (!selected) {
+    if (selectedRowId === null) {
       return;
     }
-    const cur = annotations[selected.id];
-    const nextColor = overrides?.color ?? annColor;
-    const nextBookmarked = overrides?.bookmarked ?? cur?.bookmarked ?? false;
+    const cur = annotations[selectedRowId];
     const next: TrafficAnnotationItem = {
-      traffic_id: selected.id,
-      color: nextColor,
-      bookmarked: nextBookmarked,
+      traffic_id: selectedRowId,
+      color: overrides?.color ?? annColor,
+      bookmarked: overrides?.bookmarked ?? cur?.bookmarked ?? false,
       tags: annTagsText
         .split(",")
         .map((s) => s.trim())
@@ -361,44 +366,65 @@ export function HistoryPane({
         tags: next.tags,
         note: next.note,
       });
-      setAnnotations((prev) => ({ ...prev, [selected.id]: saved ?? next }));
+      setAnnotations((prev) => ({ ...prev, [selectedRowId]: saved ?? next }));
+      void refresh();
       if (overrides?.bookmarked !== undefined) {
         showNotice(
           next.bookmarked
-            ? `Bookmarked exchange #${selected.id} (${next.color}).`
-            : `Removed bookmark on #${selected.id}.`,
+            ? `Bookmarked exchange #${selectedRowId} (${next.color}).`
+            : `Removed bookmark on #${selectedRowId}.`,
           "info",
         );
       } else {
-        showNotice(`Saved ${next.color} annotation on exchange #${selected.id}.`, "info");
+        showNotice(`Saved ${next.color} annotation on exchange #${selectedRowId}.`, "info");
       }
     } catch (err) {
       showNotice(`Failed to save annotation: ${String(err)}`, "danger");
     }
   };
 
-  const handlePurgeByHost = async () => {
-    const host = purgeHost.trim();
-    if (!host) {
-      return;
-    }
+  const handlePurge = async (host: string | null) => {
     try {
       const deleted = await invokeNative<number>("purge_traffic_cmd", { host });
-      showNotice(`Purged ${deleted ?? 0} traffic exchange(s) for host "${host}".`, "info");
-      setPurgeHost("");
+      showNotice(
+        host
+          ? `Purged ${deleted ?? 0} traffic exchange(s) for host "${host}".`
+          : `Purged ${deleted ?? total} traffic exchange(s).`,
+        "info",
+      );
+      if (host) setPurgeHost("");
       onRefreshTraffic();
+      void refresh();
     } catch (err) {
-      showNotice(`Failed to purge traffic for "${host}": ${String(err)}`, "danger");
+      showNotice(
+        host
+          ? `Failed to purge traffic for "${host}": ${String(err)}`
+          : `Failed to purge traffic: ${String(err)}`,
+        "danger",
+      );
     }
   };
 
-  const chips: Array<{ id: StatusChip; label: string }> = [
-    { id: "all", label: "All" },
-    { id: "2xx", label: "2xx" },
-    { id: "4xx", label: "4xx" },
-    { id: "5xx", label: "5xx" },
-    { id: "write", label: "POST/PUT" },
-  ];
+  const filterSummary = describeFilter(filter);
+  const hideStatic =
+    parseExtensionList(filter.hideExtensions).join(" ") ===
+    parseExtensionList(STATIC_EXTENSIONS).join(" ");
+  const writeOnly = filter.methods.join(",") === WRITE_METHODS.join(",");
+  const nothingCaptured =
+    total === 0 && rows.length === 0 && filterSummary.length === 0 && !httpql.trim();
+
+  const chip = (active: boolean, label: string, onClick: () => void, title?: string) => (
+    <button
+      key={label}
+      type="button"
+      className={`pro-chip ${active ? "active" : ""}`}
+      title={title}
+      aria-pressed={active}
+      onClick={onClick}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
@@ -420,10 +446,10 @@ export function HistoryPane({
             <SlidingSeg activeKey={searchMode}>
               <button
                 type="button"
-                className={`wb-seg-btn ${searchMode === "fts" ? "active" : ""}`}
-                onClick={() => setSearchMode("fts")}
+                className={`wb-seg-btn ${searchMode === "text" ? "active" : ""}`}
+                onClick={() => setSearchMode("text")}
               >
-                FTS
+                Text
               </button>
               <button
                 type="button"
@@ -436,42 +462,26 @@ export function HistoryPane({
             <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
             <input
               ref={historyFilterInputRef}
-              aria-label="Search traffic FTS5 or HTTPQL"
+              aria-label="Search traffic text or HTTPQL"
               title={tr(locale, "traffic.filterShortcutHint")}
-              value={searchQuery}
+              value={searchText}
               onChange={(e) => {
-                const q = e.target.value;
-                if (searchMode === "httpql") {
-                  setSearchQuery(q);
-                  const seq = ++searchSeqRef.current;
-                  if (!q.trim()) {
-                    setFtsIds(null);
-                  } else {
-                    void invokeNative<number[]>("search_traffic_httpql_cmd", {
-                      query: q,
-                      limit: 500,
-                    })
-                      .then((ids) => {
-                        if (seq === searchSeqRef.current && ids) {
-                          setFtsIds(new Set(ids));
-                        }
-                      })
-                      .catch(() => {
-                        // Keep typing until HTTPQL expression completes
-                      });
-                  }
-                } else {
-                  void handleFtsSearch(q);
-                }
+                if (searchMode === "httpql") applyHttpql(e.target.value);
+                else updateFilter({ search: e.target.value });
               }}
               placeholder={
                 searchMode === "httpql"
                   ? "req.method=POST AND resp.code>=400"
-                  : "Filter traffic (FTS5 URL, headers, body)…"
+                  : tr(locale, "history.search")
               }
               className="wb-input mono"
               style={{ flex: 1, maxWidth: 360 }}
             />
+            {searchText && (
+              <button type="button" className="wb-btn wb-btn-xs" onClick={clearSearch}>
+                ✕
+              </button>
+            )}
             <span
               className="mono"
               style={{
@@ -483,29 +493,197 @@ export function HistoryPane({
               {tr(locale, "traffic.filterShortcutHint")}
             </span>
           </div>
-          <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)", flexShrink: 0 }}>
-            <SlidingChips activeKey={statusChip}>
-              {chips.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`pro-chip ${statusChip === c.id ? "active" : ""}`}
-                  onClick={() => setStatusChip(c.id)}
-                >
-                  {c.label}
-                </button>
-              ))}
-            </SlidingChips>
-            <button
-              type="button"
-              className={`pro-chip ${hideStatic ? "active" : ""}`}
-              title="Hide static asset requests (png, svg, css, js, fonts)"
-              onClick={() => setHideStatic((v) => !v)}
-            >
-              {tr(locale, "traffic.hideStatic")}
-            </button>
+          <div
+            className="wb-toolbar-group"
+            style={{ gap: "var(--space-xs)", flexShrink: 0, flexWrap: "wrap" }}
+          >
+            {STATUS_CLASSES.slice(1).map((c) =>
+              chip(filter.statusClasses.includes(c), `${c}xx`, () =>
+                updateFilter({ statusClasses: toggleIn(filter.statusClasses, c) }),
+              ),
+            )}
+            {chip(writeOnly, "POST/PUT", () =>
+              updateFilter({ methods: writeOnly ? [] : [...WRITE_METHODS] }),
+            )}
+            {chip(
+              hideStatic,
+              tr(locale, "traffic.hideStatic"),
+              () => updateFilter({ hideExtensions: hideStatic ? "" : STATIC_EXTENSIONS }),
+              "Hide static asset requests (png, svg, css, js, fonts)",
+            )}
+            {chip(panel === "filter", tr(locale, "history.filter"), () =>
+              setPanel((p) => (p === "filter" ? "none" : "filter")),
+            )}
+            {chip(panel === "columns", tr(locale, "history.columns"), () =>
+              setPanel((p) => (p === "columns" ? "none" : "columns")),
+            )}
           </div>
         </div>
+
+        {panel === "filter" && (
+          <fieldset
+            className="wb-toolbar-group"
+            aria-label={tr(locale, "history.filter")}
+            style={{
+              ...FIELDSET_RESET,
+              width: "100%",
+              flexDirection: "column",
+              alignItems: "stretch",
+              gap: 6,
+            }}
+          >
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              {chip(filter.inScopeOnly, tr(locale, "history.inScopeOnly"), () =>
+                updateFilter({ inScopeOnly: !filter.inScopeOnly }),
+              )}
+              {chip(filter.hideWithoutResponse, tr(locale, "history.hideNoResponse"), () =>
+                updateFilter({ hideWithoutResponse: !filter.hideWithoutResponse }),
+              )}
+              {chip(filter.onlyWithParams, tr(locale, "history.onlyParams"), () =>
+                updateFilter({ onlyWithParams: !filter.onlyWithParams }),
+              )}
+              {chip(filter.hasNote, tr(locale, "history.hasNote"), () =>
+                updateFilter({ hasNote: !filter.hasNote }),
+              )}
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>{tr(locale, "history.status")}</span>
+              {STATUS_CLASSES.map((c) =>
+                chip(filter.statusClasses.includes(c), `${c}xx`, () =>
+                  updateFilter({ statusClasses: toggleIn(filter.statusClasses, c) }),
+                ),
+              )}
+              <span style={{ color: "var(--ink-muted)" }}>{tr(locale, "history.mime")}</span>
+              {MIME_CLASSES.map((m) =>
+                chip(filter.mimeClasses.includes(m), m, () =>
+                  updateFilter({ mimeClasses: toggleIn(filter.mimeClasses, m) }),
+                ),
+              )}
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>{tr(locale, "history.tool")}</span>
+              {FILTER_TOOLS.map((t) =>
+                chip(filter.tools.includes(t), t, () =>
+                  updateFilter({ tools: toggleIn(filter.tools, t) }),
+                ),
+              )}
+              <span style={{ color: "var(--ink-muted)" }}>{tr(locale, "history.color")}</span>
+              {ANNOTATION_COLORS.map((c) =>
+                chip(filter.colors.includes(c.value), tr(locale, c.labelKey), () =>
+                  updateFilter({ colors: toggleIn(filter.colors, c.value) }),
+                ),
+              )}
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <input
+                aria-label={tr(locale, "history.showExt")}
+                className="wb-input mono"
+                style={{ width: 170 }}
+                value={filter.showExtensions}
+                onChange={(e) => updateFilter({ showExtensions: e.target.value })}
+                placeholder={`${tr(locale, "history.showExt")}: html, php`}
+              />
+              <input
+                aria-label={tr(locale, "history.hideExt")}
+                className="wb-input mono"
+                style={{ width: 200 }}
+                value={filter.hideExtensions}
+                onChange={(e) => updateFilter({ hideExtensions: e.target.value })}
+                placeholder={`${tr(locale, "history.hideExt")}: png, css`}
+              />
+              {chip(filter.searchRegex, tr(locale, "history.regex"), () =>
+                updateFilter({ searchRegex: !filter.searchRegex }),
+              )}
+              {chip(filter.searchCaseSensitive, tr(locale, "history.caseSensitive"), () =>
+                updateFilter({ searchCaseSensitive: !filter.searchCaseSensitive }),
+              )}
+              {chip(filter.searchNegate, tr(locale, "history.negate"), () =>
+                updateFilter({ searchNegate: !filter.searchNegate }),
+              )}
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <ProSelect
+                ariaLabel={tr(locale, "history.presets")}
+                value=""
+                options={[
+                  { value: "", label: `${tr(locale, "history.presets")}…` },
+                  ...presets.map((p) => ({ value: p.name, label: p.name })),
+                ]}
+                onChange={(name) => {
+                  const preset = presets.find((p) => p.name === name);
+                  if (preset) {
+                    setFilter(preset.filter);
+                    setPresetName(preset.name);
+                  }
+                }}
+              />
+              <input
+                aria-label={tr(locale, "history.presetName")}
+                className="wb-input"
+                style={{ width: 150 }}
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+                placeholder={tr(locale, "history.presetName")}
+              />
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                disabled={!presetName.trim()}
+                onClick={handleSavePreset}
+              >
+                {tr(locale, "history.savePreset")}
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                disabled={!presets.some((p) => p.name === presetName.trim())}
+                onClick={handleDeletePreset}
+              >
+                {tr(locale, "history.deletePreset")}
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                disabled={filterSummary.length === 0}
+                onClick={() => setFilter(defaultHistoryFilter())}
+              >
+                {tr(locale, "history.resetFilter")}
+              </button>
+            </div>
+          </fieldset>
+        )}
+
+        {panel === "columns" && (
+          <fieldset
+            className="wb-toolbar-group"
+            aria-label={tr(locale, "history.columns")}
+            style={{ ...FIELDSET_RESET, width: "100%", flexWrap: "wrap", gap: "var(--space-xs)" }}
+          >
+            {HISTORY_COLUMNS.map((c) =>
+              chip(columns.includes(c.id), c.label, () =>
+                setColumnsPersisted(toggleIn(columns, c.id)),
+              ),
+            )}
+          </fieldset>
+        )}
+
+        {filterSummary.length > 0 && (
+          <div
+            className="wb-toolbar-group"
+            style={{ width: "100%", gap: "var(--space-xs)", fontSize: "var(--text-2xs)" }}
+          >
+            <span style={{ color: "var(--ink-muted)" }}>{tr(locale, "history.filter")}:</span>
+            <span className="mono">{filterSummary.join(" · ")}</span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              onClick={() => setFilter(defaultHistoryFilter())}
+            >
+              {tr(locale, "history.resetFilter")}
+            </button>
+          </div>
+        )}
+
         <div className="wb-toolbar-group" style={{ width: "100%", flexWrap: "wrap", rowGap: 6 }}>
           <ProSelect
             ariaLabel="Code snippet language"
@@ -552,23 +730,22 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={!selected}
+            disabled={selectedRowId === null}
             onClick={() => {
-              if (!selected) {
+              if (selectedRowId === null) {
                 return;
               }
-              const cur = annotations[selected.id];
-              void handleSaveAnnotation({ bookmarked: !cur?.bookmarked });
+              void handleSaveAnnotation({ bookmarked: !annotations[selectedRowId]?.bookmarked });
             }}
           >
-            {selected && annotations[selected.id]?.bookmarked
+            {selectedRowId !== null && annotations[selectedRowId]?.bookmarked
               ? tr(locale, "traffic.bookmarked")
               : tr(locale, "traffic.bookmark")}
           </button>
           <button
             type="button"
             className="wb-btn"
-            disabled={!selected}
+            disabled={!historyRequestSelection}
             onClick={() => run("repeater", historyRequestSelection)}
           >
             <ArrowRightUpIcon size={14} />
@@ -577,7 +754,7 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={!selected}
+            disabled={!historyRequestSelection}
             onClick={() => run("intruder", historyRequestSelection)}
           >
             {tr(locale, "traffic.sendToIntruder")}
@@ -585,7 +762,7 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={!selected}
+            disabled={!historyPreferredSelection}
             onClick={() => run("decoder", historyPreferredSelection)}
           >
             Decoder
@@ -593,7 +770,7 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={!selected}
+            disabled={!historyPreferredSelection}
             onClick={() => run("comparer", historyPreferredSelection)}
           >
             Comparer
@@ -601,7 +778,7 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={exchanges.length === 0}
+            disabled={total === 0}
             onClick={() => void handleExportHar()}
           >
             <DownloadMinimalisticIcon size={14} />
@@ -613,13 +790,13 @@ export function HistoryPane({
             style={{ width: 170 }}
             value={purgeHost}
             onChange={(e) => setPurgeHost(e.target.value)}
-            placeholder={selected?.host ?? tr(locale, "traffic.purgeHostPlaceholder")}
+            placeholder={selectedRow?.record.host ?? tr(locale, "traffic.purgeHostPlaceholder")}
           />
           <button
             type="button"
             className="wb-btn"
-            disabled={exchanges.length === 0 || !purgeHost.trim()}
-            onClick={() => void handlePurgeByHost()}
+            disabled={total === 0 || !purgeHost.trim()}
+            onClick={() => void handlePurge(purgeHost.trim())}
           >
             <TrashBinMinimalisticIcon size={13} />
             {tr(locale, "traffic.purgeHost")}
@@ -627,26 +804,24 @@ export function HistoryPane({
           <button
             type="button"
             className="wb-btn"
-            disabled={exchanges.length === 0}
-            onClick={async () => {
-              try {
-                const deleted = await invokeNative<number>("purge_traffic_cmd", { host: null });
-                showNotice(`Purged ${deleted ?? exchanges.length} traffic exchange(s).`, "info");
-                onRefreshTraffic();
-              } catch (err) {
-                showNotice(`Failed to purge traffic: ${String(err)}`, "danger");
-              }
-            }}
+            disabled={total === 0}
+            onClick={() => void handlePurge(null)}
           >
             <TrashBinMinimalisticIcon size={13} />
             {tr(locale, "traffic.purgeAll")}
           </button>
+          <span
+            className="mono"
+            style={{ marginLeft: "auto", fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+          >
+            {rows.length} / {total}
+          </span>
         </div>
       </div>
 
       <TrafficNoticeBanner notice={notice} onDismiss={() => setNotice(null)} />
 
-      {exchanges.length === 0 ? (
+      {nothingCaptured ? (
         <div className="wb-empty">
           <strong>{tr(locale, "traffic.emptyHistory")}</strong>
           <span>Open a testing browser from Intercept, or send a request from Repeater.</span>
@@ -654,82 +829,29 @@ export function HistoryPane({
       ) : (
         <div className="wb-split-v">
           <div className="wb-pane wb-pane-bottom-border">
-            <div className="wb-http-head">
-              <span>#</span>
-              <span>Method</span>
-              <span>Status</span>
-              <span>Tool</span>
-              <span>URL</span>
-            </div>
-            <div ref={parentRef} className="wb-scroll">
-              <div
-                ref={historyInnerRef}
-                role="listbox"
-                aria-label="HTTP traffic exchanges"
-                className="tern-table-wrap"
-                style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}
-                onMouseLeave={() => setHoveredHttpId(null)}
-              >
-                <span
-                  ref={historyRowHoverRef}
-                  aria-hidden="true"
-                  className="tern-row-hover-slider"
-                />
-                <span ref={historyRowSliderRef} aria-hidden="true" className="tern-row-slider" />
-                {virtualizer.getVirtualItems().map((row) => {
-                  const item = filtered[row.index];
-                  if (!item) {
-                    return null;
-                  }
-                  const active = item.id === selected?.id;
-                  const selection = trafficMessage(item.id);
-                  return (
-                    <button
-                      key={item.id}
-                      ref={(node) => {
-                        if (node) {
-                          httpRowRefs.current.set(item.id, node);
-                        } else {
-                          httpRowRefs.current.delete(item.id);
-                        }
-                      }}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      className={`wb-http-row ${active ? "selected" : ""}`}
-                      style={{ height: `${row.size}px`, transform: `translateY(${row.start}px)` }}
-                      onMouseEnter={() => setHoveredHttpId(item.id)}
-                      {...bind(selection)}
-                      onFocus={() => setSelectedId(item.id)}
-                      onClick={() => setSelectedId(item.id)}
-                      onContextMenu={(event) => {
-                        event.currentTarget.focus({ preventScroll: true });
-                        openMenu(event, selection);
-                      }}
-                    >
-                      <span style={{ color: "var(--ink-muted)" }}>#{item.id}</span>
-                      <span className={methodClass(item.method)}>{item.method}</span>
-                      <span className={statusClass(item.statusCode)}>{item.statusCode}</span>
-                      <span style={{ textTransform: "capitalize" }}>{item.tool ?? "unknown"}</span>
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {buildTrafficUrl(item)}
-                      </span>
-                    </button>
-                  );
-                })}
+            {rows.length === 0 ? (
+              <div className="wb-empty">
+                <span>{tr(locale, "history.noMatches")}</span>
               </div>
-            </div>
+            ) : (
+              <TrafficGrid
+                rows={rows}
+                total={total}
+                columns={columns}
+                sort={sort}
+                onSortChange={setSort}
+                selectedId={selectedRowId}
+                onSelect={setSelectedId}
+                onNearEnd={loadMore}
+                isTabActive={isTabActive}
+                ariaLabel="HTTP traffic exchanges"
+              />
+            )}
           </div>
 
           <div className="wb-split-h">
             <div className="wb-pane wb-pane-right-border">
-              {selected && (
+              {selectedRowId !== null && (
                 <div
                   className="wb-toolbar-group"
                   style={{
@@ -779,12 +901,12 @@ export function HistoryPane({
               <div className="wb-pane-header wb-message-header">
                 <div className="wb-toolbar-group">
                   <span>{tr(locale, "traffic.request")}</span>
-                  {selected && (
+                  {selectedRowId !== null && (
                     <span
                       className="mono"
                       style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
                     >
-                      #{selected.id}
+                      #{selectedRowId}
                     </span>
                   )}
                   {historyRequestSelection && (
@@ -817,20 +939,20 @@ export function HistoryPane({
               <div className="wb-pane-header wb-message-header">
                 <div className="wb-toolbar-group">
                   <span>{tr(locale, "traffic.response")}</span>
-                  {selected && (
+                  {selectedRow && (
                     <RuneBadge
                       variant={
-                        selected.statusCode >= 500
+                        selectedRow.record.status_code >= 500
                           ? "danger"
-                          : selected.statusCode >= 400
+                          : selectedRow.record.status_code >= 400
                             ? "warn"
-                            : selected.statusCode >= 300
+                            : selectedRow.record.status_code >= 300
                               ? "info"
                               : "ok"
                       }
                       mono
                     >
-                      HTTP {selected.statusCode}
+                      HTTP {selectedRow.record.status_code}
                     </RuneBadge>
                   )}
                   {historyResponseSelection && (

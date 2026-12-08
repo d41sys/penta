@@ -1,17 +1,24 @@
 //! Interactive HTTP request/response breakpoint & intercept queue.
+//!
+//! Request and response interception switch on independently. Which exchanges pause is decided
+//! by an ordered rule list: the first enabled rule that applies to the phase and matches decides
+//! (include = hold, exclude = pass). When no rule matches, the message is held unless the phase
+//! has at least one enabled include rule, in which case include rules act as an allowlist.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use penta_core::{Actor, EventBus, EventKind};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 
 pub const DEFAULT_MAX_PENDING_INTERCEPTS: usize = 128;
+/// Recent decisions kept for the Intercept history list; older ones are dropped.
+pub const MAX_INTERCEPT_HISTORY: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,17 +27,99 @@ pub enum InterceptPhase {
     Response,
 }
 
-/// Optional regex filter controlling which exchanges pause in the intercept queue.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct InterceptFilter {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterceptRuleAction {
+    /// Hold matching messages.
+    Include,
+    /// Let matching messages through without pausing.
+    Exclude,
+}
+
+/// Which phase a rule is evaluated in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterceptRuleScope {
+    Request,
+    Response,
+    #[default]
+    Both,
+}
+
+impl InterceptRuleScope {
+    const fn covers(self, phase: InterceptPhase) -> bool {
+        matches!(
+            (self, phase),
+            (Self::Both, _)
+                | (Self::Request, InterceptPhase::Request)
+                | (Self::Response, InterceptPhase::Response)
+        )
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// One operator-defined intercept rule. Every condition that is set must match (AND);
+/// unset conditions match anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterceptRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub action: InterceptRuleAction,
+    #[serde(default)]
+    pub applies_to: InterceptRuleScope,
+    /// Case-insensitive regex over `host:port`.
     #[serde(default)]
     pub host_regex: Option<String>,
+    /// Any of these methods (case-insensitive). Empty matches every method.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Regex over the path including the query string.
     #[serde(default)]
     pub path_regex: Option<String>,
+    /// File extensions of the last path segment, with or without the leading dot.
     #[serde(default)]
-    pub method: Option<String>,
+    pub extensions: Vec<String>,
+    /// Require the request to carry (or not carry) query or body parameters.
     #[serde(default)]
-    pub intercept_responses: bool,
+    pub has_params: Option<bool>,
+    /// Response only: case-insensitive regex over the response `Content-Type`.
+    #[serde(default)]
+    pub content_type_regex: Option<String>,
+    /// Response only: comma-separated codes, classes or ranges, e.g. `302, 4xx, 500-599`.
+    #[serde(default)]
+    pub status_codes: Option<String>,
+    /// Only match hosts inside the workspace scope.
+    #[serde(default)]
+    pub only_in_scope: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InterceptRuleError {
+    #[error("rule {position}: invalid {field} regex: {source}")]
+    Regex {
+        position: usize,
+        field: &'static str,
+        #[source]
+        source: regex::Error,
+    },
+    #[error("rule {position}: invalid status pattern '{pattern}' (use 404, 4xx or 500-599)")]
+    Status { position: usize, pattern: String },
+}
+
+/// Facts about the exchange that rules can test, independent of the phase being paused.
+#[derive(Debug, Clone, Copy)]
+pub struct InterceptExchange<'a> {
+    pub method: &'a str,
+    /// `host:port`
+    pub host: &'a str,
+    /// Origin-form path with query.
+    pub path: &'a str,
+    pub in_scope: bool,
+    pub has_params: bool,
 }
 
 /// Snapshot of a live HTTP message paused waiting for operator decision.
@@ -74,94 +163,278 @@ const fn default_drop_status() -> u16 {
     499
 }
 
-#[derive(Debug, Clone, Default)]
-enum CompiledRegexFilter {
-    #[default]
-    Any,
-    Valid(Regex),
-    Invalid,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterceptOutcome {
+    Forwarded,
+    Edited,
+    Dropped,
 }
 
-impl CompiledRegexFilter {
-    fn from_opt_lossy(pattern: Option<&str>) -> Self {
-        match pattern {
-            None | Some("") => Self::Any,
-            Some(raw) => match Regex::new(raw) {
-                Ok(re) => Self::Valid(re),
-                Err(_) => Self::Invalid,
-            },
+impl InterceptOutcome {
+    const fn of(resolution: &InterceptResolution) -> Self {
+        match resolution {
+            InterceptResolution::Forward => Self::Forwarded,
+            InterceptResolution::Modify { .. } => Self::Edited,
+            InterceptResolution::Drop { .. } => Self::Dropped,
         }
     }
 
-    fn from_opt_strict(pattern: Option<&str>) -> Result<Self, regex::Error> {
-        match pattern {
-            None | Some("") => Ok(Self::Any),
-            Some(raw) => Ok(Self::Valid(Regex::new(raw)?)),
-        }
-    }
-
-    fn matches(&self, input: &str) -> bool {
+    const fn label(self) -> &'static str {
         match self {
-            Self::Any => true,
-            Self::Valid(re) => re.is_match(input),
-            // Invalid filter regex must fail closed (never pause all traffic)
-            Self::Invalid => false,
+            Self::Forwarded => "forward",
+            Self::Edited => "modify",
+            Self::Dropped => "drop",
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct CompiledInterceptFilter {
-    host_regex: CompiledRegexFilter,
-    path_regex: CompiledRegexFilter,
-    method: Option<String>,
-    intercept_responses: bool,
+/// One entry of the intercept decision history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterceptDecision {
+    pub intercept_id: u64,
+    pub timestamp_ms: u64,
+    pub phase: InterceptPhase,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub status_code: Option<u16>,
+    pub outcome: InterceptOutcome,
+    /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_disabled`.
+    pub automatic_reason: Option<String>,
 }
 
-impl CompiledInterceptFilter {
-    fn from_lossy(filter: &InterceptFilter) -> Self {
-        Self {
-            host_regex: CompiledRegexFilter::from_opt_lossy(filter.host_regex.as_deref()),
-            path_regex: CompiledRegexFilter::from_opt_lossy(filter.path_regex.as_deref()),
-            method: filter.method.clone(),
-            intercept_responses: filter.intercept_responses,
+/// Quick exclusion built from a held message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickExclusion {
+    Host,
+    Extension,
+}
+
+/// Whether a request carries parameters: a non-empty query string or a form/JSON body.
+#[must_use]
+pub fn request_has_params(path: &str, headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
+    if path.split_once('?').is_some_and(|(_, q)| !q.is_empty()) {
+        return true;
+    }
+    !body.is_empty()
+        && header_ci(headers, "content-type").is_some_and(|ct| {
+            let ct = ct.to_ascii_lowercase();
+            ct.contains("x-www-form-urlencoded")
+                || ct.contains("multipart/form-data")
+                || ct.contains("json")
+        })
+}
+
+/// Lowercase extension of the last path segment, without the dot.
+#[must_use]
+pub fn path_extension(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let segment = path.rsplit('/').next().unwrap_or_default();
+    let (stem, ext) = segment.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty()).then(|| ext.to_ascii_lowercase())
+}
+
+/// Reject rule lists that contain invalid regexes or status patterns.
+pub fn validate_intercept_rules(rules: &[InterceptRule]) -> Result<(), InterceptRuleError> {
+    compile_rules(rules).map(drop)
+}
+
+fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StatusMatcher {
+    Range(u16, u16),
+}
+
+impl StatusMatcher {
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        if let Some((lo, hi)) = raw.split_once('-') {
+            let (lo, hi) = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+            return (lo <= hi).then_some(Self::Range(lo, hi));
         }
+        if let Some(class) = raw.strip_suffix("xx") {
+            let digit: u16 = class.parse().ok().filter(|d| (1..=9).contains(d))?;
+            return Some(Self::Range(digit * 100, digit * 100 + 99));
+        }
+        let code = raw.parse().ok()?;
+        Some(Self::Range(code, code))
     }
 
-    fn from_strict(filter: &InterceptFilter) -> Result<Self, regex::Error> {
+    const fn matches(self, status: u16) -> bool {
+        let Self::Range(lo, hi) = self;
+        lo <= status && status <= hi
+    }
+}
+
+#[derive(Debug)]
+struct CompiledRule {
+    action: InterceptRuleAction,
+    applies_to: InterceptRuleScope,
+    host: Option<Regex>,
+    methods: Vec<String>,
+    path: Option<Regex>,
+    extensions: Vec<String>,
+    has_params: Option<bool>,
+    content_type: Option<Regex>,
+    status: Vec<StatusMatcher>,
+    only_in_scope: bool,
+}
+
+impl CompiledRule {
+    fn compile(position: usize, rule: &InterceptRule) -> Result<Self, InterceptRuleError> {
+        let regex = |field: &'static str, raw: Option<&str>, ci: bool| {
+            raw.map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| RegexBuilder::new(r).case_insensitive(ci).build())
+                .transpose()
+                .map_err(|source| InterceptRuleError::Regex {
+                    position,
+                    field,
+                    source,
+                })
+        };
+        let status = rule
+            .status_codes
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                StatusMatcher::parse(s).ok_or_else(|| InterceptRuleError::Status {
+                    position,
+                    pattern: s.trim().to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            host_regex: CompiledRegexFilter::from_opt_strict(filter.host_regex.as_deref())?,
-            path_regex: CompiledRegexFilter::from_opt_strict(filter.path_regex.as_deref())?,
-            method: filter.method.clone(),
-            intercept_responses: filter.intercept_responses,
+            action: rule.action,
+            applies_to: rule.applies_to,
+            host: regex("host", rule.host_regex.as_deref(), true)?,
+            methods: rule
+                .methods
+                .iter()
+                .map(|m| m.trim().to_ascii_uppercase())
+                .filter(|m| !m.is_empty())
+                .collect(),
+            path: regex("path", rule.path_regex.as_deref(), false)?,
+            extensions: rule
+                .extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect(),
+            has_params: rule.has_params,
+            content_type: regex("content type", rule.content_type_regex.as_deref(), true)?,
+            status,
+            only_in_scope: rule.only_in_scope,
         })
     }
 
-    fn matches(&self, phase: InterceptPhase, method: &str, host: &str, path: &str) -> bool {
-        if phase == InterceptPhase::Response && !self.intercept_responses {
+    fn matches(&self, ex: &InterceptExchange<'_>, response: Option<(u16, Option<&str>)>) -> bool {
+        if self.only_in_scope && !ex.in_scope {
             return false;
         }
-        if let Some(m) = &self.method
-            && !m.eq_ignore_ascii_case(method)
+        if !self.methods.is_empty() && !self.methods.iter().any(|m| m.as_str() == ex.method) {
+            return false;
+        }
+        if self.host.as_ref().is_some_and(|re| !re.is_match(ex.host))
+            || self.path.as_ref().is_some_and(|re| !re.is_match(ex.path))
         {
             return false;
         }
-        self.host_regex.matches(host) && self.path_regex.matches(path)
+        if !self.extensions.is_empty()
+            && !path_extension(ex.path).is_some_and(|e| self.extensions.contains(&e))
+        {
+            return false;
+        }
+        if self.has_params.is_some_and(|want| want != ex.has_params) {
+            return false;
+        }
+        if self.content_type.is_none() && self.status.is_empty() {
+            return true;
+        }
+        // Response conditions never match a request.
+        let Some((status, content_type)) = response else {
+            return false;
+        };
+        (self.status.is_empty() || self.status.iter().any(|s| s.matches(status)))
+            && self
+                .content_type
+                .as_ref()
+                .is_none_or(|re| re.is_match(content_type.unwrap_or_default()))
     }
+}
+
+fn compile_rules(rules: &[InterceptRule]) -> Result<Vec<CompiledRule>, InterceptRuleError> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.enabled)
+        .map(|(i, r)| CompiledRule::compile(i + 1, r))
+        .collect()
+}
+
+fn should_hold(
+    rules: &[CompiledRule],
+    phase: InterceptPhase,
+    ex: &InterceptExchange<'_>,
+    response: Option<(u16, Option<&str>)>,
+) -> bool {
+    let method = ex.method.to_ascii_uppercase();
+    let ex = InterceptExchange {
+        method: &method,
+        ..*ex
+    };
+    let mut has_include = false;
+    for rule in rules.iter().filter(|r| r.applies_to.covers(phase)) {
+        if rule.matches(&ex, response) {
+            return rule.action == InterceptRuleAction::Include;
+        }
+        has_include |= rule.action == InterceptRuleAction::Include;
+    }
+    !has_include
+}
+
+#[derive(Debug, Default)]
+struct RuleSet {
+    rules: Vec<InterceptRule>,
+    compiled: Vec<CompiledRule>,
 }
 
 struct PendingEntry {
     snapshot: PendingIntercept,
+    in_scope: bool,
+    has_params: bool,
     tx: oneshot::Sender<InterceptResolution>,
 }
 
 /// Thread-safe live breakpoint controller attached to `RunningProxy`.
 #[derive(Clone)]
 pub struct InterceptController {
-    enabled: Arc<AtomicBool>,
+    requests: Arc<AtomicBool>,
+    responses: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
-    filter: Arc<Mutex<CompiledInterceptFilter>>,
+    rules: Arc<Mutex<RuleSet>>,
     pending: Arc<Mutex<BTreeMap<u64, PendingEntry>>>,
+    history: Arc<Mutex<VecDeque<InterceptDecision>>>,
     max_pending: usize,
     pause_timeout: Arc<Mutex<Option<Duration>>>,
     bus: EventBus,
@@ -170,7 +443,8 @@ pub struct InterceptController {
 impl std::fmt::Debug for InterceptController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterceptController")
-            .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .field("requests", &self.requests.load(Ordering::Relaxed))
+            .field("responses", &self.responses.load(Ordering::Relaxed))
             .field("max_pending", &self.max_pending)
             .finish_non_exhaustive()
     }
@@ -180,10 +454,12 @@ impl InterceptController {
     #[must_use]
     pub fn new(bus: EventBus) -> Self {
         Self {
-            enabled: Arc::new(AtomicBool::new(false)),
+            requests: Arc::new(AtomicBool::new(false)),
+            responses: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
-            filter: Arc::new(Mutex::new(CompiledInterceptFilter::default())),
+            rules: Arc::new(Mutex::new(RuleSet::default())),
             pending: Arc::new(Mutex::new(BTreeMap::new())),
+            history: Arc::new(Mutex::new(VecDeque::new())),
             max_pending: DEFAULT_MAX_PENDING_INTERCEPTS,
             pause_timeout: Arc::new(Mutex::new(None)),
             bus,
@@ -203,69 +479,89 @@ impl InterceptController {
     }
 
     pub fn set_pause_timeout(&self, timeout: Option<Duration>) {
-        *self
-            .pause_timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+        *lock(&self.pause_timeout) = timeout;
+    }
+
+    fn flag(&self, phase: InterceptPhase) -> &AtomicBool {
+        match phase {
+            InterceptPhase::Request => &self.requests,
+            InterceptPhase::Response => &self.responses,
+        }
+    }
+
+    /// Whether request interception is on.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.phase_enabled(InterceptPhase::Request)
+    }
+
+    /// Switch request interception; see [`Self::set_phase_enabled`].
+    pub fn set_enabled(&self, enabled: bool) {
+        self.set_phase_enabled(InterceptPhase::Request, enabled);
     }
 
     #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+    pub fn phase_enabled(&self, phase: InterceptPhase) -> bool {
+        self.flag(phase).load(Ordering::SeqCst)
     }
 
-    /// Enable or disable interactive intercept. Disabling updates the flag and drains all paused
+    /// Enable or disable one phase. Disabling updates the flag and drains that phase's paused
     /// items atomically under the pending mutex so in-flight connections can never deadlock.
-    pub fn set_enabled(&self, enabled: bool) {
-        let drained: Vec<(u64, PendingEntry)> = {
-            let mut map = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.enabled.store(enabled, Ordering::SeqCst);
+    pub fn set_phase_enabled(&self, phase: InterceptPhase, enabled: bool) {
+        let drained: Vec<PendingEntry> = {
+            let mut map = lock(&self.pending);
+            self.flag(phase).store(enabled, Ordering::SeqCst);
             if enabled {
                 Vec::new()
             } else {
-                std::mem::take(&mut *map).into_iter().collect()
+                let ids: Vec<u64> = map
+                    .values()
+                    .filter(|e| e.snapshot.phase == phase)
+                    .map(|e| e.snapshot.id)
+                    .collect();
+                ids.iter().filter_map(|id| map.remove(id)).collect()
             }
         };
-        for (id, entry) in drained {
-            let _ = entry.tx.send(InterceptResolution::Forward);
-            self.bus.publish_with_payload(
-                Actor::System,
-                EventKind::TrafficInterceptResolved,
-                format!("Auto-forwarded intercept #{id} (intercept disabled)"),
-                json!({ "intercept_id": id, "action": "forward" }),
+        for entry in drained {
+            self.finish(
+                entry,
+                InterceptResolution::Forward,
+                Some("intercept_disabled"),
             );
         }
     }
 
-    /// Set the active intercept filter. Invalid regex patterns fail safely (never matching)
-    /// rather than pausing all traffic.
-    pub fn set_filter(&self, filter: InterceptFilter) {
-        let compiled = CompiledInterceptFilter::from_lossy(&filter);
-        *self
-            .filter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
+    /// Turn off both phases and release everything held.
+    pub fn disable_all(&self) {
+        self.set_phase_enabled(InterceptPhase::Request, false);
+        self.set_phase_enabled(InterceptPhase::Response, false);
     }
 
-    /// Validate and set the active intercept filter, returning an error if any regex is invalid
-    /// without altering the existing filter.
-    pub fn try_set_filter(&self, filter: InterceptFilter) -> Result<(), regex::Error> {
-        let compiled = CompiledInterceptFilter::from_strict(&filter)?;
-        *self
-            .filter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
+    /// Replace the ordered rule list. Invalid rules are rejected and the current list is kept.
+    pub fn set_rules(&self, rules: Vec<InterceptRule>) -> Result<(), InterceptRuleError> {
+        let compiled = compile_rules(&rules)?;
+        *lock(&self.rules) = RuleSet { rules, compiled };
         Ok(())
     }
 
     #[must_use]
+    pub fn rules(&self) -> Vec<InterceptRule> {
+        lock(&self.rules).rules.clone()
+    }
+
+    /// Recent decisions, newest first.
+    #[must_use]
+    pub fn history(&self) -> Vec<InterceptDecision> {
+        lock(&self.history).iter().rev().cloned().collect()
+    }
+
+    pub fn clear_history(&self) {
+        lock(&self.history).clear();
+    }
+
+    #[must_use]
     pub fn list_pending(&self) -> Vec<PendingIntercept> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.pending)
             .values()
             .map(|e| e.snapshot.clone())
             .collect()
@@ -273,53 +569,167 @@ impl InterceptController {
 
     /// Resolve a paused intercept by ID. Returns `true` if the ID existed and was resolved.
     pub fn resolve(&self, id: u64, resolution: InterceptResolution) -> bool {
-        let entry = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        if let Some(entry) = entry {
-            let action_label = match &resolution {
-                InterceptResolution::Forward => "forward",
-                InterceptResolution::Modify { .. } => "modify",
-                InterceptResolution::Drop { .. } => "drop",
-            };
-            let _ = entry.tx.send(resolution);
-            self.bus.publish_with_payload(
-                Actor::Operator,
-                EventKind::TrafficInterceptResolved,
-                format!("Resolved intercept #{id} ({action_label})"),
-                json!({ "intercept_id": id, "action": action_label }),
-            );
+        let entry = lock(&self.pending).remove(&id);
+        entry.is_some_and(|entry| {
+            self.finish(entry, resolution, None);
             true
-        } else {
-            false
-        }
+        })
     }
 
-    /// Pause a matching exchange if intercept is enabled; otherwise immediately return `Forward`.
-    #[allow(clippy::too_many_arguments)]
+    /// Forward every held message unchanged. Returns how many were released.
+    pub fn forward_all(&self) -> usize {
+        self.resolve_all(&InterceptResolution::Forward)
+    }
+
+    /// Drop every held message. Returns how many were dropped.
+    pub fn drop_all(&self) -> usize {
+        self.resolve_all(&InterceptResolution::Drop {
+            status_code: default_drop_status(),
+            reason: "Dropped by Penta Intercept".to_string(),
+        })
+    }
+
+    fn resolve_all(&self, resolution: &InterceptResolution) -> usize {
+        let drained = std::mem::take(&mut *lock(&self.pending));
+        let count = drained.len();
+        for entry in drained.into_values() {
+            self.finish(entry, resolution.clone(), None);
+        }
+        count
+    }
+
+    /// Put an exclude rule for the held message's host or file extension at the top of the
+    /// rule list, then forward every held message the new rules no longer pause, including
+    /// this one. Returns the new rule, or `None` when the message is gone or has no extension.
+    pub fn add_quick_exclusion(&self, id: u64, kind: QuickExclusion) -> Option<InterceptRule> {
+        let (host, path) = {
+            let map = lock(&self.pending);
+            let snap = &map.get(&id)?.snapshot;
+            (snap.host.clone(), snap.path.clone())
+        };
+        let stamp = now_ms();
+        let mut rule = InterceptRule {
+            id: format!("quick-{stamp}-{id}"),
+            enabled: true,
+            action: InterceptRuleAction::Exclude,
+            applies_to: InterceptRuleScope::Both,
+            host_regex: None,
+            methods: Vec::new(),
+            path_regex: None,
+            extensions: Vec::new(),
+            has_params: None,
+            content_type_regex: None,
+            status_codes: None,
+            only_in_scope: false,
+        };
+        match kind {
+            QuickExclusion::Host => {
+                let bare = host
+                    .rsplit_once(':')
+                    .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+                    .map_or(host.as_str(), |(h, _)| h);
+                rule.host_regex = Some(format!("^{}(:\\d+)?$", regex::escape(bare)));
+            }
+            QuickExclusion::Extension => rule.extensions = vec![path_extension(&path)?],
+        }
+        let released: Vec<PendingEntry> = {
+            let mut set = lock(&self.rules);
+            let mut rules = set.rules.clone();
+            rules.insert(0, rule.clone());
+            // Generated patterns are escaped, and existing rules already compiled.
+            let compiled = compile_rules(&rules).ok()?;
+            *set = RuleSet { rules, compiled };
+            let mut map = lock(&self.pending);
+            let ids: Vec<u64> = map
+                .values()
+                .filter(|e| !Self::entry_held(&set.compiled, e))
+                .map(|e| e.snapshot.id)
+                .collect();
+            ids.iter().filter_map(|i| map.remove(i)).collect()
+        };
+        for entry in released {
+            self.finish(entry, InterceptResolution::Forward, None);
+        }
+        Some(rule)
+    }
+
+    fn entry_held(rules: &[CompiledRule], e: &PendingEntry) -> bool {
+        let s = &e.snapshot;
+        let ex = InterceptExchange {
+            method: &s.method,
+            host: &s.host,
+            path: &s.path,
+            in_scope: e.in_scope,
+            has_params: e.has_params,
+        };
+        let response = s
+            .status_code
+            .map(|st| (st, header_ci(&s.headers, "content-type")));
+        should_hold(rules, s.phase, &ex, response)
+    }
+
+    fn finish(
+        &self,
+        entry: PendingEntry,
+        resolution: InterceptResolution,
+        automatic: Option<&str>,
+    ) {
+        let outcome = InterceptOutcome::of(&resolution);
+        let _ = entry.tx.send(resolution);
+        let s = entry.snapshot;
+        let id = s.id;
+        let (actor, message) = match automatic {
+            Some(reason) => (
+                Actor::System,
+                format!("Auto-forwarded intercept #{id} ({reason})"),
+            ),
+            None => (
+                Actor::Operator,
+                format!("Resolved intercept #{id} ({})", outcome.label()),
+            ),
+        };
+        self.record(InterceptDecision {
+            intercept_id: id,
+            timestamp_ms: now_ms(),
+            phase: s.phase,
+            method: s.method,
+            host: s.host,
+            path: s.path,
+            status_code: s.status_code,
+            outcome,
+            automatic_reason: automatic.map(str::to_string),
+        });
+        self.bus.publish_with_payload(
+            actor,
+            EventKind::TrafficInterceptResolved,
+            message,
+            json!({ "intercept_id": id, "action": outcome.label(), "reason": automatic }),
+        );
+    }
+
+    fn record(&self, decision: InterceptDecision) {
+        let mut history = lock(&self.history);
+        if history.len() >= MAX_INTERCEPT_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(decision);
+    }
+
+    /// Pause a message if its phase is enabled and the rules hold it; otherwise return `Forward`.
+    /// `status_code` is `Some` for the response phase.
     pub async fn maybe_pause(
         &self,
         phase: InterceptPhase,
-        method: &str,
-        host: &str,
-        path: &str,
+        exchange: &InterceptExchange<'_>,
         status_code: Option<u16>,
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> InterceptResolution {
-        if !self.is_enabled() {
+        if !self.phase_enabled(phase) {
             return InterceptResolution::Forward;
         }
-        let matches = {
-            let filter = self
-                .filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            filter.matches(phase, method, host, path)
-        };
-        if !matches {
+        let response = status_code.map(|st| (st, header_ci(headers, "content-type")));
+        if !should_hold(&lock(&self.rules).compiled, phase, exchange, response) {
             return InterceptResolution::Forward;
         }
 
@@ -327,43 +737,37 @@ impl InterceptController {
         let snapshot = PendingIntercept {
             id,
             phase,
-            method: method.to_string(),
-            host: host.to_string(),
-            path: path.to_string(),
+            method: exchange.method.to_string(),
+            host: exchange.host.to_string(),
+            path: exchange.path.to_string(),
             status_code,
             headers: headers.clone(),
             body_utf8: String::from_utf8_lossy(body).into_owned(),
         };
         let (tx, rx) = oneshot::channel();
+        let entry = PendingEntry {
+            snapshot,
+            in_scope: exchange.in_scope,
+            has_params: exchange.has_params,
+            tx,
+        };
         {
-            let mut map = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Re-check enabled INSIDE the pending mutex to eliminate the set_enabled(false) race.
-            if !self.enabled.load(Ordering::SeqCst) {
+            let mut map = lock(&self.pending);
+            // Re-check the flag INSIDE the pending mutex to eliminate the disable race.
+            if !self.phase_enabled(phase) {
                 return InterceptResolution::Forward;
             }
             if map.len() >= self.max_pending {
                 drop(map);
-                self.bus.publish_with_payload(
-                    Actor::System,
-                    EventKind::TrafficInterceptResolved,
-                    format!(
-                        "Auto-forwarded intercept #{id} (pending queue full: max {})",
-                        self.max_pending
-                    ),
-                    json!({
-                        "intercept_id": id,
-                        "action": "forward",
-                        "reason": "queue_full",
-                    }),
-                );
+                self.finish(entry, InterceptResolution::Forward, Some("queue_full"));
                 return InterceptResolution::Forward;
             }
-            map.insert(id, PendingEntry { snapshot, tx });
+            map.insert(id, entry);
         }
 
+        let InterceptExchange {
+            method, host, path, ..
+        } = *exchange;
         self.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficInterceptPaused,
@@ -377,31 +781,14 @@ impl InterceptController {
             }),
         );
 
-        let pause_timeout = *self
-            .pause_timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pause_timeout = *lock(&self.pause_timeout);
         match pause_timeout {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(res) => res.unwrap_or(InterceptResolution::Forward),
                 Err(_) => {
-                    let removed = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&id)
-                        .is_some();
-                    if removed {
-                        self.bus.publish_with_payload(
-                            Actor::System,
-                            EventKind::TrafficInterceptResolved,
-                            format!("Auto-forwarded intercept #{id} (pause timeout elapsed)"),
-                            json!({
-                                "intercept_id": id,
-                                "action": "forward",
-                                "reason": "timeout",
-                            }),
-                        );
+                    let removed = lock(&self.pending).remove(&id);
+                    if let Some(entry) = removed {
+                        self.finish(entry, InterceptResolution::Forward, Some("timeout"));
                     }
                     InterceptResolution::Forward
                 }
@@ -415,67 +802,129 @@ impl InterceptController {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn invalid_filter_regex_never_pauses_traffic_and_try_set_filter_rejects()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn exchange(path: &str) -> InterceptExchange<'_> {
+        InterceptExchange {
+            method: "GET",
+            host: "lab.local:80",
+            path,
+            in_scope: true,
+            has_params: false,
+        }
+    }
+
+    fn rule(action: InterceptRuleAction) -> InterceptRule {
+        InterceptRule {
+            id: "r".to_string(),
+            enabled: true,
+            action,
+            applies_to: InterceptRuleScope::Both,
+            host_regex: None,
+            methods: Vec::new(),
+            path_regex: None,
+            extensions: Vec::new(),
+            has_params: None,
+            content_type_regex: None,
+            status_codes: None,
+            only_in_scope: false,
+        }
+    }
+
+    #[test]
+    fn invalid_rules_are_rejected_and_keep_the_previous_list() {
         let ctrl = InterceptController::new(EventBus::new());
-        ctrl.set_enabled(true);
+        let mut good = rule(InterceptRuleAction::Exclude);
+        good.host_regex = Some("^cdn\\.".to_string());
+        assert!(ctrl.set_rules(vec![good.clone()]).is_ok());
 
-        // try_set_filter rejects invalid regexes
-        assert!(
-            ctrl.try_set_filter(InterceptFilter {
-                host_regex: Some("[unclosed".to_string()),
-                ..InterceptFilter::default()
-            })
-            .is_err()
-        );
-        assert!(
-            ctrl.try_set_filter(InterceptFilter {
-                path_regex: Some("(unclosed".to_string()),
-                ..InterceptFilter::default()
-            })
-            .is_err()
-        );
+        let mut bad_regex = rule(InterceptRuleAction::Include);
+        bad_regex.path_regex = Some("(unclosed".to_string());
+        assert!(ctrl.set_rules(vec![bad_regex]).is_err());
 
-        // Even via lossy set_filter, an invalid regex MUST NOT match/pause traffic
-        ctrl.set_filter(InterceptFilter {
-            host_regex: Some("[unclosed".to_string()),
-            ..InterceptFilter::default()
-        });
-        let res = tokio::time::timeout(
-            Duration::from_millis(100),
-            ctrl.maybe_pause(
-                InterceptPhase::Request,
-                "GET",
-                "example.com",
-                "/api",
-                None,
-                &BTreeMap::new(),
-                b"",
-            ),
-        )
-        .await?;
-        assert_eq!(res, InterceptResolution::Forward);
+        let mut bad_status = rule(InterceptRuleAction::Include);
+        bad_status.status_codes = Some("4yy".to_string());
+        assert!(ctrl.set_rules(vec![bad_status]).is_err());
 
-        ctrl.set_filter(InterceptFilter {
-            path_regex: Some("(unclosed".to_string()),
-            ..InterceptFilter::default()
-        });
-        let res2 = tokio::time::timeout(
-            Duration::from_millis(100),
-            ctrl.maybe_pause(
-                InterceptPhase::Request,
-                "GET",
-                "example.com",
-                "/api",
-                None,
-                &BTreeMap::new(),
-                b"",
-            ),
-        )
-        .await?;
-        assert_eq!(res2, InterceptResolution::Forward);
+        assert_eq!(ctrl.rules(), vec![good]);
+    }
+
+    #[test]
+    fn response_conditions_match_status_classes_and_content_type() -> Result<(), InterceptRuleError>
+    {
+        let mut r = rule(InterceptRuleAction::Include);
+        r.status_codes = Some("302, 5xx, 400-403".to_string());
+        r.content_type_regex = Some("json".to_string());
+        let rules = compile_rules(&[r])?;
+        let ex = exchange("/a");
+        let json = Some("Application/JSON");
+        assert!(should_hold(
+            &rules,
+            InterceptPhase::Response,
+            &ex,
+            Some((503, json))
+        ));
+        assert!(should_hold(
+            &rules,
+            InterceptPhase::Response,
+            &ex,
+            Some((401, json))
+        ));
+        assert!(!should_hold(
+            &rules,
+            InterceptPhase::Response,
+            &ex,
+            Some((200, json))
+        ));
+        assert!(!should_hold(
+            &rules,
+            InterceptPhase::Response,
+            &ex,
+            Some((302, Some("text/html")))
+        ));
+        // A response-only condition never holds the request.
+        assert!(!should_hold(&rules, InterceptPhase::Request, &ex, None));
         Ok(())
+    }
+
+    #[test]
+    fn extension_params_and_scope_conditions() -> Result<(), InterceptRuleError> {
+        let mut assets = rule(InterceptRuleAction::Exclude);
+        assets.extensions = vec![".PNG".to_string(), "css".to_string()];
+        let mut params_only = rule(InterceptRuleAction::Include);
+        params_only.has_params = Some(true);
+        params_only.only_in_scope = true;
+        let rules = compile_rules(&[assets, params_only])?;
+
+        let mut ex = exchange("/img/logo.png?v=2");
+        ex.has_params = true;
+        assert!(!should_hold(&rules, InterceptPhase::Request, &ex, None));
+        let mut ex = exchange("/search?q=1");
+        ex.has_params = true;
+        assert!(should_hold(&rules, InterceptPhase::Request, &ex, None));
+        ex.in_scope = false;
+        assert!(!should_hold(&rules, InterceptPhase::Request, &ex, None));
+        assert!(!should_hold(
+            &rules,
+            InterceptPhase::Request,
+            &exchange("/plain"),
+            None
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn has_params_and_extension_helpers() {
+        let mut headers = BTreeMap::new();
+        assert!(request_has_params("/a?x=1", &headers, b""));
+        assert!(!request_has_params("/a?", &headers, b""));
+        assert!(!request_has_params("/a", &headers, b"raw"));
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        assert!(request_has_params("/a", &headers, b"x=1"));
+        assert_eq!(path_extension("/a/b.min.JS?x=1"), Some("js".to_string()));
+        assert_eq!(path_extension("/a.b/c"), None);
+        assert_eq!(path_extension("/.hidden"), None);
     }
 
     #[tokio::test]
@@ -486,38 +935,23 @@ mod tests {
             .with_pause_timeout(Some(Duration::from_millis(120)));
         ctrl.set_enabled(true);
 
-        let c1 = ctrl.clone();
-        let t1 = tokio::spawn(async move {
-            c1.maybe_pause(
-                InterceptPhase::Request,
-                "GET",
-                "lab.local",
-                "/1",
-                None,
-                &BTreeMap::new(),
-                b"",
-            )
-            .await
-        });
-        let c2 = ctrl.clone();
-        let t2 = tokio::spawn(async move {
-            c2.maybe_pause(
-                InterceptPhase::Request,
-                "GET",
-                "lab.local",
-                "/2",
-                None,
-                &BTreeMap::new(),
-                b"",
-            )
-            .await
-        });
+        let spawn_pause = |path: &'static str| {
+            let c = ctrl.clone();
+            tokio::spawn(async move {
+                c.maybe_pause(
+                    InterceptPhase::Request,
+                    &exchange(path),
+                    None,
+                    &BTreeMap::new(),
+                    b"",
+                )
+                .await
+            })
+        };
+        let t1 = spawn_pause("/1");
+        let t2 = spawn_pause("/2");
 
-        // Wait until both are queued
-        loop {
-            if ctrl.list_pending().len() == 2 {
-                break;
-            }
+        while ctrl.list_pending().len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
@@ -526,9 +960,7 @@ mod tests {
             Duration::from_millis(40),
             ctrl.maybe_pause(
                 InterceptPhase::Request,
-                "GET",
-                "lab.local",
-                "/3",
+                &exchange("/3"),
                 None,
                 &BTreeMap::new(),
                 b"",
@@ -542,6 +974,13 @@ mod tests {
         assert_eq!(t1.await?, InterceptResolution::Forward);
         assert_eq!(t2.await?, InterceptResolution::Forward);
         assert!(ctrl.list_pending().is_empty());
+        let reasons: Vec<_> = ctrl
+            .history()
+            .into_iter()
+            .filter_map(|d| d.automatic_reason)
+            .collect();
+        assert_eq!(reasons.len(), 3);
+        assert!(reasons.contains(&"queue_full".to_string()));
         Ok(())
     }
 
@@ -556,11 +995,10 @@ mod tests {
             for i in 0..16 {
                 let c = ctrl.clone();
                 handles.push(tokio::spawn(async move {
+                    let path = format!("/item/{i}");
                     c.maybe_pause(
                         InterceptPhase::Request,
-                        "GET",
-                        "race.local",
-                        &format!("/item/{i}"),
+                        &exchange(&path),
                         None,
                         &BTreeMap::new(),
                         b"",

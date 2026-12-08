@@ -2484,6 +2484,11 @@
   box-shadow: var(--shadow-float);
 }
 
+/* `display: flex` above would otherwise keep a closed <dialog> on screen. */
+dialog.wb-modal:not([open]) {
+  display: none;
+}
+
 .workspace-path-dialog {
   max-width: calc(100% - var(--space-md) * 2);
   margin: auto;

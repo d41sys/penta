@@ -174,7 +174,22 @@ pub async fn replay_request_with_vault(
 }
 
 /// Execute an HTTP/HTTPS replay with combined vault broker and [`ProxyPipelineControls`] options.
+/// The workspace's session handling rules for `options.tool_source` apply to the send.
 pub async fn replay_with_options(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+) -> Result<ReplayResponse, ReplayError> {
+    let rules = crate::session_rules::rules_for(store, &options.tool_source, &req.url)?;
+    if rules.is_empty() {
+        return replay_once(req, policy, store, options).await;
+    }
+    crate::session_rules::replay_with_session_rules(req, policy, store, options, &rules).await
+}
+
+/// One send, without session handling rules.
+pub(crate) async fn replay_once(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
@@ -591,11 +606,18 @@ pub async fn replay_with_options(
             ToolSource::Scanner => TrafficTool::Scanner,
             ToolSource::Crawler => TrafficTool::Crawler,
             ToolSource::Agent => TrafficTool::Agent,
+            ToolSource::Discovery => TrafficTool::Discovery,
+            ToolSource::Sequencer => TrafficTool::Sequencer,
             ToolSource::Race | ToolSource::Plugin(_) => TrafficTool::Unknown,
         },
     };
     let traffic_id = store
-        .record_traffic_with_fts(&record, &String::from_utf8_lossy(&working_body), &body_utf8)
+        .record_traffic_timed(
+            &record,
+            &String::from_utf8_lossy(&working_body),
+            &body_utf8,
+            Some(duration_ms),
+        )
         .map_err(|e| ReplayError::Store(e.to_string()))?;
 
     let req_origin = working_headers
@@ -676,6 +698,182 @@ pub async fn replay_with_options(
         body_utf8,
         duration_ms,
     })
+}
+
+/// How [`replay_following_redirects`] treats a 3xx response that carries a `Location` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectMode {
+    /// Return the redirect response as-is.
+    #[default]
+    Never,
+    /// Follow only while the next URL keeps the same hostname.
+    SameHost,
+    /// Follow every redirect, up to the hop limit.
+    Always,
+}
+
+/// Upper bound on redirects followed for one send, whatever the caller asks for.
+pub const MAX_REDIRECT_HOPS: usize = 20;
+
+/// Why a redirect chain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectStop {
+    /// The last response is not a redirect.
+    Final,
+    /// The last response is a redirect, and the mode is [`RedirectMode::Never`].
+    NotFollowed,
+    /// The next hop changes hostname under [`RedirectMode::SameHost`].
+    CrossHost,
+    /// Following the next redirect would exceed the hop limit.
+    HopLimit,
+    /// The `Location` header is not a usable HTTP or HTTPS URL.
+    InvalidLocation,
+    /// A later hop failed; see [`RedirectChain::error`].
+    Failed,
+}
+
+/// One request/response pair of a redirect chain. Every hop is recorded as its own traffic row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectHop {
+    pub method: String,
+    pub url: String,
+    pub response: ReplayResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectChain {
+    /// Hops in send order; never empty.
+    pub hops: Vec<RedirectHop>,
+    pub stop: RedirectStop,
+    /// Error of the hop that failed when `stop` is [`RedirectStop::Failed`].
+    pub error: Option<String>,
+}
+
+/// Replay `req`, then follow redirects according to `mode`, following at most `max_hops`
+/// redirects (clamped to [`MAX_REDIRECT_HOPS`]). Each hop goes through [`replay_with_options`],
+/// so scope policy, DNS pinning and traffic recording apply to every hop.
+///
+/// A failure on the first request is returned as an error; a failure on a later hop ends the
+/// chain with [`RedirectStop::Failed`] so the hops already sent stay visible.
+pub async fn replay_following_redirects(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+    mode: RedirectMode,
+    max_hops: usize,
+) -> Result<RedirectChain, ReplayError> {
+    let max_hops = max_hops.min(MAX_REDIRECT_HOPS);
+    let mut current = req.clone();
+    let mut hops: Vec<RedirectHop> = Vec::new();
+    loop {
+        let response = match replay_with_options(&current, policy, store, options.clone()).await {
+            Ok(response) => response,
+            Err(err) if hops.is_empty() => return Err(err),
+            Err(err) => {
+                return Ok(RedirectChain {
+                    hops,
+                    stop: RedirectStop::Failed,
+                    error: Some(err.to_string()),
+                });
+            }
+        };
+        let location = redirect_location(&response).map(str::to_string);
+        let status = response.status_code;
+        hops.push(RedirectHop {
+            method: current.method.clone(),
+            url: current.url.clone(),
+            response,
+        });
+        let stop = match location {
+            None => RedirectStop::Final,
+            Some(_) if mode == RedirectMode::Never => RedirectStop::NotFollowed,
+            Some(location) => match next_redirect_request(&current, status, &location) {
+                None => RedirectStop::InvalidLocation,
+                Some((_, same_host)) if mode == RedirectMode::SameHost && !same_host => {
+                    RedirectStop::CrossHost
+                }
+                Some(_) if hops.len() > max_hops => RedirectStop::HopLimit,
+                Some((next, _)) => {
+                    current = next;
+                    continue;
+                }
+            },
+        };
+        return Ok(RedirectChain {
+            hops,
+            stop,
+            error: None,
+        });
+    }
+}
+
+fn redirect_location(response: &ReplayResponse) -> Option<&str> {
+    if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    response
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+/// Build the request for the next hop and report whether it keeps the hostname.
+/// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
+/// `Host` is dropped so it follows the new URL; credentials are dropped when the host changes.
+fn next_redirect_request(
+    current: &ReplayRequest,
+    status: u16,
+    location: &str,
+) -> Option<(ReplayRequest, bool)> {
+    let base = Url::parse(&current.url).ok()?;
+    let next = base.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+        return None;
+    }
+    let same_host = next
+        .host_str()
+        .zip(base.host_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let method = current.method.to_ascii_uppercase();
+    let to_get =
+        status == 303 && method != "HEAD" || matches!(status, 301 | 302) && method == "POST";
+    let mut headers = current.headers.clone();
+    headers.retain(|name, _| {
+        let name = name.to_ascii_lowercase();
+        let framing = matches!(
+            name.as_str(),
+            "content-length" | "content-type" | "transfer-encoding"
+        );
+        let credential = matches!(
+            name.as_str(),
+            "authorization" | "cookie" | "proxy-authorization"
+        );
+        name != "host" && !(to_get && framing) && !(credential && !same_host)
+    });
+    let mut next_url = next;
+    next_url.set_fragment(None);
+    Some((
+        ReplayRequest {
+            method: if to_get {
+                "GET".to_string()
+            } else {
+                current.method.clone()
+            },
+            url: next_url.to_string(),
+            headers,
+            body: if to_get {
+                Vec::new()
+            } else {
+                current.body.clone()
+            },
+        },
+        same_host,
+    ))
 }
 
 /// Replay a previously captured exchange from `WorkspaceStore` with optional header overrides.
@@ -806,5 +1004,171 @@ fn token_jaccard_similarity(a: &str, b: &str) -> f64 {
         0.0
     } else {
         (inter as f64) / (union as f64)
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Local server: `/same` → `/middle` → `http://127.0.0.1:<port>/final`; `/cross` →
+    /// `http://localhost:<port>/final`; `/loop/<n>` → `/loop/<n+1>` forever; `/final` → 200.
+    async fn start_redirect_server() -> std::io::Result<std::net::SocketAddr> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let port = addr.port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let location = match path.as_str() {
+                        "/same" => Some("/middle".to_string()),
+                        "/middle" => Some(format!("http://127.0.0.1:{port}/final")),
+                        "/cross" => Some(format!("http://localhost:{port}/final")),
+                        p if p.starts_with("/loop/") => {
+                            let n: u32 = p["/loop/".len()..].parse().unwrap_or(0);
+                            Some(format!("/loop/{}", n + 1))
+                        }
+                        _ => None,
+                    };
+                    let resp = match location {
+                        Some(loc) => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        None => {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+                                .to_string()
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    async fn send(
+        addr: std::net::SocketAddr,
+        path: &str,
+        mode: RedirectMode,
+        max_hops: usize,
+    ) -> Result<(RedirectChain, WorkspaceStore), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(
+            vec![addr.to_string(), format!("localhost:{}", addr.port())],
+            vec![],
+            true,
+        );
+        let req = ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}{path}"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let chain = replay_following_redirects(
+            &req,
+            &policy,
+            &store,
+            ReplayOptions::default(),
+            mode,
+            max_hops,
+        )
+        .await?;
+        Ok((chain, store))
+    }
+
+    fn statuses(chain: &RedirectChain) -> Vec<u16> {
+        chain.hops.iter().map(|h| h.response.status_code).collect()
+    }
+
+    #[tokio::test]
+    async fn never_returns_the_redirect() -> Result<(), Box<dyn std::error::Error>> {
+        let addr = start_redirect_server().await?;
+        let (chain, _) = send(addr, "/same", RedirectMode::Never, 10).await?;
+        assert_eq!(statuses(&chain), vec![302]);
+        assert_eq!(chain.stop, RedirectStop::NotFollowed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_host_follows_on_host_and_stops_cross_host()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = start_redirect_server().await?;
+        let (chain, store) = send(addr, "/same", RedirectMode::SameHost, 10).await?;
+        assert_eq!(statuses(&chain), vec![302, 302, 200]);
+        assert_eq!(chain.stop, RedirectStop::Final);
+        assert_eq!(chain.hops[2].url, format!("http://{addr}/final"));
+        assert_eq!(chain.hops[2].response.body_utf8, "done");
+        for id in chain.hops.iter().map(|h| h.response.traffic_id) {
+            assert!(store.get_traffic_by_id(id)?.is_some(), "hop {id} recorded");
+        }
+
+        let (chain, _) = send(addr, "/cross", RedirectMode::SameHost, 10).await?;
+        assert_eq!(statuses(&chain), vec![302]);
+        assert_eq!(chain.stop, RedirectStop::CrossHost);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn always_follows_cross_host_and_enforces_hop_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = start_redirect_server().await?;
+        let (chain, _) = send(addr, "/cross", RedirectMode::Always, 10).await?;
+        assert_eq!(statuses(&chain), vec![302, 200]);
+        assert_eq!(chain.stop, RedirectStop::Final);
+        assert_eq!(
+            chain.hops[1].url,
+            format!("http://localhost:{}/final", addr.port())
+        );
+
+        let (chain, _) = send(addr, "/loop/0", RedirectMode::Always, 3).await?;
+        assert_eq!(
+            chain.hops.len(),
+            4,
+            "first request plus three followed redirects"
+        );
+        assert_eq!(chain.stop, RedirectStop::HopLimit);
+        assert!(chain.hops[3].url.ends_with("/loop/3"));
+        Ok(())
+    }
+
+    #[test]
+    fn post_redirect_becomes_bodiless_get_and_drops_cross_host_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let req = ReplayRequest {
+            method: "POST".to_string(),
+            url: "http://a.test/login".to_string(),
+            headers: BTreeMap::from([
+                ("Host".to_string(), "a.test".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("Cookie".to_string(), "s=1".to_string()),
+            ]),
+            body: b"x=1".to_vec(),
+        };
+        let (next, same_host) = next_redirect_request(&req, 302, "http://b.test/home#top")
+            .ok_or("expected a next request")?;
+        assert!(!same_host);
+        assert_eq!(next.method, "GET");
+        assert_eq!(next.url, "http://b.test/home");
+        assert!(next.body.is_empty());
+        assert!(next.headers.is_empty());
+
+        let (next, same_host) =
+            next_redirect_request(&req, 307, "/again").ok_or("expected a next request")?;
+        assert!(same_host);
+        assert_eq!(next.method, "POST");
+        assert_eq!(next.body, b"x=1");
+        assert_eq!(
+            next.headers.len(),
+            2,
+            "keeps Content-Type and Cookie, drops Host"
+        );
+        assert!(next_redirect_request(&req, 302, "ftp://a.test/x").is_none());
+        Ok(())
     }
 }

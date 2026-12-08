@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { PANE_CATALOG } from "../lib/splitTree";
 import { CloseIcon, InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
 
-export type ShortcutCategory = "workbench" | "proxy" | "agent" | "terminal" | "static_re";
+export type ShortcutCategory = "workbench" | "views" | "messages" | "editors";
 
 export interface KeyboardShortcutItem {
   id: string;
@@ -19,114 +20,165 @@ export interface ShortcutCategoryGroup {
 
 export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   "workbench",
-  "proxy",
-  "agent",
-  "terminal",
-  "static_re",
+  "views",
+  "messages",
+  "editors",
 ];
 
 export const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
   workbench: "Workbench",
-  proxy: "Proxy & Traffic",
-  agent: "Agent & Mentor",
-  terminal: "Terminal",
-  static_re: "Static RE",
+  views: "Open views",
+  messages: "HTTP messages",
+  editors: "Editors",
 };
 
-export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = [
+const GLYPHS: Readonly<Record<string, string>> = {
+  "⌘": "Cmd/Ctrl",
+  "⇧": "Shift",
+  "⌥": "Alt",
+  "⏎": "Enter",
+};
+
+/** Split a palette badge such as `⌘⇧D` into keycaps: `["Cmd/Ctrl", "Shift", "D"]`. */
+export function parseShortcutGlyphs(shortcut: string): string[] {
+  const keys: string[] = [];
+  let rest = "";
+  for (const char of shortcut) {
+    const named = GLYPHS[char];
+    if (named) keys.push(named);
+    else rest += char;
+  }
+  if (rest) keys.push(rest.length === 1 ? rest.toUpperCase() : rest);
+  return keys;
+}
+
+/** Chords handled by the workbench itself rather than a pane or palette entry. */
+const WORKBENCH_SHORTCUTS: readonly KeyboardShortcutItem[] = [
   {
     id: "workbench-command-palette",
     category: "workbench",
     keys: ["Cmd/Ctrl", "K"],
-    label: "Command Palette",
-    description: "Open the command palette to search views, splits, daemons, and actions.",
+    label: "Command palette",
+    description: "Search views, settings, actions and workspaces.",
   },
   {
     id: "workbench-keyboard-shortcuts",
     category: "workbench",
     keys: ["?"],
-    label: "Keyboard Shortcuts",
-    description: "Open this keyboard shortcuts reference modal.",
+    label: "Keyboard shortcuts",
+    description: "Show this list. Cmd/Ctrl+/ works too, even while typing.",
   },
   {
-    id: "workbench-split-pane",
+    id: "workbench-split-right",
     category: "workbench",
     keys: ["Cmd/Ctrl", "D"],
-    label: "Split Pane",
-    description: "Split the focused workspace pane horizontally (add Shift for vertical split).",
+    label: "Split shell right",
+    description: "Open a shell beside the focused pane.",
   },
   {
-    id: "workbench-focus-pane",
+    id: "workbench-split-down",
     category: "workbench",
-    keys: ["Cmd/Ctrl", "1..8"],
-    label: "Focus Pane",
-    description:
-      "Jump directly to a numbered workbench pane or close focused pane with Cmd/Ctrl+W.",
+    keys: ["Cmd/Ctrl", "Shift", "D"],
+    label: "Split shell down",
+    description: "Open a shell below the focused pane.",
   },
   {
-    id: "proxy-repeater-send",
-    category: "proxy",
+    id: "workbench-close-pane",
+    category: "workbench",
+    keys: ["Cmd/Ctrl", "W"],
+    label: "Close pane",
+    description: "Close the focused pane, or its tab when it is the last pane.",
+  },
+  {
+    id: "messages-send-repeater",
+    category: "messages",
+    keys: ["Cmd/Ctrl", "R"],
+    label: "Send to Repeater",
+    description: "Send the selected request from History, Intercept or a viewer to Repeater.",
+  },
+  {
+    id: "messages-actions-menu",
+    category: "messages",
+    keys: ["Shift", "F10"],
+    label: "Message actions menu",
+    description: "Open the send-to menu for the selected message (or the context-menu key).",
+  },
+  {
+    id: "editors-repeater-send",
+    category: "editors",
     keys: ["Cmd/Ctrl", "Enter"],
-    label: "Repeater Send",
-    description: "Send the active HTTP Repeater request and inspect the response.",
+    label: "Send request",
+    description: "Send the request in the Repeater editor.",
   },
   {
-    id: "proxy-intercept-toggle",
-    category: "proxy",
-    keys: ["Cmd/Ctrl", "I"],
-    label: "Proxy Intercept Toggle",
-    description: "Toggle live HTTP proxy request interception on or off.",
-  },
-  {
-    id: "proxy-intruder-launch",
-    category: "proxy",
-    keys: ["Cmd/Ctrl", "Shift", "I"],
-    label: "Intruder Launch",
-    description: "Launch the configured Intruder fuzzing campaign against in-scope targets.",
-  },
-  {
-    id: "agent-quick-side-question",
-    category: "agent",
-    keys: ["/btw"],
-    label: "Quick Side Question",
-    description: "Open the context-isolated read-only /btw side-question drawer from the palette.",
-  },
-  {
-    id: "agent-focus-mentor",
-    category: "agent",
-    keys: ["Cmd/Ctrl", "6"],
-    label: "Focus Agent Mentor",
-    description: "Switch focus to the autonomous Agent & Mentor pane.",
-  },
-  {
-    id: "terminal-clear",
-    category: "terminal",
-    keys: ["Cmd/Ctrl", "L"],
-    label: "Terminal Clear",
-    description: "Clear the active terminal viewport.",
-  },
-  {
-    id: "terminal-new-tab",
-    category: "terminal",
-    keys: ["Cmd/Ctrl", "T"],
-    label: "Terminal New Tab",
-    description: "Open a new integrated shell tab in the workspace.",
-  },
-  {
-    id: "static-re-triage-filter",
-    category: "static_re",
+    id: "editors-history-filter",
+    category: "editors",
     keys: ["Cmd/Ctrl", "F"],
-    label: "Static RE Triage Filter",
-    description: "Filter functions, strings, and findings in the Static RE Triage pane.",
+    label: "Filter history",
+    description: "Focus the HTTP History filter; Escape clears it.",
   },
   {
-    id: "static-re-copy-yara-x",
-    category: "static_re",
-    keys: ["Cmd/Ctrl", "Shift", "Y"],
-    label: "Copy YARA-X",
-    description: "Copy the generated YARA-X signature from Static RE Triage to the clipboard.",
+    id: "editors-save-note",
+    category: "editors",
+    keys: ["Cmd/Ctrl", "S"],
+    label: "Save note",
+    description: "Save the open note in Notes & Files.",
   },
 ];
+
+interface CatalogEntry {
+  kind: string;
+  title: string;
+  shortcut?: string;
+  desc: string;
+}
+
+interface PaletteShortcut {
+  id: string;
+  label: string;
+  shortcut?: string;
+}
+
+/**
+ * The shortcuts that really exist: fixed workbench chords, one per pane in the catalog that
+ * declares a shortcut, and any palette entry with a badge whose keys are not listed yet.
+ */
+export function buildKeyboardShortcuts(
+  catalog: readonly CatalogEntry[] = PANE_CATALOG,
+  palette: readonly PaletteShortcut[] = [],
+): KeyboardShortcutItem[] {
+  const items = [...WORKBENCH_SHORTCUTS];
+  const taken = new Set(items.map((item) => item.keys.join("+")));
+  const add = (item: KeyboardShortcutItem) => {
+    const combo = item.keys.join("+");
+    if (taken.has(combo)) return;
+    taken.add(combo);
+    items.push(item);
+  };
+  for (const pane of catalog) {
+    if (!pane.shortcut) continue;
+    add({
+      id: `view-${pane.kind}`,
+      category: "views",
+      keys: parseShortcutGlyphs(pane.shortcut),
+      label: `Open ${pane.title}`,
+      description: pane.desc,
+    });
+  }
+  for (const action of palette) {
+    if (!action.shortcut || !/^[⌘⇧⌥]/.test(action.shortcut)) continue;
+    add({
+      id: `palette-${action.id}`,
+      category: "workbench",
+      keys: parseShortcutGlyphs(action.shortcut),
+      label: action.label,
+      description: "Also in the command palette.",
+    });
+  }
+  return items;
+}
+
+export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = buildKeyboardShortcuts();
 
 /**
  * Filter keyboard shortcuts by optional category and case-insensitive search query
@@ -355,8 +407,8 @@ export function KeyboardShortcutsModal({
                   margin: "2px 0 0",
                 }}
               >
-                Browse and filter Penta workbench, proxy, agent, terminal, and static reversing
-                shortcuts. Press Escape to close.
+                Every shortcut Penta handles today, from the workbench, the view catalog and the
+                command palette. Press Escape to close.
               </p>
             </div>
           </div>

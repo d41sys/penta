@@ -23,17 +23,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use hyper::header::{HeaderName, HeaderValue};
+use penta_core::{BlobStore, EventBus, NewWsConnection, TrafficTool, WorkspaceStore};
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::audit_config::validate_custom_header_name;
 use crate::egress::validate_request_target_path;
-use crate::websocket::{ParsedWsFrame, WsDecodeError, WsFrameDecoder};
+use crate::websocket::{
+    ParsedWsFrame, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
+};
 
 /// Hard upper bound on frames retained in a [`WsWorkbenchLog`] ring buffer (`4_096`).
 pub const MAX_WS_LOG_FRAMES: usize = 4_096;
@@ -167,6 +171,17 @@ pub enum WsWorkbenchError {
 pub enum WsDirection {
     ClientToServer,
     ServerToClient,
+}
+
+impl WsDirection {
+    /// Stored and displayed label (`client_to_server` / `server_to_client`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientToServer => "client_to_server",
+            Self::ServerToClient => "server_to_client",
+        }
+    }
 }
 
 /// RFC 6455 WebSocket frame opcode.
@@ -1075,12 +1090,81 @@ pub async fn execute_ws_replay_with_resolver(
     scope: &ScopePolicy,
     resolver: &PinnedResolver,
 ) -> Result<WsReplayResponse, WsWorkbenchError> {
-    let sanitized_url = sanitize_url_for_display(&request.url);
-    if contains_crlf_or_nul(&request.url) {
+    let (payload, opcode) = request.resolved_payload_and_opcode();
+    if payload.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
+        return Err(WsWorkbenchError::PayloadTooLarge {
+            size: payload.len(),
+            max: MAX_WS_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    let timeout = Duration::from_millis(
+        request
+            .timeout_ms
+            .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
+    );
+    let max_response_frames = request
+        .max_response_frames
+        .clamp(1, MAX_WS_REPLAY_RESPONSE_FRAMES);
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let upgraded = dial_ws_upgrade(
+        &WsDialTarget {
+            raw_url: &request.url,
+            origin: request.origin.as_deref(),
+            headers: &request.headers,
+        },
+        scope,
+        resolver,
+        deadline,
+    )
+    .await?;
+    run_ws_exchange(
+        upgraded,
+        &WsExchange {
+            raw_url: &request.url,
+            payload,
+            opcode,
+            max_response_frames,
+            started,
+            deadline,
+        },
+    )
+    .await
+}
+
+/// Byte stream of an upgraded WebSocket connection (plain TCP or TLS).
+trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsIo for T {}
+
+struct WsDialTarget<'a> {
+    raw_url: &'a str,
+    origin: Option<&'a str>,
+    headers: &'a BTreeMap<String, String>,
+}
+
+struct WsUpgraded {
+    stream: Box<dyn WsIo>,
+    sanitized_url: String,
+    sent_headers: BTreeMap<String, String>,
+    handshake_status: u16,
+    handshake_headers: BTreeMap<String, String>,
+    /// Server bytes that arrived together with the 101 response.
+    leftover: Vec<u8>,
+}
+
+/// Scope-check, pin, dial and upgrade `target`, all before `deadline`.
+async fn dial_ws_upgrade(
+    target: &WsDialTarget<'_>,
+    scope: &ScopePolicy,
+    resolver: &PinnedResolver,
+    deadline: tokio::time::Instant,
+) -> Result<WsUpgraded, WsWorkbenchError> {
+    let sanitized_url = sanitize_url_for_display(target.raw_url);
+    if contains_crlf_or_nul(target.raw_url) {
         return Err(WsWorkbenchError::ForbiddenControlChars);
     }
 
-    let parsed = Url::parse(&request.url).map_err(|e| WsWorkbenchError::InvalidUrl {
+    let parsed = Url::parse(target.raw_url).map_err(|e| WsWorkbenchError::InvalidUrl {
         url: sanitized_url.clone(),
         reason: e.to_string(),
     })?;
@@ -1122,16 +1206,8 @@ pub async fn execute_ws_replay_with_resolver(
         }
     }
 
-    // Validate payload size, origin-form request target path, Origin, and all custom headers
-    // strictly BEFORE any DNS lookup or network dial.
-    let (payload, opcode) = request.resolved_payload_and_opcode();
-    if payload.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
-        return Err(WsWorkbenchError::PayloadTooLarge {
-            size: payload.len(),
-            max: MAX_WS_FRAME_PAYLOAD_BYTES,
-        });
-    }
-
+    // Validate the origin-form request target path, Origin, and all custom headers strictly
+    // BEFORE any DNS lookup or network dial.
     let path_and_query = build_origin_form_path(&parsed);
     validate_request_target_path(&path_and_query).map_err(|reason| {
         WsWorkbenchError::InvalidUrl {
@@ -1140,25 +1216,10 @@ pub async fn execute_ws_replay_with_resolver(
         }
     })?;
 
-    let validated_origin = match &request.origin {
-        Some(orig) => {
-            validate_header_value("Origin", orig)?;
-            Some(orig.clone())
-        }
-        None => None,
-    };
-    let validated_headers = validate_ws_custom_headers(&request.headers)?;
-
-    let timeout = Duration::from_millis(
-        request
-            .timeout_ms
-            .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
-    );
-    let max_response_frames = request
-        .max_response_frames
-        .clamp(1, MAX_WS_REPLAY_RESPONSE_FRAMES);
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + timeout;
+    if let Some(orig) = target.origin {
+        validate_header_value("Origin", orig)?;
+    }
+    let validated_headers = validate_ws_custom_headers(target.headers)?;
 
     let host_unbracketed = raw_host.trim_matches(['[', ']']).to_string();
     let pinned_addrs = tokio::time::timeout_at(
@@ -1196,87 +1257,51 @@ pub async fn execute_ws_replay_with_resolver(
         format!("{raw_host}:{port}")
     };
 
-    let session_ctx = WsSessionContext {
-        raw_url: &request.url,
-        sanitized_url: &sanitized_url,
-        host_header: &host_header,
-        path_and_query: &path_and_query,
-        origin: validated_origin.as_deref(),
-        custom_headers: &validated_headers,
-        payload,
-        opcode,
-        max_response_frames,
-        started,
-        deadline,
+    let mut stream: Box<dyn WsIo> = if use_tls {
+        Box::new(
+            tokio::time::timeout_at(
+                deadline,
+                crate::connect_upstream_tls(tcp, &host_unbracketed),
+            )
+            .await
+            .map_err(|_| WsWorkbenchError::Timeout {
+                url: sanitized_url.clone(),
+            })?
+            .map_err(|err| WsWorkbenchError::Transport {
+                url: sanitized_url.clone(),
+                reason: format!("TLS handshake failed: {err}"),
+            })?,
+        )
+    } else {
+        Box::new(tcp)
     };
 
-    if use_tls {
-        let tls = tokio::time::timeout_at(
-            deadline,
-            crate::connect_upstream_tls(tcp, &host_unbracketed),
-        )
-        .await
-        .map_err(|_| WsWorkbenchError::Timeout {
-            url: sanitized_url.clone(),
-        })?
-        .map_err(|err| WsWorkbenchError::Transport {
-            url: sanitized_url.clone(),
-            reason: format!("TLS handshake failed: {err}"),
-        })?;
-        run_ws_session(tls, &session_ctx).await
-    } else {
-        run_ws_session(tcp, &session_ctx).await
-    }
-}
-
-struct WsSessionContext<'a> {
-    raw_url: &'a str,
-    sanitized_url: &'a str,
-    host_header: &'a str,
-    path_and_query: &'a str,
-    origin: Option<&'a str>,
-    custom_headers: &'a [(String, String)],
-    payload: &'a [u8],
-    opcode: WsOpcode,
-    max_response_frames: usize,
-    started: Instant,
-    deadline: tokio::time::Instant,
-}
-
-async fn run_ws_session<S>(
-    mut stream: S,
-    ctx: &WsSessionContext<'_>,
-) -> Result<WsReplayResponse, WsWorkbenchError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
     let mut nonce_bytes = [0_u8; 16];
     fill_secure_random(&mut nonce_bytes)?;
     let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
     let expected_accept = compute_ws_accept_key(&ws_key);
 
     let mut sent_headers = BTreeMap::new();
-    sent_headers.insert("Host".to_string(), ctx.host_header.to_string());
+    sent_headers.insert("Host".to_string(), host_header.clone());
     sent_headers.insert("Upgrade".to_string(), "websocket".to_string());
     sent_headers.insert("Connection".to_string(), "Upgrade".to_string());
     sent_headers.insert("Sec-WebSocket-Key".to_string(), ws_key.clone());
     sent_headers.insert("Sec-WebSocket-Version".to_string(), "13".to_string());
 
     let mut raw_handshake = format!(
-        "GET {} HTTP/1.1\r\n\
-         Host: {}\r\n\
+        "GET {path_and_query} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {}\r\n\
-         Sec-WebSocket-Version: 13\r\n",
-        ctx.path_and_query, ctx.host_header, ws_key
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n"
     );
-    if let Some(orig) = ctx.origin {
+    if let Some(orig) = target.origin {
         raw_handshake.push_str(&format!("Origin: {orig}\r\n"));
         sent_headers.insert("Origin".to_string(), orig.to_string());
     }
-    for (name, value) in ctx.custom_headers {
-        if ctx.origin.is_some() && name.eq_ignore_ascii_case("origin") {
+    for (name, value) in &validated_headers {
+        if target.origin.is_some() && name.eq_ignore_ascii_case("origin") {
             continue;
         }
         raw_handshake.push_str(&format!("{name}: {value}\r\n"));
@@ -1287,23 +1312,50 @@ where
     write_all_with_deadline(
         &mut stream,
         raw_handshake.as_bytes(),
-        ctx.deadline,
-        ctx.sanitized_url,
+        deadline,
+        &sanitized_url,
     )
     .await?;
 
-    let (handshake_status, handshake_headers, leftover) = read_and_verify_handshake(
-        &mut stream,
-        &expected_accept,
-        ctx.deadline,
-        ctx.sanitized_url,
-    )
-    .await?;
+    let (handshake_status, handshake_headers, leftover) =
+        read_and_verify_handshake(&mut stream, &expected_accept, deadline, &sanitized_url).await?;
+
+    Ok(WsUpgraded {
+        stream,
+        sanitized_url,
+        sent_headers,
+        handshake_status,
+        handshake_headers,
+        leftover,
+    })
+}
+
+struct WsExchange<'a> {
+    raw_url: &'a str,
+    payload: &'a [u8],
+    opcode: WsOpcode,
+    max_response_frames: usize,
+    started: Instant,
+    deadline: tokio::time::Instant,
+}
+
+async fn run_ws_exchange(
+    upgraded: WsUpgraded,
+    ctx: &WsExchange<'_>,
+) -> Result<WsReplayResponse, WsWorkbenchError> {
+    let WsUpgraded {
+        mut stream,
+        sanitized_url,
+        sent_headers,
+        handshake_status,
+        handshake_headers,
+        leftover,
+    } = upgraded;
 
     let mut mask_key = [0_u8; 4];
     fill_secure_random(&mut mask_key)?;
     let wire_frame = encode_ws_client_frame(true, ctx.opcode, mask_key, ctx.payload)?;
-    write_all_with_deadline(&mut stream, &wire_frame, ctx.deadline, ctx.sanitized_url).await?;
+    write_all_with_deadline(&mut stream, &wire_frame, ctx.deadline, &sanitized_url).await?;
 
     let connection_id = format!("ws-replay-{}", now_epoch_ms());
     let sent_ts = now_epoch_ms();
@@ -1388,15 +1440,13 @@ where
                     break;
                 }
                 return Err(WsWorkbenchError::Transport {
-                    url: ctx.sanitized_url.to_string(),
+                    url: sanitized_url,
                     reason: err.to_string(),
                 });
             }
             Err(_) => {
                 if received_frames.is_empty() {
-                    return Err(WsWorkbenchError::Timeout {
-                        url: ctx.sanitized_url.to_string(),
-                    });
+                    return Err(WsWorkbenchError::Timeout { url: sanitized_url });
                 }
                 break;
             }
@@ -1417,7 +1467,7 @@ where
     let elapsed_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(WsReplayResponse {
-        url: ctx.sanitized_url.to_string(),
+        url: sanitized_url,
         handshake_status,
         handshake_headers,
         sent_frame,
@@ -1425,6 +1475,308 @@ where
         security_findings,
         elapsed_ms,
     })
+}
+
+// ============================================================================
+// Interactive WebSocket Repeater sessions
+// ============================================================================
+
+/// Where to open a Repeater connection.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsRepeaterTarget {
+    pub url: String,
+    /// Extra handshake headers; see [`repeater_headers_from_handshake`].
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_ws_timeout_ms")]
+    pub connect_timeout_ms: u64,
+}
+
+impl fmt::Debug for WsRepeaterTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsRepeaterTarget")
+            .field("url", &sanitize_url_for_display(&self.url))
+            .field("headers", &redact_headers_for_debug(&self.headers))
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+/// Workspace the Repeater records its connection and frames into.
+#[derive(Debug, Clone)]
+pub struct WsRepeaterRecorder {
+    pub store: WorkspaceStore,
+    pub blobs: BlobStore,
+    pub bus: EventBus,
+    /// Connection whose handshake the session reuses.
+    pub source_connection_id: Option<i64>,
+}
+
+/// Headers from a recorded upgrade request that a new handshake can reuse: cookies,
+/// authorization, origin, subprotocols and custom headers. Hop-by-hop, per-handshake and
+/// extension (compression) headers are left out because the Repeater negotiates its own.
+#[must_use]
+pub fn repeater_headers_from_handshake(
+    recorded: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    recorded
+        .iter()
+        .filter(|(name, _)| {
+            let lower = name.trim().to_ascii_lowercase();
+            !FORBIDDEN_WS_CUSTOM_HEADERS.contains(&lower.as_str())
+                && lower != "sec-websocket-extensions"
+                && !lower.starts_with("proxy-")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+enum RepeaterCommand {
+    Send {
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<i64, WsWorkbenchError>>,
+    },
+    Close,
+}
+
+/// A live Repeater connection. Frames in both directions are recorded under
+/// [`Self::connection_id`] with the Repeater as their tool.
+#[derive(Debug)]
+pub struct WsRepeaterSession {
+    connection_id: i64,
+    handshake_status: u16,
+    handshake_headers: BTreeMap<String, String>,
+    commands: mpsc::Sender<RepeaterCommand>,
+}
+
+impl fmt::Debug for RepeaterCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send {
+                opcode, payload, ..
+            } => write!(f, "Send({opcode:?}, {} bytes)", payload.len()),
+            Self::Close => f.write_str("Close"),
+        }
+    }
+}
+
+const REPEATER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl WsRepeaterSession {
+    #[must_use]
+    pub const fn connection_id(&self) -> i64 {
+        self.connection_id
+    }
+
+    #[must_use]
+    pub const fn handshake_status(&self) -> u16 {
+        self.handshake_status
+    }
+
+    #[must_use]
+    pub const fn handshake_headers(&self) -> &BTreeMap<String, String> {
+        &self.handshake_headers
+    }
+
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
+    /// Send one text or binary message; returns the recorded frame ID.
+    pub async fn send(&self, opcode: WsOpcode, payload: Vec<u8>) -> Result<i64, WsWorkbenchError> {
+        if !matches!(opcode, WsOpcode::Text | WsOpcode::Binary) {
+            return Err(WsWorkbenchError::ProtocolError(
+                "the Repeater sends text or binary messages only".to_string(),
+            ));
+        }
+        if payload.len() > MAX_WS_FRAME_PAYLOAD_BYTES {
+            return Err(WsWorkbenchError::PayloadTooLarge {
+                size: payload.len(),
+                max: MAX_WS_FRAME_PAYLOAD_BYTES,
+            });
+        }
+        let closed = || WsWorkbenchError::ProtocolError("the connection is closed".to_string());
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RepeaterCommand::Send {
+                opcode,
+                payload,
+                reply,
+            })
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+
+    /// Send a normal close frame and end the session.
+    pub async fn close(&self) {
+        let _ = self.commands.send(RepeaterCommand::Close).await;
+    }
+}
+
+/// Open a scope-checked Repeater connection to `target.url` and keep it running in the
+/// background, recording every frame through `recorder`.
+pub async fn open_ws_repeater(
+    target: &WsRepeaterTarget,
+    scope: &ScopePolicy,
+    resolver: &PinnedResolver,
+    recorder: WsRepeaterRecorder,
+) -> Result<WsRepeaterSession, WsWorkbenchError> {
+    let timeout = Duration::from_millis(
+        target
+            .connect_timeout_ms
+            .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
+    );
+    let deadline = tokio::time::Instant::now() + timeout;
+    let upgraded = dial_ws_upgrade(
+        &WsDialTarget {
+            raw_url: &target.url,
+            origin: None,
+            headers: &target.headers,
+        },
+        scope,
+        resolver,
+        deadline,
+    )
+    .await?;
+
+    let connection_id = recorder
+        .store
+        .open_ws_connection(&NewWsConnection {
+            traffic_id: None,
+            url: target.url.clone(),
+            tool: TrafficTool::Repeater,
+            source_connection_id: recorder.source_connection_id,
+            opened_ms: now_epoch_ms(),
+            request_headers_json: serde_json::to_string(&upgraded.sent_headers)
+                .unwrap_or_else(|_| "{}".to_string()),
+        })
+        .map_err(|err| WsWorkbenchError::ProtocolError(format!("could not record: {err}")))?;
+
+    let (commands, rx) = mpsc::channel(32);
+    let session = WsRepeaterSession {
+        connection_id,
+        handshake_status: upgraded.handshake_status,
+        handshake_headers: upgraded.handshake_headers.clone(),
+        commands,
+    };
+    tokio::spawn(run_repeater(upgraded, rx, recorder, connection_id));
+    Ok(session)
+}
+
+async fn run_repeater(
+    upgraded: WsUpgraded,
+    mut commands: mpsc::Receiver<RepeaterCommand>,
+    recorder: WsRepeaterRecorder,
+    connection_id: i64,
+) {
+    let owner = WsFrameOwner {
+        connection_id: Some(connection_id),
+        traffic_id: None,
+    };
+    let record = |direction, opcode: u8, payload: &[u8]| {
+        record_ws_frame(
+            &recorder.store,
+            &recorder.blobs,
+            &recorder.bus,
+            owner,
+            direction,
+            opcode,
+            payload,
+            false,
+        )
+    };
+    let (mut reader, mut writer) = tokio::io::split(upgraded.stream);
+    let mut decoder =
+        WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
+    let mut pending = upgraded.leftover;
+    let mut read_buf = vec![0_u8; 16 * 1024];
+    'session: loop {
+        if !pending.is_empty() {
+            let Ok(frames) = decoder.push_and_drain(&pending) else {
+                break;
+            };
+            pending.clear();
+            for frame in frames {
+                record(WsDirection::ServerToClient, frame.opcode, &frame.payload);
+                let reply = match WsOpcode::from_raw(frame.opcode) {
+                    Some(WsOpcode::Ping) => Some(WsOpcode::Pong),
+                    Some(WsOpcode::Close) => Some(WsOpcode::Close),
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    let body = if reply == WsOpcode::Close {
+                        &frame.payload[..frame.payload.len().min(2)]
+                    } else {
+                        frame.payload.as_slice()
+                    };
+                    let _ = write_client_frame(&mut writer, reply, body).await;
+                    if reply == WsOpcode::Close {
+                        record(WsDirection::ClientToServer, reply.as_raw(), body);
+                        break 'session;
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            cmd = commands.recv() => match cmd {
+                Some(RepeaterCommand::Send { opcode, payload, reply }) => {
+                    let sent = write_client_frame(&mut writer, opcode, &payload).await;
+                    let result = sent.and_then(|()| {
+                        record(WsDirection::ClientToServer, opcode.as_raw(), &payload).ok_or_else(
+                            || WsWorkbenchError::ProtocolError("could not record the frame".into()),
+                        )
+                    });
+                    let failed = result.is_err();
+                    let _ = reply.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+                Some(RepeaterCommand::Close) | None => {
+                    let normal = 1000_u16.to_be_bytes();
+                    if write_client_frame(&mut writer, WsOpcode::Close, &normal).await.is_ok() {
+                        record(WsDirection::ClientToServer, WsOpcode::Close.as_raw(), &normal);
+                    }
+                    break;
+                }
+            },
+            read = reader.read(&mut read_buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => pending.extend_from_slice(&read_buf[..n]),
+            },
+        }
+    }
+    drop(commands);
+    let _ = recorder
+        .store
+        .close_ws_connection(connection_id, now_epoch_ms());
+}
+
+async fn write_client_frame<W>(
+    writer: &mut W,
+    opcode: WsOpcode,
+    payload: &[u8],
+) -> Result<(), WsWorkbenchError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut mask = [0_u8; 4];
+    fill_secure_random(&mut mask)?;
+    let wire = encode_ws_client_frame(true, opcode, mask, payload)?;
+    let io_error = |reason: String| WsWorkbenchError::Transport {
+        url: String::new(),
+        reason,
+    };
+    tokio::time::timeout(REPEATER_WRITE_TIMEOUT, async {
+        writer.write_all(&wire).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| io_error("write timed out".to_string()))?
+    .map_err(|err| io_error(err.to_string()))
 }
 
 async fn handle_server_frame<S>(

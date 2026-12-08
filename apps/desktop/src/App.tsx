@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { CollaboratorPane } from "./components/CollaboratorPane";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ComparerPane } from "./components/ComparerPane";
 import {
@@ -9,13 +10,22 @@ import {
 } from "./components/ContextMenu";
 import { DashboardPane } from "./components/DashboardPane";
 import { DecoderPane } from "./components/DecoderPane";
+import { DiscoverGuide, shouldShowDiscoverOnLaunch } from "./components/DiscoverGuide";
 import { DocsNotesPane } from "./components/DocsNotesPane";
 import { DualGraphPane } from "./components/DualGraphPane";
+import { ExtensionsPane } from "./components/ExtensionsPane";
 import { FindingsPane } from "./components/FindingsPane";
+import { SessionRulesPane } from "./components/findings/SessionRulesPane";
 import { IntruderPane } from "./components/IntruderPane";
+import {
+  buildKeyboardShortcuts,
+  KeyboardShortcutsModal,
+} from "./components/KeyboardShortcutsModal";
+import { LoggerPane } from "./components/LoggerPane";
 import { MentorPane } from "./components/MentorPane";
 import { MessageActionsProvider } from "./components/MessageContextMenu";
 import { type AppNotification, NotificationCenter } from "./components/NotificationCenter";
+import { OrganizerPane } from "./components/OrganizerPane";
 import {
   AddIcon,
   BellIcon,
@@ -38,14 +48,19 @@ import {
 } from "./components/PentaIcons";
 import { PentaSpinner } from "./components/PentaSpinner";
 import { PluginSidebar } from "./components/PluginSidebar";
+import { PocPane } from "./components/PocPane";
 import { ProtectionPane } from "./components/ProtectionPane";
 import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
+import { ScanTasksPane } from "./components/ScanTasksPane";
+import { SequencerPane } from "./components/SequencerPane";
 import { SettingsPane } from "./components/SettingsPane";
+import { OutOfScopeCapturePrompt, SiteMapPane } from "./components/SiteMapPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { HistoryPane } from "./components/traffic/HistoryPane";
 import { InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
+import { WebSocketsPane } from "./components/traffic/WebSocketsPane";
 import { WorkflowPane } from "./components/WorkflowPane";
 import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
 import {
@@ -55,6 +70,8 @@ import {
   resolveAccentHex,
   saveAppearance,
 } from "./lib/appearance";
+import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
+import { registerRunScriptAction } from "./lib/extensions";
 import {
   invokeNative,
   isTauriRuntime,
@@ -63,7 +80,17 @@ import {
   STARTER_PLUGINS,
 } from "./lib/ipc";
 import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
+import { registerOrganizerMessageAction } from "./lib/organizer";
+import { registerPocMessageActions } from "./lib/poc";
 import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
+import { registerScanMessageAction } from "./lib/scanTasks";
+import {
+  OPEN_SETTINGS_EVENT,
+  openSettingsEntry,
+  SETTINGS_REGISTRY,
+  type SettingsEntry,
+} from "./lib/settingsRegistry";
+import { promptOutOfScopeCaptureIfNeeded } from "./lib/siteMap";
 import {
   closeLeaf,
   countLeaves,
@@ -170,6 +197,8 @@ export function App() {
     setAppearance((prev) => ({ ...prev, theme: updater(prev.theme) }));
   }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [discoverOpen, setDiscoverOpen] = useState(shouldShowDiscoverOnLaunch);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addMenuLeft, setAddMenuLeft] = useState<number>(12);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -209,7 +238,9 @@ export function App() {
   const [repeaterSeed, setRepeaterSeed] = useState<RepeaterRequest | null>(null);
   const [decoderSeed, setDecoderSeed] = useState<string | null>(null);
   const [comparerSeed, setComparerSeed] = useState<{ left?: string; right?: string } | null>(null);
+  const [historyQuerySeed, setHistoryQuerySeed] = useState<string | null>(null);
   const [intruderSeed, setIntruderSeed] = useState<RepeaterRequest | null>(null);
+  const [sequencerSeed, setSequencerSeed] = useState<RepeaterRequest | null>(null);
 
   const [exchanges, setExchanges] = useState<TrafficExchangeItem[]>([]);
   const [findings, setFindings] = useState<FindingItem[]>([]);
@@ -798,9 +829,7 @@ export function App() {
         showToast("MITM proxy stopped");
         return;
       }
-      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session", {
-        listenAddr: "127.0.0.1:8788",
-      });
+      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session");
       const addr = res ? res.listen_addr : "127.0.0.1:8788";
       setProxyAddr(addr);
       showToast(`MITM proxy listening on ${addr}`);
@@ -936,6 +965,40 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab, workspaceDialog]);
 
+  // Shift+? outside text fields, or Cmd/Ctrl+/ anywhere, shows the shortcut list.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (workspaceDialog || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable === true ||
+        Boolean(target?.closest(".xterm"));
+      const chord = (e.metaKey || e.ctrlKey) && e.key === "/";
+      if (chord || (e.key === "?" && !e.metaKey && !e.ctrlKey && !typing)) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setShortcutsOpen((o) => !o);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [workspaceDialog]);
+
+  useEffect(() => {
+    const onOpen = (event: Event) =>
+      openBlockInNewTab((event as CustomEvent<SettingsEntry>).detail.pane);
+    window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
+  }, [openBlockInNewTab]);
+
+  useEffect(() => {
+    void invokeNative("resume_rest_api").catch((err) =>
+      showToast(`REST API did not start: ${String(err)}`, "error"),
+    );
+  }, [showToast]);
+
   const workspaceActions = useMemo<PaletteAction[]>(() => {
     const group = "Workspaces";
     return [
@@ -968,6 +1031,20 @@ export function App() {
         })),
     ];
   }, [showToast, workspaceCatalog]);
+
+  const handleToggleIntercept = useCallback(
+    async (enabled: boolean) => {
+      try {
+        await invokeNative("set_intercept_enabled", { enabled });
+        setInterceptEnabled(enabled);
+        await refreshLiveWorkspace();
+        showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    },
+    [refreshLiveWorkspace, showToast],
+  );
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const renderIcon = (kind: PaneKind) => {
@@ -1021,6 +1098,14 @@ export function App() {
         run: () => void handleOpenBrowser(),
       },
       {
+        id: "act-intercept",
+        group: "Workspace & Daemons",
+        label: interceptEnabled ? "Turn intercept off" : "Turn intercept on",
+        keywords: "intercept pause hold breakpoint proxy",
+        icon: <RadioMinimalisticIcon size={14} />,
+        run: () => void handleToggleIntercept(!interceptEnabled),
+      },
+      {
         id: "act-lab",
         group: "Workspace & Daemons",
         label: labBaseUrl ? "Assess Practice Lab" : "Start Practice Lab",
@@ -1045,7 +1130,31 @@ export function App() {
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
     ];
-    return [...openViews, ...workspaceActions, ...splitRight, ...splitDown, ...controls];
+    const settingsLinks: PaletteAction[] = SETTINGS_REGISTRY.map((item) => ({
+      id: `settings-${item.id}`,
+      group: "Settings",
+      label: `Settings: ${item.label}`,
+      keywords: `${item.keywords.join(" ")} ${item.scope} preferences settings`,
+      run: () => openSettingsEntry(item),
+    }));
+    const help: PaletteAction[] = [
+      {
+        id: "help-discover",
+        group: "Help",
+        label: "Discover Penta: getting-started guide",
+        keywords: "welcome tour onboarding first run help start",
+        run: () => setDiscoverOpen(true),
+      },
+    ];
+    return [
+      ...openViews,
+      ...workspaceActions,
+      ...splitRight,
+      ...splitDown,
+      ...controls,
+      ...settingsLinks,
+      ...help,
+    ];
   }, [
     splitFocusedWith,
     openBlockInNewTab,
@@ -1058,7 +1167,14 @@ export function App() {
     handleRunAssessment,
     setTheme,
     workspaceActions,
+    interceptEnabled,
+    handleToggleIntercept,
   ]);
+
+  const keyboardShortcuts = useMemo(
+    () => buildKeyboardShortcuts(PANE_CATALOG, paletteActions),
+    [paletteActions],
+  );
 
   const handleSaveNotes = async () => {
     await invokeNative("save_notes", { content: notes });
@@ -1076,6 +1192,9 @@ export function App() {
       setScopeHosts(allow);
       setDenyHosts(deny);
       setAllowLoopbackLab(allowLoopback);
+      if (allow.length > 0) {
+        void promptOutOfScopeCaptureIfNeeded().catch(() => undefined);
+      }
     },
     [],
   );
@@ -1098,6 +1217,10 @@ export function App() {
         openIntruder: (request) => {
           setIntruderSeed(request);
           openBlockInNewTab("intruder");
+        },
+        openSequencer: (request) => {
+          setSequencerSeed(request);
+          openBlockInNewTab("sequencer");
         },
         changeScope: async (host, add) => {
           const matches = (entry: string) => entry.toLowerCase() === host.toLowerCase();
@@ -1127,6 +1250,33 @@ export function App() {
     ],
   );
 
+  useLayoutEffect(
+    () => registerScanMessageAction(() => openBlockInNewTab("scans")),
+    [openBlockInNewTab],
+  );
+
+  useLayoutEffect(
+    () => registerPocMessageActions(() => openBlockInNewTab("poc")),
+    [openBlockInNewTab],
+  );
+
+  useLayoutEffect(() => registerOrganizerMessageAction(showToast), [showToast]);
+
+  useLayoutEffect(
+    () => registerRunScriptAction(() => openBlockInNewTab("extensions")),
+    [openBlockInNewTab],
+  );
+
+  useLayoutEffect(() => {
+    const unregister = registerCollaboratorMessageAction(showToast);
+    const open = () => openBlockInNewTab("collaborator");
+    window.addEventListener(OPEN_COLLABORATOR_EVENT, open);
+    return () => {
+      unregister();
+      window.removeEventListener(OPEN_COLLABORATOR_EVENT, open);
+    };
+  }, [openBlockInNewTab, showToast]);
+
   const handleStoreVaultRole = async (role: string, headerName: string, secretValue: string) => {
     const updated = await invokeNative<VaultRoleItem[]>("store_vault_role_secret", {
       role,
@@ -1140,17 +1290,6 @@ export function App() {
         ...prev.filter((r) => r.role !== role),
         { id: `role-${role}`, role, header_name: headerName },
       ]);
-    }
-  };
-
-  const handleToggleIntercept = async (enabled: boolean) => {
-    try {
-      await invokeNative("set_intercept_enabled", { enabled });
-      setInterceptEnabled(enabled);
-      await refreshLiveWorkspace();
-      showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
-    } catch (err) {
-      showToast(String(err), "error");
     }
   };
 
@@ -1199,6 +1338,9 @@ export function App() {
             isTabActive={isTabActive}
             exchanges={exchanges}
             onRefreshTraffic={() => void refreshLiveWorkspace()}
+            workspaceName={workspaceName}
+            querySeed={historyQuerySeed}
+            onConsumeQuerySeed={() => setHistoryQuerySeed(null)}
           />
         );
       case "intercept":
@@ -1240,6 +1382,10 @@ export function App() {
             onRefreshTraffic={() => void refreshLiveWorkspace()}
           />
         );
+      case "logger":
+        return <LoggerPane isTabActive={isTabActive} />;
+      case "websockets":
+        return <WebSocketsPane />;
       case "comparer":
         return (
           <ComparerPane
@@ -1248,6 +1394,31 @@ export function App() {
             onConsumeSeed={() => setComparerSeed(null)}
           />
         );
+      case "sequencer":
+        return <SequencerPane seed={sequencerSeed} onConsumeSeed={() => setSequencerSeed(null)} />;
+      case "sitemap":
+        return (
+          <SiteMapPane
+            isTabActive={isTabActive}
+            trafficVersion={exchanges}
+            onOpenMenu={setContextMenu}
+            onOpenHistory={(query) => {
+              setHistoryQuerySeed(query);
+              openBlockInNewTab("history");
+            }}
+            onNotify={showToast}
+          />
+        );
+      case "scans":
+        return <ScanTasksPane defaultTargetUrl={defaultTargetUrl} />;
+      case "poc":
+        return <PocPane onNotify={showToast} />;
+      case "organizer":
+        return <OrganizerPane onNotify={showToast} />;
+      case "sessions":
+        return <SessionRulesPane />;
+      case "collaborator":
+        return <CollaboratorPane isTabActive={isTabActive} />;
       case "dashboard":
         return <DashboardPane />;
       case "protect":
@@ -1320,6 +1491,16 @@ export function App() {
             onSaveNotes={() => void handleSaveNotes()}
             notesSavedLabel={notesSavedLabel}
             onPasteToTerminal={sendCommandToTerminal}
+          />
+        );
+      case "extensions":
+        return (
+          <ExtensionsPane
+            onNotify={showToast}
+            onOpenHistory={(query) => {
+              setHistoryQuerySeed(query);
+              openBlockInNewTab("history");
+            }}
           />
         );
       case "settings":
@@ -2003,11 +2184,33 @@ export function App() {
       />
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      <OutOfScopeCapturePrompt onNotify={showToast} />
 
       <CommandPalette
         open={paletteOpen}
         actions={paletteActions}
         onClose={() => setPaletteOpen(false)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      <KeyboardShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        shortcuts={keyboardShortcuts}
+      />
+
+      <DiscoverGuide
+        open={discoverOpen}
+        onClose={() => setDiscoverOpen(false)}
+        proxyAddr={proxyAddr}
+        onStartProxy={() => void handleToggleProxy()}
+        onOpenBrowser={() => void handleOpenBrowser()}
+        onOpenPane={openBlockInNewTab}
+        onOpenScope={() => {
+          const scope = SETTINGS_REGISTRY.find((item) => item.id === "scope");
+          if (scope) openSettingsEntry(scope);
+        }}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
       {workspaceDialog && (

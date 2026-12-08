@@ -1,0 +1,170 @@
+import { invokeNative } from "./ipc";
+import { type ResolvedMessage, registerMessageAction } from "./messageActions";
+
+export interface ScriptRecord {
+  id: string;
+  name: string;
+  source: string;
+  updatedAtMs: number;
+}
+
+/** What a script's entry function receives: one request and, when known, its response. */
+export interface ScriptMessage {
+  label: string;
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  response: { status: number; headers: Record<string, string>; body: string } | null;
+}
+
+export interface ScriptRunOutput {
+  output: unknown;
+  durationMs: number;
+}
+
+export interface CheckRunSummary {
+  id: number;
+  state: "running" | "finished" | "stopped" | "failed";
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  templateIds: string[];
+  hosts: string[];
+  total: number;
+  done: number;
+  matches: number;
+  error: string | null;
+}
+
+export interface CheckMatch {
+  runId: number;
+  templateId: string;
+  templateName: string;
+  severity: string;
+  trafficId: number;
+  method: string;
+  host: string;
+  path: string;
+  statusCode: number;
+  evidence: string;
+}
+
+export const CUSTOM_CHECK_EVENT = "penta://custom-checks";
+
+export const SAMPLE_SCRIPT = `-- run(msg) gets the selected message and returns anything printable.
+-- msg: url, method, headers, body, response (status, headers, body) or nil.
+-- Helpers: penta.base64_encode/decode, hex_encode/decode, sha256, hmac_sha256,
+-- url_encode/decode, json_encode/decode.
+function run(msg)
+  local out = { url = msg.url, request_bytes = #msg.body }
+  if msg.response then
+    out.status = msg.response.status
+    out.body_sha256 = penta.sha256(msg.response.body)
+  end
+  return out
+end
+`;
+
+function requireDesktop<T>(value: T | null): T {
+  if (value === null) throw new Error("Extensions run inside Penta.app.");
+  return value;
+}
+
+export async function listScripts(): Promise<ScriptRecord[]> {
+  return (await invokeNative<ScriptRecord[]>("list_scripts")) ?? [];
+}
+
+export async function saveScript(
+  id: string | null,
+  name: string,
+  source: string,
+): Promise<ScriptRecord> {
+  return requireDesktop(await invokeNative<ScriptRecord>("save_script", { id, name, source }));
+}
+
+export async function deleteScript(id: string): Promise<void> {
+  await invokeNative("delete_script", { id });
+}
+
+export async function runScript(source: string, message: ScriptMessage): Promise<ScriptRunOutput> {
+  return requireDesktop(
+    await invokeNative<ScriptRunOutput>("run_script", { source, entry: "run", message }),
+  );
+}
+
+export function scriptMessageFrom(message: ResolvedMessage, label: string): ScriptMessage {
+  const { request, response } = message;
+  return {
+    label,
+    url: message.url,
+    method: request?.method ?? "",
+    headers: request?.headers ?? {},
+    body: request?.body ?? "",
+    response: response
+      ? { status: response.statusCode, headers: response.headers, body: response.body }
+      : null,
+  };
+}
+
+export const SCRIPT_TARGET_EVENT = "penta:script-target";
+
+let scriptTarget: ScriptMessage | null = null;
+
+/** The message most recently sent with "Run script…", kept for an Extensions pane mounting later. */
+export function currentScriptTarget(): ScriptMessage | null {
+  return scriptTarget;
+}
+
+export function setScriptTarget(message: ScriptMessage): void {
+  scriptTarget = message;
+  window.dispatchEvent(new CustomEvent<ScriptMessage>(SCRIPT_TARGET_EVENT, { detail: message }));
+}
+
+/** "Run script…" on any request: hand it to the Extensions pane and open it. */
+export function registerRunScriptAction(openExtensions: () => void): () => void {
+  return registerMessageAction({
+    id: "run_script",
+    label: "Run script…",
+    group: "extensions",
+    accepts: ({ ref, analysisOnly }) => !analysisOnly && ref.kind !== "intercept",
+    run: (selection, message) => {
+      const { ref } = selection;
+      const label =
+        ref.kind === "traffic"
+          ? `#${ref.id} ${message.url}`
+          : ref.kind === "raw"
+            ? (ref.label ?? message.url)
+            : message.url;
+      setScriptTarget(scriptMessageFrom(message, label));
+      openExtensions();
+    },
+  });
+}
+
+export async function listCheckHosts(): Promise<string[]> {
+  return (await invokeNative<string[]>("list_check_hosts")) ?? [];
+}
+
+export async function startCheckRun(spec: {
+  templateIds: string[];
+  hosts: string[];
+  limit: number;
+}): Promise<CheckRunSummary> {
+  return requireDesktop(await invokeNative<CheckRunSummary>("start_custom_check_run", { spec }));
+}
+
+export async function listCheckRuns(): Promise<CheckRunSummary[]> {
+  return (await invokeNative<CheckRunSummary[]>("list_custom_check_runs")) ?? [];
+}
+
+export async function stopCheckRun(runId: number): Promise<void> {
+  await invokeNative("stop_custom_check_run", { runId });
+}
+
+export async function listCheckResults(runId: number | null): Promise<CheckMatch[]> {
+  return (await invokeNative<CheckMatch[]>("list_custom_check_results", { runId })) ?? [];
+}
+
+export async function clearCheckResults(runId: number | null): Promise<number> {
+  return (await invokeNative<number>("clear_custom_check_results", { runId })) ?? 0;
+}
