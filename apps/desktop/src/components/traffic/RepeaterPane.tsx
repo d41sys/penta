@@ -709,6 +709,8 @@ export function RepeaterPane({
       const diff = await invokeNative<RoleDiffResponseItem>("diff_auth_roles_request", {
         method: request.method,
         url: request.url,
+        headers: request.headers,
+        body: request.body,
         baselineRole: "user_b",
         testRole: "user_a",
       });

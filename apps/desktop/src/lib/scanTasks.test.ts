@@ -1,10 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type MessageSelection, messageActionsFor } from "./messageActions";
 import {
+  type ApiScanFinding,
+  apiSpecFileProblem,
+  appendApiFinding,
+  defaultSpec,
   evidenceSnippets,
   filterTasks,
+  onScanDraft,
   parseSeeds,
   progressPercent,
+  registerApiScanMessageAction,
+  type ScanTaskSpec,
   type ScanTaskSummary,
+  scanDraftProblem,
+  takePendingScanDraft,
   upsertTask,
 } from "./scanTasks";
 
@@ -72,5 +82,118 @@ describe("evidenceSnippets", () => {
     expect(evidenceSnippets(body, ["root:x:0:0:", "absent"], 4)).toEqual([
       { before: "…xxxx", match: "root:x:0:0:", after: "root…" },
     ]);
+  });
+});
+
+describe("API scan drafts", () => {
+  it("defaults to safe methods only, both probes on and no active audit", () => {
+    expect(defaultSpec("api").api).toEqual({
+      spec: "",
+      baseUrl: "",
+      headers: {},
+      includeUnsafeMethods: false,
+      probeCors: true,
+      probeGraphql: true,
+      activeAudit: false,
+    });
+  });
+
+  it("needs a definition or selected requests, and ignores seeds", () => {
+    const empty = defaultSpec("api");
+    expect(scanDraftProblem(empty, 3)).not.toBeNull();
+    expect(scanDraftProblem({ ...empty, api: { ...empty.api, spec: "openapi: 3.0.0" } }, 0)).toBe(
+      null,
+    );
+    expect(scanDraftProblem({ ...empty, trafficIds: [7] }, 0)).toBeNull();
+    expect(
+      scanDraftProblem(
+        { ...empty, trafficIds: [7], api: { ...empty.api, baseUrl: "api.test" } },
+        0,
+      ),
+    ).toMatch(/http/);
+  });
+
+  it("keeps the existing rules for other scan types", () => {
+    expect(scanDraftProblem(defaultSpec("crawl"), 0)).not.toBeNull();
+    expect(scanDraftProblem(defaultSpec("crawl"), 1)).toBeNull();
+    expect(scanDraftProblem(defaultSpec("audit"), 5)).not.toBeNull();
+    expect(scanDraftProblem({ ...defaultSpec("audit"), trafficIds: [1] }, 0)).toBeNull();
+  });
+
+  it("accepts definition files up to 2 MiB with a known extension", () => {
+    expect(apiSpecFileProblem({ name: "Petstore.YAML", size: 2 * 1024 * 1024 })).toBeNull();
+    expect(apiSpecFileProblem({ name: "schema.graphql", size: 10 })).toBeNull();
+    expect(apiSpecFileProblem({ name: "big.json", size: 2 * 1024 * 1024 + 1 })).toMatch(/2 MiB/);
+    expect(apiSpecFileProblem({ name: "notes.txt", size: 10 })).toMatch(/notes\.txt/);
+  });
+});
+
+describe("API findings", () => {
+  const finding: ApiScanFinding = {
+    ruleId: "bola-numeric-id",
+    category: "API1:2023",
+    cwe: "CWE-639",
+    severity: "high",
+    title: "Object ID in path",
+    evidence: "/users/42",
+    remediation: "Check object ownership.",
+    method: "GET",
+    url: "https://api.test/users/42",
+    trafficId: 9,
+    findingId: null,
+  };
+
+  it("appends live findings once even when a reload already delivered them", () => {
+    const once = appendApiFinding([], finding);
+    expect(once).toEqual([finding]);
+    expect(appendApiFinding(once, { ...finding, trafficId: 10 })).toBe(once);
+    expect(appendApiFinding(once, { ...finding, url: "https://api.test/users/43" })).toHaveLength(
+      2,
+    );
+  });
+});
+
+describe("API scan message action", () => {
+  let unregister: (() => void) | undefined;
+  afterEach(() => {
+    unregister?.();
+    takePendingScanDraft();
+  });
+
+  function apiAction(selection: MessageSelection) {
+    return messageActionsFor(selection).find((action) => action.id === "api_scan");
+  }
+
+  it("hands a traffic row to the Scans pane as an API draft", async () => {
+    const openScans = vi.fn();
+    unregister = registerApiScanMessageAction(openScans);
+    const selection: MessageSelection = { ref: { kind: "traffic", id: 42 }, side: "request" };
+    const action = apiAction(selection);
+    expect(action?.label).toBe("API scan…");
+    await action?.run(selection, { url: "https://api.test:8443/v1/users?id=1" });
+    const draft = takePendingScanDraft();
+    expect(draft?.kind).toBe("api");
+    expect(draft?.trafficIds).toEqual([42]);
+    expect(draft?.requests).toEqual([]);
+    expect(draft?.api.baseUrl).toBe("https://api.test:8443");
+    expect(openScans).toHaveBeenCalledOnce();
+  });
+
+  it("sends a raw request to an open Scans pane, but not a raw response", async () => {
+    unregister = registerApiScanMessageAction(() => {});
+    const request = {
+      method: "POST",
+      url: "https://api.test/graphql",
+      headers: { "Content-Type": "application/json" },
+      body: '{"query":"{ me { id } }"}',
+    };
+    const selection: MessageSelection = { ref: { kind: "raw", request }, side: "request" };
+    expect(apiAction({ ...selection, side: "response" })).toBeUndefined();
+    expect(apiAction({ ...selection, analysisOnly: true })).toBeUndefined();
+    const received: ScanTaskSpec[] = [];
+    const stop = onScanDraft((draft) => received.push(draft));
+    await apiAction(selection)?.run(selection, { url: request.url, request });
+    stop();
+    expect(received).toEqual([expect.objectContaining({ trafficIds: [], requests: [request] })]);
   });
 });

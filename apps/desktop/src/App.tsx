@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { AuthzPane } from "./components/AuthzPane";
 import { CollaboratorPane } from "./components/CollaboratorPane";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ComparerPane } from "./components/ComparerPane";
@@ -63,6 +64,7 @@ import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import { WebSocketsPane } from "./components/traffic/WebSocketsPane";
 import { WorkflowPane } from "./components/WorkflowPane";
 import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
+import { registerAgentMessageAction } from "./lib/agentTasks";
 import {
   type AppearanceConfig,
   applyAppearanceToDocument,
@@ -70,6 +72,7 @@ import {
   resolveAccentHex,
   saveAppearance,
 } from "./lib/appearance";
+import { registerAuthzMessageAction } from "./lib/authz";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
 import {
@@ -83,7 +86,7 @@ import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageAc
 import { registerOrganizerMessageAction } from "./lib/organizer";
 import { registerPocMessageActions } from "./lib/poc";
 import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
-import { registerScanMessageAction } from "./lib/scanTasks";
+import { registerApiScanMessageAction, registerScanMessageAction } from "./lib/scanTasks";
 import {
   OPEN_SETTINGS_EVENT,
   openSettingsEntry,
@@ -1250,10 +1253,27 @@ export function App() {
     ],
   );
 
+  useLayoutEffect(() => {
+    const openScans = () => openBlockInNewTab("scans");
+    const unregisterScan = registerScanMessageAction(openScans);
+    const unregisterApi = registerApiScanMessageAction(openScans);
+    return () => {
+      unregisterScan();
+      unregisterApi();
+    };
+  }, [openBlockInNewTab]);
+
   useLayoutEffect(
-    () => registerScanMessageAction(() => openBlockInNewTab("scans")),
-    [openBlockInNewTab],
+    () => registerAuthzMessageAction(() => openBlockInNewTab("authz"), showToast),
+    [openBlockInNewTab, showToast],
   );
+
+  const openAgent = useCallback(() => {
+    setMode("autonomous");
+    openBlockInNewTab("agent");
+  }, [openBlockInNewTab]);
+
+  useLayoutEffect(() => registerAgentMessageAction(openAgent), [openAgent]);
 
   useLayoutEffect(
     () => registerPocMessageActions(() => openBlockInNewTab("poc")),
@@ -1411,6 +1431,8 @@ export function App() {
         );
       case "scans":
         return <ScanTasksPane defaultTargetUrl={defaultTargetUrl} />;
+      case "authz":
+        return <AuthzPane />;
       case "poc":
         return <PocPane onNotify={showToast} />;
       case "organizer":
@@ -1434,6 +1456,7 @@ export function App() {
             onSendToTerminal={sendCommandToTerminal}
             onStartLab={() => void handleStartLab()}
             onRefreshFindings={() => void refreshLiveWorkspace()}
+            onOpenAgent={openAgent}
           />
         );
       case "graph":

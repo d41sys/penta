@@ -40,7 +40,10 @@ export type SinkId =
   | "copy_url"
   | "copy_curl"
   | "collaborator"
-  | "run_script";
+  | "run_script"
+  | "authz"
+  | "api_scan"
+  | "agent";
 
 export interface ResolvedMessage {
   url: string;

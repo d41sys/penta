@@ -6,7 +6,9 @@ pub mod active;
 pub mod alerts;
 pub mod api_audit;
 pub mod api_import;
+pub mod api_scan;
 pub mod audit_config;
+pub mod authz;
 pub mod ca;
 pub mod codegen;
 pub mod comparer;
@@ -2162,8 +2164,10 @@ mod tests {
             Some(("Authorization", "Bearer alice")),
             &policy,
             &store,
-            None,
-            Some(&bus),
+            ReplayOptions {
+                bus: Some(&bus),
+                ..ReplayOptions::default()
+            },
         )
         .await?;
         assert!(diff.potential_auth_bypass);

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { offerAgentAttachment } from "../lib/agentTasks";
 import { findTraffic, invokeNative, isTauriRuntime, listTraffic } from "../lib/ipc";
 import {
   groupIssues,
@@ -45,6 +46,8 @@ interface Props {
   onRefreshFindings?: () => void;
   trafficHistory?: TrafficEntry[];
   initialView?: FindingsView;
+  /** Opens the agent pane after a finding is attached to its composer. */
+  onOpenAgent?: () => void;
 }
 
 export interface FormattedTrafficTemplateTest {
@@ -203,6 +206,7 @@ export function FindingsPane({
   onRefreshFindings,
   trafficHistory,
   initialView = "findings",
+  onOpenAgent,
 }: Props) {
   const { bind, openMenu } = useMessageActions();
   const [view, setView] = useState<FindingsView>(initialView);
@@ -1320,8 +1324,24 @@ export function FindingsPane({
                             {triageLabel(selected.triage_state)}
                           </RuneBadge>
                         </div>
-                        {selected.poc_script && extractRequestFromPoc(selected.poc_script) && (
-                          <div className="wb-toolbar-group">
+                        <div className="wb-toolbar-group">
+                          {onOpenAgent && (
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={() => {
+                                offerAgentAttachment({
+                                  kind: "finding",
+                                  id: selected.id,
+                                  label: selected.title,
+                                });
+                                onOpenAgent();
+                              }}
+                            >
+                              Send to agent
+                            </button>
+                          )}
+                          {selected.poc_script && extractRequestFromPoc(selected.poc_script) && (
                             <button
                               type="button"
                               className="wb-btn wb-btn-xs"
@@ -1331,8 +1351,8 @@ export function FindingsPane({
                               <RefreshIcon size={12} />
                               {retestBusy ? "Retesting…" : "Retest"}
                             </button>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
                       <h2 style={{ fontSize: "var(--text-lg)", fontWeight: 600 }}>
                         {selected.title}

@@ -63,7 +63,12 @@ export const PANE_CATALOG: Array<{
   {
     kind: "scans",
     title: "Scans",
-    desc: "Crawl and active audit tasks with live issues",
+    desc: "Crawl, active audit, API and content discovery tasks with live issues",
+  },
+  {
+    kind: "authz",
+    title: "Authorization",
+    desc: "Replay requests as other users and without a session; flag broken access control",
   },
   {
     kind: "poc",

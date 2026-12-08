@@ -38,6 +38,7 @@ export const FILTER_TOOLS: readonly TrafficTool[] = [
   "discovery",
   "import",
   "agent",
+  "authz",
 ];
 
 /** Operator-facing History filter, as edited in the filter panel and saved in presets. */

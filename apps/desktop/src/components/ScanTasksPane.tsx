@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { findTraffic, isTauriRuntime, listenNative } from "../lib/ipc";
+import { isTauriRuntime, listenNative } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
 import {
+  type ApiScanFinding,
   type AuditIssue,
   type AuditStrategy,
+  appendApiFinding,
   CHECKS,
   type CheckId,
   controlScanTask,
@@ -28,14 +30,18 @@ import {
   type ScanTaskSpec,
   type ScanTaskSummary,
   SEVERITIES,
+  scanDraftProblem,
   startScanTask,
   takePendingScanDraft,
   upsertTask,
 } from "../lib/scanTasks";
-import type { TrafficEntry } from "../lib/types";
+import { formatHeaderLines, parseHeaderLines } from "../lib/websockets";
 import { Check, LinesField, NumField } from "./intruder/fields";
 import { useMessageActions } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
+import { ApiFindingList } from "./scans/ApiFindingList";
+import { ApiScanFields } from "./scans/ApiScanFields";
+import { SEVERITY_VARIANT, useProofExchange } from "./scans/shared";
 import { HttpMessageView } from "./traffic/HttpMessageView";
 
 const KIND_LABEL: Record<ScanKind, string> = {
@@ -43,20 +49,13 @@ const KIND_LABEL: Record<ScanKind, string> = {
   crawl_and_audit: "Crawl and audit",
   audit: "Audit selected requests",
   discovery: "Content discovery",
+  api: "API",
 };
 
 const STRATEGY_HELP: Record<AuditStrategy, string> = {
   fast: "Fewest probes per input, no time-delay checks.",
   balanced: "Default coverage with time-delay checks.",
   thorough: "Every input, every URL from the crawl, more probes.",
-};
-
-const SEVERITY_VARIANT: Record<string, "danger" | "warn" | "info" | "subtle"> = {
-  critical: "danger",
-  high: "danger",
-  medium: "warn",
-  low: "info",
-  info: "subtle",
 };
 
 const STATE_VARIANT: Record<string, "accent" | "warn" | "ok" | "neutral" | "danger"> = {
@@ -114,7 +113,10 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
 
   const newScan = () => {
     const spec = defaultSpec();
-    if (defaultTargetUrl) spec.seeds = [defaultTargetUrl];
+    if (defaultTargetUrl) {
+      spec.seeds = [defaultTargetUrl];
+      spec.api.baseUrl = defaultTargetUrl;
+    }
     setDraft(spec);
     setSelectedId(null);
   };
@@ -195,7 +197,8 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
               <span>{tasks.length === 0 ? "No scans yet." : "No scans match the filter."}</span>
               {tasks.length === 0 && (
                 <span className="wb-muted">
-                  Start one with New scan, or right-click a request and choose Active scan.
+                  Start one with New scan, or right-click a request and choose Active scan or API
+                  scan.
                 </span>
               )}
             </div>
@@ -295,21 +298,28 @@ function NewScanForm({
   const [seedText, setSeedText] = useState(draft.seeds.join("\n"));
   const [headersText, setHeadersText] = useState(draft.audit.test_headers.join(", "));
   const [extensionsText, setExtensionsText] = useState(draft.discovery.extensions.join(", "));
+  const [apiHeadersText, setApiHeadersText] = useState(formatHeaderLines(draft.api.headers));
   const parsed = useMemo(() => parseSeeds(seedText), [seedText]);
-  const needsSeeds = draft.kind !== "audit";
+  const apiHeaders = useMemo(() => parseHeaderLines(apiHeadersText), [apiHeadersText]);
+  const isApi = draft.kind === "api";
+  const needsSeeds = draft.kind !== "audit" && !isApi;
   const crawls = draft.kind === "crawl" || draft.kind === "crawl_and_audit";
-  const audits = draft.kind === "crawl_and_audit" || draft.kind === "audit";
+  const audits =
+    draft.kind === "crawl_and_audit" || draft.kind === "audit" || (isApi && draft.api.activeAudit);
   const discovers = draft.kind === "discovery";
   const selectedChecks: CheckId[] =
     draft.audit.checks.length > 0 ? draft.audit.checks : CHECKS.map((check) => check.id);
   const auditTargets = draft.trafficIds.length + draft.requests.length;
-  const ready = needsSeeds ? parsed.seeds.length > 0 : auditTargets > 0;
+  const problem = scanDraftProblem(draft, parsed.seeds.length);
+  const ready = problem === null && !(isApi && apiHeaders.error);
 
   const set = (patch: Partial<ScanTaskSpec>) => onChange({ ...draft, ...patch });
   const setAudit = (patch: Partial<ScanTaskSpec["audit"]>) =>
     onChange({ ...draft, audit: { ...draft.audit, ...patch } });
   const setDiscovery = (patch: Partial<ScanTaskSpec["discovery"]>) =>
     onChange({ ...draft, discovery: { ...draft.discovery, ...patch } });
+  const setApi = (patch: Partial<ScanTaskSpec["api"]>) =>
+    onChange({ ...draft, api: { ...draft.api, ...patch } });
   const setCrawl = (patch: Partial<ScanTaskSpec["crawl"]>) =>
     onChange({ ...draft, crawl: { ...draft.crawl, ...patch } });
   const toggleCheck = (id: CheckId, on: boolean) => {
@@ -343,6 +353,12 @@ function NewScanForm({
               .map((ext) => ext.trim().replace(/^\./, ""))
               .filter(Boolean),
           },
+          api: {
+            ...draft.api,
+            spec: isApi ? draft.api.spec : "",
+            baseUrl: draft.api.baseUrl.trim(),
+            headers: apiHeaders.headers,
+          },
         });
       }}
     >
@@ -358,7 +374,7 @@ function NewScanForm({
               disabled={kind === "audit" && auditTargets === 0}
               onChange={() => set({ kind })}
             />
-            {KIND_LABEL[kind]}
+            {kind === "api" ? "API definition" : KIND_LABEL[kind]}
           </label>
         ))}
       </fieldset>
@@ -387,6 +403,15 @@ function NewScanForm({
             in-scope hosts are requested
           </span>
         </label>
+      ) : isApi ? (
+        <ApiScanFields
+          api={draft.api}
+          selectedRequests={auditTargets}
+          headersText={apiHeadersText}
+          headersError={apiHeaders.error}
+          onChange={setApi}
+          onHeadersText={setApiHeadersText}
+        />
       ) : (
         <p className="wb-muted">
           {auditTargets} request(s) selected. Every probe goes through the workspace scope and
@@ -534,6 +559,7 @@ function NewScanForm({
         <button type="button" className="wb-btn" onClick={onCancel}>
           Cancel
         </button>
+        {problem && <span className="wb-muted">{problem}</span>}
       </div>
     </form>
   );
@@ -549,9 +575,13 @@ function TaskDetail({
   onSelect: (id: number | null) => void;
 }) {
   const [detail, setDetail] = useState<ScanTaskDetail | null>(null);
-  const [tab, setTab] = useState<DetailTab>(summary?.kind === "discovery" ? "found" : "issues");
+  const [tab, setTab] = useState<DetailTab>(
+    summary?.kind === "discovery" ? "found" : summary?.kind === "api" ? "api" : "issues",
+  );
   const [renaming, setRenaming] = useState<string | null>(null);
   const [selectedIssue, setSelectedIssue] = useState<number | null>(null);
+  const [selectedFinding, setSelectedFinding] = useState<number | null>(null);
+  const [liveFindings, setLiveFindings] = useState<ApiScanFinding[]>([]);
 
   const reload = useCallback(async () => {
     setDetail(await getScanTask(taskId));
@@ -561,6 +591,29 @@ function TaskDetail({
   useEffect(() => {
     if (summary || !isTauriRuntime()) void reload();
   }, [summary, reload]);
+
+  // API findings show up as they arrive, ahead of the next detail fetch.
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenNative<ScanEvent>(SCAN_EVENT, (event) => {
+      if (event.kind === "api_finding" && event.task_id === taskId) {
+        setLiveFindings((prev) => [...prev, event.finding]);
+      }
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [taskId]);
+
+  const apiFindings = useMemo(
+    () => liveFindings.reduce(appendApiFinding, detail?.apiFindings ?? []),
+    [liveFindings, detail],
+  );
 
   const current = summary ?? detail?.summary ?? null;
   if (!current) {
@@ -610,7 +663,9 @@ function TaskDetail({
           <span className="wb-muted mono">
             {current.kind === "discovery"
               ? `${current.pathsFound} found · `
-              : current.kind !== "audit" && `${current.pagesCrawled} pages · `}
+              : current.kind !== "audit" &&
+                current.kind !== "api" &&
+                `${current.pagesCrawled} pages · `}
             {current.itemsDone}/{current.itemsTotal} items · {current.requestsSent} requests ·{" "}
             {issueTotal(current)} issues
           </span>
@@ -680,7 +735,12 @@ function TaskDetail({
         </div>
       )}
       <div className="wb-toolbar" role="tablist">
-        {(current.kind === "discovery" ? DISCOVERY_TABS : AUDIT_TABS).map((name) => (
+        {(current.kind === "discovery"
+          ? DISCOVERY_TABS
+          : current.kind === "api"
+            ? API_TABS
+            : AUDIT_TABS
+        ).map((name) => (
           <button
             key={name}
             type="button"
@@ -689,16 +749,25 @@ function TaskDetail({
             className={`wb-btn wb-btn-xs ${tab === name ? "wb-btn-primary" : "wb-btn-ghost"}`}
             onClick={() => setTab(name)}
           >
-            {name === "issues"
-              ? `Issues (${issues.length})`
-              : name === "found"
-                ? `Found (${current.pathsFound})`
-                : name === "log"
-                  ? "Log"
-                  : "Crawl"}
+            {name === "api"
+              ? `API findings (${apiFindings.length})`
+              : name === "issues"
+                ? `Issues (${issues.length})`
+                : name === "found"
+                  ? `Found (${current.pathsFound})`
+                  : name === "log"
+                    ? "Log"
+                    : "Crawl"}
           </button>
         ))}
       </div>
+      {tab === "api" && (
+        <ApiFindingList
+          findings={apiFindings}
+          selected={selectedFinding}
+          onSelect={setSelectedFinding}
+        />
+      )}
       {tab === "issues" && (
         <IssueList issues={issues} selected={selectedIssue} onSelect={setSelectedIssue} />
       )}
@@ -733,9 +802,10 @@ function TaskDetail({
   );
 }
 
-type DetailTab = "issues" | "found" | "log" | "crawl";
+type DetailTab = "api" | "issues" | "found" | "log" | "crawl";
 const AUDIT_TABS: DetailTab[] = ["issues", "log", "crawl"];
 const DISCOVERY_TABS: DetailTab[] = ["found", "log"];
+const API_TABS: DetailTab[] = ["api", "issues", "log"];
 
 function DiscoveredList({ items }: { items: DiscoveredPath[] }) {
   const { bind } = useMessageActions();
@@ -787,19 +857,7 @@ function IssueList({
   const { bind } = useMessageActions();
   const issue = selected !== null ? (issues[selected] ?? null) : null;
   const proofId = issue?.traffic_ids[0] ?? null;
-  const [exchange, setExchange] = useState<TrafficEntry | null>(null);
-
-  useEffect(() => {
-    setExchange(null);
-    if (proofId === null) return;
-    let active = true;
-    void findTraffic(proofId).then((entry) => {
-      if (active) setExchange(entry);
-    });
-    return () => {
-      active = false;
-    };
-  }, [proofId]);
+  const exchange = useProofExchange(proofId);
 
   if (issues.length === 0) {
     return (

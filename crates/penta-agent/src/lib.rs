@@ -27,14 +27,16 @@ pub use attack_chain::{
     SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
 };
 pub use autonomous::{
-    AgentLoopError, AgentMessage, AutonomousAgent, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, AutonomousRunSummary, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome,
-    DEFAULT_REMOTE_MCP_TIMEOUT_SECS, HttpLlmBackend, LlmBackend, LlmTurnResponse,
-    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
-    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
-    RemoteMcpToolPin, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema, agent_tool_schemas,
+    AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
+    CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
+    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_REMOTE_MCP_ARGS_BYTES,
+    MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS, RemoteMcpEndpointConfig, RemoteMcpError,
+    RemoteMcpInvocationResult, RemoteMcpRegistry, RemoteMcpToolPin, ReplayLlmBackend, StopReason,
+    TokenUsage, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
     run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
+    tool_reaches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{

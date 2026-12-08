@@ -73,7 +73,8 @@ pub const MAX_API_PROBE_TIMEOUT_MS: u64 = 30_000;
 /// Benign reserved RFC 2606 origin sent during live CORS reflection probes.
 pub const UNTRUSTED_CORS_PROBE_ORIGIN: &str = "https://untrusted-origin.example";
 
-const GRAPHQL_INTROSPECTION_PROBE_BODY: &str = r#"{"query":"query PentaIntrospectionProbe { __schema { queryType { name } types { name } } }"}"#;
+/// Body of the GraphQL introspection probe (a read-only `__schema` query).
+pub const GRAPHQL_INTROSPECTION_PROBE_BODY: &str = r#"{"query":"query PentaIntrospectionProbe { __schema { queryType { name } types { name } } }"}"#;
 
 const SENSITIVE_RESPONSE_JSON_KEYS: &[&str] = &[
     "passwordhash",
@@ -1964,6 +1965,22 @@ async fn send_bounded_probe_request(
         headers: resp_headers,
         body: resp_body,
     })
+}
+
+/// Findings for the response to a `GET` sent with `Origin: UNTRUSTED_CORS_PROBE_ORIGIN`.
+#[must_use]
+pub fn cors_probe_findings(response_headers: &BTreeMap<String, String>) -> Vec<ApiAuditFinding> {
+    let mut findings = Vec::new();
+    inspect_cors_probe_response(response_headers, &mut findings);
+    findings
+}
+
+/// Findings for the response to a `POST` of [`GRAPHQL_INTROSPECTION_PROBE_BODY`].
+#[must_use]
+pub fn graphql_introspection_findings(status: u16, body: &[u8]) -> Vec<ApiAuditFinding> {
+    let mut findings = Vec::new();
+    inspect_graphql_introspection_response(status, body, &mut findings);
+    findings
 }
 
 fn inspect_cors_probe_response(

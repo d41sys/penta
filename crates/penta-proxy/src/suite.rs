@@ -750,6 +750,7 @@ pub enum ToolSource {
     Race,
     Discovery,
     Sequencer,
+    Authz,
     Plugin(String),
 }
 
@@ -767,6 +768,7 @@ impl ToolSource {
             Self::Race => "race",
             Self::Discovery => "discovery",
             Self::Sequencer => "sequencer",
+            Self::Authz => "authz",
             Self::Plugin(name) => name.as_str(),
         }
     }

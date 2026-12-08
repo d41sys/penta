@@ -719,6 +719,7 @@ pub enum TrafficTool {
     Discovery,
     Import,
     Agent,
+    Authz,
     #[default]
     Unknown,
 }
@@ -735,6 +736,7 @@ impl TrafficTool {
             Self::Discovery => "discovery",
             Self::Import => "import",
             Self::Agent => "agent",
+            Self::Authz => "authz",
             Self::Unknown => "",
         }
     }
@@ -752,6 +754,7 @@ impl rusqlite::types::FromSql for TrafficTool {
             "discovery" => Self::Discovery,
             "import" => Self::Import,
             "agent" => Self::Agent,
+            "authz" => Self::Authz,
             _ => Self::Unknown,
         })
     }

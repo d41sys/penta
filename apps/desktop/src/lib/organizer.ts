@@ -27,6 +27,7 @@ export const ORGANIZER_TOOLS = [
   "discovery",
   "import",
   "agent",
+  "authz",
   "manual",
   "unknown",
 ] as const;

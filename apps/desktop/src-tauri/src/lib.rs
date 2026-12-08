@@ -50,12 +50,12 @@ use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
     DiffResult, EntropyReport, InterceptResolution, IntruderAttack, IntruderPreview, IntruderRow,
     IntruderRunResult, JwtInspectionResult, PendingIntercept, ProxyConfig, ProxyStartOptions,
-    ReplayRequest, ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher, RunningProxy,
-    RunningSocks5Proxy, SnippetLang, TemplateEvalResult, analyze_token_samples,
-    builtin_intruder_presets, compute_text_diff, decode_body_for_text, diff_role_replay,
-    dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template,
-    execute_auth_macro, generate_request_snippet, import_api_schema, inspect_jwt,
-    parse_yaml_template, preview_intruder_attack, replay_request, run_intruder_attack,
+    ReplayOptions, ReplayRequest, ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher,
+    RunningProxy, RunningSocks5Proxy, SnippetLang, TemplateEvalResult, ToolSource,
+    analyze_token_samples, builtin_intruder_presets, compute_text_diff, decode_body_for_text,
+    diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target,
+    evaluate_yaml_template, execute_auth_macro, generate_request_snippet, import_api_schema,
+    inspect_jwt, parse_yaml_template, preview_intruder_attack, replay_request, run_intruder_attack,
     sample_audit_template_yaml, start_proxy_with_options, start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
@@ -64,7 +64,9 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
+mod agent_cmds;
 mod analysis_cmds;
+mod authz_cmds;
 mod collaborator_cmds;
 mod extensibility_cmds;
 mod history_cmds;
@@ -2832,25 +2834,14 @@ async fn run_lab_assessment(
     Ok(report)
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn run_autonomous_agent(
-    app: AppHandle,
-    state: tauri::State<'_, Arc<DesktopState>>,
-    objective: String,
-    provider: String,
+/// The operator's chosen model first, then the saved fallback profiles.
+fn desktop_llm_pool(
+    state: &DesktopState,
+    provider: &str,
     base_url: String,
     model: String,
     api_key: Option<String>,
-) -> Result<AutonomousRunSummary, String> {
-    let policy = state.scope.lock().await.clone();
-    let vault = state.vault.lock().await.clone();
-    let proxy_url = state
-        .active_proxy
-        .lock()
-        .await
-        .as_ref()
-        .map(|p| format!("http://{}", p.addr));
+) -> LlmPool {
     let kind = match provider.to_ascii_lowercase().as_str() {
         "anthropic" => LlmProviderKind::Anthropic,
         "ollama" => LlmProviderKind::Ollama,
@@ -2874,15 +2865,42 @@ async fn run_autonomous_agent(
             pool_entries.push(entry);
         }
     }
-    let pool = LlmPool::new(pool_entries, state.llm_breakers.clone());
+    LlmPool::new(pool_entries, state.llm_breakers.clone())
+}
+
+fn desktop_autonomous_config(state: &DesktopState, session_id: String) -> AutonomousConfig {
     let noise_raw = state
         .store
         .get_kv("noise_profile")
         .ok()
         .flatten()
         .unwrap_or_else(|| "balanced".to_string());
-    let mut cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
+    let mut cfg = AutonomousConfig::new(session_id).with_workspace_dir(&state.workspace_dir);
     cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
+    cfg
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_autonomous_agent(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<DesktopState>>,
+    objective: String,
+    provider: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> Result<AutonomousRunSummary, String> {
+    let policy = state.scope.lock().await.clone();
+    let vault = state.vault.lock().await.clone();
+    let proxy_url = state
+        .active_proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| format!("http://{}", p.addr));
+    let pool = desktop_llm_pool(&state, &provider, base_url, model, api_key);
+    let cfg = desktop_autonomous_config(&state, format!("desktop-{}", now_ms()));
 
     let run_id = cfg.session_id.clone();
     emit_agent_stream(
@@ -3039,6 +3057,8 @@ async fn diff_auth_roles_request(
     state: tauri::State<'_, Arc<DesktopState>>,
     method: String,
     url: String,
+    headers: BTreeMap<String, String>,
+    body: String,
     baseline_role: String,
     test_role: String,
 ) -> Result<RoleDiffResult, String> {
@@ -3053,8 +3073,8 @@ async fn diff_auth_roles_request(
     let req = ReplayRequest {
         method,
         url,
-        headers: BTreeMap::new(),
-        body: Vec::new(),
+        headers,
+        body: body.into_bytes(),
     };
     diff_role_replay(
         &req,
@@ -3064,8 +3084,12 @@ async fn diff_auth_roles_request(
         test_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         &policy,
         &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
+        ReplayOptions {
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+            tool_source: ToolSource::Repeater,
+            ..ReplayOptions::default()
+        },
     )
     .await
     .map_err(|e| e.to_string())
@@ -5549,9 +5573,11 @@ pub fn run() {
         next_attack_id: std::sync::atomic::AtomicU64::new(0),
     });
 
+    let live_state = Arc::clone(&state);
     let _ = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            authz_cmds::spawn_live_checker(app.handle().clone(), live_state);
             let handle = app.handle().clone();
             let mut rx = bus.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -5747,6 +5773,24 @@ pub fn run() {
             rest_api::set_rest_api_enabled,
             rest_api::regenerate_rest_api_key,
             rest_api::resume_rest_api,
+            agent_cmds::list_agent_tasks,
+            agent_cmds::create_agent_task,
+            agent_cmds::get_agent_task,
+            agent_cmds::send_agent_prompt,
+            agent_cmds::resolve_agent_tool_call,
+            agent_cmds::cancel_agent_task,
+            agent_cmds::remove_agent_queued_prompt,
+            agent_cmds::set_agent_approval_mode,
+            agent_cmds::add_agent_document,
+            agent_cmds::remove_agent_document,
+            agent_cmds::delete_agent_task,
+            authz_cmds::get_authz_settings,
+            authz_cmds::save_authz_settings,
+            authz_cmds::start_authz_run,
+            authz_cmds::stop_authz_run,
+            authz_cmds::list_authz_runs,
+            authz_cmds::list_authz_results,
+            authz_cmds::clear_authz_results,
             extensibility_cmds::list_scripts,
             extensibility_cmds::save_script,
             extensibility_cmds::delete_script,

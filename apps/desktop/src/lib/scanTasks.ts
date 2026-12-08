@@ -1,8 +1,8 @@
 import { invokeNative } from "./ipc";
 import { type MessageSelection, registerMessageAction } from "./messageActions";
-import type { RawRequest } from "./rawHttp";
+import { parseHttpUrl, type RawRequest } from "./rawHttp";
 
-export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery";
+export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery" | "api";
 type ScanState =
   | "crawling"
   | "discovering"
@@ -74,6 +74,15 @@ export interface ScanTaskSpec {
     max_requests: number;
     concurrency: number;
   };
+  api: {
+    spec: string;
+    baseUrl: string;
+    headers: Record<string, string>;
+    includeUnsafeMethods: boolean;
+    probeCors: boolean;
+    probeGraphql: boolean;
+    activeAudit: boolean;
+  };
 }
 
 export interface ScanTaskSummary {
@@ -122,6 +131,22 @@ export interface ScanTaskDetail {
   issues: AuditIssue[];
   crawl: { pages_crawled: number; discovered_urls: string[] } | null;
   discovered: DiscoveredPath[];
+  apiFindings: ApiScanFinding[];
+}
+
+export interface ApiScanFinding {
+  ruleId: string;
+  /** OWASP API Top 10 category, e.g. "API1:2023". */
+  category: string;
+  cwe: string;
+  severity: (typeof SEVERITIES)[number];
+  title: string;
+  evidence: string;
+  remediation: string;
+  method: string;
+  url: string;
+  trafficId: number | null;
+  findingId: string | null;
 }
 
 export interface DiscoveredPath {
@@ -136,6 +161,7 @@ export interface DiscoveredPath {
 export type ScanEvent =
   | { kind: "updated"; task: ScanTaskSummary }
   | { kind: "issue"; task_id: number; issue: AuditIssue }
+  | { kind: "api_finding"; task_id: number; finding: ApiScanFinding }
   | { kind: "removed"; task_id: number };
 
 export const SCAN_EVENT = "penta://scan";
@@ -159,7 +185,62 @@ export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
     },
     useOast: false,
     discovery: { wordlist: [], extensions: [], max_depth: 1, max_requests: 5_000, concurrency: 8 },
+    api: {
+      spec: "",
+      baseUrl: "",
+      headers: {},
+      includeUnsafeMethods: false,
+      probeCors: true,
+      probeGraphql: true,
+      activeAudit: false,
+    },
   };
+}
+
+/** Why the new-scan form cannot start yet, or null when it can. */
+export function scanDraftProblem(spec: ScanTaskSpec, seedCount: number): string | null {
+  const selected = spec.trafficIds.length + spec.requests.length;
+  if (spec.kind === "api") {
+    const baseUrl = spec.api.baseUrl.trim();
+    if (baseUrl && !/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
+      return "The base URL must start with http:// or https://.";
+    }
+    return spec.api.spec.trim() || selected > 0
+      ? null
+      : "Paste or load an API definition, or send requests here from History.";
+  }
+  if (spec.kind === "audit") return selected > 0 ? null : "Select requests to audit first.";
+  return seedCount > 0 ? null : "Add at least one http(s) URL.";
+}
+
+const API_SPEC_MAX_BYTES = 2 * 1024 * 1024;
+export const API_SPEC_EXTENSIONS = [".json", ".yaml", ".yml", ".graphql"];
+
+/** Why a picked API definition file cannot be loaded, or null when it can. */
+export function apiSpecFileProblem(file: { name: string; size: number }): string | null {
+  const name = file.name.toLowerCase();
+  if (!API_SPEC_EXTENSIONS.some((ext) => name.endsWith(ext))) {
+    return `${file.name} is not a .json, .yaml, .yml or .graphql file.`;
+  }
+  if (file.size > API_SPEC_MAX_BYTES) {
+    return `${file.name} is larger than 2 MiB.`;
+  }
+  return null;
+}
+
+/** Appends a live API finding unless the list already has the same one (a reload can race the event). */
+export function appendApiFinding(
+  findings: ApiScanFinding[],
+  finding: ApiScanFinding,
+): ApiScanFinding[] {
+  const duplicate = findings.some(
+    (known) =>
+      known.ruleId === finding.ruleId &&
+      known.method === finding.method &&
+      known.url === finding.url &&
+      known.evidence === finding.evidence,
+  );
+  return duplicate ? findings : [...findings, finding];
 }
 
 /** One URL per line (or comma separated); drops anything that is not http(s) and duplicates. */
@@ -282,6 +363,29 @@ export function registerScanMessageAction(openScans: () => void): () => void {
     run: (selection, message) => {
       const draft = defaultSpec("audit");
       draft.name = `Audit ${message.url}`;
+      if (selection.ref.kind === "traffic") draft.trafficIds = [selection.ref.id];
+      else if (message.request) draft.requests = [toAuditRequest(message.request)];
+      offerDraft(draft);
+      openScans();
+    },
+  });
+}
+
+/** "API scan": opens the Scans pane with an API scan draft seeded with the selected request. */
+export function registerApiScanMessageAction(openScans: () => void): () => void {
+  return registerMessageAction({
+    id: "api_scan",
+    label: "API scan…",
+    group: "send",
+    accepts: (selection: MessageSelection) =>
+      !selection.analysisOnly &&
+      (selection.ref.kind === "traffic" ||
+        (selection.ref.kind === "raw" && selection.side === "request")),
+    run: (selection, message) => {
+      const draft = defaultSpec("api");
+      draft.name = `API scan ${message.url}`;
+      const url = parseHttpUrl(message.url);
+      if (url) draft.api.baseUrl = url.origin;
       if (selection.ref.kind === "traffic") draft.trafficIds = [selection.ref.id];
       else if (message.request) draft.requests = [toAuditRequest(message.request)];
       offerDraft(draft);

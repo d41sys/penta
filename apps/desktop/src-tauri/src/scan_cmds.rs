@@ -1,4 +1,5 @@
-//! Scan tasks: crawl, crawl-and-audit, and audit-selected-requests runs with a lifecycle
+//! Scan tasks: crawl, crawl-and-audit, audit-selected-requests, content discovery and API
+//! definition runs with a lifecycle
 //! (pause, resume, stop, rename, rerun, delete) and live progress on `penta://scan`.
 //!
 //! Tasks live for the app session; the findings they confirm are stored in the workspace and
@@ -10,6 +11,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use penta_proxy::active::{
     ActiveAuditConfig, AuditEvent, AuditIssue, AuditRequest, run_active_audit,
+};
+use penta_proxy::api_scan::{
+    ApiScanEvent, ApiScanFinding, ApiScanOptions, requests_from_spec, run_api_scan,
 };
 use penta_proxy::audit_config::AuditStrategy;
 use penta_proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
@@ -33,6 +37,25 @@ pub enum ScanKind {
     CrawlAndAudit,
     Audit,
     Discovery,
+    Api,
+}
+
+/// API scan settings: endpoints come from `spec` (OpenAPI/Swagger/GraphQL) and the selected
+/// requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ApiOptions {
+    pub spec: String,
+    /// Overrides the servers in the spec when set.
+    pub base_url: String,
+    /// Added to every spec endpoint request.
+    pub headers: BTreeMap<String, String>,
+    /// Send POST/PUT/PATCH/DELETE spec endpoints too; off sends only GET/HEAD/OPTIONS.
+    pub include_unsafe_methods: bool,
+    pub probe_cors: bool,
+    pub probe_graphql: bool,
+    /// Run the active audit on the same requests afterwards.
+    pub active_audit: bool,
 }
 
 /// Content discovery settings; the start URLs are the directories searched.
@@ -104,6 +127,8 @@ pub struct ScanTaskSpec {
     pub use_oast: bool,
     #[serde(default)]
     pub discovery: DiscoveryOptions,
+    #[serde(default)]
+    pub api: ApiOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -155,6 +180,7 @@ pub struct ScanTaskDetail {
     pub issues: Vec<AuditIssue>,
     pub crawl: Option<CrawlReport>,
     pub discovered: Vec<DiscoveredPath>,
+    pub api_findings: Vec<ApiScanFinding>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +196,10 @@ enum ScanEvent {
     Removed {
         task_id: u64,
     },
+    ApiFinding {
+        task_id: u64,
+        finding: Box<ApiScanFinding>,
+    },
 }
 
 struct TaskEntry {
@@ -180,6 +210,7 @@ struct TaskEntry {
     issues: Vec<AuditIssue>,
     crawl: Option<CrawlReport>,
     discovered: Vec<DiscoveredPath>,
+    api_findings: Vec<ApiScanFinding>,
     running: bool,
     log_seq: u64,
 }
@@ -329,6 +360,7 @@ async fn run_task(
     state: Arc<DesktopState>,
     id: u64,
     spec: ScanTaskSpec,
+    spec_requests: Vec<AuditRequest>,
     control: Arc<AttackControl>,
 ) {
     let policy = state.scope.lock().await.clone();
@@ -339,6 +371,7 @@ async fn run_task(
         .filter_map(|tid| request_from_traffic(&state, *tid))
         .collect();
     requests.extend(spec.requests.iter().cloned());
+    requests.extend(spec_requests);
 
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update(&app, id, |e| {
@@ -452,7 +485,76 @@ async fn run_task(
         }
     }
 
-    if matches!(spec.kind, ScanKind::CrawlAndAudit | ScanKind::Audit) && !control.is_stopped() {
+    let mut api_sent = 0;
+    if spec.kind == ScanKind::Api {
+        update(&app, id, |e| {
+            e.summary.items_total = requests.len();
+            e.log("info", format!("Sending {} API request(s)", requests.len()));
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        let options = ApiScanOptions {
+            probe_cors: spec.api.probe_cors,
+            probe_graphql: spec.api.probe_graphql,
+        };
+        let report = run_api_scan(&requests, options, ctx, &control, |event| match event {
+            ApiScanEvent::Item { index, total, url } => update(&app, id, |e| {
+                e.summary.items_done = index;
+                e.summary.current_url = Some(url.clone());
+                e.log("debug", format!("[{}/{total}] {url}", index + 1));
+            }),
+            ApiScanEvent::Progress { requests_sent } => update(&app, id, |e| {
+                e.summary.requests_sent = requests_sent;
+            }),
+            ApiScanEvent::Finding { finding } => {
+                update(&app, id, |e| {
+                    *e.summary
+                        .issue_counts
+                        .entry(severity_name(&finding))
+                        .or_default() += 1;
+                    e.log(
+                        "issue",
+                        format!(
+                            "{} ({}) at {} {}",
+                            finding.title, finding.category, finding.method, finding.url
+                        ),
+                    );
+                    e.api_findings.push((*finding).clone());
+                });
+                let _ = app.emit(
+                    SCAN_EVENT,
+                    ScanEvent::ApiFinding {
+                        task_id: id,
+                        finding,
+                    },
+                );
+            }
+        })
+        .await;
+        api_sent = report.requests_sent;
+        update(&app, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
+            if report.not_sent > 0 {
+                e.log(
+                    "warn",
+                    format!(
+                        "{} request(s) not sent: outside the scope or failed",
+                        report.not_sent
+                    ),
+                );
+            }
+        });
+    }
+
+    let audits = matches!(spec.kind, ScanKind::CrawlAndAudit | ScanKind::Audit)
+        || (spec.kind == ScanKind::Api && spec.api.active_audit);
+    if audits && !control.is_stopped() {
         let mut audit = spec.audit.clone();
         if spec.use_oast {
             audit.oast_callback_base =
@@ -501,7 +603,7 @@ async fn run_task(
                 );
             }),
             AuditEvent::Progress { requests_sent } => update(&app, id, |e| {
-                e.summary.requests_sent = requests_sent;
+                e.summary.requests_sent = api_sent + requests_sent;
             }),
             AuditEvent::Issue { issue } => {
                 update(&app, id, |e| {
@@ -524,7 +626,7 @@ async fn run_task(
         .await;
         update(&app, id, |e| {
             e.summary.items_done = report.items_done;
-            e.summary.requests_sent = report.requests_sent;
+            e.summary.requests_sent = api_sent + report.requests_sent;
             e.summary.error.clone_from(&report.error);
             if let Some(err) = &report.error {
                 e.log("error", err.clone());
@@ -554,12 +656,66 @@ async fn run_task(
     });
 }
 
-fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> Result<u64, String> {
-    if spec.kind != ScanKind::Audit && spec.seeds.is_empty() {
-        return Err("Enter at least one start URL.".into());
+fn severity_name(finding: &ApiScanFinding) -> String {
+    serde_json::to_value(finding.severity)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The spec endpoints an API task sends, and how many unsafe-method ones were left out.
+fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>), String> {
+    if api.spec.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
-    if spec.kind == ScanKind::Audit && spec.traffic_ids.is_empty() && spec.requests.is_empty() {
-        return Err("Select at least one request to audit.".into());
+    let all = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
+    if api.include_unsafe_methods {
+        return Ok((all, Vec::new()));
+    }
+    let (safe, unsafe_): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| {
+        ["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .any(|m| r.method.eq_ignore_ascii_case(m))
+    });
+    Ok((
+        safe,
+        unsafe_
+            .into_iter()
+            .map(|r| format!("{} {}", r.method, r.url))
+            .collect(),
+    ))
+}
+
+fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> Result<u64, String> {
+    let selected = !spec.traffic_ids.is_empty() || !spec.requests.is_empty();
+    match spec.kind {
+        ScanKind::Audit if !selected => {
+            return Err("Select at least one request to audit.".into());
+        }
+        ScanKind::Api if !selected && spec.api.spec.trim().is_empty() => {
+            return Err("Paste an API definition or select requests.".into());
+        }
+        ScanKind::Crawl | ScanKind::CrawlAndAudit | ScanKind::Discovery
+            if spec.seeds.is_empty() =>
+        {
+            return Err("Enter at least one start URL.".into());
+        }
+        _ => {}
+    }
+    let (spec_requests, skipped) = if spec.kind == ScanKind::Api {
+        api_spec_requests(&spec.api)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if spec.kind == ScanKind::Api && !selected && spec_requests.is_empty() {
+        return Err(if skipped.is_empty() {
+            "The API definition has no endpoints.".into()
+        } else {
+            format!(
+                "All {} endpoints change data (POST/PUT/PATCH/DELETE); allow unsafe methods to send them.",
+                skipped.len()
+            )
+        });
     }
     let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
     let control = Arc::new(AttackControl::default());
@@ -572,7 +728,7 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
         },
         kind: spec.kind,
         state: match spec.kind {
-            ScanKind::Audit => ScanState::Auditing,
+            ScanKind::Audit | ScanKind::Api => ScanState::Auditing,
             ScanKind::Discovery => ScanState::Discovering,
             ScanKind::Crawl | ScanKind::CrawlAndAudit => ScanState::Crawling,
         },
@@ -609,13 +765,26 @@ fn spawn_task(app: AppHandle, state: Arc<DesktopState>, spec: ScanTaskSpec) -> R
                 issues: Vec::new(),
                 crawl: None,
                 discovered: Vec::new(),
+                api_findings: Vec::new(),
                 running: true,
                 log_seq: 0,
             },
         );
     }
+    if !skipped.is_empty() {
+        update(&app, id, |e| {
+            e.log(
+                "info",
+                format!(
+                    "{} endpoint(s) that change data were not sent (unsafe methods are off): {}",
+                    skipped.len(),
+                    skipped.join(", ")
+                ),
+            );
+        });
+    }
     let _ = app.emit(SCAN_EVENT, ScanEvent::Updated { task: summary });
-    tauri::async_runtime::spawn(run_task(app, state, id, spec, control));
+    tauri::async_runtime::spawn(run_task(app, state, id, spec, spec_requests, control));
     Ok(id)
 }
 
@@ -642,6 +811,7 @@ pub(crate) fn get_scan_task(task_id: u64) -> Option<ScanTaskDetail> {
         issues: e.issues.clone(),
         crawl: e.crawl.clone(),
         discovered: e.discovered.clone(),
+        api_findings: e.api_findings.clone(),
     })
 }
 
@@ -760,5 +930,25 @@ mod tests {
             requests_from_crawl(&report, &["http://t/".into()], true).len(),
             5
         );
+    }
+
+    #[test]
+    fn api_spec_endpoints_that_change_data_need_opt_in() -> Result<(), String> {
+        let mut api = ApiOptions {
+            spec: r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
+                "paths":{"/users/{id}":{"get":{},"delete":{}},"/users":{"post":{}}}}"#
+                .into(),
+            base_url: "http://127.0.0.1:9".into(),
+            ..ApiOptions::default()
+        };
+        let (send, skipped) = api_spec_requests(&api)?;
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0].method, "GET");
+        assert_eq!(skipped.len(), 2);
+        api.include_unsafe_methods = true;
+        let (send, skipped) = api_spec_requests(&api)?;
+        assert_eq!(send.len(), 3);
+        assert!(skipped.is_empty());
+        Ok(())
     }
 }

@@ -26,6 +26,7 @@ const PANE_KINDS: Record<PaneKind, true> = {
   logger: true,
   sitemap: true,
   scans: true,
+  authz: true,
   findings: true,
   graph: true,
   agent: true,

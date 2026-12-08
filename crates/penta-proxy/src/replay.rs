@@ -608,6 +608,7 @@ pub(crate) async fn replay_once(
             ToolSource::Agent => TrafficTool::Agent,
             ToolSource::Discovery => TrafficTool::Discovery,
             ToolSource::Sequencer => TrafficTool::Sequencer,
+            ToolSource::Authz => TrafficTool::Authz,
             ToolSource::Race | ToolSource::Plugin(_) => TrafficTool::Unknown,
         },
     };
@@ -933,8 +934,7 @@ pub async fn diff_role_replay(
     test_header: Option<(&str, &str)>,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: Option<&EventBus>,
+    options: ReplayOptions<'_>,
 ) -> Result<RoleDiffResult, ReplayError> {
     let mut req_a = base_req.clone();
     strip_auth_headers(&mut req_a.headers);
@@ -947,8 +947,8 @@ pub async fn diff_role_replay(
         req_b.headers.insert(k.to_string(), v.to_string());
     }
 
-    let resp_a = replay_request(&req_a, policy, store, blobs, bus).await?;
-    let resp_b = replay_request(&req_b, policy, store, blobs, bus).await?;
+    let resp_a = replay_with_options(&req_a, policy, store, options.clone()).await?;
+    let resp_b = replay_with_options(&req_b, policy, store, options).await?;
 
     let similarity = token_jaccard_similarity(&resp_a.body_utf8, &resp_b.body_utf8);
     let status_match = resp_a.status_code == resp_b.status_code;
@@ -983,7 +983,7 @@ fn strip_auth_headers(headers: &mut BTreeMap<String, String>) {
     }
 }
 
-fn token_jaccard_similarity(a: &str, b: &str) -> f64 {
+pub(crate) fn token_jaccard_similarity(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }

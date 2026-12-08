@@ -12,6 +12,7 @@ import type {
   OperatingMode,
 } from "../lib/types";
 import { useDirectionalSlide } from "../lib/useFlipSlide";
+import { AgentTasksPanel } from "./agent/AgentTasksPanel";
 import { CodeViewer } from "./CodeViewer";
 import {
   AddIcon,
@@ -317,45 +318,23 @@ interface AgentLogEntry {
 type AgentSubTab = "mentor" | "autonomous" | "acp_agent" | "approvals";
 type ApprovalFilter = "all" | "approved" | "denied";
 
-const STARTER_PROMPTS: Record<
-  "autonomous" | "acp_agent",
-  Array<{ label: string; prompt: string }>
-> = {
-  autonomous: [
-    {
-      label: "Map attack surface",
-      prompt:
-        "Probe the in-scope target, fingerprint endpoints and tech stack, and summarize likely entry points.",
-    },
-    {
-      label: "Check IDOR across roles",
-      prompt:
-        "Compare responses across configured Vault roles to test for broken object-level authorization (IDOR).",
-    },
-    {
-      label: "Audit auth & headers",
-      prompt:
-        "Inspect captured HTTP traffic for missing security headers, weak cookies, or JWT validation flaws.",
-    },
-  ],
-  acp_agent: [
-    {
-      label: "Run scoped recon plan",
-      prompt:
-        "Draft and execute a passive reconnaissance plan against the allowed scope and log verified observations.",
-    },
-    {
-      label: "Verify latest finding",
-      prompt:
-        "Reproduce the highest-severity candidate finding with a minimal curl PoC and confirm impact.",
-    },
-    {
-      label: "Summarize engagement",
-      prompt:
-        "Synthesize captured traffic, graph assets, and verified findings into a concise triage brief.",
-    },
-  ],
-};
+const ACP_STARTER_PROMPTS: Array<{ label: string; prompt: string }> = [
+  {
+    label: "Run scoped recon plan",
+    prompt:
+      "Draft and execute a passive reconnaissance plan against the allowed scope and log verified observations.",
+  },
+  {
+    label: "Verify latest finding",
+    prompt:
+      "Reproduce the highest-severity candidate finding with a minimal curl PoC and confirm impact.",
+  },
+  {
+    label: "Summarize engagement",
+    prompt:
+      "Synthesize captured traffic, graph assets, and verified findings into a concise triage brief.",
+  },
+];
 
 const ACP_LABELS: Record<AcpProvider, string> = {
   claude_code: "Claude Code",
@@ -586,11 +565,9 @@ export function MentorPane({
     approvalFilter === "all" ? true : rec.decision === approvalFilter,
   );
 
-  const isChatTab = activeTab === "autonomous" || activeTab === "acp_agent";
+  const isChatTab = activeTab === "acp_agent";
   const isChatEmpty = logs.length === 0 && !busy && !hasLiveStream && !streamState.error;
-  const agentDisplayName = activeTab === "acp_agent" ? ACP_LABELS[acpProvider] : "Penta Agent";
-  const starterChips =
-    activeTab === "acp_agent" ? STARTER_PROMPTS.acp_agent : STARTER_PROMPTS.autonomous;
+  const agentDisplayName = ACP_LABELS[acpProvider];
 
   const liveStreamSection =
     hasLiveStream || streamState.error ? (
@@ -714,7 +691,7 @@ export function MentorPane({
       <textarea
         ref={textareaRef}
         rows={2}
-        aria-label="Autonomous agent objective"
+        aria-label="ACP agent objective"
         className="codex-textarea"
         value={objective}
         onChange={(e) => setObjective(e.target.value)}
@@ -724,30 +701,20 @@ export function MentorPane({
             void handleRunAgent();
           }
         }}
-        placeholder={
-          activeTab === "acp_agent"
-            ? `Ask ${ACP_LABELS[acpProvider]} to run scoped checks…`
-            : "Ask Penta to probe endpoints, inspect traffic, or verify a finding…"
-        }
+        placeholder={`Ask ${ACP_LABELS[acpProvider]} to run scoped checks…`}
       />
       <div className="codex-composer-bar">
         <div className="codex-composer-meta">
-          {activeTab === "acp_agent" ? (
-            <ProSelect
-              ariaLabel="ACP Provider"
-              value={acpProvider}
-              options={[
-                { value: "claude_code", label: "Claude Code" },
-                { value: "codex", label: "Codex" },
-                { value: "github_copilot", label: "GitHub Copilot" },
-              ]}
-              onChange={onChangeAcpProvider}
-            />
-          ) : (
-            <RuneBadge variant="subtle" mono>
-              {llmConfig.provider} / {llmConfig.model}
-            </RuneBadge>
-          )}
+          <ProSelect
+            ariaLabel="ACP Provider"
+            value={acpProvider}
+            options={[
+              { value: "claude_code", label: "Claude Code" },
+              { value: "codex", label: "Codex" },
+              { value: "github_copilot", label: "GitHub Copilot" },
+            ]}
+            onChange={onChangeAcpProvider}
+          />
           <span className="codex-scope-hint">Scope-gated</span>
         </div>
 
@@ -830,7 +797,7 @@ export function MentorPane({
               </button>
             )}
             <RuneBadge variant="subtle" mono>
-              {activeTab === "acp_agent" ? ACP_LABELS[acpProvider] : llmConfig.model}
+              {ACP_LABELS[acpProvider]}
             </RuneBadge>
           </div>
         ) : activeTab === "approvals" ? (
@@ -926,6 +893,8 @@ export function MentorPane({
             </div>
           ))}
 
+        {activeTab === "autonomous" && <AgentTasksPanel llmConfig={llmConfig} />}
+
         {isChatTab && (
           <div className="codex-chat-workspace">
             <div className="codex-chat-shell">
@@ -936,22 +905,17 @@ export function MentorPane({
                       <span className="codex-hero-badge" aria-hidden="true">
                         <BotIcon size={18} />
                       </span>
-                      <h2 className="codex-hero-title">
-                        {activeTab === "acp_agent"
-                          ? `${ACP_LABELS[acpProvider]} bridge`
-                          : "What should we test?"}
-                      </h2>
+                      <h2 className="codex-hero-title">{`${ACP_LABELS[acpProvider]} bridge`}</h2>
                       <p className="codex-hero-sub">
-                        {activeTab === "acp_agent"
-                          ? "Delegate scoped tasks to your local ACP adapter with redaction and approval gates."
-                          : "Run scoped checks, inspect HTTP flows, and verify proof-of-concept findings inside your allowlist."}
+                        Delegate scoped tasks to your local ACP adapter with redaction and approval
+                        gates.
                       </p>
                     </div>
 
                     {composerCard}
 
                     <div className="codex-starters">
-                      {starterChips.map((item) => (
+                      {ACP_STARTER_PROMPTS.map((item) => (
                         <button
                           key={item.label}
                           type="button"

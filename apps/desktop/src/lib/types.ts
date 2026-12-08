@@ -15,6 +15,7 @@ export type PaneKind =
   | "logger"
   | "sitemap"
   | "scans"
+  | "authz"
   | "poc"
   | "organizer"
   | "collaborator"
@@ -80,6 +81,7 @@ export type TrafficTool =
   | "discovery"
   | "import"
   | "agent"
+  | "authz"
   | "unknown";
 
 export interface TrafficExchangeItem {
