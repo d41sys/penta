@@ -946,6 +946,9 @@ pub struct WsRelayContext {
     /// `ws://` or `wss://` URL of the upgrade.
     pub url: String,
     pub request_headers_json: String,
+    /// False for connections the scope keeps out of history: frames are still rewritten and
+    /// intercepted, but neither the connection nor its frames are stored.
+    pub record: bool,
 }
 
 struct PumpState {
@@ -971,17 +974,20 @@ pub async fn relay_ws_connection<C, U>(
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    let connection_id = ctx
-        .store
-        .open_ws_connection(&NewWsConnection {
-            traffic_id: ctx.traffic_id,
-            url: ctx.url.clone(),
-            tool: TrafficTool::Proxy,
-            source_connection_id: None,
-            opened_ms: now_ms(),
-            request_headers_json: ctx.request_headers_json.clone(),
-        })
-        .ok();
+    let connection_id = if ctx.record {
+        ctx.store
+            .open_ws_connection(&NewWsConnection {
+                traffic_id: ctx.traffic_id,
+                url: ctx.url.clone(),
+                tool: TrafficTool::Proxy,
+                source_connection_id: None,
+                opened_ms: now_ms(),
+                request_headers_json: ctx.request_headers_json.clone(),
+            })
+            .ok()
+    } else {
+        None
+    };
     let owner = WsFrameOwner {
         connection_id,
         traffic_id: ctx.traffic_id,
@@ -1072,6 +1078,9 @@ where
 
 impl PumpState {
     fn record(&self, opcode: u8, payload: &[u8], edited: bool) {
+        if !self.ctx.record {
+            return;
+        }
         record_ws_frame(
             &self.ctx.store,
             &self.ctx.blobs,

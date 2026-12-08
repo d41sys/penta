@@ -697,7 +697,11 @@ async fn forward_http_request(
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
     // 2. Request-phase interactive intercept breakpoint
-    let intercept_in_scope = initial_policy.in_scope(&host_port);
+    // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
+    let intercept_in_scope = initial_policy.url_in_scope(&format!(
+        "{}://{host_port}{path_and_query}",
+        if upstream_tls { "https" } else { "http" }
+    ));
     match state
         .intercept
         .maybe_pause(
@@ -1253,7 +1257,7 @@ async fn forward_http_request(
     };
 
     // 6. Record live exchange into attached SuiteLogger (Proxy) and SiteMapTree
-    if state.pipeline.suite_logger.is_some() || state.pipeline.site_map.is_some() {
+    if record_this && (state.pipeline.suite_logger.is_some() || state.pipeline.site_map.is_some()) {
         let exchange = HttpExchange {
             id: recorded_traffic_id.map(|id| id.to_string()),
             timestamp_ms: ts_ms,
@@ -1462,35 +1466,23 @@ where
     let trailing = header_buf[header_end..].to_vec();
     if status_num == 101 {
         let on_upgrade = hyper::upgrade::on(req);
-        if !record_this {
-            tokio::spawn(async move {
-                let Ok(upgraded) = on_upgrade.await else {
-                    return;
-                };
-                let mut client = TokioIo::new(upgraded);
-                if client.write_all(&trailing).await.is_err() {
-                    return;
-                }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        } else {
-            let relay = WsRelayContext {
-                store: state.store.clone(),
-                blobs: state.blobs.clone(),
-                bus: state.bus.clone(),
-                control: state.ws.clone(),
-                traffic_id,
-                url: ws_url,
-                request_headers_json: serde_json::to_string(&req_headers_map)
-                    .unwrap_or_else(|_| "{}".to_string()),
+        let relay = WsRelayContext {
+            store: state.store.clone(),
+            blobs: state.blobs.clone(),
+            bus: state.bus.clone(),
+            control: state.ws.clone(),
+            traffic_id,
+            url: ws_url,
+            request_headers_json: serde_json::to_string(&req_headers_map)
+                .unwrap_or_else(|_| "{}".to_string()),
+            record: record_this,
+        };
+        tokio::spawn(async move {
+            let Ok(upgraded) = on_upgrade.await else {
+                return;
             };
-            tokio::spawn(async move {
-                let Ok(upgraded) = on_upgrade.await else {
-                    return;
-                };
-                relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay).await;
-            });
-        }
+            relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay).await;
+        });
     }
 
     resp_builder

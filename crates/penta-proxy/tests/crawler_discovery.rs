@@ -717,3 +717,46 @@ async fn stopped_control_halts_the_crawl_before_any_request() -> TestResult {
     let _ = shutdown.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_during_a_crawl_halts_it_at_the_next_page() -> TestResult {
+    const STOP_AFTER: usize = 3;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let control = Arc::new(penta_proxy::AttackControl::default());
+    let (counter, stopper) = (Arc::clone(&hits), Arc::clone(&control));
+    let (addr, shutdown) = spawn_http_server(move |req| {
+        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == STOP_AFTER {
+            stopper.stop();
+        }
+        let next = req
+            .uri()
+            .path()
+            .trim_start_matches("/p")
+            .parse::<usize>()
+            .unwrap_or(0)
+            + 1;
+        text_response(
+            StatusCode::OK,
+            "text/html",
+            format!("<a href=\"/p{next}\">next</a>"),
+        )
+    })
+    .await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let config = CrawlConfig {
+        respect_robots_txt: false,
+        parse_sitemap_xml: false,
+        max_depth: 50,
+        max_pages: 50,
+        ..CrawlConfig::default()
+    };
+    let options = penta_proxy::CrawlOptions::default().with_control(control);
+    let report =
+        penta_proxy::crawl_targets(&[format!("http://{addr}/p0")], &policy, &config, &options)
+            .await?;
+    assert_eq!(hits.load(Ordering::SeqCst), STOP_AFTER);
+    assert!(report.pages_crawled <= STOP_AFTER);
+    let _ = shutdown.send(());
+    Ok(())
+}
