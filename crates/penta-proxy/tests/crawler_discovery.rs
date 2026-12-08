@@ -690,3 +690,30 @@ fn fragment_route_extractor_handles_unclosed_template_interpolations_in_linear_t
         "extract_fragment_routes took {elapsed2:?} with trailing brace (expected < 200ms)"
     );
 }
+
+#[tokio::test]
+async fn stopped_control_halts_the_crawl_before_any_request() -> TestResult {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let (addr, shutdown) = spawn_http_server(move |_req| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        text_response(StatusCode::OK, "text/html", "<a href=\"/next\">next</a>")
+    })
+    .await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let config = CrawlConfig {
+        respect_robots_txt: false,
+        parse_sitemap_xml: false,
+        ..CrawlConfig::default()
+    };
+    let control = Arc::new(penta_proxy::AttackControl::default());
+    control.stop();
+    let options = penta_proxy::CrawlOptions::default().with_control(control);
+    let report =
+        penta_proxy::crawl_targets(&[format!("http://{addr}/")], &policy, &config, &options)
+            .await?;
+    assert_eq!(report.pages_crawled, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let _ = shutdown.send(());
+    Ok(())
+}

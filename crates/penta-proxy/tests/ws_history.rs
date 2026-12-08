@@ -345,3 +345,48 @@ fn invalid_rules_are_rejected_and_keep_the_previous_list() -> TestResult {
     assert_eq!(control.rewrite(WsDirection::ServerToClient, b"none"), None);
     Ok(())
 }
+
+#[tokio::test]
+async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
+    use penta_policy::{ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
+    use penta_proxy::{ProxyStartOptions, start_proxy_with_options};
+
+    let (echo_addr, mut seen) = spawn_echo_server().await?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let blob_dir = std::env::temp_dir().join(format!("penta-ws-excluded-{nanos}"));
+    let store = WorkspaceStore::open_in_memory()?;
+    let exclude_all_paths = ScopeRule::try_from(ScopeRuleSpec {
+        kind: ScopeRuleKind::Exclude,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "127.0.0.1".to_string(),
+        host_regex: false,
+        port: None,
+        path: "/".to_string(),
+    })?;
+    let proxy = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![echo_addr.to_string()], vec![], true)
+            .with_rules(vec![exclude_all_paths]),
+        store.clone(),
+        BlobStore::open(&blob_dir)?,
+        EventBus::new(),
+        "ws-excluded",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+
+    let mut client = WsClient::connect_via_proxy(proxy.addr, echo_addr).await?;
+    client.send(0x1, b"hello").await?;
+    assert_eq!(next_seen(&mut seen).await?, b"hello");
+    assert_eq!(client.recv().await?, b"hello");
+
+    assert!(store.list_ws_connections(10)?.is_empty());
+    assert!(store.list_traffic(10)?.is_empty());
+    proxy.shutdown();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+    Ok(())
+}

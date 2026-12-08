@@ -28,6 +28,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
+use crate::intruder::AttackControl;
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
 
 /// Default maximum link traversal depth from seed URLs.
@@ -179,6 +180,8 @@ pub struct CrawlOptions {
     pub identity_rules: Vec<AssessmentIdentity>,
     pub site_map: Option<Arc<Mutex<SiteMapTree>>>,
     pub suite_logger: Option<Arc<Mutex<SuiteLogger>>>,
+    /// Pause/stop control shared with the owning scan task; checked before each page.
+    pub control: Option<Arc<AttackControl>>,
 }
 
 impl CrawlOptions {
@@ -190,7 +193,14 @@ impl CrawlOptions {
             identity_rules: pipeline.identity_rules.clone(),
             site_map: pipeline.site_map.clone(),
             suite_logger: pipeline.suite_logger.clone(),
+            control: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_control(mut self, control: Arc<AttackControl>) -> Self {
+        self.control = Some(control);
+        self
     }
 
     #[must_use]
@@ -325,6 +335,12 @@ pub async fn crawl_targets(
     }
 
     while let Some((url, depth)) = state.pop_next() {
+        if let Some(control) = &options.control
+            && !control.proceed().await
+        {
+            state.truncated = true;
+            break;
+        }
         if state.pages_crawled >= cfg.max_pages {
             state.truncated = true;
             break;

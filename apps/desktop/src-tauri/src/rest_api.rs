@@ -97,6 +97,14 @@ pub(crate) struct ScopeDoc {
     pub allow_loopback_lab: bool,
 }
 
+/// Body of `PUT /v1/scope`: every field is optional and omitted ones keep their current value.
+#[derive(Debug, Deserialize)]
+struct ScopeUpdate {
+    allow: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+    allow_loopback_lab: Option<bool>,
+}
+
 /// What the API needs from the workspace; the desktop app and the tests provide one each.
 pub(crate) trait RestBackend: Send + Sync + 'static {
     fn store(&self) -> &WorkspaceStore;
@@ -398,11 +406,23 @@ async fn route<B: RestBackend>(
         ("GET", ["v1", "history"]) => history(request, backend.store()).await,
         ("GET", ["v1", "issues"]) => issues(backend.store()).await,
         ("GET", ["v1", "scope"]) => Response::ok(json!(backend.scope().await)),
-        ("PUT", ["v1", "scope"]) => match serde_json::from_slice::<ScopeDoc>(&request.body) {
-            Ok(scope) => match backend.set_scope(scope).await {
-                Ok(()) => Response::ok(json!(backend.scope().await)),
-                Err(err) => Response::error(400, err),
-            },
+        ("PUT", ["v1", "scope"]) => match serde_json::from_slice::<ScopeUpdate>(&request.body) {
+            Ok(update) => {
+                // Omitted fields keep their current value, so a script that only sends `allow`
+                // cannot silently switch off loopback-lab access or clear the deny list.
+                let current = backend.scope().await;
+                let scope = ScopeDoc {
+                    allow: update.allow.unwrap_or(current.allow),
+                    deny: update.deny.unwrap_or(current.deny),
+                    allow_loopback_lab: update
+                        .allow_loopback_lab
+                        .unwrap_or(current.allow_loopback_lab),
+                };
+                match backend.set_scope(scope).await {
+                    Ok(()) => Response::ok(json!(backend.scope().await)),
+                    Err(err) => Response::error(400, err),
+                }
+            }
             Err(err) => Response::error(400, format!("Invalid scope document: {err}")),
         },
         ("GET", ["v1", "scans"]) => Response::ok(backend.scans()),
@@ -824,6 +844,17 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(scope["allow"], json!(["new.test"]));
         assert_eq!(call(addr, "GET", "/v1/scope", Some(KEY), "").await.1, scope);
+        let (_, partial) = call(
+            addr,
+            "PUT",
+            "/v1/scope",
+            Some(KEY),
+            r#"{"allow":["b.test"]}"#,
+        )
+        .await;
+        assert_eq!(partial["allow"], json!(["b.test"]));
+        assert_eq!(partial["deny"], json!(["x.test"]));
+        assert_eq!(partial["allow_loopback_lab"], json!(true));
         assert_eq!(call(addr, "PUT", "/v1/scope", Some(KEY), "{").await.0, 400);
 
         let (status, created) = call(addr, "POST", "/v1/scans", Some(KEY), "{}").await;

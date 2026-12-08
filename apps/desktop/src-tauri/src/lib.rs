@@ -2488,7 +2488,8 @@ fn testing_browser_args(
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--proxy-server=http://{proxy_addr}"),
         // Chromium bypasses proxies for localhost unless told otherwise; local targets must be captured.
-        "--proxy-bypass-list=<-loopback>".to_string(),
+        // PoC pages are the exception: they are served by Penta itself, not part of the target.
+        format!("--proxy-bypass-list=<-loopback>;{}", poc_cmds::POC_HOST),
         format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
@@ -5751,7 +5752,6 @@ pub fn run() {
             extensibility_cmds::list_custom_check_results,
             extensibility_cmds::clear_custom_check_results,
             extensibility_cmds::list_check_hosts,
-            poc_cmds::host_poc_page,
             poc_cmds::open_poc_in_testing_browser,
             compute_text_diff_cmd,
             call_remote_mcp_tool_cmd,

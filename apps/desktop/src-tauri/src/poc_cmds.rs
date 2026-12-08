@@ -12,6 +12,13 @@ use tokio::sync::Mutex;
 
 use crate::DesktopState;
 
+/// PoC pages are served under this name, not `127.0.0.1`: browsers ignore ports when
+/// deciding whether two pages are the same site, so a PoC on the loopback IP would count as
+/// same-site with a loopback target and SameSite cookies would make CSRF look exploitable.
+/// Chromium resolves `*.localhost` to loopback itself; the testing browser bypasses the proxy
+/// for this host only.
+pub(crate) const POC_HOST: &str = "penta-poc.localhost";
+
 const MAX_PAGES: usize = 32;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
@@ -70,9 +77,8 @@ async fn ensure_server(host: &mut PocHost) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-/// Serve `html` from `http://127.0.0.1:<port>/poc/<id>` and return that URL.
-#[tauri::command]
-pub(crate) async fn host_poc_page(html: String) -> Result<String, String> {
+/// Serve `html` at `http://penta-poc.localhost:<port>/poc/<id>` and return that URL.
+async fn host_poc_page(html: String) -> Result<String, String> {
     if html.len() > MAX_PAGE_BYTES {
         return Err("PoC page is larger than 1 MiB".into());
     }
@@ -93,7 +99,7 @@ pub(crate) async fn host_poc_page(html: String) -> Result<String, String> {
         }
         pages.insert(id.clone(), html);
     }
-    Ok(format!("http://{addr}/poc/{id}"))
+    Ok(format!("http://{POC_HOST}:{}/poc/{id}", addr.port()))
 }
 
 /// Host `html` and open it in the proxied testing browser.

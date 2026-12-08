@@ -352,7 +352,9 @@ async fn run_task(
             respect_robots_txt: spec.crawl.respect_robots_txt,
             ..CrawlConfig::default()
         };
-        let options = CrawlOptions::default().with_pacer(Arc::new(pacer.clone()));
+        let options = CrawlOptions::default()
+            .with_pacer(Arc::new(pacer.clone()))
+            .with_control(Arc::clone(&control));
         match crawl_targets(&spec.seeds, &policy, &config, &options).await {
             Ok(report) => {
                 if spec.kind == ScanKind::CrawlAndAudit && !control.is_stopped() {

@@ -1421,54 +1421,76 @@ where
         }
     }
 
-    let traffic_id = state
-        .store
-        .record_traffic_with_fts(
-            &TrafficRecord {
-                id: 0,
-                timestamp_ms: now_ms(),
-                method: "GET".to_string(),
-                host: host_port.to_string(),
-                path: path_and_query.to_string(),
-                status_code: status_num,
-                request_blob_hash: None,
-                response_blob_hash: None,
-                request_headers_json: serde_json::to_string(&req_headers_map)
-                    .unwrap_or_else(|_| "{}".to_string()),
-                response_headers_json: serde_json::to_string(&resp_headers)
-                    .unwrap_or_else(|_| "{}".to_string()),
-                scheme,
-                tool: TrafficTool::Proxy,
-            },
-            "",
-            "websocket-upgrade",
-        )
-        .ok();
+    let ws_scheme = if scheme == TrafficScheme::Https {
+        "wss"
+    } else {
+        "ws"
+    };
+    let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
+    // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
+    // protocol scope rules decide whether this connection and its frames are recorded.
+    let record_this =
+        !state.passthrough_out_of_scope || state.scope_snapshot().url_in_scope(&ws_url);
+    let traffic_id = if record_this {
+        state
+            .store
+            .record_traffic_with_fts(
+                &TrafficRecord {
+                    id: 0,
+                    timestamp_ms: now_ms(),
+                    method: "GET".to_string(),
+                    host: host_port.to_string(),
+                    path: path_and_query.to_string(),
+                    status_code: status_num,
+                    request_blob_hash: None,
+                    response_blob_hash: None,
+                    request_headers_json: serde_json::to_string(&req_headers_map)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                    response_headers_json: serde_json::to_string(&resp_headers)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                    scheme,
+                    tool: TrafficTool::Proxy,
+                },
+                "",
+                "websocket-upgrade",
+            )
+            .ok()
+    } else {
+        None
+    };
 
     let trailing = header_buf[header_end..].to_vec();
     if status_num == 101 {
         let on_upgrade = hyper::upgrade::on(req);
-        let ws_scheme = if scheme == TrafficScheme::Https {
-            "wss"
+        if !record_this {
+            tokio::spawn(async move {
+                let Ok(upgraded) = on_upgrade.await else {
+                    return;
+                };
+                let mut client = TokioIo::new(upgraded);
+                if client.write_all(&trailing).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
         } else {
-            "ws"
-        };
-        let relay = WsRelayContext {
-            store: state.store.clone(),
-            blobs: state.blobs.clone(),
-            bus: state.bus.clone(),
-            control: state.ws.clone(),
-            traffic_id,
-            url: format!("{ws_scheme}://{host_port}{path_and_query}"),
-            request_headers_json: serde_json::to_string(&req_headers_map)
-                .unwrap_or_else(|_| "{}".to_string()),
-        };
-        tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else {
-                return;
+            let relay = WsRelayContext {
+                store: state.store.clone(),
+                blobs: state.blobs.clone(),
+                bus: state.bus.clone(),
+                control: state.ws.clone(),
+                traffic_id,
+                url: ws_url,
+                request_headers_json: serde_json::to_string(&req_headers_map)
+                    .unwrap_or_else(|_| "{}".to_string()),
             };
-            relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay).await;
-        });
+            tokio::spawn(async move {
+                let Ok(upgraded) = on_upgrade.await else {
+                    return;
+                };
+                relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay).await;
+            });
+        }
     }
 
     resp_builder
