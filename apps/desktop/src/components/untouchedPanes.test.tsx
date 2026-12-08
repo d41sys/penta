@@ -22,7 +22,7 @@ import { applyIntruderPayload, clampMaxRequests, IntruderPane } from "./Intruder
 import { MentorPane } from "./MentorPane";
 import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
-import { TrafficPane } from "./TrafficPane";
+import { HistoryPane } from "./traffic/HistoryPane";
 
 describe("DecoderPane security & encoding invariants", () => {
   it("throws clear errors on odd-length or non-hex input in hexDecode", () => {
@@ -194,7 +194,7 @@ describe("Untouched workbench panes SSR rendering", () => {
     apiKey: "",
   };
 
-  it("renders Dashboard, Decoder, Intruder, Comparer, DocsNotes, Settings, Mentor, SideQuestionDrawer, and TrafficPane cleanly", () => {
+  it("renders Dashboard, Decoder, Intruder, Comparer, DocsNotes, Settings, Mentor, SideQuestionDrawer, and HistoryPane cleanly", () => {
     expect(renderToStaticMarkup(<DashboardPane />)).toContain("LLM Tokens");
     expect(renderToStaticMarkup(<DecoderPane />)).toContain("Transform Pipeline");
     expect(
@@ -270,29 +270,7 @@ describe("Untouched workbench panes SSR rendering", () => {
       ),
     ).toContain("Side Question");
     expect(
-      renderToStaticMarkup(
-        <TrafficPane
-          section="history"
-          exchanges={[]}
-          pendingIntercepts={[]}
-          rewriteRules={[]}
-          wsFrames={[]}
-          interceptEnabled={false}
-          isTabActive
-          proxyAddr={null}
-          openingBrowser={false}
-          onOpenBrowser={() => {}}
-          defaultTargetUrl="http://127.0.0.1:3000"
-          spinnerStyle="orbit"
-          repeaterSeed={null}
-          onConsumeRepeaterSeed={() => {}}
-          onToggleIntercept={() => {}}
-          onResolveIntercept={() => {}}
-          onUpsertRewriteRule={() => {}}
-          onDeleteRewriteRule={() => {}}
-          onRefreshTraffic={() => {}}
-        />,
-      ),
+      renderToStaticMarkup(<HistoryPane exchanges={[]} isTabActive onRefreshTraffic={() => {}} />),
     ).toContain("No HTTP traffic captured yet");
   });
 });

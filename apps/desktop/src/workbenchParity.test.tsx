@@ -11,11 +11,15 @@ import {
 import { isFailedAlertDelivery, SettingsPane } from "./components/SettingsPane";
 import {
   ANNOTATION_COLORS,
+  HistoryPane,
+  normalizeAnnotationColor,
+} from "./components/traffic/HistoryPane";
+import { InterceptPane } from "./components/traffic/InterceptPane";
+import { RepeaterPane } from "./components/traffic/RepeaterPane";
+import {
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
-  normalizeAnnotationColor,
-  TrafficPane,
-} from "./components/TrafficPane";
+} from "./components/traffic/trafficShared";
 import { DEFAULT_APPEARANCE } from "./lib/appearance";
 import { getI18nDictionary, getSupportedI18nKeys, I18N_KEYS, tr } from "./lib/i18n";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
@@ -395,7 +399,7 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
   });
 });
 
-describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Purge Host (#45, #48, #51, #53, #60)", () => {
+describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / Purge Host (#45, #48, #51, #53, #60)", () => {
   const baseProps = {
     exchanges: LAB_SAMPLE_TRAFFIC,
     pendingIntercepts: [],
@@ -441,7 +445,7 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
   });
 
   it("renders Repeater Copy as Code, Send to Decoder, and Send to Comparer controls", () => {
-    const html = renderToStaticMarkup(<TrafficPane {...baseProps} section="repeater" />);
+    const html = renderToStaticMarkup(<RepeaterPane {...baseProps} />);
     expect(html).toContain('aria-label="Repeater code language"');
     expect(html).toContain('aria-label="Raw HTTP request"');
     expect(html).toContain("GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n");
@@ -469,7 +473,7 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
       },
     });
     try {
-      const html = renderToStaticMarkup(<TrafficPane {...baseProps} section="repeater" />);
+      const html = renderToStaticMarkup(<RepeaterPane {...baseProps} />);
       expect(html).toContain("Saved draft");
       expect(html).toContain('value="https://example.com:8443"');
       expect(html).toContain(
@@ -482,9 +486,8 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
 
   it("shows complete editable request and response messages in the intercept queue", () => {
     const html = renderToStaticMarkup(
-      <TrafficPane
+      <InterceptPane
         {...baseProps}
-        section="intercept"
         pendingIntercepts={[
           {
             id: 1,
@@ -528,16 +531,14 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
     expect(normalizeAnnotationColor("danger")).toBe("danger");
     expect(normalizeAnnotationColor("unknown")).toBe("accent");
 
-    const historyHtml = renderToStaticMarkup(<TrafficPane {...baseProps} section="history" />);
+    const historyHtml = renderToStaticMarkup(<HistoryPane {...baseProps} />);
     expect(historyHtml).toContain('aria-label="Color tag"');
     expect(historyHtml).toContain("Save tag");
     expect(historyHtml).toContain('aria-label="Host to purge (e.g. 127.0.0.1:3000)"');
     expect(historyHtml).toContain("Purge Host");
     expect(historyHtml).toContain("Purge All");
 
-    const viHistoryHtml = renderToStaticMarkup(
-      <TrafficPane {...baseProps} section="history" locale="vi" />,
-    );
+    const viHistoryHtml = renderToStaticMarkup(<HistoryPane {...baseProps} locale="vi" />);
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeHost"));
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeAll"));
     expect(viHistoryHtml).toContain(tr("vi", "traffic.colorTag"));

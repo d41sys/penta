@@ -43,7 +43,9 @@ import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
 import { SettingsPane } from "./components/SettingsPane";
 import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
-import { TrafficPane } from "./components/TrafficPane";
+import { HistoryPane } from "./components/traffic/HistoryPane";
+import { InterceptPane } from "./components/traffic/InterceptPane";
+import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import { WorkflowPane } from "./components/WorkflowPane";
 import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
 import {
@@ -1192,13 +1194,16 @@ export function App() {
       case "terminal":
         return <TerminalPane sessionId={pane.id} activeTab={isTabActive} focused={focused} />;
       case "history":
-      case "intercept":
-      case "repeater":
         return (
-          <TrafficPane
-            section={pane.kind}
+          <HistoryPane
             isTabActive={isTabActive}
             exchanges={exchanges}
+            onRefreshTraffic={() => void refreshLiveWorkspace()}
+          />
+        );
+      case "intercept":
+        return (
+          <InterceptPane
             pendingIntercepts={pendingIntercepts}
             rewriteRules={rewriteRules}
             wsFrames={wsFrames}
@@ -1206,14 +1211,21 @@ export function App() {
             proxyAddr={proxyAddr}
             openingBrowser={openingBrowser}
             onOpenBrowser={() => void handleOpenBrowser()}
-            defaultTargetUrl={defaultTargetUrl}
             spinnerStyle={appearance.spinnerStyle}
-            repeaterSeed={repeaterSeed}
-            onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
             onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
             onResolveIntercept={handleResolveIntercept}
             onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
             onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
+          />
+        );
+      case "repeater":
+        return (
+          <RepeaterPane
+            exchanges={exchanges}
+            defaultTargetUrl={defaultTargetUrl}
+            spinnerStyle={appearance.spinnerStyle}
+            repeaterSeed={repeaterSeed}
+            onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
             onRefreshTraffic={() => void refreshLiveWorkspace()}
           />
         );

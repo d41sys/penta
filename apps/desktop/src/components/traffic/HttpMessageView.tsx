@@ -1,0 +1,192 @@
+import type { UiLocale } from "../../lib/appearance";
+import { tr } from "../../lib/i18n";
+import type { MessageSelection } from "../../lib/messageActions";
+import { CodeViewer, parseRawHttp } from "../CodeViewer";
+import { useMessageActions } from "../MessageContextMenu";
+
+export type InspectorMode = "pretty" | "headers" | "raw" | "hex";
+
+export const MAX_HEX_DUMP_BYTES = 16_384;
+
+export interface HexDumpLine {
+  offset: string;
+  hex: string;
+  ascii: string;
+}
+
+export interface HexDumpResult {
+  lines: HexDumpLine[];
+  totalBytes: number;
+  displayedBytes: number;
+  truncated: boolean;
+}
+
+export function formatHexDump(input: string, maxBytes: number = MAX_HEX_DUMP_BYTES): HexDumpResult {
+  const bytes = new TextEncoder().encode(input);
+  const clampedMax = Number.isFinite(maxBytes)
+    ? Math.min(MAX_HEX_DUMP_BYTES, Math.max(1, Math.floor(maxBytes)))
+    : MAX_HEX_DUMP_BYTES;
+  const totalBytes = bytes.length;
+  const displayedBytes = Math.min(totalBytes, clampedMax);
+  const truncated = totalBytes > displayedBytes;
+  const lines: HexDumpLine[] = [];
+
+  for (let rowOffset = 0; rowOffset < displayedBytes; rowOffset += 16) {
+    const leftHex: string[] = [];
+    const rightHex: string[] = [];
+    let ascii = "";
+
+    for (let i = 0; i < 16; i += 1) {
+      const idx = rowOffset + i;
+      if (idx < displayedBytes) {
+        const byte = bytes[idx] ?? 0;
+        const hexByte = byte.toString(16).padStart(2, "0");
+        if (i < 8) {
+          leftHex.push(hexByte);
+        } else {
+          rightHex.push(hexByte);
+        }
+        ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+      } else if (i < 8) {
+        leftHex.push("  ");
+      } else {
+        rightHex.push("  ");
+      }
+    }
+
+    lines.push({
+      offset: rowOffset.toString(16).padStart(8, "0"),
+      hex: `${leftHex.join(" ")}  ${rightHex.join(" ")}`,
+      ascii,
+    });
+  }
+
+  return { lines, totalBytes, displayedBytes, truncated };
+}
+
+export function HttpMessageView({
+  selection,
+  ...props
+}: Parameters<typeof HttpMessageContent>[0] & { selection?: MessageSelection }) {
+  const { bind } = useMessageActions();
+  return selection && props.raw ? (
+    <section
+      className="wb-pane"
+      style={{ flex: 1 }}
+      aria-label={`HTTP ${selection.side} message`}
+      tabIndex={-1}
+      {...bind(selection)}
+    >
+      <HttpMessageContent {...props} />
+    </section>
+  ) : (
+    <HttpMessageContent {...props} />
+  );
+}
+
+function HttpMessageContent({
+  raw,
+  mode,
+  emptyText,
+  locale = "en",
+}: {
+  raw: string | null | undefined;
+  mode: InspectorMode;
+  emptyText: string;
+  locale?: UiLocale;
+}) {
+  if (!raw) {
+    return (
+      <div className="wb-empty">
+        <span>{emptyText}</span>
+      </div>
+    );
+  }
+  if (mode === "hex") {
+    const dump = formatHexDump(raw, MAX_HEX_DUMP_BYTES);
+    return (
+      <section
+        aria-label={tr(locale, "traffic.hexAriaLabel")}
+        className="wb-scroll"
+        style={{ padding: "var(--space-sm) var(--space-md)" }}
+      >
+        {dump.truncated && (
+          <div
+            role="status"
+            style={{
+              marginBottom: "var(--space-xs)",
+              padding: "6px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-subtle)",
+              background: "var(--surface-2)",
+              fontSize: "var(--text-xs)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            {tr(locale, "traffic.hexTruncated")} ({dump.displayedBytes} / {dump.totalBytes}{" "}
+            {tr(locale, "traffic.hexBytes")})
+          </div>
+        )}
+        <pre
+          className="mono"
+          style={{
+            margin: 0,
+            fontSize: "var(--text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre",
+            overflowX: "auto",
+          }}
+        >
+          <code>
+            {dump.lines.map((line) => `${line.offset}  ${line.hex}  |${line.ascii}|`).join("\n")}
+          </code>
+        </pre>
+      </section>
+    );
+  }
+  if (mode === "headers") {
+    const parsed = parseRawHttp(raw);
+    const seenHeaderCounts = new Map<string, number>();
+    const keyedHeaders = parsed.headers.map(([k, v]) => {
+      const count = (seenHeaderCounts.get(k) ?? 0) + 1;
+      seenHeaderCounts.set(k, count);
+      return { key: `${k}#${count}`, name: k, value: v };
+    });
+    return (
+      <div className="wb-scroll">
+        <table className="wb-table">
+          <thead>
+            <tr>
+              <th style={{ width: "36%" }}>Header</th>
+              <th>Value</th>
+            </tr>
+          </thead>
+          <tbody>
+            {parsed.startLine && (
+              <tr>
+                <td className="mono syn-kw">Start line</td>
+                <td className="mono">{parsed.startLine}</td>
+              </tr>
+            )}
+            {keyedHeaders.map((h) => (
+              <tr key={h.key}>
+                <td className="mono syn-key">{h.name}</td>
+                <td className="mono" style={{ wordBreak: "break-all" }}>
+                  {h.value}
+                </td>
+              </tr>
+            ))}
+            {parsed.headers.length === 0 && (
+              <tr>
+                <td colSpan={2} style={{ color: "var(--ink-muted)" }}>
+                  No headers parsed.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  return <CodeViewer code={raw} language={mode === "pretty" ? "http" : "plain"} flush />;
+}
