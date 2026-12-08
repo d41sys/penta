@@ -3,11 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ApprovalModal, extractSafeCommandPrefix } from "./components/ApprovalModal";
 import { buildSideBySideRows, ComparerPane, previewDiff } from "./components/ComparerPane";
 import { DocsNotesPane } from "./components/DocsNotesPane";
-import {
-  applyIntruderPayloadsForMode,
-  INTRUDER_MODES,
-  IntruderPane,
-} from "./components/IntruderPane";
+import { INTRUDER_MODES, IntruderPane } from "./components/IntruderPane";
 import { isFailedAlertDelivery, SettingsPane } from "./components/SettingsPane";
 import {
   ANNOTATION_COLORS,
@@ -246,25 +242,6 @@ describe("IntruderPane 4 Burp attack modes (#46)", () => {
     );
     expect(viHtml).toContain(tr("vi", "intruder.run"));
     expect(viHtml).toContain(tr("vi", "intruder.mode.battering_ram.desc"));
-  });
-
-  it("substitutes markers accurately for each attack mode", () => {
-    const tpl = "http://127.0.0.1:3000/api/§a§/items/§b§";
-    expect(applyIntruderPayloadsForMode(tpl, ["42"], "sniper", 0)).toBe(
-      "http://127.0.0.1:3000/api/42/items/b",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["42"], "sniper", 1)).toBe(
-      "http://127.0.0.1:3000/api/a/items/42",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["99"], "battering_ram")).toBe(
-      "http://127.0.0.1:3000/api/99/items/99",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["alice", "102"], "pitchfork")).toBe(
-      "http://127.0.0.1:3000/api/alice/items/102",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["admin", "999"], "cluster_bomb")).toBe(
-      "http://127.0.0.1:3000/api/admin/items/999",
-    );
   });
 });
 

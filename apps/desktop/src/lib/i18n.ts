@@ -68,7 +68,6 @@ const EN_DICT = {
 
   // Intruder pane
   "intruder.run": "Run Intruder",
-  "intruder.running": "Running...",
   "intruder.modeLabel": "Intruder attack mode",
   "intruder.mode.sniper": "Sniper",
   "intruder.mode.battering_ram": "Battering Ram",
@@ -82,8 +81,6 @@ const EN_DICT = {
     "Zips parallel payload lists in lockstep across multiple §marker§ positions (index i for all markers).",
   "intruder.mode.cluster_bomb.desc":
     "Computes the Cartesian product across payload lists for multi-parameter combinations (capped by max requests).",
-  "intruder.payloadsHint": "Payloads (one per line, replaces §marker§)",
-  "intruder.bodyTemplateHint": "Optional body template (scope & Noise Governor enforced)",
   "intruder.emptyTitle": "Scope-gated batch replay ready",
   "intruder.emptyDesc":
     "Wrap target positions in §markers§ and run authorized Sniper, Battering Ram, Pitchfork, or Cluster Bomb sweeps paced by the Noise Governor.",
@@ -324,7 +321,6 @@ const VI_DICT: Record<I18nKey, string> = {
 
   // Intruder pane
   "intruder.run": "Chạy Intruder",
-  "intruder.running": "Đang chạy...",
   "intruder.modeLabel": "Chế độ tấn công Intruder",
   "intruder.mode.sniper": "Sniper",
   "intruder.mode.battering_ram": "Battering Ram",
@@ -338,8 +334,6 @@ const VI_DICT: Record<I18nKey, string> = {
     "Ghép song song các danh sách payload theo chỉ số tương ứng cho nhiều vị trí §marker§.",
   "intruder.mode.cluster_bomb.desc":
     "Tổ hợp tích Descartes giữa các danh sách payload cho nhiều tham số (giới hạn bởi số yêu cầu tối đa).",
-  "intruder.payloadsHint": "Payload (mỗi dòng một giá trị, thay thế §marker§)",
-  "intruder.bodyTemplateHint": "Mẫu body tùy chọn (áp dụng Phạm vi & Bộ điều tiết nhiễu)",
   "intruder.emptyTitle": "Sẵn sàng gửi hàng loạt theo phạm vi",
   "intruder.emptyDesc":
     "Đánh dấu vị trí bằng §marker§ và chạy Sniper, Battering Ram, Pitchfork hoặc Cluster Bomb được kiểm soát bởi Bộ điều tiết nhiễu.",

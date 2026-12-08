@@ -18,7 +18,7 @@ import {
   runBrowserPreviewStep,
 } from "./DecoderPane";
 import { DocsNotesPane } from "./DocsNotesPane";
-import { applyIntruderPayload, clampMaxRequests, IntruderPane } from "./IntruderPane";
+import { IntruderPane } from "./IntruderPane";
 import { MentorPane } from "./MentorPane";
 import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
@@ -66,27 +66,6 @@ describe("DecoderPane security & encoding invariants", () => {
 
     const report = analyzePreviewEntropy(["\u007f\u007f\u007f\u007f"]);
     expect(report.monobit_ones_ratio).toBe(0.875);
-  });
-});
-
-describe("IntruderPane bounds & payload substitution", () => {
-  it("clamps maxRequests to integer [1, 200] and rejects NaN/overflow/negative/float", () => {
-    expect(clampMaxRequests(25)).toBe(25);
-    expect(clampMaxRequests("100")).toBe(100);
-    expect(clampMaxRequests(0)).toBe(1);
-    expect(clampMaxRequests(-42)).toBe(1);
-    expect(clampMaxRequests(12.9)).toBe(12);
-    expect(clampMaxRequests(500)).toBe(200);
-    expect(clampMaxRequests(Number.MAX_SAFE_INTEGER)).toBe(200);
-    expect(clampMaxRequests(Number.NaN)).toBe(25);
-    expect(clampMaxRequests(Number.POSITIVE_INFINITY)).toBe(25);
-    expect(clampMaxRequests("")).toBe(25);
-  });
-
-  it("substitutes payloads literally without interpreting $& or $$ replacement patterns", () => {
-    expect(applyIntruderPayload("http://127.0.0.1:3000/api/§id§", "$&$$$`$'")).toBe(
-      "http://127.0.0.1:3000/api/$&$$$`$'",
-    );
   });
 });
 

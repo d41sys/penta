@@ -48,15 +48,16 @@ use penta_policy::{
     validate_upstream_proxy_url,
 };
 use penta_proxy::{
-    ApiImportResult, AssetEnrichmentResult, AuthMacroOutcome, DecoderPipelineResult, DecoderStep,
-    DiffResult, EntropyReport, InterceptResolution, IntruderConfig, IntruderRunResult,
-    JwtInspectionResult, PendingIntercept, ProxyConfig, ProxyStartOptions, ReplayRequest,
-    ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher, RunningProxy,
-    RunningSocks5Proxy, SnippetLang, TemplateEvalResult, WorkspaceCa, analyze_token_samples,
-    builtin_intruder_presets, compute_text_diff, decode_body_for_text, diff_role_replay,
-    dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template,
-    execute_auth_macro, generate_request_snippet, import_api_schema, inspect_jwt,
-    parse_yaml_template, replay_request, run_decoder_pipeline, run_intruder_batch,
+    ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
+    DecoderPipelineResult, DecoderStep, DiffResult, EntropyReport, InterceptResolution,
+    IntruderAttack, IntruderPreview, IntruderRow, IntruderRunResult, JwtInspectionResult,
+    PendingIntercept, ProxyConfig, ProxyStartOptions, ReplayRequest, ReplayResponse, RewriteRule,
+    RoleDiffResult, RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang,
+    TemplateEvalResult, WorkspaceCa, analyze_token_samples, builtin_intruder_presets,
+    compute_text_diff, decode_body_for_text, diff_role_replay, dispatch_alert_channel,
+    dispatch_matching_alerts, enrich_asset_target, evaluate_yaml_template, execute_auth_macro,
+    generate_request_snippet, import_api_schema, inspect_jwt, parse_yaml_template,
+    preview_intruder_attack, replay_request, run_decoder_pipeline, run_intruder_attack,
     sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy_with_options,
     start_socks5_proxy,
 };
@@ -1635,6 +1636,60 @@ struct DesktopState {
     llm_breakers: BreakerRegistry,
     pacer: Mutex<EgressPacer>,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
+    intruder_attacks: std::sync::Mutex<BTreeMap<u64, IntruderAttackEntry>>,
+    next_attack_id: std::sync::atomic::AtomicU64,
+}
+
+/// Most recent attacks kept for re-opened Intruder tabs; older finished ones are dropped.
+const MAX_RETAINED_ATTACKS: usize = 16;
+
+#[derive(Debug)]
+struct IntruderAttackEntry {
+    control: Arc<AttackControl>,
+    rows: Arc<std::sync::Mutex<Vec<IntruderRow>>>,
+    result: Option<IntruderRunResult>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntruderAttackStatus {
+    Running,
+    Paused,
+    Stopped,
+    Finished,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IntruderAttackSnapshot {
+    pub attack_id: u64,
+    pub status: IntruderAttackStatus,
+    pub rows: Vec<IntruderRow>,
+    pub total_sent: usize,
+}
+
+/// `penta://intruder` payload: one completed row, or the attack's end.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IntruderAttackEvent {
+    Row {
+        attack_id: u64,
+        row: IntruderRow,
+    },
+    Finished {
+        attack_id: u64,
+        total_sent: usize,
+        stopped: bool,
+    },
+}
+
+fn attack_status(entry: &IntruderAttackEntry) -> IntruderAttackStatus {
+    match &entry.result {
+        Some(result) if result.stopped => IntruderAttackStatus::Stopped,
+        Some(_) => IntruderAttackStatus::Finished,
+        None if entry.control.is_stopped() => IntruderAttackStatus::Stopped,
+        None if entry.control.is_paused() => IntruderAttackStatus::Paused,
+        None => IntruderAttackStatus::Running,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4621,21 +4676,147 @@ fn list_intruder_presets_cmd() -> BTreeMap<String, Vec<String>> {
 }
 
 #[tauri::command]
-async fn run_intruder_cmd(
+fn preview_intruder_attack_cmd(attack: IntruderAttack) -> IntruderPreview {
+    preview_intruder_attack(&attack)
+}
+
+/// Start an attack in the background; rows stream as `penta://intruder` events.
+#[tauri::command]
+async fn start_intruder_attack(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
-    config: IntruderConfig,
-) -> Result<IntruderRunResult, String> {
-    let policy = state.scope.lock().await.clone();
-    let pacer = state.pacer.lock().await.clone();
-    Ok(run_intruder_batch(
-        &config,
-        &policy,
-        &pacer,
-        &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
-    )
-    .await)
+    attack: IntruderAttack,
+) -> Result<u64, String> {
+    let state = state.inner().clone();
+    let attack_id = state
+        .next_attack_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let control = Arc::new(AttackControl::default());
+    let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let mut attacks = state
+            .intruder_attacks
+            .lock()
+            .map_err(|_| "intruder registry poisoned".to_string())?;
+        while attacks.len() >= MAX_RETAINED_ATTACKS {
+            let Some(oldest) = attacks
+                .iter()
+                .find(|(_, entry)| entry.result.is_some())
+                .map(|(id, _)| *id)
+            else {
+                return Err(format!(
+                    "{MAX_RETAINED_ATTACKS} attacks are still running; stop one first"
+                ));
+            };
+            attacks.remove(&oldest);
+        }
+        attacks.insert(
+            attack_id,
+            IntruderAttackEntry {
+                control: Arc::clone(&control),
+                rows: Arc::clone(&rows),
+                result: None,
+            },
+        );
+    }
+    tauri::async_runtime::spawn(async move {
+        let policy = state.scope.lock().await.clone();
+        let pacer = state.pacer.lock().await.clone();
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        let result = run_intruder_attack(&attack, ctx, &control, |row| {
+            if let Ok(mut live) = rows.lock() {
+                live.push(row.clone());
+            }
+            let _ = app.emit(
+                "penta://intruder",
+                IntruderAttackEvent::Row {
+                    attack_id,
+                    row: row.clone(),
+                },
+            );
+        })
+        .await;
+        let finished = IntruderAttackEvent::Finished {
+            attack_id,
+            total_sent: result.total_sent,
+            stopped: result.stopped,
+        };
+        if let Ok(mut attacks) = state.intruder_attacks.lock()
+            && let Some(entry) = attacks.get_mut(&attack_id)
+        {
+            entry.result = Some(result);
+        }
+        let _ = app.emit("penta://intruder", finished);
+    });
+    Ok(attack_id)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntruderControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[tauri::command]
+fn control_intruder_attack(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    attack_id: u64,
+    action: IntruderControlAction,
+) -> Result<IntruderAttackStatus, String> {
+    let attacks = state
+        .intruder_attacks
+        .lock()
+        .map_err(|_| "intruder registry poisoned".to_string())?;
+    let entry = attacks
+        .get(&attack_id)
+        .ok_or_else(|| format!("no attack {attack_id}"))?;
+    match action {
+        IntruderControlAction::Pause => entry.control.pause(),
+        IntruderControlAction::Resume => entry.control.resume(),
+        IntruderControlAction::Stop => entry.control.stop(),
+    }
+    Ok(attack_status(entry))
+}
+
+#[tauri::command]
+fn get_intruder_attack(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    attack_id: u64,
+) -> Result<Option<IntruderAttackSnapshot>, String> {
+    let attacks = state
+        .intruder_attacks
+        .lock()
+        .map_err(|_| "intruder registry poisoned".to_string())?;
+    Ok(attacks.get(&attack_id).map(|entry| {
+        let (mut rows, total_sent) = match &entry.result {
+            Some(result) => (result.rows.clone(), result.total_sent),
+            None => {
+                let rows = entry
+                    .rows
+                    .lock()
+                    .map(|rows| rows.clone())
+                    .unwrap_or_default();
+                let sent = rows.iter().filter(|r| r.status_code.is_some()).count();
+                (rows, sent)
+            }
+        };
+        rows.sort_by_key(|row| row.index);
+        IntruderAttackSnapshot {
+            attack_id,
+            status: attack_status(entry),
+            rows,
+            total_sent,
+        }
+    }))
 }
 
 #[tauri::command]
@@ -5556,6 +5737,8 @@ pub fn run() {
         llm_breakers,
         pacer: Mutex::new(EgressPacer::from_profile(init_noise)),
         pty_sessions: Mutex::new(BTreeMap::new()),
+        intruder_attacks: std::sync::Mutex::new(BTreeMap::new()),
+        next_attack_id: std::sync::atomic::AtomicU64::new(0),
     });
 
     let _ = tauri::Builder::default()
@@ -5679,7 +5862,10 @@ pub fn run() {
             run_decoder_pipeline_cmd,
             inspect_jwt_cmd,
             list_intruder_presets_cmd,
-            run_intruder_cmd,
+            preview_intruder_attack_cmd,
+            start_intruder_attack,
+            control_intruder_attack,
+            get_intruder_attack,
             compute_text_diff_cmd,
             call_remote_mcp_tool_cmd,
             get_workspace_analytics_cmd,

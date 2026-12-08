@@ -18,6 +18,7 @@ pub mod intercept;
 pub mod intruder;
 pub mod oast;
 pub mod passive;
+pub mod payloads;
 pub mod race;
 pub mod replay;
 pub mod rewrite;
@@ -115,8 +116,10 @@ pub use intercept::{
     InterceptResolution, PendingIntercept,
 };
 pub use intruder::{
-    IntruderConfig, IntruderMode, IntruderRow, IntruderRunResult, MAX_INTRUDER_REQUESTS,
-    builtin_intruder_presets, expand_intruder_requests, run_intruder_batch,
+    AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
+    IntruderMode, IntruderPreview, IntruderRow, IntruderRunResult, MAX_INTRUDER_CONCURRENCY,
+    MAX_INTRUDER_REQUESTS, ResourcePool, builtin_intruder_presets, expand_intruder_requests,
+    preview_intruder_attack, run_intruder_attack, run_intruder_batch,
 };
 pub use oast::{
     RunningOastCatcher, start_loopback_oast_catcher, start_loopback_oast_catcher_with_honeytokens,

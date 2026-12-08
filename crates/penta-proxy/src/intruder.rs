@@ -5,18 +5,30 @@
 //! every generated request and flags anomalous responses by status or body-length delta.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use hyper::header::{HeaderName, HeaderValue};
 use penta_core::{BlobStore, EventBus, WorkspaceStore};
 use penta_policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Notify;
 use url::Url;
 
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::payloads::{PayloadSet, build_payloads};
+use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use crate::suite::ToolSource;
 
-pub const MAX_INTRUDER_REQUESTS: usize = 200;
+/// Hard ceiling on requests one attack may generate.
+pub const MAX_INTRUDER_REQUESTS: usize = 10_000;
+/// Hard ceiling on parallel in-flight requests for one attack.
+pub const MAX_INTRUDER_CONCURRENCY: usize = 32;
+const MAX_EXTRACT_CHARS: usize = 200;
+const MAX_THROTTLE_DELAY_MS: u64 = 10_000;
 
 const MAX_AUTO_MARK_BYTES: usize = 64 * 1024;
 const MAX_AUTO_MARK_FIELDS: usize = 64;
@@ -49,6 +61,7 @@ pub struct IntruderConfig {
     pub body_template: String,
     pub mode: IntruderMode,
     /// One payload list per marker position (Sniper uses list 0 across each marker in turn).
+    #[serde(default)]
     pub payload_lists: Vec<Vec<String>>,
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
@@ -60,6 +73,7 @@ fn default_max_requests() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntruderRow {
+    /// 1-based request number; 0 is the unmodified baseline request.
     pub index: usize,
     pub payloads: Vec<String>,
     pub url: String,
@@ -69,6 +83,34 @@ pub struct IntruderRow {
     pub traffic_id: Option<i64>,
     pub anomaly: bool,
     pub error: Option<String>,
+    /// One flag per grep match term, in configuration order.
+    #[serde(default)]
+    pub matches: Vec<bool>,
+    /// One value per grep extract rule, in configuration order (empty when absent).
+    #[serde(default)]
+    pub extracts: Vec<String>,
+    /// Whether any of this row's payloads appear in the response.
+    #[serde(default)]
+    pub reflected: bool,
+}
+
+impl IntruderRow {
+    fn failed(index: usize, payloads: Vec<String>, url: String, reason: String) -> Self {
+        Self {
+            index,
+            payloads,
+            url,
+            status_code: None,
+            response_bytes: 0,
+            duration_ms: 0,
+            traffic_id: None,
+            anomaly: true,
+            error: Some(reason),
+            matches: Vec::new(),
+            extracts: Vec::new(),
+            reflected: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +119,168 @@ pub struct IntruderRunResult {
     pub baseline_status: Option<u16>,
     pub baseline_bytes: usize,
     pub rows: Vec<IntruderRow>,
+    /// The operator stopped the attack before every request was sent.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+/// Response checks applied to every attack result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrepSettings {
+    /// Terms flagged per row (one result column each).
+    #[serde(default)]
+    pub match_terms: Vec<String>,
+    #[serde(default)]
+    pub match_regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Search response headers as well as the body.
+    #[serde(default)]
+    pub include_headers: bool,
+    /// Pause the attack when a row matches any term.
+    #[serde(default)]
+    pub pause_on_match: bool,
+    #[serde(default)]
+    pub extract: Vec<ExtractRule>,
+    /// Flag rows whose payload is reflected in the response.
+    #[serde(default)]
+    pub flag_reflected: bool,
+}
+
+/// Regex whose first capture group (or whole match) becomes a result column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractRule {
+    pub name: String,
+    pub pattern: String,
+}
+
+/// Per-attack pacing, layered on top of the workspace egress pacer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcePool {
+    #[serde(default = "one_worker")]
+    pub concurrency: usize,
+    /// Fixed wait before each request.
+    #[serde(default)]
+    pub delay_ms: u64,
+    /// Extra random wait in `0..=jitter_ms` before each request.
+    #[serde(default)]
+    pub jitter_ms: u64,
+    /// Network-error retries per request.
+    #[serde(default)]
+    pub retries: u8,
+    /// Statuses that double the wait between requests (up to 10 s) until they stop.
+    #[serde(default)]
+    pub throttle_statuses: Vec<u16>,
+}
+
+fn one_worker() -> usize {
+    1
+}
+
+impl Default for ResourcePool {
+    fn default() -> Self {
+        Self {
+            concurrency: 1,
+            delay_ms: 0,
+            jitter_ms: 0,
+            retries: 0,
+            throttle_statuses: Vec::new(),
+        }
+    }
+}
+
+/// A full Intruder attack: request template plus generated payload sets, checks and pacing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntruderAttack {
+    #[serde(flatten)]
+    pub request: IntruderConfig,
+    /// One set per position (Sniper and Battering ram use set 0). Replaces `payload_lists`
+    /// when non-empty.
+    #[serde(default)]
+    pub payload_sets: Vec<PayloadSet>,
+    #[serde(default)]
+    pub grep: GrepSettings,
+    #[serde(default)]
+    pub pool: ResourcePool,
+    /// Send the request with every position at its default value first, as row 0.
+    #[serde(default)]
+    pub send_baseline: bool,
+}
+
+/// What an attack will do, computed without sending anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntruderPreview {
+    /// Default value of each position, in payload-set order.
+    pub positions: Vec<String>,
+    pub payload_counts: Vec<usize>,
+    pub planned_requests: usize,
+    pub error: Option<String>,
+}
+
+/// Shared run state the operator uses to pause, resume or stop an attack.
+#[derive(Debug, Default)]
+pub struct AttackControl {
+    paused: AtomicBool,
+    stopped: AtomicBool,
+    wake: Notify,
+}
+
+impl AttackControl {
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Wait while paused; `false` once stopped.
+    async fn proceed(&self) -> bool {
+        loop {
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.is_stopped() {
+                return false;
+            }
+            if !self.is_paused() {
+                return true;
+            }
+            woken.await;
+        }
+    }
+}
+
+/// Workspace services an attack sends through.
+#[derive(Clone, Copy)]
+pub struct AttackContext<'a> {
+    pub policy: &'a ScopePolicy,
+    pub pacer: &'a EgressPacer,
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    pub bus: Option<&'a EventBus>,
+}
+
+impl std::fmt::Debug for AttackContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttackContext").finish_non_exhaustive()
+    }
 }
 
 /// Built-in benign diagnostic payload presets for authorized route/parameter testing.
@@ -553,7 +757,8 @@ fn validate_header_pair(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Execute an authorized, scope-gated, egress-paced Intruder batch replay run.
+/// Execute an authorized, scope-gated, egress-paced Intruder batch with default pacing and no
+/// response checks.
 pub async fn run_intruder_batch(
     cfg: &IntruderConfig,
     policy: &ScopePolicy,
@@ -562,157 +767,401 @@ pub async fn run_intruder_batch(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> IntruderRunResult {
-    let items = match try_expand_intruder_requests(cfg) {
-        Ok(items) => items,
+    let attack = IntruderAttack {
+        request: cfg.clone(),
+        payload_sets: Vec::new(),
+        grep: GrepSettings::default(),
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    };
+    let ctx = AttackContext {
+        policy,
+        pacer,
+        store,
+        blobs,
+        bus,
+    };
+    run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await
+}
+
+impl CompiledTemplates {
+    /// Default value of every marker, in position order.
+    fn defaults(&self) -> Vec<String> {
+        let mut spans: Vec<&MarkerSpan> = self
+            .method_markers
+            .iter()
+            .chain(&self.url_markers)
+            .chain(
+                self.header_templates
+                    .iter()
+                    .flat_map(|(_, k, _, v)| k.iter().chain(v)),
+            )
+            .chain(&self.body_markers)
+            .collect();
+        spans.sort_by_key(|span| span.global_idx);
+        spans
+            .into_iter()
+            .map(|span| span.default_val.clone())
+            .collect()
+    }
+}
+
+/// The request template with `payload_lists` generated from the attack's payload sets.
+fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, String> {
+    let mut cfg = attack.request.clone();
+    if !attack.payload_sets.is_empty() {
+        let limit = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+        cfg.payload_lists = attack
+            .payload_sets
+            .iter()
+            .map(|set| build_payloads(set, limit).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(cfg)
+}
+
+/// Positions, payload counts and the number of requests an attack would send.
+#[must_use]
+pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
+    let positions = CompiledTemplates::compile(&attack.request).defaults();
+    let cfg = match resolve_payload_lists(attack) {
+        Ok(cfg) => cfg,
         Err(reason) => {
-            return IntruderRunResult {
-                total_sent: 0,
-                baseline_status: None,
-                baseline_bytes: 0,
-                rows: vec![IntruderRow {
-                    index: 1,
-                    payloads: Vec::new(),
-                    url: cfg.url_template.clone(),
-                    status_code: None,
-                    response_bytes: 0,
-                    duration_ms: 0,
-                    traffic_id: None,
-                    anomaly: true,
-                    error: Some(reason),
-                }],
+            return IntruderPreview {
+                positions,
+                payload_counts: Vec::new(),
+                planned_requests: 0,
+                error: Some(reason),
             };
         }
     };
-    let mut rows = Vec::with_capacity(items.len());
-    let mut baseline_status: Option<u16> = None;
-    let mut baseline_bytes: usize = 0;
+    let payload_counts = cfg.payload_lists.iter().map(Vec::len).collect();
+    let (planned_requests, error) = match try_expand_intruder_requests(&cfg) {
+        Ok(items) => (items.len(), None),
+        Err(reason) => (0, Some(reason)),
+    };
+    IntruderPreview {
+        positions,
+        payload_counts,
+        planned_requests,
+        error,
+    }
+}
+
+struct CompiledGrep {
+    terms: Vec<Regex>,
+    extract: Vec<Regex>,
+    include_headers: bool,
+    flag_reflected: bool,
+}
+
+impl CompiledGrep {
+    fn compile(settings: &GrepSettings) -> Result<Self, String> {
+        let build = |pattern: &str, case_insensitive: bool| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .size_limit(64 * 1024)
+                .build()
+                .map_err(|e| format!("bad grep pattern `{pattern}`: {e}"))
+        };
+        let terms = settings
+            .match_terms
+            .iter()
+            .map(|term| {
+                let pattern = if settings.match_regex {
+                    term.clone()
+                } else {
+                    regex::escape(term)
+                };
+                build(&pattern, !settings.case_sensitive)
+            })
+            .collect::<Result<_, _>>()?;
+        let extract = settings
+            .extract
+            .iter()
+            .map(|rule| build(&rule.pattern, false))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            terms,
+            extract,
+            include_headers: settings.include_headers,
+            flag_reflected: settings.flag_reflected,
+        })
+    }
+
+    fn inspect(
+        &self,
+        resp: &ReplayResponse,
+        payloads: &[String],
+    ) -> (Vec<bool>, Vec<String>, bool) {
+        let headers: String = if self.include_headers {
+            resp.headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}\n"))
+                .collect()
+        } else {
+            String::new()
+        };
+        let haystacks = [headers.as_str(), resp.body_utf8.as_str()];
+        let matches = self
+            .terms
+            .iter()
+            .map(|re| haystacks.iter().any(|h| re.is_match(h)))
+            .collect();
+        let extracts = self
+            .extract
+            .iter()
+            .map(|re| {
+                haystacks
+                    .iter()
+                    .find_map(|h| re.captures(h))
+                    .and_then(|caps| caps.get(1).or_else(|| caps.get(0)))
+                    .map(|m| m.as_str().chars().take(MAX_EXTRACT_CHARS).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let reflected = self.flag_reflected
+            && payloads.iter().filter(|p| !p.is_empty()).any(|p| {
+                let decoded = url::form_urlencoded::parse(format!("v={p}").as_bytes())
+                    .next()
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                resp.body_utf8.contains(p.as_str())
+                    || (!decoded.is_empty() && resp.body_utf8.contains(&decoded))
+            });
+        (matches, extracts, reflected)
+    }
+}
+
+struct AttackShared<'a> {
+    ctx: AttackContext<'a>,
+    pool: &'a ResourcePool,
+    grep: CompiledGrep,
+    baseline: Mutex<Option<(u16, usize)>>,
+    throttle_ms: AtomicU64,
+    sent: AtomicUsize,
+}
+
+fn jitter_ms(max: u64) -> u64 {
+    if max == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    u64::from(nanos) % (max + 1)
+}
+
+async fn send_one(
+    shared: &AttackShared<'_>,
+    index: usize,
+    item: ExpandedIntruderRequest,
+) -> IntruderRow {
+    let ExpandedIntruderRequest {
+        payloads,
+        method,
+        url,
+        headers,
+        body,
+    } = item;
+    let ctx = shared.ctx;
+    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+        ctx.policy.evaluate_url(&url, ActionRisk::Active)
+    {
+        return IntruderRow::failed(index, payloads, url, reason);
+    }
+    let wait = shared.pool.delay_ms
+        + jitter_ms(shared.pool.jitter_ms)
+        + shared.throttle_ms.load(Ordering::Relaxed);
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let host = Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_default();
+    if !host.is_empty() {
+        ctx.pacer.acquire(&host).await;
+    }
+    shared.sent.fetch_add(1, Ordering::Relaxed);
+    let req = ReplayRequest {
+        method,
+        url: url.clone(),
+        headers,
+        body: body.into_bytes(),
+    };
+    let mut attempt = 0u8;
+    let outcome = loop {
+        let options = ReplayOptions {
+            blobs: ctx.blobs,
+            bus: ctx.bus,
+            tool_source: ToolSource::Intruder,
+            ..ReplayOptions::default()
+        };
+        match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+            Ok(resp) => break Ok(resp),
+            Err(_) if attempt < shared.pool.retries => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+            }
+            Err(err) => break Err(err.to_string()),
+        }
+    };
+    let resp = match outcome {
+        Ok(resp) => resp,
+        Err(reason) => return IntruderRow::failed(index, payloads, url, reason),
+    };
+    if !host.is_empty() {
+        ctx.pacer.record_status(&host, resp.status_code);
+    }
+    let throttled = shared.pool.throttle_statuses.contains(&resp.status_code);
+    let current = shared.throttle_ms.load(Ordering::Relaxed);
+    let next = if throttled {
+        (current * 2).clamp(500, MAX_THROTTLE_DELAY_MS)
+    } else {
+        current / 2
+    };
+    shared.throttle_ms.store(next, Ordering::Relaxed);
+
+    let len = resp.body.len();
+    let (baseline_status, baseline_bytes) = *shared
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert((resp.status_code, len));
+    let threshold = (baseline_bytes / 6).max(32);
+    let anomaly = baseline_status != resp.status_code || len.abs_diff(baseline_bytes) > threshold;
+    let (matches, extracts, reflected) = shared.grep.inspect(&resp, &payloads);
+    IntruderRow {
+        index,
+        payloads,
+        url,
+        status_code: Some(resp.status_code),
+        response_bytes: len,
+        duration_ms: resp.duration_ms,
+        traffic_id: Some(resp.traffic_id),
+        anomaly,
+        error: None,
+        matches,
+        extracts,
+        reflected,
+    }
+}
+
+/// Run an authorized attack: every request is scope-checked, paced by the workspace egress
+/// pacer plus the attack's resource pool, and recorded as Intruder traffic. `on_row` sees each
+/// row as it completes (out of order when `pool.concurrency > 1`); the result is sorted.
+pub async fn run_intruder_attack<F>(
+    attack: &IntruderAttack,
+    ctx: AttackContext<'_>,
+    control: &AttackControl,
+    mut on_row: F,
+) -> IntruderRunResult
+where
+    F: FnMut(&IntruderRow),
+{
+    let failed_run = |rows: Vec<IntruderRow>| IntruderRunResult {
+        total_sent: 0,
+        baseline_status: None,
+        baseline_bytes: 0,
+        rows,
+        stopped: false,
+    };
+    let prepared = resolve_payload_lists(attack).and_then(|cfg| {
+        let items = try_expand_intruder_requests(&cfg)?;
+        let grep = CompiledGrep::compile(&attack.grep)?;
+        Ok((cfg, items, grep))
+    });
+    let (cfg, items, grep) = match prepared {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            let row =
+                IntruderRow::failed(1, Vec::new(), attack.request.url_template.clone(), reason);
+            on_row(&row);
+            return failed_run(vec![row]);
+        }
+    };
 
     // Parameterized batch fuzzing/enumeration is always at least Active (even for GET),
     // so fail closed up front when passive_only_lock is enabled.
-    match policy.evaluate_action_risk(ActionRisk::Active, "intruder_batch") {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-            for (idx, item) in items.into_iter().enumerate() {
-                rows.push(IntruderRow {
-                    index: idx + 1,
-                    payloads: item.payloads,
-                    url: item.url,
-                    status_code: None,
-                    response_bytes: 0,
-                    duration_ms: 0,
-                    traffic_id: None,
-                    anomaly: true,
-                    error: Some(reason.clone()),
-                });
-            }
-            return IntruderRunResult {
-                total_sent: 0,
-                baseline_status: None,
-                baseline_bytes: 0,
-                rows,
-            };
-        }
+    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
+        .policy
+        .evaluate_action_risk(ActionRisk::Active, "intruder_batch")
+    {
+        let rows: Vec<IntruderRow> = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                IntruderRow::failed(idx + 1, item.payloads, item.url, reason.clone())
+            })
+            .collect();
+        rows.iter().for_each(&mut on_row);
+        return failed_run(rows);
     }
 
-    let mut total_sent = 0usize;
+    let pause_on_match = attack.grep.pause_on_match;
+    let shared = AttackShared {
+        ctx,
+        pool: &attack.pool,
+        grep,
+        baseline: Mutex::new(None),
+        throttle_ms: AtomicU64::new(0),
+        sent: AtomicUsize::new(0),
+    };
+    let mut rows = Vec::with_capacity(items.len() + 1);
+    let mut record = |row: IntruderRow, rows: &mut Vec<IntruderRow>| {
+        if pause_on_match && row.matches.contains(&true) {
+            control.pause();
+        }
+        on_row(&row);
+        rows.push(row);
+    };
 
-    for (idx, item) in items.into_iter().enumerate() {
-        let ExpandedIntruderRequest {
-            payloads,
-            method,
-            url,
-            headers,
-            body,
-        } = item;
-        match policy.evaluate_url(&url, ActionRisk::Active) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-                rows.push(IntruderRow {
-                    index: idx + 1,
-                    payloads,
-                    url,
-                    status_code: None,
-                    response_bytes: 0,
-                    duration_ms: 0,
-                    traffic_id: None,
-                    anomaly: true,
-                    error: Some(reason),
-                });
-                continue;
-            }
-        }
-        let host = Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_default();
-        if !host.is_empty() {
-            pacer.acquire(&host).await;
-        }
-        total_sent += 1;
-        let req = ReplayRequest {
-            method,
-            url: url.clone(),
-            headers,
-            body: body.into_bytes(),
+    if attack.send_baseline && control.proceed().await {
+        let row = match CompiledTemplates::compile(&cfg).render(&cfg, Vec::new(), |_| None) {
+            Ok(item) => send_one(&shared, 0, item).await,
+            Err(reason) => IntruderRow::failed(0, Vec::new(), cfg.url_template.clone(), reason),
         };
-        match replay_with_options(
-            &req,
-            policy,
-            store,
-            ReplayOptions {
-                blobs,
-                bus,
-                tool_source: ToolSource::Intruder,
-                ..ReplayOptions::default()
-            },
-        )
-        .await
-        {
-            Ok(resp) => {
-                if !host.is_empty() {
-                    pacer.record_status(&host, resp.status_code);
-                }
-                let len = resp.body.len();
-                if baseline_status.is_none() {
-                    baseline_status = Some(resp.status_code);
-                    baseline_bytes = len;
-                }
-                let len_delta = len.abs_diff(baseline_bytes);
-                let threshold = (baseline_bytes / 6).max(32);
-                let anomaly = baseline_status != Some(resp.status_code) || len_delta > threshold;
-                rows.push(IntruderRow {
-                    index: idx + 1,
-                    payloads,
-                    url,
-                    status_code: Some(resp.status_code),
-                    response_bytes: len,
-                    duration_ms: resp.duration_ms,
-                    traffic_id: Some(resp.traffic_id),
-                    anomaly,
-                    error: None,
-                });
-            }
-            Err(err) => {
-                rows.push(IntruderRow {
-                    index: idx + 1,
-                    payloads,
-                    url,
-                    status_code: None,
-                    response_bytes: 0,
-                    duration_ms: 0,
-                    traffic_id: None,
-                    anomaly: true,
-                    error: Some(err.to_string()),
-                });
-            }
+        record(row, &mut rows);
+    }
+    let mut queue = items.into_iter().enumerate();
+    // Without an explicit baseline the first response is the anomaly reference, so send it
+    // alone before fanning out.
+    if !attack.send_baseline
+        && let Some((idx, item)) = queue.next()
+        && control.proceed().await
+    {
+        record(send_one(&shared, idx + 1, item).await, &mut rows);
+    }
+    let concurrency = attack.pool.concurrency.clamp(1, MAX_INTRUDER_CONCURRENCY);
+    let shared_ref = &shared;
+    let mut in_flight = futures_util::stream::iter(queue.map(|(idx, item)| async move {
+        if control.proceed().await {
+            Some(send_one(shared_ref, idx + 1, item).await)
+        } else {
+            None
+        }
+    }))
+    .buffer_unordered(concurrency);
+    while let Some(row) = in_flight.next().await {
+        if let Some(row) = row {
+            record(row, &mut rows);
         }
     }
+    drop(in_flight);
 
+    rows.sort_by_key(|row| row.index);
+    let baseline = *shared
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     IntruderRunResult {
-        total_sent,
-        baseline_status,
-        baseline_bytes,
+        total_sent: shared.sent.load(Ordering::Relaxed),
+        baseline_status: baseline.map(|(status, _)| status),
+        baseline_bytes: baseline.map_or(0, |(_, bytes)| bytes),
         rows,
+        stopped: control.is_stopped(),
     }
 }
 

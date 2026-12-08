@@ -581,25 +581,6 @@ export interface JwtInspectionItem {
   findings: Array<{ severity: string; code: string; message: string }>;
 }
 
-export interface IntruderRowItem {
-  index: number;
-  payloads: string[];
-  url: string;
-  status_code?: number | null;
-  response_bytes: number;
-  duration_ms: number;
-  traffic_id?: number | null;
-  anomaly: boolean;
-  error?: string | null;
-}
-
-export interface IntruderRunItem {
-  total_sent: number;
-  baseline_status?: number | null;
-  baseline_bytes: number;
-  rows: IntruderRowItem[];
-}
-
 export interface DiffResultItem {
   added_lines: number;
   removed_lines: number;
