@@ -3352,6 +3352,11 @@ fn get_traffic(
 }
 
 fn traffic_detail(state: &DesktopState, record: TrafficRecord) -> TrafficDetailPayload {
+    traffic_detail_from(&state.blobs, record)
+}
+
+/// A stored exchange with its bodies loaded from `blobs` and decoded to text.
+fn traffic_detail_from(blobs: &BlobStore, record: TrafficRecord) -> TrafficDetailPayload {
     let content_encoding = |headers_json: &str| {
         serde_json::from_str::<BTreeMap<String, String>>(headers_json)
             .ok()
@@ -3362,7 +3367,7 @@ fn traffic_detail(state: &DesktopState, record: TrafficRecord) -> TrafficDetailP
             })
     };
     let body = |hash: Option<&str>, encoding: Option<String>| {
-        hash.and_then(|h| state.blobs.get(h).ok())
+        hash.and_then(|h| blobs.get(h).ok())
             .map(|b| decode_body_for_text(encoding.as_deref(), &b))
             .unwrap_or_default()
     };

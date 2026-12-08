@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use penta_core::WorkspaceStore;
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use penta_core::{BlobStore, WorkspaceStore};
 use penta_plugins::run_luau_http_hook;
 use penta_proxy::{evaluate_yaml_template, parse_yaml_template};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
-use crate::{DesktopState, now_ms, traffic_detail};
+use crate::{DesktopState, now_ms, traffic_detail_from};
 
 const SCRIPTS_KV: &str = "extensibility_scripts";
 const CHECK_RESULTS_KV: &str = "extensibility_check_results";
@@ -77,6 +77,15 @@ pub(crate) fn save_script(
     name: String,
     source: String,
 ) -> Result<ScriptRecord, String> {
+    upsert_script(&state.store, id, &name, source)
+}
+
+fn upsert_script(
+    store: &WorkspaceStore,
+    id: Option<String>,
+    name: &str,
+    source: String,
+) -> Result<ScriptRecord, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Name the script.".into());
@@ -88,7 +97,7 @@ pub(crate) fn save_script(
         ));
     }
     let _guard = kv_write();
-    let mut scripts = load_scripts(&state.store)?;
+    let mut scripts = load_scripts(store)?;
     let now = now_ms();
     let record = match id.and_then(|id| scripts.iter_mut().find(|s| s.id == id)) {
         Some(existing) => {
@@ -115,7 +124,7 @@ pub(crate) fn save_script(
             record
         }
     };
-    save_scripts(&state.store, &scripts)?;
+    save_scripts(store, &scripts)?;
     Ok(record)
 }
 
@@ -281,7 +290,8 @@ struct CheckPass {
 /// Evaluate `templates` against up to `spec.limit` saved exchanges, newest first.
 /// `progress` gets `(done, total, matches)` every few exchanges.
 fn evaluate_history(
-    state: &DesktopState,
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
     templates: &[penta_proxy::templates::AuditTemplate],
     spec: &CheckRunSpec,
     run_id: u64,
@@ -299,8 +309,7 @@ fn evaluate_history(
     let mut total = limit;
     let mut offset = 0_u64;
     while done < total {
-        let page = state
-            .store
+        let page = store
             .query_traffic(
                 &filter,
                 TrafficSort::default(),
@@ -323,7 +332,7 @@ fn evaluate_history(
                     stopped: true,
                 });
             }
-            let detail = traffic_detail(state, row.record);
+            let detail = traffic_detail_from(blobs, row.record);
             let headers: BTreeMap<String, String> =
                 serde_json::from_str(&detail.record.response_headers_json).unwrap_or_default();
             for tpl in templates {
@@ -430,13 +439,21 @@ pub(crate) fn start_custom_check_run(
     let _ = app.emit(CHECK_EVENT, summary.clone());
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome = evaluate_history(&state, &templates, &spec, id, &cancel, |done, total, n| {
-            update_run(&app, id, |s| {
-                s.done = done;
-                s.total = total;
-                s.matches = n;
-            });
-        })
+        let outcome = evaluate_history(
+            &state.store,
+            &state.blobs,
+            &templates,
+            &spec,
+            id,
+            &cancel,
+            |done, total, n| {
+                update_run(&app, id, |s| {
+                    s.done = done;
+                    s.total = total;
+                    s.matches = n;
+                });
+            },
+        )
         .and_then(|pass| {
             append_matches(&state.store, &pass.matches)?;
             Ok(pass)
@@ -518,4 +535,122 @@ pub(crate) fn list_check_hosts(
         .map_err(|e| e.to_string())?;
     hosts.sort();
     Ok(hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penta_core::{TrafficRecord, TrafficScheme, TrafficTool};
+    use serde_json::json;
+
+    fn record(blobs: &BlobStore, path: &str, body: &str) -> TrafficRecord {
+        TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".into(),
+            host: "shop.test:443".into(),
+            path: path.into(),
+            status_code: 500,
+            request_blob_hash: None,
+            response_blob_hash: Some(blobs.put(body.as_bytes()).expect("blob")),
+            request_headers_json: "{}".into(),
+            response_headers_json: "{}".into(),
+            scheme: TrafficScheme::Https,
+            tool: TrafficTool::Proxy,
+        }
+    }
+
+    #[test]
+    fn custom_check_runs_over_saved_history_and_stops_on_cancel() {
+        let dir = std::env::temp_dir().join(format!("penta-ext-{}", std::process::id()));
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        let blobs = BlobStore::open(dir.join("blobs")).expect("blobs");
+        let hit = store
+            .record_traffic(&record(&blobs, "/debug", "Error: Werkzeug Debugger active"))
+            .expect("hit");
+        store
+            .record_traffic(&record(&blobs, "/clean", "Normal page"))
+            .expect("miss");
+        let tpl = parse_yaml_template(penta_proxy::sample_audit_template_yaml()).expect("tpl");
+        let spec = CheckRunSpec {
+            template_ids: vec![tpl.id.clone()],
+            hosts: vec![],
+            limit: 100,
+        };
+
+        let pass = evaluate_history(
+            &store,
+            &blobs,
+            std::slice::from_ref(&tpl),
+            &spec,
+            7,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .expect("run");
+        assert!(!pass.stopped);
+        assert_eq!(pass.done, 2);
+        assert_eq!(pass.matches.len(), 1);
+        assert_eq!(pass.matches[0].traffic_id, hit);
+        assert_eq!(pass.matches[0].path, "/debug");
+
+        let other_host = CheckRunSpec {
+            hosts: vec!["other.test:443".into()],
+            ..spec.clone()
+        };
+        let pass = evaluate_history(
+            &store,
+            &blobs,
+            std::slice::from_ref(&tpl),
+            &other_host,
+            8,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .expect("run");
+        assert_eq!((pass.done, pass.matches.len()), (0, 0));
+
+        let pass = evaluate_history(
+            &store,
+            &blobs,
+            &[tpl],
+            &spec,
+            9,
+            &AtomicBool::new(true),
+            |_, _, _| {},
+        )
+        .expect("run");
+        assert!(pass.stopped);
+        assert_eq!(pass.done, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_library_saves_replaces_and_rejects_bad_input() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        let first =
+            upsert_script(&store, None, " Hash body ", "function run(m) end".into()).expect("save");
+        assert_eq!(first.name, "Hash body");
+        let renamed = upsert_script(&store, Some(first.id.clone()), "Renamed", "-- v2".into())
+            .expect("replace");
+        assert_eq!(renamed.id, first.id);
+        let stored = load_scripts(&store).expect("load");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].source, "-- v2");
+        assert!(upsert_script(&store, None, "  ", String::new()).is_err());
+        assert!(upsert_script(&store, None, "big", "x".repeat(MAX_SCRIPT_BYTES + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn script_runs_against_a_message_and_returns_its_value() {
+        let output = run_script(
+            "function run(msg) return { url = msg.url, n = #msg.body } end".into(),
+            None,
+            json!({ "url": "https://shop.test/a", "method": "GET", "headers": {}, "body": "abc" }),
+        )
+        .await
+        .expect("run");
+        assert_eq!(output.output["url"], "https://shop.test/a");
+        assert_eq!(output.output["n"], 3);
+    }
 }
