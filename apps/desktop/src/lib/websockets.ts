@@ -1,7 +1,7 @@
 import type { TrafficTool } from "./types";
 
 export type WsDirection = "client_to_server" | "server_to_client";
-export type WsOpcode = "continuation" | "text" | "binary" | "close" | "ping" | "pong";
+type WsOpcode = "continuation" | "text" | "binary" | "close" | "ping" | "pong";
 
 export interface WsConnectionItem {
   id: number;
@@ -30,7 +30,7 @@ export interface WsFrameRecordItem {
 }
 
 /** Payload as lowercase hex plus its UTF-8 text when it decodes cleanly. */
-export interface WsPayloadItem {
+interface WsPayloadItem {
   hex: string;
   text: string | null;
 }
@@ -57,8 +57,8 @@ export interface WsInterceptStateItem {
   held: WsHeldFrameItem[];
 }
 
-export type WsRuleDirection = WsDirection | "both";
-export type WsMatchKind = "literal" | "regex";
+type WsRuleDirection = WsDirection | "both";
+type WsMatchKind = "literal" | "regex";
 
 export interface WsRewriteRuleItem {
   id: string;

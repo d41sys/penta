@@ -3,7 +3,7 @@ import { type MessageSelection, registerMessageAction } from "./messageActions";
 import type { RawRequest } from "./rawHttp";
 
 export type ScanKind = "crawl" | "crawl_and_audit" | "audit" | "discovery";
-export type ScanState =
+type ScanState =
   | "crawling"
   | "discovering"
   | "auditing"
@@ -24,14 +24,7 @@ export type CheckId =
   | "header_injection"
   | "xxe_file"
   | "out_of_band";
-export type InsertionKind =
-  | "query"
-  | "form"
-  | "json"
-  | "xml"
-  | "cookie"
-  | "header"
-  | "path_segment";
+type InsertionKind = "query" | "form" | "json" | "xml" | "cookie" | "header" | "path_segment";
 
 export const CHECKS: Array<{ id: CheckId; label: string }> = [
   { id: "sql_error", label: "SQL injection: database errors" },
@@ -47,7 +40,7 @@ export const CHECKS: Array<{ id: CheckId; label: string }> = [
   { id: "out_of_band", label: "Out-of-band callbacks (needs OAST catcher)" },
 ];
 
-export interface AuditRequest {
+interface AuditRequest {
   method: string;
   url: string;
   headers: Record<string, string>;
@@ -115,7 +108,7 @@ export interface AuditIssue {
   finding_id: string | null;
 }
 
-export interface ScanLogLine {
+interface ScanLogLine {
   seq: number;
   timeMs: number;
   level: "debug" | "info" | "warn" | "error" | "issue";
@@ -147,7 +140,7 @@ export type ScanEvent =
 
 export const SCAN_EVENT = "penta://scan";
 export const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
-export const RUNNING_STATES: ScanState[] = ["crawling", "discovering", "auditing", "paused"];
+const RUNNING_STATES: ScanState[] = ["crawling", "discovering", "auditing", "paused"];
 
 export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
   return {
@@ -235,7 +228,7 @@ export function upsertTask(tasks: ScanTaskSummary[], next: ScanTaskSummary): Sca
   return [next, ...rest].sort((a, b) => b.id - a.id);
 }
 
-export function toAuditRequest(request: RawRequest): AuditRequest {
+function toAuditRequest(request: RawRequest): AuditRequest {
   return { method: request.method, url: request.url, headers: request.headers, body: request.body };
 }
 

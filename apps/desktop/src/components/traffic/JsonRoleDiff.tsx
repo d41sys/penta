@@ -6,7 +6,7 @@ import { RuneBadge } from "../RunePrimitives";
 export const MAX_ROLE_DIFF_DEPTH = 12;
 export const MAX_ROLE_DIFF_NODES = 2_048;
 
-export interface JsonRoleFieldChange {
+interface JsonRoleFieldChange {
   path: string;
   roleAValue: string | null;
   roleBValue: string | null;

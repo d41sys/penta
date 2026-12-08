@@ -92,7 +92,7 @@ export async function runScript(source: string, message: ScriptMessage): Promise
   );
 }
 
-export function scriptMessageFrom(message: ResolvedMessage, label: string): ScriptMessage {
+function scriptMessageFrom(message: ResolvedMessage, label: string): ScriptMessage {
   const { request, response } = message;
   return {
     label,
@@ -115,7 +115,7 @@ export function currentScriptTarget(): ScriptMessage | null {
   return scriptTarget;
 }
 
-export function setScriptTarget(message: ScriptMessage): void {
+function setScriptTarget(message: ScriptMessage): void {
   scriptTarget = message;
   window.dispatchEvent(new CustomEvent<ScriptMessage>(SCRIPT_TARGET_EVENT, { detail: message }));
 }

@@ -176,16 +176,6 @@ export function setTerminalPoolMeta(proxyAddr: string | null, labBaseUrl: string
   currentMeta = { proxyAddr, labBaseUrl };
 }
 
-export function setTerminalPoolTheme(theme: ThemeMode): void {
-  currentTheme = theme;
-  const pal = themePalette(theme);
-  for (const entry of pool.values()) {
-    if (!entry.disposed) {
-      entry.term.options.theme = pal;
-    }
-  }
-}
-
 export function setTerminalPoolAppearance(opts: {
   theme: ThemeMode;
   accentHex: string;

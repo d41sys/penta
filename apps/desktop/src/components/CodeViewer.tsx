@@ -49,7 +49,7 @@ export function parseRawHttp(raw: string): HttpParsed {
   return { startLine, headers, body };
 }
 
-export function tryPrettyJson(text: string): { formatted: string; isJson: boolean } {
+function tryPrettyJson(text: string): { formatted: string; isJson: boolean } {
   const trimmed = text.trim();
   if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) {
     return { formatted: text, isJson: false };

@@ -29,7 +29,7 @@ interface Props {
 
 type ByteView = "text" | "hex";
 
-export const STEP_OPTIONS: Array<{ value: DecoderStepSpec["op"]; label: string }> = [
+const STEP_OPTIONS: Array<{ value: DecoderStepSpec["op"]; label: string }> = [
   { value: "url_encode", label: "URL encode" },
   { value: "url_decode", label: "URL decode" },
   { value: "html_encode", label: "HTML encode" },
@@ -67,7 +67,7 @@ export function utf8ToBase64(input: string): string {
   return bytesToBase64(textToBytes(input));
 }
 
-export function base64ToUtf8(input: string): string {
+function base64ToUtf8(input: string): string {
   return bytesToText(base64ToBytes(input.trim()));
 }
 

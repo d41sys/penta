@@ -1,7 +1,7 @@
 import type { TrafficScheme, TrafficTool } from "./types";
 
 /** Wire shape of `penta_core::TrafficRecord`. */
-export interface TrafficRecordNative {
+interface TrafficRecordNative {
   id: number;
   timestamp_ms: number;
   method: string;
@@ -27,7 +27,7 @@ export const MIME_CLASSES: readonly MimeClass[] = [
   "other",
 ];
 export const STATUS_CLASSES = [1, 2, 3, 4, 5] as const;
-export type StatusClass = (typeof STATUS_CLASSES)[number];
+type StatusClass = (typeof STATUS_CLASSES)[number];
 export const FILTER_TOOLS: readonly TrafficTool[] = [
   "proxy",
   "repeater",
@@ -320,7 +320,7 @@ interface KeyValueStorage {
   setItem(key: string, value: string): void;
 }
 
-export function presetStorageKey(workspaceName: string): string {
+function presetStorageKey(workspaceName: string): string {
   return `penta.history.presets.${workspaceName || "default"}`;
 }
 
@@ -345,7 +345,7 @@ export function loadColumns(
 }
 
 /** Overlay a stored (possibly older or partial) filter on the defaults, dropping bad fields. */
-export function normalizeFilter(raw: unknown): HistoryFilter {
+function normalizeFilter(raw: unknown): HistoryFilter {
   const base = defaultHistoryFilter();
   if (typeof raw !== "object" || raw === null) return base;
   const r = raw as Record<string, unknown>;

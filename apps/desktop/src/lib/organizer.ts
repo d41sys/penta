@@ -137,7 +137,7 @@ export async function deleteItems(ids: number[]): Promise<void> {
   await invokeNative("organizer_delete_items", { ids });
 }
 
-export async function stashItem(input: StashInput): Promise<OrganizerItem> {
+async function stashItem(input: StashInput): Promise<OrganizerItem> {
   const item = desktopOnly(await invokeNative<OrganizerItem>("organizer_stash", { item: input }));
   notifyOrganizerChanged();
   return item;

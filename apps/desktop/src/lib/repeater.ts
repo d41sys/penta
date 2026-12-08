@@ -11,7 +11,7 @@ export type RedirectStop =
   | "failed";
 
 /** One request/response pair of a send; a send with redirects followed has several. */
-export interface RepeaterHop {
+interface RepeaterHop {
   method: string;
   url: string;
   trafficId: number;
@@ -38,7 +38,7 @@ export interface RepeaterHistory {
   cursor: number;
 }
 
-export const MAX_REPEATER_HISTORY = 50;
+const MAX_REPEATER_HISTORY = 50;
 
 export const EMPTY_HISTORY: RepeaterHistory = { entries: [], cursor: -1 };
 

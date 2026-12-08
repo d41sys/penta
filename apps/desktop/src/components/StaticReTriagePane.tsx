@@ -13,9 +13,9 @@ import {
 } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
 
-export type BinaryFormat = "ELF" | "PE" | "Mach-O" | "Wasm" | "DEX" | "APK" | "JS";
+type BinaryFormat = "ELF" | "PE" | "Mach-O" | "Wasm" | "DEX" | "APK" | "JS";
 
-export interface BinaryMitigationFlags {
+interface BinaryMitigationFlags {
   nx: boolean;
   pie: boolean;
   fullRelro: boolean;
@@ -32,7 +32,7 @@ export interface BinarySectionSummary {
   virtualAddress?: string;
 }
 
-export interface LlmInjectionAlert {
+interface LlmInjectionAlert {
   id?: string;
   offset: string;
   source: string;
@@ -40,9 +40,9 @@ export interface LlmInjectionAlert {
   rule?: string;
 }
 
-export type CvePatchVerdict = "PatchedByVersion" | "PatchedByGuard" | "Vulnerable" | "Inconclusive";
+type CvePatchVerdict = "PatchedByVersion" | "PatchedByGuard" | "Vulnerable" | "Inconclusive";
 
-export interface CvePatchRow {
+interface CvePatchRow {
   cveId: string;
   ecosystem: string;
   packageName: string;
@@ -52,7 +52,7 @@ export interface CvePatchRow {
   evidence?: string;
 }
 
-export interface LlmPacketDryRunStats {
+interface LlmPacketDryRunStats {
   packetBytes: number;
   budgetBytes: number;
   redactionCount: number;
@@ -101,9 +101,9 @@ export interface StaticReTriagePaneProps {
   onCopyText?: (text: string) => Promise<void> | void;
 }
 
-export const HIGH_ENTROPY_THRESHOLD = 7.2;
+const HIGH_ENTROPY_THRESHOLD = 7.2;
 
-export const STATIC_RE_TAB_ORDER: readonly StaticReTriageTab[] = [
+const STATIC_RE_TAB_ORDER: readonly StaticReTriageTab[] = [
   "sections",
   "strings",
   "yara",
@@ -157,7 +157,7 @@ export function isHighEntropySection(section: BinarySectionSummary): boolean {
   return Number.isFinite(section.entropy) && section.entropy >= HIGH_ENTROPY_THRESHOLD;
 }
 
-export function isFlaggedSection(section: BinarySectionSummary): boolean {
+function isFlaggedSection(section: BinarySectionSummary): boolean {
   return isRwxSection(section) || isHighEntropySection(section);
 }
 
@@ -233,7 +233,7 @@ export function filterStaticStrings(
   });
 }
 
-export function formatByteSize(bytes: number): string {
+function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) {
     return "0 B";
   }

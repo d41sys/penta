@@ -76,7 +76,7 @@ interface Props {
 }
 
 /** Number of payload sets a mode uses for `positions` marked positions. */
-export function setCountFor(mode: IntruderAttackMode, positions: number): number {
+function setCountFor(mode: IntruderAttackMode, positions: number): number {
   return mode === "sniper" || mode === "battering_ram" ? 1 : Math.max(1, positions);
 }
 

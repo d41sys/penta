@@ -50,7 +50,7 @@ function endpointMessage({ method, url, body }: RepeaterSeed): MessageSelection 
   };
 }
 
-export interface SiteMapPathNode {
+interface SiteMapPathNode {
   segment: string;
   fullPath: string;
   url: string;

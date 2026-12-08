@@ -27,7 +27,7 @@ export interface CollaboratorPayload {
   created_at_ms: number;
 }
 
-export interface CollaboratorIdentifierRow extends CollaboratorPayload {
+interface CollaboratorIdentifierRow extends CollaboratorPayload {
   hits: number;
   last_hit_ms: number | null;
 }
@@ -64,11 +64,7 @@ export const COLLABORATOR_INTERACTION_LIMIT = 500;
 /** Window event the app answers by opening the Collaborator pane. */
 export const OPEN_COLLABORATOR_EVENT = "penta:open-collaborator";
 
-export function requestOpenCollaborator(): void {
-  window.dispatchEvent(new Event(OPEN_COLLABORATOR_EVENT));
-}
-
-export const MAX_PAYLOADS_PER_BATCH = 100;
+const MAX_PAYLOADS_PER_BATCH = 100;
 
 /** Whether binding to `address` keeps the listener reachable from this machine only. */
 export function isLoopbackAddress(address: string): boolean {

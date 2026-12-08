@@ -1,9 +1,9 @@
 /** Intercept rule model shared with the native proxy, plus pure helpers for the rules editor. */
 
-export type InterceptRuleAction = "include" | "exclude";
-export type InterceptRuleScope = "request" | "response" | "both";
+type InterceptRuleAction = "include" | "exclude";
+type InterceptRuleScope = "request" | "response" | "both";
 export type QuickExclusion = "host" | "extension";
-export type InterceptOutcome = "forwarded" | "edited" | "dropped";
+type InterceptOutcome = "forwarded" | "edited" | "dropped";
 
 export interface InterceptRule {
   id: string;

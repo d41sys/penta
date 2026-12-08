@@ -64,7 +64,7 @@ export interface GrepSettings {
   flag_reflected: boolean;
 }
 
-export interface ResourcePool {
+interface ResourcePool {
   concurrency: number;
   delay_ms: number;
   jitter_ms: number;

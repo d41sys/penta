@@ -18,14 +18,14 @@ export interface ShortcutCategoryGroup {
   items: KeyboardShortcutItem[];
 }
 
-export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
+const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   "workbench",
   "views",
   "messages",
   "editors",
 ];
 
-export const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
+const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
   workbench: "Workbench",
   views: "Open views",
   messages: "HTTP messages",

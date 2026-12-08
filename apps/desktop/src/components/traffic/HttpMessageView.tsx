@@ -8,7 +8,7 @@ export type InspectorMode = "pretty" | "headers" | "raw" | "hex";
 
 export const MAX_HEX_DUMP_BYTES = 16_384;
 
-export interface HexDumpLine {
+interface HexDumpLine {
   offset: string;
   hex: string;
   ascii: string;

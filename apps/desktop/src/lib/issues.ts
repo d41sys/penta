@@ -9,8 +9,6 @@ export const TRIAGE_STATES = [
   { value: "duplicate", label: "Duplicate" },
 ] as const;
 
-export type TriageState = (typeof TRIAGE_STATES)[number]["value"];
-
 export function triageLabel(state: string): string {
   return TRIAGE_STATES.find((s) => s.value === state)?.label ?? state;
 }
@@ -130,7 +128,7 @@ export function issueLocation(issue: IssueRecord): { host: string; path: string 
   return { host: issue.asset_id ?? "(unknown host)", path: "" };
 }
 
-export interface IssueLocationGroup {
+interface IssueLocationGroup {
   host: string;
   path: string;
   issues: IssueRecord[];
@@ -265,7 +263,7 @@ const HTML_ESCAPES: Record<string, string> = {
   "'": "&#39;",
 };
 
-export function escapeHtml(text: string): string {
+function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c] ?? c);
 }
 

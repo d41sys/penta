@@ -43,13 +43,7 @@ export function parseSideQuestionShortcut(query: string): SideQuestionShortcutRe
 
 export const SHOW_KEYBOARD_SHORTCUTS_ACTION_ID = "show-keyboard-shortcuts";
 
-export const SHOW_KEYBOARD_SHORTCUTS_KEYWORDS = [
-  "shortcuts",
-  "keys",
-  "help",
-  "hotkeys",
-  "?",
-] as const;
+const SHOW_KEYBOARD_SHORTCUTS_KEYWORDS = ["shortcuts", "keys", "help", "hotkeys", "?"] as const;
 
 export function createShowKeyboardShortcutsAction(onOpenShortcuts?: () => void): PaletteAction {
   return {

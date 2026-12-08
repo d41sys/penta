@@ -53,9 +53,8 @@ export interface WorkspaceTab {
   focusedPaneId: string;
 }
 
-export type WorkbenchView = Exclude<PaneKind, "terminal">;
 export type AcpProvider = "claude_code" | "codex" | "github_copilot";
-export type ActionRisk = "passive" | "active" | "intrusive";
+type ActionRisk = "passive" | "active" | "intrusive";
 
 export interface PluginItem {
   id: string;
@@ -240,11 +239,6 @@ export interface LlmConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
-}
-
-export interface PolicyDecisionResult {
-  decision: "allow" | "require_approval" | "deny";
-  reason?: string;
 }
 
 export interface PtyOutputEvent {
@@ -483,15 +477,6 @@ export interface FindingEvidenceItem {
   created_at_ms: number;
 }
 
-export interface FindingTriageItem {
-  finding_id: string;
-  fingerprint: string;
-  poe_level: string;
-  triage_status: string;
-  verification_note: string;
-  updated_at_ms: number;
-}
-
 export interface PassiveAlertItem {
   id: number;
   traffic_id?: number | null;
@@ -604,7 +589,7 @@ export interface JwtInspectionItem {
   findings: Array<{ severity: string; code: string; message: string }>;
 }
 
-export type DiffOpItem = "equal" | "removed" | "added";
+type DiffOpItem = "equal" | "removed" | "added";
 
 export interface DiffResultItem {
   added_lines: number;
@@ -874,11 +859,7 @@ export interface RedactExportResult {
   redacted_count: number;
 }
 
-export type HoneytokenKind =
-  | "generic_canary"
-  | "bearer_token"
-  | "aws_style_key"
-  | "oast_callback_url";
+type HoneytokenKind = "generic_canary" | "bearer_token" | "aws_style_key" | "oast_callback_url";
 
 export interface HoneytokenRecord {
   id: string;
@@ -906,7 +887,7 @@ export interface DomainSuiteMeta {
   default_passive_only: boolean;
 }
 
-export interface DataPackEntry {
+interface DataPackEntry {
   id: string;
   name: string;
   summary: string;
@@ -914,7 +895,7 @@ export interface DataPackEntry {
   air_gap_safe: boolean;
 }
 
-export interface RegistryPluginEntry {
+interface RegistryPluginEntry {
   id: string;
   name: string;
   version: string;
@@ -935,7 +916,7 @@ export interface PluginRegistryView {
   plugins: RegistryPluginEntry[];
 }
 
-export interface WorkflowNodeView {
+interface WorkflowNodeView {
   id: string;
   kind: string;
   title: string;
@@ -956,7 +937,7 @@ export interface WorkflowSpecView {
   nodes: WorkflowNodeView[];
 }
 
-export interface BenchmarkCheckView {
+interface BenchmarkCheckView {
   id: string;
   name: string;
   passed: boolean;
@@ -973,7 +954,7 @@ export interface BenchmarkReportView {
   checks: BenchmarkCheckView[];
 }
 
-export interface CbomAssetView {
+interface CbomAssetView {
   algorithm: string;
   posture: string;
   fips_target: string;

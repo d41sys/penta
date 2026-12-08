@@ -55,7 +55,6 @@ export {
   BoltIcon,
   BotIcon,
   CheckIcon,
-  ChecklistMinimalisticIcon,
   CloseCircleIcon,
   CloseIcon,
   CodeSquareIcon,

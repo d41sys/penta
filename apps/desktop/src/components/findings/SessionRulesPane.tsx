@@ -3,9 +3,9 @@ import { invokeNative, isTauriRuntime } from "../../lib/ipc";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
 
 /** Mirrors `penta_proxy::session_rules` (serde shapes). */
-export type SessionRuleTool = "scanner" | "intruder" | "repeater" | "sequencer";
+type SessionRuleTool = "scanner" | "intruder" | "repeater" | "sequencer";
 
-export type TokenExtractor =
+type TokenExtractor =
   | { kind: "set_cookie_only" }
   | { kind: "json_pointer"; pointer: string; header_name: string; value_prefix: string }
   | {
@@ -16,7 +16,7 @@ export type TokenExtractor =
       value_prefix: string;
     };
 
-export interface LoginStep {
+interface LoginStep {
   method: string;
   url: string;
   headers: Array<[string, string]>;

@@ -42,7 +42,7 @@ export interface AgentStreamEvent {
   provider?: string;
 }
 
-export interface AgentStreamToolChip {
+interface AgentStreamToolChip {
   id: string;
   toolName: string;
   status: "running" | "completed";

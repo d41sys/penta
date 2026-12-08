@@ -2,10 +2,6 @@ import { buildRawRequest, buildRawResponse, parseHeaderJson } from "./rawHttp";
 import type {
   CustomToolExecutionRequest,
   CustomToolExecutionResult,
-  FindingItem,
-  GraphEdgeData,
-  GraphNodeData,
-  MentorCardItem,
   PluginItem,
   TrafficEntry,
   TrafficExchangeItem,
@@ -354,81 +350,4 @@ export const LAB_SAMPLE_TRAFFIC: TrafficExchangeItem[] = [
     responseRaw:
       'HTTP/1.1 500 Internal Server Error\n\n{"error":"SQL syntax error: unrecognized token"}',
   },
-];
-
-export const LAB_SAMPLE_FINDINGS: FindingItem[] = [
-  {
-    id: "F-001",
-    title: "Broken Object Level Authorization (IDOR) on /api/invoices/{id}",
-    severity: "high",
-    vulnClass: "CWE-639 (OWASP API1)",
-    status: "verified",
-    assetId: "endpoint:/api/invoices/102",
-    summary:
-      "Alice's Bearer token retrieved Bob's invoice #102 with no server-side ownership check.",
-    pocCurl:
-      "curl -sS -i -H 'Authorization: Bearer demo-token-alice' 'http://127.0.0.1:3000/api/invoices/102'",
-  },
-  {
-    id: "F-002",
-    title: "SQL Injection in /api/products/search?q=",
-    severity: "critical",
-    vulnClass: "CWE-89",
-    status: "verified",
-    assetId: "endpoint:/api/products/search",
-    summary:
-      "Query parameter `q` is concatenated directly into SQLite, allowing UNION SELECT extraction.",
-    pocCurl:
-      "curl -sS -i 'http://127.0.0.1:3000/api/products/search?q=x%27%20UNION%20SELECT%20key_name,value%20FROM%20secrets--'",
-  },
-];
-
-export const LAB_SAMPLE_MENTOR: MentorCardItem[] = [
-  {
-    conceptKey: "idor",
-    title: "Broken Object Level Authorization (IDOR)",
-    asvsRef: "OWASP ASVS V4.2.1",
-    what: "The API checks that you are logged in, but forgets to verify whether your account owns the requested invoice ID.",
-    whyNow:
-      "Traffic #1 showed `/api/invoices/101` owned by `alice`. Test incrementing the ID to `102` using the same Bearer token.",
-    tryInTerminal:
-      "curl -i -H 'Authorization: Bearer demo-token-alice' http://127.0.0.1:3000/api/invoices/102",
-  },
-  {
-    conceptKey: "sqli",
-    title: "SQL error signal and parameterized queries",
-    asvsRef: "OWASP ASVS V5.3.4",
-    what: "A single quote `'` returning HTTP 500 with a SQL syntax error indicates user input is concatenated into a query string.",
-    whyNow:
-      "Traffic #3 returned a SQLite syntax error on `?q=apple'`. Run a manual UNION probe or approve Tier-2 `sqlmap`.",
-    tryInTerminal: "curl -s 'http://127.0.0.1:3000/api/products/search?q=apple%27'",
-  },
-];
-
-export const INITIAL_ASSET_NODES: GraphNodeData[] = [
-  { id: "origin", label: "http://127.0.0.1:3000", kind: "ORIGIN", focal: true },
-  { id: "ep-inv", label: "GET /api/invoices/{id}", kind: "ENDPOINT" },
-  { id: "ep-sqli", label: "GET /api/products/search", kind: "ENDPOINT" },
-  { id: "ep-jwt", label: "GET /api/admin/flag", kind: "ENDPOINT" },
-  { id: "ep-xss", label: "GET /search?q=", kind: "ENDPOINT" },
-];
-
-export const INITIAL_ASSET_EDGES: GraphEdgeData[] = [
-  { id: "e1", source: "origin", target: "ep-inv", label: "exposes" },
-  { id: "e2", source: "origin", target: "ep-sqli", label: "exposes" },
-  { id: "e3", source: "origin", target: "ep-jwt", label: "exposes" },
-  { id: "e4", source: "origin", target: "ep-xss", label: "exposes" },
-];
-
-export const INITIAL_EXPLORATION_NODES: GraphNodeData[] = [
-  { id: "goal-1", label: "Audit local practice lab", kind: "GOAL", focal: true },
-  { id: "intent-1", label: "Tier-0 HTTP fingerprint", kind: "INTENT" },
-  { id: "intent-2", label: "Cross-role IDOR replay", kind: "INTENT" },
-  { id: "finding-1", label: "Verified IDOR #102", kind: "FINDING", focal: true },
-];
-
-export const INITIAL_EXPLORATION_EDGES: GraphEdgeData[] = [
-  { id: "ex1", source: "goal-1", target: "intent-1", label: "decompose" },
-  { id: "ex2", source: "goal-1", target: "intent-2", label: "decompose" },
-  { id: "ex3", source: "intent-2", target: "finding-1", label: "verified" },
 ];

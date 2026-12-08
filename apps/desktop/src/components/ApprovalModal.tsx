@@ -29,7 +29,7 @@ interface AlwaysAllowCheckPayload {
  * Mirrors Rust `crates/penta-policy/src/approval_rules.rs::ALWAYS_ALLOW_DENYLIST`
  * so the UI provides immediate fail-closed feedback even before the native check resolves.
  */
-export const ALWAYS_ALLOW_DENYLIST: ReadonlySet<string> = new Set([
+const ALWAYS_ALLOW_DENYLIST: ReadonlySet<string> = new Set([
   "sh",
   "bash",
   "zsh",

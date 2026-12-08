@@ -33,7 +33,7 @@ function hiddenInput(name: string, value: string): string {
 }
 
 /** Name/value fields of a multipart body; file parts keep their text content. */
-export function parseMultipart(body: string, contentType: string): Array<[string, string]> {
+function parseMultipart(body: string, contentType: string): Array<[string, string]> {
   const boundary = /boundary="?([^";]+)"?/i.exec(contentType)?.[1];
   if (!boundary) return [];
   const fields: Array<[string, string]> = [];

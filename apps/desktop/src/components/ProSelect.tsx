@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useFlipIndicator } from "../lib/useFlipSlide";
 import { AltArrowDownIcon, CheckIcon } from "./PentaIcons";
 
-export interface SelectOption<T extends string = string> {
+interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   className?: string;

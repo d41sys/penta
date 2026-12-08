@@ -18,7 +18,7 @@ export interface SiteMapRow {
 }
 
 export type ScopeRuleKind = "include" | "exclude";
-export type ScopeProtocol = "any" | "http" | "https";
+type ScopeProtocol = "any" | "http" | "https";
 
 /** Advanced scope rule, mirrored from `penta_policy::ScopeRuleSpec`. */
 export interface ScopeRuleSpec {
@@ -64,7 +64,7 @@ export interface SiteMapFilter {
   hideOutOfScope: boolean;
 }
 
-export function splitHostPort(hostPort: string): { hostname: string; port: number | null } {
+function splitHostPort(hostPort: string): { hostname: string; port: number | null } {
   const v6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(hostPort);
   if (v6) return { hostname: v6[1] ?? "", port: v6[2] ? Number(v6[2]) : null };
   const at = hostPort.lastIndexOf(":");
@@ -79,7 +79,7 @@ function defaultPort(scheme: "http" | "https"): number {
 }
 
 /** Origin as shown to the operator: the port only when it is not the scheme default. */
-export function originLabel(scheme: "http" | "https", hostPort: string): string {
+function originLabel(scheme: "http" | "https", hostPort: string): string {
   const { hostname, port } = splitHostPort(hostPort);
   const host = hostname.includes(":") ? `[${hostname}]` : hostname;
   return port === null || port === defaultPort(scheme)
