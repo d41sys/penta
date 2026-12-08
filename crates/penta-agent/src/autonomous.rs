@@ -1003,9 +1003,19 @@ pub async fn run_autonomous_loop_with_options(
             .filter(|m| !matches!(m, AgentMessage::System { .. }))
             .cloned(),
     );
-    messages.push(AgentMessage::User {
-        content: objective.to_string(),
-    });
+    // A run that stopped right after a nudge ends on a user message; merge so roles alternate.
+    let mut objective_idx = messages.len();
+    if let Some(AgentMessage::User { content }) = messages.last_mut()
+        && objective_idx > 1
+    {
+        content.push_str("\n\n");
+        content.push_str(objective);
+        objective_idx -= 1;
+    } else {
+        messages.push(AgentMessage::User {
+            content: objective.to_string(),
+        });
+    }
 
     let mut total_prompt = 0_u64;
     let mut total_completion = 0_u64;
@@ -1016,6 +1026,11 @@ pub async fn run_autonomous_loop_with_options(
     let mut stop_reason = StopReason::TurnLimit;
 
     for turn_idx in 0..config.max_turns {
+        drop_prior_turns(
+            &mut messages,
+            &mut objective_idx,
+            config.max_history_messages,
+        );
         compact_history(&mut messages, config.max_history_messages);
         if is_cancelled() {
             stop_reason = StopReason::Cancelled;
@@ -1861,6 +1876,20 @@ fn build_task_goals_prompt_block(store: &WorkspaceStore, run_nonce: &str) -> Str
     }
     let framed = frame_untrusted_output(run_nonce, "task_goals", raw.trim());
     format!("\nActive workspace task goals:\n{framed}")
+}
+
+/// Drop whole turns of earlier conversation (between the system prompt and the current
+/// objective at `objective_idx`), oldest first, until the history fits. Once none is left the
+/// objective sits right after the system prompt, where `compact_history` keeps it.
+fn drop_prior_turns(messages: &mut Vec<AgentMessage>, objective_idx: &mut usize, max: usize) {
+    let min_keep = max.max(6);
+    while messages.len() > min_keep && *objective_idx > 1 {
+        let end = (2..*objective_idx)
+            .find(|&i| matches!(messages[i], AgentMessage::User { .. }))
+            .unwrap_or(*objective_idx);
+        messages.drain(1..end);
+        *objective_idx -= end - 1;
+    }
 }
 
 fn compact_history(messages: &mut Vec<AgentMessage>, max_messages: usize) {

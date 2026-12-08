@@ -298,3 +298,98 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn long_history_is_trimmed_without_losing_the_current_prompt() -> TestResult {
+    let policy = ScopePolicy::new(vec!["127.0.0.1:9".into()], vec![], true);
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+    let vault = CredentialVault::generate_ephemeral();
+    let ctx = AutonomousContext {
+        policy: &policy,
+        store: &store,
+        blobs: None,
+        bus: &bus,
+        vault: &vault,
+        vault_broker: None,
+        proxy_url: None,
+    };
+    let mut history = Vec::new();
+    for i in 0..30 {
+        history.push(AgentMessage::User {
+            content: format!("old prompt {i}"),
+        });
+        history.push(AgentMessage::Assistant {
+            content: String::new(),
+            tool_calls: vec![call(
+                &format!("h{i}"),
+                "search_traffic",
+                json!({ "query": "x" }),
+            )],
+        });
+        history.push(AgentMessage::ToolResult {
+            tool_call_id: format!("h{i}"),
+            name: "search_traffic".into(),
+            content: "none".into(),
+        });
+        history.push(AgentMessage::Assistant {
+            content: format!("old answer {i}"),
+            tool_calls: Vec::new(),
+        });
+    }
+    // The previous run stopped right after a goal nudge.
+    history.push(AgentMessage::User {
+        content: "Keep working toward the goal.".into(),
+    });
+    let mut turns: Vec<_> = (0..6)
+        .map(|i| {
+            turn(
+                "",
+                vec![call(
+                    &format!("n{i}"),
+                    "search_traffic",
+                    json!({ "query": format!("q{i}") }),
+                )],
+            )
+        })
+        .collect();
+    turns.push(turn("done", vec![]));
+    let backend = ScriptedLlm::new(turns);
+    let mut config = AutonomousConfig::new("long");
+    config.max_history_messages = 8;
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "CURRENT PROMPT",
+        &ctx,
+        &AutonomousRunOptions {
+            history,
+            ..AutonomousRunOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!(summary.stop_reason, StopReason::Answered);
+
+    let seen = backend.seen();
+    assert_eq!(seen.len(), 7);
+    for (i, sent) in seen.iter().enumerate() {
+        assert!(matches!(sent.first(), Some(AgentMessage::System { .. })));
+        assert!(
+            sent.iter().any(|m| matches!(m, AgentMessage::User { content } if content.contains("CURRENT PROMPT"))),
+            "turn {i} lost the current prompt"
+        );
+        assert!(
+            !sent.iter().any(
+                |m| matches!(m, AgentMessage::User { content } if content.contains("old prompt 0"))
+            ),
+            "turn {i} still carries the oldest history"
+        );
+        assert!(
+            sent.windows(2)
+                .all(|w| !matches!(w, [AgentMessage::User { .. }, AgentMessage::User { .. }])),
+            "turn {i} has two user messages in a row"
+        );
+        assert!(sent.len() <= 12, "turn {i} sent {} messages", sent.len());
+    }
+    Ok(())
+}
