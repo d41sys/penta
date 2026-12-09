@@ -531,6 +531,35 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_moves_to_a_job_and_back_to_the_shell()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        let (session, mut rx) = PtySession::spawn(&cfg, EventBus::new())?;
+        // Drains output (so the shell never blocks on a full pty) until the foreground matches.
+        let mut wait_for = async |want: bool| {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                if session.shell_in_foreground() == Some(want) {
+                    return true;
+                }
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await;
+            }
+            false
+        };
+        assert!(wait_for(true).await, "an idle shell holds the foreground");
+        session.write_input(b"sleep 30\n")?;
+        assert!(wait_for(false).await, "a running job takes the foreground");
+        session.write_input(b"\x03")?;
+        assert!(
+            wait_for(true).await,
+            "the shell gets the foreground back after the job"
+        );
+        Ok(())
+    }
+
     #[test]
     fn validate_command_for_review_rejects_embedded_newlines_and_control_chars()
     -> Result<(), Box<dyn std::error::Error>> {
