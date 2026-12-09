@@ -3,6 +3,7 @@ import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { type CursorShape, terminalFontStack } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
+import { ensureTerminalFont } from "./terminalFonts";
 import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
 
 const TERN_DARK_XTERM: ITheme = {
@@ -157,7 +158,9 @@ const pool = new Map<string, PooledTerminal>();
 let currentTheme: ThemeMode = "dark";
 let currentAccentHex: string | null = null;
 let currentTermFontSize = 13;
+/** The font family terminals render with: the requested one once it has loaded, else built-in. */
 let currentTermFontFamily = "";
+let requestedTermFontFamily = "";
 
 /** The app's `--font-mono` stack (Geist Mono), the fallback after a chosen terminal font. */
 function builtInMonoFont(): string {
@@ -196,22 +199,35 @@ export function setTerminalPoolAppearance(opts: {
   currentTheme = opts.theme;
   currentAccentHex = opts.accentHex;
   currentTermFontSize = opts.fontSize;
-  currentTermFontFamily = opts.fontFamily;
   currentCursorStyle = opts.cursorStyle;
   currentCursorBlink = opts.cursorBlink;
-  const pal = themePalette(opts.theme);
+  if (opts.fontFamily !== requestedTermFontFamily) {
+    const requested = opts.fontFamily;
+    requestedTermFontFamily = requested;
+    void ensureTerminalFont(requested).then((ok) => {
+      if (requestedTermFontFamily !== requested) return;
+      currentTermFontFamily = ok ? requested : "";
+      applyPoolAppearance();
+    });
+  }
+  applyPoolAppearance();
+}
+
+function applyPoolAppearance(): void {
+  const pal = themePalette(currentTheme);
+  const fontFamily = terminalFontStack(currentTermFontFamily, builtInMonoFont());
   for (const entry of pool.values()) {
     if (entry.disposed) {
       continue;
     }
-    const fontFamily = terminalFontStack(opts.fontFamily, builtInMonoFont());
     const sizeChanged =
-      entry.term.options.fontSize !== opts.fontSize || entry.term.options.fontFamily !== fontFamily;
+      entry.term.options.fontSize !== currentTermFontSize ||
+      entry.term.options.fontFamily !== fontFamily;
     entry.term.options.theme = pal;
-    entry.term.options.fontSize = opts.fontSize;
+    entry.term.options.fontSize = currentTermFontSize;
     entry.term.options.fontFamily = fontFamily;
-    entry.term.options.cursorStyle = opts.cursorStyle;
-    entry.term.options.cursorBlink = opts.cursorBlink;
+    entry.term.options.cursorStyle = currentCursorStyle;
+    entry.term.options.cursorBlink = currentCursorBlink;
     if (sizeChanged) {
       fitTerminal(entry.sessionId);
     }

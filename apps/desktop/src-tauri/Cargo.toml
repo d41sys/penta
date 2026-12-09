@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+fontdb = "0.24.0"
 penta-agent = { path = "../../../crates/penta-agent" }
 penta-core = { path = "../../../crates/penta-core" }
 penta-lab = { path = "../../../crates/penta-lab" }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { isFontAvailable, normalizeFontFamily, TERMINAL_FONT_CANDIDATES } from "../lib/appearance";
+import { normalizeFontFamily } from "../lib/appearance";
+import { ensureTerminalFont, listInstalledTerminalFonts } from "../lib/terminalFonts";
 import { ProSelect } from "./ProSelect";
 
 const BUILT_IN = "";
@@ -12,18 +13,33 @@ interface Props {
 
 /** Settings row choosing the terminal font: installed monospace fonts, or any font by name. */
 export function TerminalFontSetting({ value, onChange }: Props) {
-  // Font detection measures canvas text, so it runs after mount, never during render.
   const [installed, setInstalled] = useState<string[] | null>(null);
   const [missing, setMissing] = useState(false);
   const [otherChosen, setOtherChosen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
 
   useEffect(() => {
-    setInstalled(TERMINAL_FONT_CANDIDATES.filter(isFontAvailable));
+    let active = true;
+    void listInstalledTerminalFonts()
+      .then((fonts) => {
+        if (active) setInstalled(fonts);
+      })
+      .catch(() => {
+        if (active) setInstalled([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
-    setMissing(value !== BUILT_IN && !isFontAvailable(value));
+    let active = true;
+    void ensureTerminalFont(value).then((ok) => {
+      if (active) setMissing(!ok);
+    });
+    return () => {
+      active = false;
+    };
   }, [value]);
 
   const listed = value === BUILT_IN || (installed ?? []).includes(value);
@@ -50,7 +66,7 @@ export function TerminalFontSetting({ value, onChange }: Props) {
         <span className="pro-row-hint" role={missing ? "alert" : undefined}>
           {missing
             ? `"${value}" is not installed on this Mac; terminals use Geist Mono.`
-            : "Installed monospace fonts, or any font by name. Applies to open terminals."}
+            : "Installed monospaced fonts, or any installed font by name. Applies to open terminals."}
         </span>
       </div>
       <div className="pro-row-control">

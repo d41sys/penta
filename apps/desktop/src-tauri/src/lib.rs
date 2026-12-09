@@ -69,6 +69,7 @@ mod analysis_cmds;
 mod authz_cmds;
 mod collaborator_cmds;
 mod extensibility_cmds;
+mod font_cmds;
 mod history_cmds;
 mod intercept_cmds;
 mod issues_cmds;
@@ -5619,6 +5620,8 @@ pub fn run() {
             get_workspace_info,
             get_workspace_catalog,
             is_workspace_chosen,
+            font_cmds::list_terminal_fonts,
+            font_cmds::terminal_font_face,
             pick_workspace_folder,
             choose_workspace,
             create_workspace,

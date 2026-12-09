@@ -70,32 +70,6 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
 
 const STORAGE_KEY = "penta-appearance-v1";
 
-/** Monospace fonts offered in Settings when installed. */
-export const TERMINAL_FONT_CANDIDATES = [
-  "SF Mono",
-  "Menlo",
-  "Monaco",
-  "Andale Mono",
-  "Courier New",
-  "JetBrains Mono",
-  "JetBrainsMono Nerd Font",
-  "Fira Code",
-  "FiraCode Nerd Font",
-  "Cascadia Code",
-  "Source Code Pro",
-  "IBM Plex Mono",
-  "Hack",
-  "Hack Nerd Font",
-  "MesloLGS NF",
-  "MesloLGS Nerd Font",
-  "Iosevka",
-  "Inconsolata",
-  "Roboto Mono",
-  "Ubuntu Mono",
-  "Victor Mono",
-  "DejaVu Sans Mono",
-];
-
 /** One font family name: no quotes, commas or CSS punctuation, at most 64 characters. */
 export function normalizeFontFamily(raw: string): string {
   return raw
@@ -115,6 +89,7 @@ export function terminalFontStack(family: string, fallback: string): string {
  * both generic fallbacks, which is what an unknown family resolves to.
  */
 export function isFontAvailable(family: string): boolean {
+  if (typeof document === "undefined") return false;
   const ctx = document.createElement("canvas").getContext("2d");
   if (!ctx) return false;
   const sample = "mmmmmmmmmmlli0O@#WW";
