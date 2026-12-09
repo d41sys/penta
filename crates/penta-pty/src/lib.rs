@@ -76,7 +76,15 @@ impl PtyConfig {
     /// Penta's recording proxy automatically.
     #[must_use]
     pub fn injected_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![("TERM".to_string(), "xterm-256color".to_string())];
+        let mut env = vec![
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+            ("TERM_PROGRAM".to_string(), "Penta".to_string()),
+            (
+                "TERM_PROGRAM_VERSION".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ];
         if let Some(proxy) = &self.proxy_url {
             env.push(("HTTP_PROXY".to_string(), proxy.clone()));
             env.push(("HTTPS_PROXY".to_string(), proxy.clone()));
@@ -152,6 +160,13 @@ impl PtySession {
             cmd.arg("-l");
         }
         cmd.cwd(&config.working_dir);
+        for (key, _) in std::env::vars_os() {
+            if let Some(key) = key.to_str()
+                && is_foreign_terminal_env(key)
+            {
+                cmd.env_remove(key);
+            }
+        }
         cmd.env("SHELL", &shell);
         if ["LANG", "LC_ALL", "LC_CTYPE"]
             .iter()
@@ -295,6 +310,46 @@ fn resolve_shell(env_shell: Option<std::ffi::OsString>, account_shell: Option<Pa
         .map_or_else(|| "/bin/sh".to_string(), |p| p.display().to_string())
 }
 
+/// Variables naming the terminal Penta was started from (Tern, iTerm, kitty, tmux, an omp agent
+/// shell, ...) or that shell's state. Passed on, they make programs in Penta's Terminal address
+/// that other terminal: omp would speak Tern's UI protocol. The login shell re-sets anything the
+/// user's dotfiles define.
+fn is_foreign_terminal_env(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "TERN_",
+        "OMP_",
+        "ITERM_",
+        "KITTY_",
+        "WEZTERM_",
+        "VSCODE_",
+        "ALACRITTY_",
+        "GHOSTTY_",
+        "WARP_",
+        "KONSOLE_",
+        "VTE_",
+        "TMUX_",
+    ];
+    matches!(
+        key,
+        "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+            | "TERM_SESSION_ID"
+            | "TERMINFO"
+            | "TERMINFO_DIRS"
+            | "LC_TERMINAL"
+            | "LC_TERMINAL_VERSION"
+            | "COLORTERM"
+            | "OMPCODE"
+            | "TMUX"
+            | "STY"
+            | "WINDOWID"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "_"
+    ) || PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
 /// Shells that accept `-l` to start as a login shell.
 fn is_login_capable(shell: &str) -> bool {
     let name = shell.rsplit('/').next().unwrap_or(shell);
@@ -362,6 +417,30 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn drops_the_launching_terminals_identity_but_keeps_user_env() {
+        for foreign in [
+            "TERM_PROGRAM",
+            "TERN_PANE_SOCKET",
+            "OMPCODE",
+            "ITERM_SESSION_ID",
+            "TERMINFO",
+            "PWD",
+        ] {
+            assert!(is_foreign_terminal_env(foreign), "{foreign}");
+        }
+        for kept in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "SSH_AUTH_SOCK",
+            "TERMINAL_THEME",
+            "OMPX",
+        ] {
+            assert!(!is_foreign_terminal_env(kept), "{kept}");
+        }
     }
 
     #[cfg(not(windows))]
