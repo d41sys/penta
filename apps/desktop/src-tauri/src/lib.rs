@@ -5546,7 +5546,7 @@ pub fn run() {
             return;
         }
     };
-    let workspace_chosen = std::mem::take(&mut catalog.skip_chooser_once);
+    let workspace_chosen = catalog.take_skip_chooser();
     if (workspace_chosen || catalog.current != workspace.folder)
         && let Some(path) = config_path
     {

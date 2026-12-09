@@ -68,7 +68,7 @@ impl WorkspaceCatalog {
     pub(super) fn save(&self, path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
-            .expect("desktop config has a parent directory");
+            .ok_or_else(|| io::Error::other("desktop config path has no parent directory"))?;
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
@@ -95,6 +95,11 @@ impl WorkspaceCatalog {
             },
         );
         self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Consume the one-shot flag `open_workspace` sets before restarting into a chosen folder.
+    pub(super) fn take_skip_chooser(&mut self) -> bool {
+        std::mem::take(&mut self.skip_chooser_once)
     }
 
     pub(super) fn forget(&mut self, path: &Path) {
@@ -355,6 +360,29 @@ mod tests {
             assert_eq!(workspace.path, workspace.folder.join(".penta/workspace"));
             assert_eq!(workspace.name, "default");
         }
+    }
+
+    #[test]
+    fn chooser_skip_flag_survives_one_restart_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join(".penta/desktop.json");
+        let catalog = WorkspaceCatalog {
+            skip_chooser_once: true,
+            ..WorkspaceCatalog::default()
+        };
+        catalog.save(&config_path).unwrap();
+
+        let mut next_launch = WorkspaceCatalog::load(&config_path);
+        assert!(next_launch.take_skip_chooser());
+        next_launch.save(&config_path).unwrap();
+        assert!(
+            !fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("skip_chooser_once")
+        );
+
+        let mut later_launch = WorkspaceCatalog::load(&config_path);
+        assert!(!later_launch.take_skip_chooser());
     }
 
     #[test]
