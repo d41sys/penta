@@ -1767,6 +1767,12 @@ body > .penta-ask {
   min-height: 0;
   overflow: auto;
   padding: var(--space-lg) var(--space-lg) var(--space-2xl);
+  /* scrolls by wheel, trackpad and keys; no bar drawn */
+  scrollbar-width: none;
+}
+
+.pro-settings-wrap::-webkit-scrollbar {
+  display: none;
 }
 
 .pro-settings-inner {
