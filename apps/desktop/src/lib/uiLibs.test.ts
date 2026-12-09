@@ -82,9 +82,11 @@ describe("appearance persistence & DOM sync", () => {
     const family = loadAppearance().termFontFamily;
     expect(family).toBe("MesloLGS NF serif");
     expect(terminalFontStack(family, "Geist Mono, monospace")).toBe(
-      '"MesloLGS NF serif", Geist Mono, monospace',
+      '"MesloLGS NF serif", "Penta Nerd Symbols", Geist Mono, monospace',
     );
-    expect(terminalFontStack("", "Geist Mono, monospace")).toBe("Geist Mono, monospace");
+    expect(terminalFontStack("", "Geist Mono, monospace")).toBe(
+      '"Penta Nerd Symbols", Geist Mono, monospace',
+    );
 
     storage.setItem("penta-appearance-v1", JSON.stringify({ termFontFamily: 42 }));
     expect(loadAppearance().termFontFamily).toBe("");

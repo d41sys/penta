@@ -78,10 +78,15 @@ export function normalizeFontFamily(raw: string): string {
     .slice(0, 64);
 }
 
-/** The terminal font stack: the chosen family first, then `fallback`. */
+/** Bundled Nerd Font icons (base.css), limited to icon code points by `unicode-range`. */
+const NERD_SYMBOLS_FAMILY = '"Penta Nerd Symbols"';
+
+/** The terminal font stack: the chosen family, the bundled Nerd Font icons, then `fallback`. */
 export function terminalFontStack(family: string, fallback: string): string {
   const name = normalizeFontFamily(family);
-  return name ? `"${name}", ${fallback}` : fallback;
+  return name
+    ? `"${name}", ${NERD_SYMBOLS_FAMILY}, ${fallback}`
+    : `${NERD_SYMBOLS_FAMILY}, ${fallback}`;
 }
 
 /**
