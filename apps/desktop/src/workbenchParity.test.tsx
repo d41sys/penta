@@ -21,6 +21,10 @@ import { getI18nDictionary, getSupportedI18nKeys, I18N_KEYS, tr } from "./lib/i1
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
 import type { AlertDeliveryItem, HostPaceStatsItem, LlmConfig, PendingApproval } from "./lib/types";
 
+// SettingsPane's terminal preview imports xterm.js, whose bundle needs a browser global scope.
+vi.mock("@xterm/xterm", () => ({ Terminal: class {} }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
+
 describe("i18n EN/VI dictionary parity (#49)", () => {
   it("provides 65+ keys with 100% EN/VI parity and zero missing or empty values", () => {
     const supportedKeys = getSupportedI18nKeys();

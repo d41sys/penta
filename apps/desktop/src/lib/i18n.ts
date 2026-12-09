@@ -170,6 +170,12 @@ const EN_DICT = {
   "settings.language": "Interface language",
   "settings.language.desc": "Switch Penta Desktop labels between English and Vietnamese.",
   "settings.appearance": "Appearance",
+  "settings.terminal": "Terminal",
+  "settings.terminal.desc":
+    "Fonts, colours, cursor, scrolling and input of every terminal. The preview follows each change.",
+  "settings.programs": "Programs",
+  "settings.programs.desc":
+    "How programs that draw native surfaces in a terminal, such as omp, look in Penta.",
   "settings.targetScope": "Target Scope",
   "settings.saveScope": "Save scope",
   "settings.credentialVault": "Credential Vault",
@@ -452,6 +458,12 @@ const VI_DICT: Record<I18nKey, string> = {
   "settings.language": "Ngôn ngữ giao diện",
   "settings.language.desc": "Chuyển đổi giao diện Penta Desktop giữa Tiếng Anh và Tiếng Việt.",
   "settings.appearance": "Giao diện",
+  "settings.terminal": "Terminal",
+  "settings.terminal.desc":
+    "Phông chữ, màu sắc, con trỏ, cuộn và nhập liệu của mọi terminal. Bản xem trước cập nhật theo từng thay đổi.",
+  "settings.programs": "Chương trình",
+  "settings.programs.desc":
+    "Cách các chương trình vẽ giao diện gốc trong terminal, như omp, hiển thị trong Penta.",
   "settings.targetScope": "Phạm vi mục tiêu",
   "settings.saveScope": "Lưu phạm vi",
   "settings.credentialVault": "Két thông tin xác thực",

@@ -1,0 +1,1307 @@
+/*
+ * Penta's look for omp sessions: the chat parts (prompt, reply, thought, notice, welcome…), the work
+ * fold, the dock (status row, queue, todo, tray, composer) and the three chat styles the user picks
+ * (Reader, Spine, Console) at three widths. Styles roles and chat parts, not the kinds' insides.
+ */
+
+/* Buttons the chat draws itself (fold heads, step lines, tray dots): no native chrome. */
+.sf-surface .sf-chat-btn {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ---------------------------------------------------------------- chat style geometry */
+
+.sf-surface {
+  --chat-measure: 880px;
+  --chat-dock-inset: 72px;
+  --chat-gap: 20px;
+  --chat-prompt-bg: color-mix(in srgb, var(--sf-user) 10%, var(--card));
+  --chat-prompt-line: color-mix(in srgb, var(--sf-user) 22%, transparent);
+  --chat-thought: var(--omp-thinkingText, var(--t3));
+  --chat-composer-r: 16px;
+}
+.sf-surface[data-chat-width="wide"] {
+  --chat-measure: 1000px;
+}
+.sf-surface[data-chat="spine"] {
+  --chat-measure: 920px;
+  --chat-dock-inset: 0px;
+  --chat-gap: 16px;
+  --chat-composer-r: 12px;
+}
+.sf-surface[data-chat="spine"][data-chat-width="wide"] {
+  --chat-measure: 1240px;
+}
+.sf-surface[data-chat="console"] {
+  --chat-measure: 1040px;
+  --chat-dock-inset: 0px;
+  --chat-gap: calc(var(--sf-fs, 13px) * 1.5 * 0.75);
+  --chat-composer-r: 6px;
+}
+.sf-surface[data-chat="console"][data-chat-width="wide"] {
+  --chat-measure: 1240px;
+}
+.sf-surface[data-chat-width="full"] {
+  --chat-measure: 100%;
+  --chat-dock-inset: 0px;
+}
+
+.sf-surface:is([data-mode="inline"], [data-mode="screen"]) .sf-main-content {
+  padding: 24px 16px 20px;
+}
+.sf-surface .sf-transcript {
+  position: relative;
+  gap: var(--chat-gap);
+}
+.sf-surface:is([data-mode="inline"], [data-mode="screen"]) .sf-transcript {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--chat-measure);
+  margin: 0 auto;
+}
+.sf-surface:is([data-mode="inline"], [data-mode="screen"]) .sf-dock {
+  padding: 0 16px 14px;
+}
+.sf-surface:is([data-mode="inline"], [data-mode="screen"]) .sf-dock > [data-id="dock"] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: max(320px, calc(var(--chat-measure) - 2 * var(--chat-dock-inset)));
+  margin: 0 auto;
+  gap: 6px;
+}
+
+/* The transcript fades under the dock. */
+.sf-surface[data-surface="omp.session"] .sf-dock {
+  position: relative;
+  overflow: visible;
+}
+.sf-surface[data-surface="omp.session"] .sf-dock::before {
+  content: "";
+  position: absolute;
+  inset: -22px 0 auto;
+  height: 22px;
+  background: linear-gradient(to bottom, transparent, var(--panel));
+  pointer-events: none;
+}
+
+/* Spine: one column with a rail down its left, a mark on the rail per turn. */
+.sf-surface[data-chat="spine"] .sf-transcript {
+  padding-left: 30px;
+}
+.sf-surface[data-chat="spine"] .sf-transcript::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 9px;
+  width: 1px;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    var(--l3) 24px,
+    var(--l3) calc(100% - 24px),
+    transparent
+  );
+}
+.sf-surface[data-chat="spine"] .sf-transcript > :is([data-chat-part], .sf-work-run) {
+  position: relative;
+}
+.sf-surface[data-chat="spine"]
+  .sf-transcript
+  > :is(
+    [data-chat-part="prompt"],
+    [data-chat-part="reply"],
+    [data-chat-part="notice"],
+    .sf-work-run
+  )::before {
+  content: "";
+  position: absolute;
+  top: 0.55em;
+  left: -25px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--panel);
+  box-shadow: 0 0 0 1.5px var(--t4);
+}
+.sf-surface[data-chat="spine"] .sf-transcript > [data-chat-part="prompt"]::before {
+  background: var(--sf-user);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sf-user) 22%, var(--panel));
+}
+.sf-surface[data-chat="spine"] .sf-transcript > [data-chat-part="reply"]::before {
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.sf-surface[data-chat="spine"]
+  .sf-transcript
+  > [data-chat-part="reply"]:not(:has(> :not(.sf-hidden, .sf-thought)))::before,
+.sf-surface[data-chat="spine"] .sf-transcript > [data-chat-part="reply"]:empty::before {
+  display: none;
+}
+.sf-surface[data-chat="spine"] .sf-transcript > [data-chat-part="notice"]::before {
+  background: var(--tc);
+  box-shadow: none;
+}
+.sf-surface[data-chat="spine"] .sf-transcript > .sf-work-run::before {
+  top: 0.65em;
+  width: 5px;
+  height: 5px;
+  left: -24px;
+  background: var(--t4);
+  box-shadow: none;
+}
+
+/* Console: a terminal's transcript, mono, with a three-cell gutter holding each turn's mark. */
+.sf-surface[data-chat="console"] .sf-transcript {
+  padding-left: calc(3 * var(--sf-cw, 0.6em));
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface[data-chat="console"] .sf-transcript > :is([data-chat-part], .sf-work-run) {
+  position: relative;
+}
+.sf-surface[data-chat="console"]
+  .sf-transcript
+  > :is([data-chat-part="prompt"], [data-chat-part="reply"], .sf-work-run)::before {
+  position: absolute;
+  left: calc(-3 * var(--sf-cw, 0.6em));
+  width: calc(2 * var(--sf-cw, 0.6em));
+  text-align: center;
+  font-family: var(--mono);
+}
+.sf-surface[data-chat="console"] .sf-transcript > [data-chat-part="prompt"]::before {
+  content: "›";
+  top: 6px;
+  color: var(--sf-user);
+  font-weight: 700;
+}
+.sf-surface[data-chat="console"]
+  .sf-transcript
+  > [data-chat-part="reply"]:has(> :not(.sf-hidden, .sf-thought))::before {
+  content: "●";
+  top: 0;
+  color: var(--t3);
+  font-size: 0.8em;
+  line-height: 1.9;
+}
+.sf-surface[data-chat="console"] .sf-transcript > .sf-work-run::before {
+  content: "◆";
+  top: 2px;
+  color: var(--t4);
+  font-size: 0.75em;
+  line-height: 2;
+}
+
+/* ---------------------------------------------------------------- welcome */
+
+.sf-surface .sf-card[data-role="omp.welcome"] {
+  align-items: center;
+  padding: 28px 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  text-align: center;
+}
+.sf-surface [data-role="omp.welcome.lockup"] {
+  justify-content: center;
+}
+.sf-surface [data-role="omp.welcome.logo"] {
+  width: 64px;
+  max-width: 64px;
+  height: auto;
+}
+.sf-surface [data-role="omp.welcome.mark"] {
+  align-items: flex-start;
+  gap: 0;
+}
+.sf-surface [data-role="omp.welcome.wordmark"] {
+  font-size: 1.7em;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.sf-surface [data-role="omp.welcome.version"] {
+  font-size: 0.85em;
+}
+.sf-surface [data-role="omp.welcome.tip"] {
+  max-width: 540px;
+  margin: 16px auto 0;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--l1);
+  color: var(--t2);
+  font-size: 0.92em;
+  text-align: left;
+}
+.sf-surface [data-role="omp.welcome.tip-icon"] {
+  margin-top: 0.15em;
+  color: var(--warn);
+}
+.sf-surface[data-chat="console"] .sf-card[data-role="omp.welcome"],
+.sf-surface[data-chat="spine"] .sf-card[data-role="omp.welcome"] {
+  align-items: flex-start;
+  text-align: left;
+}
+.sf-surface[data-chat="console"] [data-role="omp.welcome.lockup"],
+.sf-surface[data-chat="spine"] [data-role="omp.welcome.lockup"] {
+  justify-content: flex-start;
+}
+.sf-surface[data-chat="console"] [data-role="omp.welcome.tip"],
+.sf-surface[data-chat="spine"] [data-role="omp.welcome.tip"] {
+  margin-left: 0;
+}
+
+/* ---------------------------------------------------------------- prompts */
+
+.sf-surface .sf-card[data-chat-part="prompt"] {
+  position: relative;
+  overflow: visible;
+  gap: 0;
+  border: 1px solid var(--chat-prompt-line);
+  border-radius: 18px 18px 6px 18px;
+  background: var(--chat-prompt-bg);
+  box-shadow: none;
+}
+.sf-surface[data-chat="reader"] .sf-transcript > [data-chat-part="prompt"] {
+  align-self: flex-end;
+  max-width: min(78%, 680px);
+  margin-bottom: 8px;
+}
+.sf-surface [data-role="omp.user.synthetic"] {
+  --chat-prompt-bg: var(--l1);
+  --chat-prompt-line: var(--l2);
+}
+
+/* The prompt's tools (copy, edit, time) show under it on hover. */
+.sf-surface [data-role="omp.user.tools"] {
+  position: absolute;
+  right: 6px;
+  bottom: -24px;
+  gap: 6px;
+  color: var(--t3);
+  font-size: 0.85em;
+  opacity: 0;
+  transition: opacity 140ms var(--ease);
+}
+.sf-surface[data-chat="spine"] [data-role="omp.user.tools"],
+.sf-surface[data-chat="console"] [data-role="omp.user.tools"] {
+  top: 2px;
+  bottom: auto;
+}
+.sf-surface [data-chat-part="prompt"]:hover [data-role="omp.user.tools"] {
+  opacity: 1;
+}
+.sf-surface [data-role="omp.user.tool"] {
+  padding: 3px;
+  border-radius: 6px;
+}
+.sf-surface [data-role="omp.user.tool"]:hover {
+  color: var(--t1);
+  background: var(--l2);
+}
+
+.sf-surface[data-chat="spine"] .sf-card[data-chat-part="prompt"] {
+  padding: 0 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 500;
+}
+.sf-surface[data-chat="console"] .sf-card[data-chat-part="prompt"] {
+  padding: 6px 10px;
+  border: 0;
+  border-left: 2px solid var(--sf-user);
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--sf-user) 7%, transparent);
+}
+
+/* ---------------------------------------------------------------- replies */
+
+.sf-surface [data-chat-part="reply"] {
+  gap: 10px;
+}
+.sf-surface [data-role="omp.assistant.rewound"] {
+  opacity: 0.55;
+}
+.sf-surface [data-role="omp.turn.usage"] {
+  align-self: flex-start;
+  margin-top: -2px;
+  color: var(--t3);
+  font-size: 0.84em;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+  transition: opacity 140ms var(--ease);
+}
+.sf-surface [data-role="omp.turn.usage"]:hover {
+  opacity: 1;
+}
+.sf-surface [data-role="omp.turn.copy"] {
+  padding: 2px;
+  border-radius: 5px;
+}
+.sf-surface [data-role="omp.turn.copy"]:hover {
+  color: var(--t1);
+  background: var(--l2);
+}
+
+/* ---------------------------------------------------------------- thoughts */
+
+.sf-surface .sf-thought {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--chat-thought);
+}
+.sf-surface .sf-thought.sf-folded {
+  display: none;
+}
+.sf-surface .sf-thought > .sf-section-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  margin-left: -4px;
+  padding: 1px 28px 1px 4px;
+  border-radius: 6px;
+  color: var(--t3);
+  font-size: 0.92em;
+}
+.sf-surface .sf-thought.collapsible > .sf-section-head:hover {
+  color: var(--t2);
+  background: var(--l1);
+}
+.sf-surface .sf-thought-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.sf-surface .sf-thought .sf-head {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-work-chev svg,
+.sf-surface .sf-thought .sf-chev svg {
+  transition: transform 160ms var(--ease);
+}
+.sf-surface .sf-thought.collapsed .sf-chev svg {
+  transform: rotate(-90deg);
+}
+.sf-surface .sf-thought .sf-chev,
+.sf-surface .sf-thought-mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--t4);
+}
+.sf-surface .sf-thought-sum {
+  color: var(--t4);
+  white-space: nowrap;
+}
+.sf-surface .sf-thought-copy {
+  position: absolute;
+  right: 2px;
+  display: inline-flex;
+  padding: 3px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--t3);
+  background: none;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 140ms var(--ease);
+}
+.sf-surface .sf-thought-copy:hover {
+  color: var(--t1);
+  background: var(--l2);
+}
+.sf-surface .sf-thought:hover .sf-thought-copy {
+  opacity: 1;
+}
+.sf-surface .sf-thought > .sf-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sf-inner-gap);
+  min-width: 0;
+  margin-left: 6px;
+  padding-left: 12px;
+  box-shadow: inset 1.5px 0 0 var(--l2);
+  font-size: 0.95em;
+}
+.sf-surface .sf-thought.sf-thought-link > .sf-section-body {
+  margin-top: -4px;
+}
+.sf-surface .sf-thought > .sf-section-body.sf-thought-preview {
+  max-height: calc(var(--sf-thought-lines, 1) * 1.5em);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 35%, transparent);
+  mask-image: linear-gradient(to bottom, #000 35%, transparent);
+}
+.sf-surface .sf-section.sf-thought.collapsed > .sf-section-body.sf-thought-preview {
+  display: flex;
+}
+.sf-surface .sf-thought.live > .sf-section-body {
+  box-shadow: inset 1.5px 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.sf-surface[data-chat="console"] .sf-thought > .sf-section-body {
+  font-style: italic;
+}
+
+/* ---------------------------------------------------------------- the work fold */
+
+.sf-surface .sf-work-run {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-top: calc(var(--chat-gap) * -0.35);
+}
+.sf-surface .sf-work-shots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.sf-surface .sf-work-head {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  margin-left: -6px;
+  padding: 3px 10px 3px 6px;
+  border-radius: 8px;
+  color: var(--t3);
+  font-size: 0.92em;
+  user-select: none;
+}
+.sf-surface .sf-work-head:hover {
+  color: var(--t2);
+  background: var(--l1);
+}
+.sf-surface .sf-work-title {
+  color: var(--t2);
+  font-weight: 500;
+}
+.sf-surface .sf-work-head.failed .sf-work-title {
+  color: var(--bad);
+}
+.sf-surface .sf-work-run.live .sf-work-title {
+  color: var(--t1);
+}
+.sf-surface .sf-work-count {
+  color: var(--t4);
+}
+.sf-surface .sf-work-earlier {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--l1);
+  color: var(--t3);
+  font-size: 0.92em;
+}
+.sf-surface .sf-work-chev {
+  display: inline-flex;
+  flex: none;
+  color: var(--t4);
+}
+.sf-surface .sf-work-open > .sf-work-line .sf-work-chev svg,
+.sf-surface .sf-work-run.all > .sf-work-head .sf-work-chev svg {
+  transform: rotate(90deg);
+}
+.sf-surface .sf-work-diff {
+  display: inline-flex;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-work-diff .sf-t-del-n {
+  color: var(--sf-c-del);
+}
+.sf-surface .sf-work-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  margin-left: 1px;
+  padding-left: 12px;
+  box-shadow: inset 1px 0 0 var(--l2);
+}
+.sf-surface .sf-work-step {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.sf-surface .sf-work-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 8px;
+  margin-left: -8px;
+  border-radius: 6px;
+  color: var(--t2);
+  font-size: 0.92em;
+  line-height: 1.6;
+}
+.sf-surface .sf-work-line:hover {
+  background: var(--l1);
+}
+.sf-surface .sf-work-line > .sf-work-chev {
+  margin-left: auto;
+  opacity: 0;
+}
+.sf-surface .sf-work-line:hover > .sf-work-chev,
+.sf-surface .sf-work-open > .sf-work-line > .sf-work-chev {
+  opacity: 1;
+}
+.sf-surface .sf-work-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-work-detail {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 0.92em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-work-line.st-error .sf-work-label {
+  color: var(--bad);
+}
+.sf-surface .sf-work-line.st-cancelled .sf-work-label {
+  color: var(--t3);
+  text-decoration: line-through;
+}
+.sf-surface .sf-work-icon {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  color: var(--t3);
+}
+.sf-surface .sf-work-line.st-running .sf-work-icon,
+.sf-surface .sf-work-line.st-pending .sf-work-icon {
+  color: var(--accent);
+  animation: sf-pulse 1.6s ease-in-out infinite;
+}
+.sf-surface .sf-work-icon:is(.acc-write, .acc-execute)::after {
+  content: "";
+  position: absolute;
+  right: -2px;
+  bottom: -1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--panel);
+}
+.sf-surface .sf-work-icon.acc-write::after {
+  background: var(--warn);
+}
+.sf-surface .sf-work-star {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--warn);
+  font-size: 0.9em;
+}
+.sf-surface .sf-work-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sf-inner-gap);
+  padding: 4px 0 10px;
+}
+.sf-surface .sf-work-now {
+  padding: 6px 0 2px;
+  gap: var(--sf-inner-gap);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-work-line .sf-work-icon {
+    animation: none;
+  }
+}
+
+/* ---------------------------------------------------------------- notices, notes, advisor */
+
+.sf-surface [data-role^="omp.notice."]:is(.sf-row, .sf-card, .sf-section) {
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--tc) 20%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tc) 7%, transparent);
+  box-shadow: none;
+  color: var(--t2);
+  font-size: 0.94em;
+}
+.sf-surface [data-role^="omp.notice."] > .sf-icon:first-child {
+  margin-top: 0.2em;
+  color: var(--tc);
+}
+.sf-surface [data-role="omp.notice.info"] {
+  --tc: var(--sf-info);
+}
+.sf-surface [data-role="omp.status-block"] {
+  gap: 6px;
+}
+.sf-surface[data-chat="console"] [data-role^="omp.notice."]:is(.sf-row, .sf-card, .sf-section) {
+  padding: 2px 0 2px 10px;
+  border: 0;
+  border-left: 2px solid var(--tc);
+  border-radius: 0;
+  background: none;
+}
+.sf-surface [data-role="omp.recap"] {
+  color: var(--t3);
+  font-style: italic;
+}
+.sf-surface [data-role="omp.tool.elided"] {
+  color: var(--t4);
+  font-style: italic;
+  font-size: 0.9em;
+}
+
+.sf-surface .sf-card[data-role="omp.advisor"] {
+  padding: 10px 14px;
+  border: 1px solid var(--l2);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--sf-card-bg));
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.sf-surface [data-role="omp.advisor.head"] {
+  color: var(--t2);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.advisor.source"] {
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.advisor.note"] {
+  color: var(--t2);
+}
+.sf-surface[data-chat="console"] .sf-card[data-role="omp.advisor"] {
+  border-radius: 4px;
+}
+
+/* Rewinds and compactions read as quiet dividers. */
+.sf-surface [data-role="omp.compact"] {
+  gap: 0;
+}
+.sf-surface [data-role="omp.rewound-tag"] {
+  color: var(--t4);
+  font-size: 0.85em;
+}
+
+/* ---------------------------------------------------------------- dock: status row, hud, queue */
+
+.sf-surface [data-role="omp.hud"] {
+  gap: 6px;
+}
+.sf-surface :is([data-role="omp.hud.pill"], [data-role="omp.hud.seg"]) {
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--l2);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--t2);
+  font-size: 0.88em;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface [data-role="omp.hud.activity"] {
+  min-height: 26px;
+  padding: 0 4px;
+  color: var(--t2);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.hud.status"] {
+  flex: 1 1 auto;
+}
+.sf-surface [data-role="omp.working"],
+.sf-surface [data-role="omp.hint.retry"] {
+  gap: 8px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface [data-role="omp.working"] .sf-elapsed {
+  color: var(--t3);
+}
+.sf-surface [data-role="omp.working.sep"] {
+  color: var(--t4);
+}
+.sf-surface [data-role="omp.working.stop"] {
+  gap: 5px;
+  padding: 1px 8px 1px 4px;
+  border-radius: 6px;
+  color: var(--t3);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.working.stop"]:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+.sf-surface [data-role="omp.tray.caption"] {
+  color: var(--t3);
+}
+
+.sf-surface [data-role="omp.queue"] {
+  gap: 4px;
+}
+.sf-surface [data-role="omp.queue.item"] {
+  gap: 8px;
+  padding: 5px 8px 5px 12px;
+  border: 1px dashed var(--l3);
+  border-radius: 10px;
+  color: var(--t2);
+  font-size: 0.94em;
+}
+.sf-surface [data-role^="omp.queue.icon."] {
+  color: var(--t3);
+}
+.sf-surface [data-role="omp.queue.icon.steering"] {
+  color: var(--accent);
+}
+.sf-surface [data-role="omp.queue.edit"] {
+  flex: none;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--t3);
+  font-size: 0.9em;
+}
+.sf-surface [data-role="omp.queue.edit"]:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+
+.sf-surface .sf-col[data-role="omp.hud.todo"],
+.sf-surface .sf-col[data-role="omp.hud.subagents"]:not(:empty),
+.sf-surface .sf-col[data-role="omp.hud.progress"]:not(:empty) {
+  gap: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--l2);
+  border-radius: 12px;
+  background: var(--card);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.hud.deferred"] {
+  color: var(--t3);
+  font-size: 0.9em;
+}
+.sf-surface [data-role="omp.widget.line"] {
+  padding: 0 4px;
+  color: var(--t3);
+  font-size: 0.9em;
+}
+
+/* ---------------------------------------------------------------- dock: the composer */
+
+.sf-surface .sf-col[data-role^="omp.editor"] {
+  position: relative;
+  gap: 4px;
+  padding: 10px 12px 8px 14px;
+  border: 1px solid var(--l3);
+  border-radius: var(--chat-composer-top-r, var(--chat-composer-r))
+    var(--chat-composer-top-r, var(--chat-composer-r)) var(--chat-composer-r) var(--chat-composer-r);
+  background: var(--card);
+  box-shadow: 0 6px 24px -12px rgb(0 0 0 / 45%);
+  transition:
+    border-color 140ms var(--ease),
+    box-shadow 140ms var(--ease);
+}
+.sf-surface[data-chat="console"] .sf-col[data-role^="omp.editor"] {
+  box-shadow: none;
+}
+.sf-surface .sf-col[data-role^="omp.editor"]:has(.sf-editor.focused) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--l3));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent),
+    0 6px 24px -12px rgb(0 0 0 / 45%);
+}
+.sf-surface .sf-col[data-role^="omp.editor"][data-tone="pending"] {
+  border-color: color-mix(in srgb, var(--live) 35%, var(--l3));
+}
+.sf-surface .sf-col[data-role="omp.editor.btw"] {
+  border-style: dashed;
+}
+.sf-surface .sf-col[data-role="omp.editor.ask.approval"] {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--l3));
+}
+
+/* Cards over the composer: it squares its top corners to meet them. */
+.sf-surface .sf-dock:has(.sf-tray.open) {
+  --chat-composer-top-r: 0;
+}
+
+/* The context meter rides the composer's top edge. */
+.sf-surface [data-role="omp.composer.context"] {
+  position: absolute;
+  top: -1px;
+  right: 18px;
+  left: 18px;
+  height: 2px;
+  margin: 0;
+  overflow: hidden;
+  border-radius: 2px;
+  opacity: 0.85;
+}
+/* Only its track: the share reads in its tooltip. */
+.sf-surface [data-role="omp.composer.context"] > :not(.sf-mt-track),
+.sf-surface [data-role="omp.composer.context"] .sf-mt-mark {
+  display: none;
+}
+.sf-surface [data-role="omp.composer.chips"] {
+  gap: 6px;
+  padding-bottom: 2px;
+}
+.sf-surface [data-role="omp.composer.chip"] {
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--t2);
+  font-size: 0.88em;
+}
+.sf-surface [data-role="omp.composer.line"] {
+  min-height: 1.6em;
+}
+.sf-surface [data-role="omp.composer.line"] > .sf-editor {
+  flex: 1 1 auto;
+}
+.sf-surface [data-role="omp.composer.focus"],
+.sf-surface [data-role="omp.composer.to"] {
+  gap: 6px;
+  color: var(--t3);
+  font-size: 0.9em;
+}
+.sf-surface [data-role="omp.composer.agent"],
+.sf-surface [data-role="omp.composer.to.name"] {
+  color: var(--accent);
+  font-weight: 500;
+}
+.sf-surface [data-role="omp.composer.exit"],
+.sf-surface [data-role="omp.composer.crumb"] {
+  padding: 0 6px;
+  border-radius: 6px;
+}
+.sf-surface :is([data-role="omp.composer.exit"], [data-role="omp.composer.crumb"]):hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+
+.sf-surface [data-role="omp.composer.bar"] {
+  gap: 6px;
+  min-height: 30px;
+  color: var(--t3);
+  font-size: 0.88em;
+}
+.sf-surface [data-role="omp.composer.model"] {
+  flex: none;
+  gap: 5px;
+  margin-left: -6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--t2);
+}
+.sf-surface [data-role="omp.composer.model"]:hover {
+  background: var(--l1);
+}
+.sf-surface [data-role="omp.composer.model"] .sf-text {
+  font-weight: 500;
+}
+.sf-surface [data-role="omp.composer.model"] .sf-icon:last-child {
+  color: var(--t4);
+}
+.sf-surface [data-role="omp.composer.rate"],
+.sf-surface [data-role="omp.composer.usage"] {
+  flex: none;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface [data-role="omp.composer.usage"] {
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.sf-surface [data-role="omp.composer.usage"]:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+.sf-surface [data-role="omp.composer.extras"] {
+  min-width: 0;
+}
+.sf-surface .sf-kbd[data-role="omp.composer.send"] {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--grad-ink);
+  box-shadow: none;
+}
+.sf-surface .sf-kbd[data-role="omp.composer.send"]:hover {
+  filter: brightness(1.08);
+}
+.sf-surface .sf-kbd[data-role="omp.composer.send"] :is(kbd, .sf-key, span) {
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+}
+.sf-surface [data-role="omp.composer.stop"] {
+  flex: none;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
+  font-weight: 500;
+}
+.sf-surface [data-role="omp.composer.stop"]:hover {
+  background: color-mix(in srgb, var(--bad) 22%, transparent);
+}
+
+/* ---------------------------------------------------------------- dock: the agents tray */
+
+.sf-surface .sf-tray {
+  container-type: inline-size;
+  gap: 0;
+  border: 1px solid var(--l3);
+  border-bottom: 0;
+  border-radius: var(--chat-composer-r) var(--chat-composer-r) 0 0;
+  background: color-mix(in srgb, var(--card) 70%, var(--panel));
+  margin-bottom: -6px;
+}
+.sf-surface .sf-tray.dots {
+  border: 0;
+  background: none;
+  margin-bottom: 0;
+}
+.sf-surface .sf-tray-look {
+  margin: 8px 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--l2);
+  border-radius: 12px;
+  background: var(--raise);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.tray.peek"] {
+  gap: 6px;
+}
+.sf-surface [data-role="omp.tray.peek.head"] {
+  gap: 6px;
+}
+.sf-surface [data-role="omp.tray.peek.meta"] {
+  color: var(--t3);
+}
+.sf-surface [data-role="omp.tray.peek.task"] {
+  color: var(--t2);
+}
+.sf-surface [data-role="omp.tray.tail"] {
+  gap: 1px;
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.tray.ev"] {
+  gap: 8px;
+  color: var(--t2);
+}
+.sf-surface [data-role="omp.tray.ev.tool"] {
+  min-width: 5ch;
+  color: var(--t3);
+}
+.sf-surface [data-role="omp.tray.ev"][data-tone="error"] [data-role="omp.tray.ev.tool"] {
+  color: var(--bad);
+}
+.sf-surface [data-role="omp.tray.done.item"] {
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.sf-surface [data-role="omp.tray.done.item"].sf-act:hover {
+  background: var(--l1);
+}
+.sf-surface [data-role="omp.tray.done.more"] {
+  color: var(--t4);
+}
+.sf-surface .sf-tray-cards {
+  display: flex;
+  gap: 8px;
+  padding: 8px 8px 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sf-surface .sf-tray-main {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--l1);
+  color: var(--t2);
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+}
+.sf-surface .sf-tray-main:hover {
+  color: var(--t1);
+  background: var(--l2);
+}
+.sf-surface .sf-tray-card {
+  --st: var(--t3);
+  position: relative;
+  flex: 0 0 220px;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px 9px;
+  border: 1px solid var(--l2);
+  border-radius: 12px;
+  background: var(--card);
+  font-size: 0.88em;
+  cursor: pointer;
+  transition:
+    border-color 140ms var(--ease),
+    background 140ms var(--ease);
+}
+.sf-surface .sf-tray-card:hover {
+  border-color: var(--l4);
+}
+.sf-surface .sf-tray-card.selected,
+.sf-surface .sf-tray-card.peeked {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--l3));
+}
+.sf-surface .sf-tray-card.viewed {
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+}
+.sf-surface .st-failed {
+  --st: var(--bad);
+}
+.sf-surface .st-running {
+  --st: var(--accent);
+}
+.sf-surface .st-running.waiting {
+  --st: var(--live);
+}
+.sf-surface .st-done {
+  --st: var(--ok);
+}
+.sf-surface .st-queued,
+.sf-surface .st-stopped {
+  --st: var(--t3);
+}
+.sf-surface .sf-tray-card.st-failed {
+  border-color: color-mix(in srgb, var(--bad) 35%, var(--l2));
+}
+.sf-surface .sf-tray-state {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--st);
+  font-size: 0.82em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.sf-surface .sf-tray-shape {
+  font-size: 0.95em;
+  line-height: 1;
+}
+.sf-surface .sf-tray-count .sf-tray-shape {
+  color: var(--st);
+}
+.sf-surface .sf-tray-card.st-running:not(.waiting) .sf-tray-state .sf-tray-shape {
+  animation: sf-pulse 1.6s ease-in-out infinite;
+}
+.sf-surface [data-role="omp.tray.dot"] {
+  display: none;
+}
+.sf-surface [data-role="omp.tray.head"] {
+  gap: 6px;
+}
+.sf-surface [data-role="omp.tray.name"] {
+  color: var(--t1);
+  font-weight: 600;
+}
+.sf-surface [data-role="omp.tray.id"],
+.sf-surface [data-role="omp.tray.time"],
+.sf-surface [data-role="omp.tray.tools"] {
+  flex: none;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface [data-role="omp.tray.doing"] {
+  gap: 6px;
+  color: var(--t2);
+}
+.sf-surface [data-role="omp.tray.meta"] {
+  gap: 6px;
+  color: var(--t3);
+  font-size: 0.95em;
+}
+.sf-surface [data-role="omp.tray.why"] {
+  color: var(--bad);
+}
+.sf-surface [data-role="omp.tray.out"] {
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+.sf-surface [data-role="omp.tray.acts"] {
+  gap: 6px;
+  margin-top: 4px;
+}
+.sf-surface .sf-tray-kill {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--bad) 85%, var(--panel));
+  color: #fff;
+  font-weight: 600;
+}
+.sf-surface .sf-tray-lane {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px 12px;
+  color: var(--t3);
+  font-size: 0.82em;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-tray-bar {
+  display: flex;
+  flex: 0 1 160px;
+  gap: 2px;
+  height: 4px;
+}
+.sf-surface .sf-tray-seg {
+  flex-basis: 0;
+  border-radius: 2px;
+  background: var(--st);
+  opacity: 0.8;
+}
+.sf-surface .sf-tray-counts {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.sf-surface .sf-tray-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sf-surface .sf-tray-tape,
+.sf-surface .sf-tray-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border: 1px solid var(--l2);
+  border-radius: 999px;
+  background: none;
+  color: var(--t2);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sf-surface .sf-tray-chip {
+  display: none;
+  margin: 6px 8px 10px;
+  align-self: flex-start;
+}
+.sf-surface .sf-tray-tape:hover,
+.sf-surface .sf-tray-chip:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+.sf-surface .sf-tray-dots {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 0 6px 4px;
+}
+.sf-surface .sf-tray-dot {
+  padding: 0 3px;
+  color: var(--st);
+  font-size: 0.85em;
+  line-height: 1.4;
+}
+.sf-surface .sf-tray-dot:hover {
+  border-radius: 4px;
+  background: var(--l1);
+}
+@container (max-width: 420px) {
+  .sf-surface .sf-tray-cards,
+  .sf-surface .sf-tray-lane,
+  .sf-surface .sf-tray-dots,
+  .sf-surface .sf-tray-look {
+    display: none;
+  }
+  .sf-surface .sf-tray-chip {
+    display: inline-flex;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-tray-card .sf-tray-shape {
+    animation: none;
+  }
+}
+
+/* Fleet rows in the transcript. */
+.sf-surface [data-role="omp.fleet.receipt"] {
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--l2);
+  border-radius: 12px;
+  background: var(--sf-card-bg);
+}
+.sf-surface [data-role="omp.fleet.sent"] {
+  gap: 6px;
+  color: var(--t2);
+  font-size: 0.94em;
+}
+
+/* ---------------------------------------------------------------- light */
+
+:root[data-theme="light"] .sf-surface {
+  --chat-prompt-bg: color-mix(in srgb, var(--sf-user) 8%, var(--card));
+}
+:root[data-theme="light"] .sf-surface .sf-col[data-role^="omp.editor"] {
+  box-shadow: 0 6px 20px -14px rgb(0 0 0 / 30%);
+}
+:root[data-theme="light"] .sf-surface .sf-col[data-role^="omp.editor"]:has(.sf-editor.focused) {
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent),
+    0 6px 20px -14px rgb(0 0 0 / 30%);
+}
+:root[data-theme="light"] .sf-surface .sf-tray {
+  background: color-mix(in srgb, var(--card) 55%, var(--panel));
+}

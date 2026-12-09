@@ -1,0 +1,443 @@
+/*
+ * Layout kinds (https://docs.stencil.so/tern/elements/layout.html): card, section, rule, spacer.
+ * `col`/`row` and the gap/align classes live in tsp.css. Penta's own look, from the documented DOM.
+ */
+
+/* card */
+.sf-surface .sf-card {
+  --card-ring: rgb(from var(--tc) r g b / 20%);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--r-card);
+  background: var(--sf-card-bg);
+  box-shadow: inset 0 0 0 1px var(--card-ring);
+}
+.sf-surface .sf-card[data-tone="neutral"] {
+  --card-ring: var(--l2);
+  background: var(--sf-tint-neutral, var(--sf-card-bg));
+}
+.sf-surface .sf-card:not([data-tone]) {
+  background: var(--sf-tint-neutral, var(--sf-card-bg));
+}
+.sf-surface .sf-card[data-tone="success"] {
+  background: var(--sf-tint-success, var(--sf-card-bg));
+}
+.sf-surface .sf-card[data-tone="error"] {
+  background: var(--sf-tint-error, var(--sf-card-bg));
+}
+.sf-surface .sf-card[data-tone="pending"] {
+  background: var(--sf-tint-pending, var(--sf-card-bg));
+}
+.sf-surface .sf-card[data-tone="user"] {
+  background: var(--sf-tint-user, var(--sf-card-bg));
+}
+.sf-surface .sf-card[data-tone="info"] {
+  background: var(--sf-tint-info, var(--sf-card-bg));
+}
+.sf-surface .sf-card.selected {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    0 0 0 3px rgb(from var(--accent) r g b / 18%);
+}
+
+.sf-surface .sf-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 20px;
+  padding: 8px 12px;
+  border-radius: var(--r-card) var(--r-card) 0 0;
+}
+.sf-surface .sf-card.collapsed .sf-card-head {
+  border-radius: var(--r-card);
+}
+.sf-surface .sf-card.nohead > .sf-card-head {
+  display: none;
+}
+.sf-region .sf-card.bare > .sf-card-head {
+  min-height: var(--sf-lh);
+  padding: 0;
+  border-radius: 0;
+}
+.sf-surface .sf-card.collapsible > .sf-card-head {
+  cursor: pointer;
+  user-select: none;
+}
+.sf-surface .sf-card.collapsible > .sf-card-head:hover {
+  background: var(--sf-shade);
+}
+.sf-surface .sf-card-ic {
+  flex: none;
+  width: 16px;
+  color: var(--t3);
+  text-align: center;
+}
+.sf-surface .sf-card[data-tone]:not([data-tone="neutral"]) .sf-card-ic {
+  color: var(--tc);
+}
+.sf-surface .sf-card-head > .sf-head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-card-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--t3);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-card-end {
+  display: flex;
+  align-items: center;
+  flex: none;
+  margin-left: auto;
+}
+.sf-surface .sf-chip {
+  --cc: var(--sf-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--cc);
+  background: rgb(from var(--cc) r g b / 12%);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 16px;
+}
+.sf-surface .sf-card-end + .sf-chip {
+  margin-left: 0;
+}
+.sf-surface .sf-chip.st-running {
+  --cc: var(--live);
+}
+.sf-surface .sf-chip.st-done {
+  --cc: var(--sf-ok);
+}
+.sf-surface .sf-chip.st-error {
+  --cc: var(--sf-bad);
+}
+.sf-surface .sf-chip .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: sf-chip-pulse 1.4s ease-in-out infinite;
+}
+.sf-surface .sf-settled .sf-chip .dot {
+  animation: none;
+}
+@keyframes sf-chip-pulse {
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+.sf-surface .sf-chev {
+  display: none;
+  flex: none;
+  width: 14px;
+  color: var(--t3);
+  text-align: center;
+  transition: transform 0.18s var(--ease);
+}
+.sf-surface .sf-section-head > .sf-chev {
+  display: inline-block;
+}
+.sf-surface .sf-card-head > .sf-chev {
+  margin-left: auto;
+}
+.sf-surface .sf-card-head > .sf-chip ~ .sf-chev,
+.sf-surface .sf-card-head > .sf-card-end ~ .sf-chev {
+  margin-left: 0;
+}
+.sf-surface .sf-card.collapsible > .sf-card-head > .sf-chev {
+  display: inline-block;
+}
+.sf-surface .sf-card.collapsed > .sf-card-head > .sf-chev,
+.sf-surface .sf-section.collapsed > .sf-section-head > .sf-chev {
+  transform: rotate(-90deg);
+}
+.sf-surface .sf-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  margin: 2px 0 8px 32px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: var(--r-chip);
+  color: var(--t3);
+  background: none;
+  font: 12px var(--sans);
+  cursor: pointer;
+}
+.sf-surface .sf-more:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+.sf-surface .sf-card.noic > .sf-more {
+  margin-left: 8px;
+}
+.sf-region .sf-card.bare > .sf-more {
+  margin-left: 20px;
+}
+
+.sf-surface .sf-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sf-inner-gap);
+  min-width: 0;
+  padding: 0 12px 10px 36px;
+}
+.sf-surface .sf-card.noic > .sf-card-body {
+  padding: 0 12px 10px;
+}
+.sf-surface .sf-card.nohead > .sf-card-body {
+  padding: 10px 12px;
+}
+.sf-surface .sf-card.nopreview > .sf-card-body,
+.sf-surface .sf-card.nopreview > .sf-more {
+  display: none;
+}
+.sf-surface .sf-card.clamped > .sf-card-body {
+  max-height: var(--sf-clamp);
+  overflow: hidden;
+  mask-image: linear-gradient(
+    to bottom,
+    #000 calc(var(--sf-clamp) - 2 * var(--sf-lh)),
+    transparent var(--sf-clamp)
+  );
+  padding-bottom: 0;
+}
+.sf-surface .sf-card.clamped > .sf-card-body > * {
+  flex-shrink: 0;
+}
+
+.sf-surface .sf-card.inset > .sf-card-body {
+  padding: 0 0 1px;
+}
+.sf-surface .sf-card.inset > .sf-card-body > :last-child {
+  border-bottom-left-radius: var(--r-card);
+  border-bottom-right-radius: var(--r-card);
+}
+.sf-surface .sf-card.inset.nohead > .sf-card-body > :first-child {
+  border-top-left-radius: var(--r-card);
+  border-top-right-radius: var(--r-card);
+}
+
+.sf-region .sf-card.bare {
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.sf-region .sf-card.bare > .sf-card-body,
+.sf-region .sf-card.bare.noic > .sf-card-body,
+.sf-region .sf-card.bare.nohead > .sf-card-body {
+  padding: 0 0 0 24px;
+}
+
+/* section */
+.sf-surface .sf-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sf-surface .sf-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--sf-lh);
+  margin: 0 -4px;
+  padding: 0 4px;
+  border-radius: var(--r-chip);
+  color: var(--t2);
+}
+.sf-surface .sf-section-head > .sf-head {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-section[data-tone] > .sf-section-head > .sf-head {
+  color: var(--tc);
+}
+.sf-surface .sf-section-took {
+  flex: none;
+  color: var(--t4);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-section.collapsible > .sf-section-head {
+  cursor: pointer;
+  user-select: none;
+}
+.sf-surface .sf-section.collapsible > .sf-section-head:hover {
+  color: var(--t1);
+  background: var(--l1);
+}
+.sf-surface .sf-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sf-inner-gap);
+  min-width: 0;
+  margin-left: 7px;
+  padding-left: 15px;
+  box-shadow: inset 1px 0 0 var(--l2);
+}
+.sf-surface .sf-section.collapsed > .sf-section-body {
+  display: none;
+}
+
+/* rule */
+.sf-surface .sf-rule {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: var(--sf-lh);
+  color: var(--t3);
+  font-family: var(--sans);
+  font-size: 11.5px;
+}
+.sf-surface .sf-rule::before,
+.sf-surface .sf-rule::after {
+  content: "";
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--l2);
+}
+.sf-surface .sf-rule.bare::after {
+  display: none;
+}
+.sf-surface .sf-rule-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-rule-time {
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-rule[data-tone] .sf-rule-ic {
+  color: var(--tc);
+}
+.sf-surface .sf-rule-end {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.sf-surface .sf-rule-pill > .sf-rule-label {
+  font-weight: 550;
+}
+.sf-surface .sf-rule.v-note {
+  gap: 8px;
+  font-size: 12.5px;
+}
+.sf-surface .sf-rule.v-note::before,
+.sf-surface .sf-rule.v-note::after,
+.sf-surface .sf-rule.v-pin::after {
+  display: none;
+}
+.sf-surface .sf-rule.v-note > .sf-rule-label {
+  display: block;
+  flex: 1 1 auto;
+}
+.sf-surface .sf-rule.v-note > .sf-rule-time {
+  flex: none;
+  margin-left: auto;
+}
+.sf-surface .sf-rule.v-note.framed {
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--r-ctl);
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--l2);
+}
+.sf-surface .sf-rule.v-note.framed > .sf-rule-label {
+  color: var(--t1);
+}
+.sf-surface .sf-rule.v-note.framed > .sf-rule-ic {
+  color: var(--accent);
+}
+.sf-surface .sf-rule.v-note.framed[data-tone] > .sf-rule-ic {
+  color: var(--tc);
+}
+.sf-surface .sf-rule.v-pin {
+  position: relative;
+  gap: 8px;
+}
+.sf-surface .sf-rule.v-pin::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 11px;
+  width: 1.5px;
+  height: auto;
+  background: var(--l3);
+}
+.sf-surface .sf-rule-pill {
+  --pc: var(--accent);
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 1px 10px;
+  border-radius: 999px;
+  color: var(--pc);
+  background: color-mix(in srgb, var(--pc) 14%, var(--panel));
+  box-shadow: inset 0 0 0 1px rgb(from var(--pc) r g b / 28%);
+}
+.sf-surface .sf-rule[data-tone] > .sf-rule-pill {
+  --pc: var(--tc);
+}
+
+/* spacer */
+.sf-surface .sf-spacer {
+  flex: none;
+  height: 8px;
+}
+.sf-surface .sf-spacer.sz-none {
+  height: 0;
+}
+.sf-surface .sf-spacer.sz-xs {
+  height: 2px;
+}
+.sf-surface .sf-spacer.sz-sm {
+  height: 6px;
+}
+.sf-surface .sf-spacer.sz-md {
+  height: 12px;
+}
+.sf-surface .sf-spacer.sz-lg {
+  height: 20px;
+}
+:root[data-theme="light"] .sf-surface .sf-card {
+  --card-ring: rgb(from var(--tc) r g b / 16%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-chev {
+    transition: none;
+  }
+  .sf-surface .sf-chip .dot {
+    animation: none;
+  }
+}

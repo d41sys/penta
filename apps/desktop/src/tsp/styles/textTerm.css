@@ -1,0 +1,903 @@
+/* Terminal-text kinds: ansi, rows, shell, doc (https://docs.stencil.so/tern/elements/text.html). */
+
+/* The terminal palette: omp's dark/light terminal colours, overridden by the program theme's own. */
+.sf-surface {
+  --ansi0: #000000;
+  --ansi1: #ff5d59;
+  --ansi2: #0dbc79;
+  --ansi3: #e5e510;
+  --ansi4: #4697f4;
+  --ansi5: #db66d9;
+  --ansi6: #11a8cd;
+  --ansi7: #cccccc;
+  --ansi8: #979797;
+  --ansi9: #ff8382;
+  --ansi10: #36de95;
+  --ansi11: #f7f680;
+  --ansi12: #71b1ff;
+  --ansi13: #ea8de7;
+  --ansi14: #53d3f4;
+  --ansi15: #f2f2f2;
+}
+
+:root[data-theme="light"] .sf-surface {
+  --ansi0: #000000;
+  --ansi1: #b8161f;
+  --ansi2: #006c02;
+  --ansi3: #5e6000;
+  --ansi4: #0451a5;
+  --ansi5: #bc05bc;
+  --ansi6: #00647d;
+  --ansi7: #555555;
+  --ansi8: #666666;
+  --ansi9: #d12a32;
+  --ansi10: #008002;
+  --ansi11: #6f7200;
+  --ansi12: #136ec7;
+  --ansi13: #a844a9;
+  --ansi14: #007891;
+  --ansi15: #a5a5a5;
+}
+
+/* ---- The mini terminal (ansi, rows, shell output) ---- */
+
+.sf-surface .sf-ansi,
+.sf-surface .sf-rows,
+.sf-surface .sf-shell {
+  --sf-ansi-fg: var(--t1);
+  --sf-ansi-ground: var(--panel);
+  position: relative;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: var(--sf-fs);
+  line-height: var(--sf-lh);
+  color: var(--sf-ansi-fg);
+}
+
+.sf-surface .tv-mini {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  tab-size: var(--sf-tab, 8);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sf-surface .tv-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(64 * var(--sf-lh));
+}
+
+.sf-surface .tv-line {
+  min-height: var(--sf-lh);
+}
+
+.sf-surface .tv-mini .a-b {
+  font-weight: 700;
+}
+
+.sf-surface .tv-mini .a-d {
+  opacity: 0.6;
+}
+
+.sf-surface .tv-mini .a-i {
+  font-style: italic;
+}
+
+.sf-surface .tv-mini .a-u {
+  text-decoration-line: underline;
+}
+
+.sf-surface .tv-mini .a-s {
+  text-decoration-line: line-through;
+}
+
+.sf-surface .tv-mini .a-o {
+  text-decoration-line: overline;
+}
+
+.sf-surface .tv-mini .a-u.a-s {
+  text-decoration-line: underline line-through;
+}
+
+.sf-surface .tv-mini .a-h {
+  visibility: hidden;
+}
+
+.sf-surface .tv-mini .sf-link {
+  cursor: text;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.sf-surface .tv-mini .sf-link:hover {
+  text-decoration-style: solid;
+}
+
+/* Step-mode segments are buttons that still read (and select) as code. */
+.sf-surface :where(button.sf-shell-segment) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* ---- ansi ---- */
+
+.sf-surface .sf-ansi {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.sf-surface .sf-ansi.scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sf-surface .sf-term-clip.clamped {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--sf-clip);
+  overflow: hidden;
+}
+
+.sf-surface .sf-term-clip.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - var(--sf-lh)), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--sf-lh)), transparent);
+}
+
+/* A tail preview keeps the last lines: the overflow leaves through the top. */
+.sf-surface .sf-term-clip.fade-top {
+  justify-content: flex-end;
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - var(--sf-lh)), transparent);
+  mask-image: linear-gradient(to top, #000 calc(100% - var(--sf-lh)), transparent);
+}
+
+.sf-surface .sf-ansi-more,
+.sf-surface .sf-shell-more {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4ch;
+  margin: 0;
+  padding: 0 0.6ch;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--t3);
+  font: inherit;
+  font-family: var(--sans);
+  font-size: 0.85em;
+  line-height: var(--sf-lh);
+  cursor: pointer;
+}
+
+.sf-surface .sf-ansi-more:hover,
+.sf-surface .sf-shell-more:hover {
+  background: var(--chip-bg);
+  color: var(--t1);
+}
+
+.sf-surface .sf-shell-menu-trigger .ico {
+  width: 1.1em;
+  height: 1.1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.sf-surface .sf-ansi-more .ico,
+.sf-surface .sf-shell-more .ico {
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 160ms var(--ease);
+}
+
+.sf-surface .sf-ansi-more.open .ico,
+.sf-surface .sf-shell-more.open .ico,
+.sf-surface .sf-ansi-more.tail .ico {
+  transform: rotate(180deg);
+}
+
+/* ---- rows ---- */
+
+.sf-surface .sf-rows {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.sf-surface .sf-rows .tv-mini {
+  width: calc(var(--sf-rows-cols) * var(--sf-cw));
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.sf-surface .sf-ansi.cols .tv-mini {
+  max-width: calc(var(--sf-ansi-cols) * var(--sf-cw));
+}
+
+.sf-surface .sf-rows-mark {
+  position: sticky;
+  float: right;
+  top: 0;
+  right: 0;
+  padding: 0 0.5ch;
+  border-radius: var(--r-chip);
+  background: var(--chip-bg);
+  color: var(--t4);
+  font-family: var(--sans);
+  font-size: 0.7em;
+  line-height: 1.6;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- shell ---- */
+
+.sf-surface .sf-shell {
+  --sv-dim: 0.42;
+  --sv-toolbar: 16ch;
+  container-type: inline-size;
+}
+
+.sf-surface .sf-shell-toolbar {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.5ch;
+  height: var(--sf-lh);
+  opacity: 0.5;
+  transition: opacity 120ms;
+}
+
+.sf-surface .sf-shell-toolbar:focus-within {
+  opacity: 1;
+}
+
+.sf-surface .sf-shell:hover .sf-shell-toolbar {
+  opacity: 1;
+}
+
+.sf-surface .sf-shell-view-toggle {
+  display: inline-flex;
+  padding: 1px;
+  border-radius: var(--r-chip);
+  background: var(--chip-bg);
+}
+
+.sf-surface .sf-shell-view-toggle button,
+.sf-surface .sf-shell-menu-trigger,
+.sf-surface .sf-shell-replay-btn {
+  margin: 0;
+  padding: 0 0.7ch;
+  border: 0;
+  border-radius: calc(var(--r-chip) - 1px);
+  background: transparent;
+  color: var(--t3);
+  font: inherit;
+  font-family: var(--sans);
+  font-size: 0.75em;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.sf-surface .sf-shell-view-toggle button.on {
+  background: var(--raise);
+  color: var(--t1);
+}
+
+.sf-surface .sf-shell-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15em 0.4ch;
+}
+
+.sf-surface .sf-shell-menu-trigger:hover,
+.sf-surface .sf-shell-view-toggle button:hover {
+  color: var(--t1);
+}
+
+.sf-surface .sf-shell-panes.split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0 3ch;
+}
+
+@container (max-width: 640px) {
+  .sf-surface .sf-shell-panes.split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.sf-surface .sf-shell-original {
+  padding-right: 1.5ch;
+  border-right: 1px solid var(--l2);
+}
+
+.sf-surface .sf-shell-pane-head {
+  color: var(--t3);
+  font-family: var(--sans);
+  font-size: 0.75em;
+}
+
+.sf-surface .sf-shell-row {
+  position: relative;
+  padding-left: calc(var(--sv-depth, 0) * 2 * var(--sf-cw));
+}
+
+.sf-surface .sf-shell-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: var(--sf-tab, 8);
+}
+
+.sf-surface .sf-shell-pinned {
+  color: var(--t3);
+  border-bottom: 1px dashed var(--l2);
+}
+
+/* Failure marks and the playhead hang in the left padding, outside the code's edge. */
+.sf-surface .sf-shell-gutter {
+  position: absolute;
+  top: 0;
+  left: calc(var(--sv-depth, 0) * 2 * var(--sf-cw) - 1.6 * var(--sf-cw));
+  width: var(--sf-cw);
+  text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sf-surface .sf-shell-gutter.sv-fail,
+.sf-surface .sf-shell-fail-mark {
+  color: var(--bad);
+  font-weight: 700;
+}
+
+.sf-surface .sf-shell-playhead::before {
+  content: "▶";
+  color: var(--accent);
+  font-size: 0.8em;
+}
+
+.sf-surface .sf-shell-node-select {
+  position: absolute;
+  top: 0;
+  left: calc(var(--sv-depth, 0) * 2 * var(--sf-cw) - 3 * var(--sf-cw));
+  width: var(--sf-cw);
+  height: var(--sf-lh);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--t3);
+  font: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.sf-surface .sf-shell-node-select::before {
+  content: "›";
+}
+
+.sf-surface .sf-shell-row:hover .sf-shell-node-select,
+.sf-surface .sf-shell-node-select.on {
+  opacity: 1;
+}
+
+.sf-surface .sf-shell-node-select.on {
+  color: var(--accent);
+}
+
+.sf-surface .sv-cmd,
+.sf-surface .sv-fn {
+  color: var(--tk-function);
+}
+
+.sf-surface .sv-flag {
+  color: var(--tk-property);
+}
+
+.sf-surface .sv-path,
+.sf-surface .sv-str {
+  color: var(--tk-string);
+}
+
+.sf-surface .sv-var,
+.sf-surface .sv-secret {
+  color: var(--tk-variable);
+}
+
+.sf-surface .sv-subst {
+  color: var(--tk-macro);
+}
+
+.sf-surface .sv-kw {
+  color: var(--tk-keyword);
+}
+
+.sf-surface .sv-op {
+  color: var(--tk-operator);
+}
+
+.sf-surface .sv-num {
+  color: var(--tk-number);
+}
+
+.sf-surface .sv-comment {
+  color: var(--tk-comment);
+  font-style: italic;
+}
+
+.sf-surface .sv-chip,
+.sf-surface .sv-badge {
+  padding: 0 0.4ch;
+  border-radius: var(--r-chip);
+  background: var(--chip-bg);
+  color: var(--accent);
+}
+
+.sf-surface button.sv-chip {
+  margin: 0;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sf-surface button.sv-chip:hover,
+.sf-surface button.sv-chip.open {
+  background: var(--l3);
+}
+
+.sf-surface button.sv-chip.open {
+  color: var(--t1);
+  white-space: pre-wrap;
+}
+
+.sf-surface .sv-secret {
+  text-decoration: underline dotted var(--warn);
+}
+
+/* Execution: the running leaf stays bright; the rest keep their hues, quieter. */
+.sf-surface .sf-shell-segment.sv-dim,
+.sf-surface .sf-shell .sv-dim {
+  opacity: var(--sv-dim);
+}
+
+.sf-surface .sf-shell-segment.active {
+  font-weight: 600;
+}
+
+.sf-surface .sf-shell-segment.sv-fail {
+  text-decoration: underline wavy color-mix(in srgb, var(--bad) 60%, transparent);
+  text-underline-offset: 3px;
+}
+
+.sf-surface .sf-shell-trail {
+  animation: sf-shell-trail 500ms linear both;
+  animation-delay: var(--sv-trail-delay, 0ms);
+}
+
+@keyframes sf-shell-trail {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0.42;
+  }
+}
+
+.sf-surface .sv-step {
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.sf-surface .sv-step-hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.sf-surface .sv-focus {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  text-decoration: underline color-mix(in srgb, var(--accent) 70%, transparent);
+  text-underline-offset: 3px;
+}
+
+.sf-surface .sv-linked {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-radius: 3px;
+}
+
+.sf-surface .sf-shell-effects {
+  font-family: "Penta Nerd Symbols", var(--mono);
+  color: var(--warn);
+}
+
+.sf-surface .sf-shell-effect[data-effect="destructive"] {
+  color: var(--bad);
+}
+
+.sf-surface .sf-shell-effect[data-effect="network"],
+.sf-surface .sf-shell-effect[data-effect="background"] {
+  color: var(--tk-type);
+}
+
+.sf-surface .sf-shell-meta {
+  margin-left: 2ch;
+  color: var(--t3);
+}
+
+.sf-surface .sf-shell-meta.sv-fail {
+  color: var(--bad);
+}
+
+.sf-surface .sf-shell-annotations {
+  margin-left: 2ch;
+}
+
+.sf-surface .sf-shell-annotations::before {
+  content: "‹ ";
+  color: var(--t4);
+}
+
+.sf-surface .sf-shell-annotations::after {
+  content: " ›";
+  color: var(--t4);
+}
+
+.sf-surface .sf-shell-annotation {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.sf-surface .sf-shell-annotation + .sf-shell-annotation::before {
+  content: " · ";
+  color: var(--t4);
+}
+
+.sf-surface .sf-shell-annotation:hover,
+.sf-surface .sf-shell-annotation.open {
+  opacity: 1;
+}
+
+.sf-surface .sf-shell-annotation .sv-eq {
+  color: var(--t3);
+}
+
+.sf-surface .sf-shell-note-detail,
+.sf-surface .sf-shell-detail {
+  color: var(--t2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sf-surface .sf-shell-note-detail {
+  margin: 2px 0 4px 2ch;
+  padding: 2px 1ch;
+  border-left: 2px solid var(--l3);
+}
+
+.sf-surface .sf-shell-unlocated .sf-shell-meta {
+  margin-left: 0;
+}
+
+.sf-surface .sf-shell-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  animation: sf-shell-caret 1s steps(1) infinite;
+}
+
+@keyframes sf-shell-caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+.sf-surface .sf-shell-replay {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5ch;
+  margin-bottom: 4px;
+}
+
+.sf-surface .sf-shell-replay-btn {
+  border: 1px solid var(--l2);
+  border-radius: var(--r-chip);
+  color: var(--t2);
+}
+
+.sf-surface .sf-shell-replay-btn.on {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--accent);
+}
+
+.sf-surface .sf-shell-replay-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sf-surface .sf-shell-speed {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.sf-surface .sf-shell-seek {
+  flex: 1 1 12ch;
+  min-width: 8ch;
+  accent-color: var(--accent);
+}
+
+.sf-surface .sf-shell-clock {
+  color: var(--t3);
+  font-size: 0.85em;
+}
+
+.sf-surface .sf-shell-message {
+  color: var(--t3);
+}
+
+.sf-surface .sf-shell-message.warn {
+  color: var(--warn);
+}
+
+.sf-surface .sf-shell-details,
+.sf-surface .sf-shell-output {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--l2);
+}
+
+/* The first line leaves the switch and the menu room. */
+.sf-surface .sf-shell-toolbar + .sf-shell-message,
+.sf-surface .sf-shell-toolbar + .sf-shell-replay,
+.sf-surface
+  .sf-shell-toolbar
+  + .sf-shell-panes:not(.split)
+  > .sf-shell-visual
+  > .sf-shell-row:first-child
+  .sf-shell-line {
+  padding-right: var(--sv-toolbar);
+}
+
+/* ---- doc ---- */
+
+.sf-surface .sf-doc {
+  --sf-doc-ink: var(--ink-pen, var(--warn));
+  --sf-doc-margin: 240px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sf-surface .sf-doc-scroll {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.sf-surface .sf-doc.margin .sf-doc-scroll {
+  padding-right: calc(var(--sf-doc-margin) + 16px);
+}
+
+.sf-surface .sf-doc-text {
+  position: relative;
+  z-index: 1;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sf-surface .sf-doc.editing .sf-doc-text {
+  padding: 4px 6px;
+  border-radius: var(--r-ctl);
+  outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.sf-surface .sf-doc-editor {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: calc(3 * var(--sf-lh));
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--t1);
+  caret-color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--sf-fs);
+  line-height: var(--sf-lh);
+  tab-size: var(--sf-tab, 8);
+}
+
+.sf-surface .sf-doc-hls {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.sf-surface .sf-doc-hl {
+  position: absolute;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--sf-doc-ink) 20%, transparent);
+  transition: background-color 120ms;
+}
+
+.sf-surface .sf-doc-hl.active {
+  background: color-mix(in srgb, var(--sf-doc-ink) 40%, transparent);
+}
+
+.sf-surface .sf-doc-hl.draft {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.sf-surface .sf-doc-margin {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: var(--sf-doc-margin);
+}
+
+.sf-surface .sf-doc-card {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding: 6px 22px 6px 9px;
+  border: 1px solid var(--l2);
+  border-left: 3px solid color-mix(in srgb, var(--sf-doc-ink) 70%, transparent);
+  border-radius: var(--r-ctl);
+  background: var(--raise);
+  color: var(--t1);
+  font-family: var(--sans);
+  font-size: 0.85em;
+  line-height: 1.45;
+  transition:
+    top 180ms var(--ease),
+    border-color 120ms,
+    opacity 120ms;
+}
+
+.sf-surface .sf-doc-card.active {
+  border-color: color-mix(in srgb, var(--sf-doc-ink) 70%, transparent);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+}
+
+.sf-surface .sf-doc-card.orphan {
+  opacity: 0.55;
+}
+
+.sf-surface .sf-doc-card.draft {
+  border-left-color: var(--accent);
+}
+
+.sf-surface .sf-doc-card.saved {
+  opacity: 0.6;
+}
+
+.sf-surface .sf-doc-note {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+
+.sf-surface .sf-doc-del {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--t3);
+  font: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.sf-surface .sf-doc-del:hover {
+  background: var(--chip-bg);
+  color: var(--t1);
+}
+
+.sf-surface .sf-doc-card:hover .sf-doc-del {
+  opacity: 1;
+}
+
+.sf-surface .sf-doc-field {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+}
+
+.sf-surface .sf-doc-bubble {
+  position: absolute;
+  z-index: 5;
+  display: none;
+  padding: 3px;
+  border: 1px solid var(--l3);
+  border-radius: var(--r-ctl);
+  background: color-mix(in srgb, var(--pop-bg) 82%, transparent);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 22%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  transform: translate(-50%, calc(-100% - 6px));
+}
+
+.sf-surface .sf-doc-bubble.on {
+  display: block;
+}
+
+.sf-surface .sf-doc-bubble-comment {
+  padding: 2px 10px;
+  border: 0;
+  border-radius: calc(var(--r-ctl) - 2px);
+  background: transparent;
+  color: var(--t1);
+  font-family: var(--sans);
+  font-size: 0.8em;
+  cursor: pointer;
+}
+
+.sf-surface .sf-doc-bubble-comment:hover {
+  background: var(--chip-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-shell-trail,
+  .sf-surface .sf-shell-caret {
+    animation: none;
+  }
+
+  .sf-surface .sf-doc-card,
+  .sf-surface .sf-ansi-more .ico,
+  .sf-surface .sf-shell-more .ico {
+    transition: none;
+  }
+}

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { AuthzPane } from "./components/AuthzPane";
 import { CollaboratorPane } from "./components/CollaboratorPane";
@@ -70,8 +78,11 @@ import {
   type AppearanceConfig,
   applyAppearanceToDocument,
   loadAppearance,
-  resolveAccentHex,
+  resolveTheme,
   saveAppearance,
+  subscribeSystemTheme,
+  systemPrefersDark,
+  zoomTermFontSize,
 } from "./lib/appearance";
 import { registerAuthzMessageAction } from "./lib/authz";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
@@ -149,6 +160,7 @@ import type {
 import { animateSlideEnter, useFlipIndicator } from "./lib/useFlipSlide";
 import { openWorkspace, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
+import { setTspViewSettings } from "./tsp/settings";
 
 interface NativeFinding {
   id: string;
@@ -200,11 +212,23 @@ interface NativeRegistryPlugin {
   guide_markdown: string;
 }
 
+/** ⌘ + key → terminal font size step (`0` resets), as in Tern. */
+const TERM_ZOOM_KEYS: Readonly<Partial<Record<string, -1 | 0 | 1>>> = {
+  "=": 1,
+  "+": 1,
+  "-": -1,
+  "0": 0,
+};
+
 export function App() {
   const [appearance, setAppearance] = useState<AppearanceConfig>(loadAppearance);
-  const theme = appearance.theme;
+  const systemDark = useSyncExternalStore(subscribeSystemTheme, systemPrefersDark);
+  const theme = resolveTheme(appearance.theme, systemDark);
   const setTheme = useCallback((updater: (prev: "dark" | "light") => "dark" | "light") => {
-    setAppearance((prev) => ({ ...prev, theme: updater(prev.theme) }));
+    setAppearance((prev) => ({
+      ...prev,
+      theme: updater(resolveTheme(prev.theme, systemPrefersDark())),
+    }));
   }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -394,17 +418,11 @@ export function App() {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
   useEffect(() => {
-    applyAppearanceToDocument(appearance);
+    applyAppearanceToDocument(appearance, theme);
     saveAppearance(appearance);
-    setTerminalPoolAppearance({
-      theme: appearance.theme,
-      accentHex: resolveAccentHex(appearance.accent, appearance.theme),
-      fontSize: appearance.termFontSize,
-      fontFamily: appearance.termFontFamily,
-      cursorStyle: appearance.cursorStyle,
-      cursorBlink: appearance.cursorBlink,
-    });
-  }, [appearance]);
+    setTerminalPoolAppearance(appearance, theme);
+    setTspViewSettings(appearance.programs);
+  }, [appearance, theme]);
 
   useEffect(() => {
     setTerminalPoolMeta(proxyAddr, labBaseUrl);
@@ -945,6 +963,16 @@ export function App() {
         return;
       }
       const key = e.key.toLowerCase();
+      // ⌘= ⌘- ⌘0: terminal font size (Command only, so Ctrl chords stay with the shell)
+      const zoom = e.metaKey ? TERM_ZOOM_KEYS[e.key] : undefined;
+      if (zoom !== undefined) {
+        e.preventDefault();
+        setAppearance((prev) => ({
+          ...prev,
+          termFontSize: zoomTermFontSize(prev.termFontSize, zoom),
+        }));
+        return;
+      }
       if (key === "k" && !e.shiftKey) {
         e.preventDefault();
         setPaletteOpen((o) => !o);
@@ -1148,6 +1176,26 @@ export function App() {
         icon: theme === "dark" ? <Sun2Icon size={14} /> : <MoonIcon size={14} />,
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
       },
+      ...(
+        [
+          { id: "act-font-bigger", label: "Increase Terminal Font Size", step: 1, keys: "⌘=" },
+          { id: "act-font-smaller", label: "Decrease Terminal Font Size", step: -1, keys: "⌘-" },
+          { id: "act-font-reset", label: "Reset Terminal Font Size", step: 0, keys: "⌘0" },
+        ] as const
+      ).map(
+        (item): PaletteAction => ({
+          id: item.id,
+          group: "Workspace & Daemons",
+          label: item.label,
+          keywords: "terminal font size zoom text",
+          shortcut: item.keys,
+          run: () =>
+            setAppearance((prev) => ({
+              ...prev,
+              termFontSize: zoomTermFontSize(prev.termFontSize, item.step),
+            })),
+        }),
+      ),
     ];
     const settingsLinks: PaletteAction[] = SETTINGS_REGISTRY.map((item) => ({
       id: `settings-${item.id}`,

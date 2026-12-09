@@ -23,6 +23,10 @@ import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
 import { HistoryPane } from "./traffic/HistoryPane";
 
+// SettingsPane's terminal preview imports xterm.js, whose bundle needs a browser global scope.
+vi.mock("@xterm/xterm", () => ({ Terminal: class {} }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
+
 const base64Url = (text: string) =>
   utf8ToBase64(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 

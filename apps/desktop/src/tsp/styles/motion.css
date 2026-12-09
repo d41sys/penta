@@ -1,0 +1,1273 @@
+/*
+ * Progress and motion kinds (https://docs.stencil.so/tern/elements/motion.html): spinner,
+ * shimmer, elapsed, rate, progress, meter, chart and effort. Penta's own drawing of the
+ * documented DOM contract; class names and keyframe names follow the spec.
+ */
+
+.sf-surface {
+  /* Chart palette after --chart-c: purple, amber, green, teal, red, then four turned hues. */
+  --chart-2: #a97cf5;
+  --chart-3: #f0a43a;
+  --chart-4: #45c98a;
+  --chart-5: #3cc4c9;
+  --chart-6: #f26b6b;
+  --chart-7: hsl(from var(--accent) calc(h + 150) s l);
+  --chart-8: hsl(from var(--warn) calc(h - 30) s l);
+  --chart-9: hsl(from var(--ok) calc(h + 60) s l);
+  --chart-10: hsl(from var(--bad) calc(h + 300) s l);
+  --fire: color-mix(in srgb, var(--bad) 82%, #ff9a3c);
+  --fire-hi: #ffc24a;
+}
+:root[data-theme="light"] .sf-surface {
+  --chart-2: #7b4ad6;
+  --chart-3: #c77a0a;
+  --chart-4: #1f9a62;
+  --chart-5: #138b90;
+  --chart-6: #d24646;
+}
+
+/* Inner parts hidden by the views (the core only hides `.sf` roots). */
+.sf-surface .sf-spinner .lbl.sf-hidden,
+.sf-surface .sf-progress .lbl.sf-hidden,
+.sf-surface .sf-chart .sf-hidden,
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .sf-hidden {
+  display: none;
+}
+
+/* ─── spinner ─────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-spinner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5em;
+  color: var(--tv-fg, var(--t1));
+  line-height: var(--sf-lh);
+  white-space: nowrap;
+}
+.sf-surface .sf-spinner .lbl {
+  color: var(--tv-fg, var(--t1));
+}
+.sf-surface .sf-spinner > :first-child {
+  color: var(--accent);
+}
+.sf-surface .sf-spinner[data-tone] > :first-child {
+  color: var(--tc);
+}
+.sf-surface .sf-spin {
+  display: inline-block;
+  flex: none;
+  width: 1.2em;
+  height: var(--sf-lh);
+  overflow: hidden;
+  font-family: var(--mono);
+  text-align: center;
+}
+.sf-surface .sf-spin .strip {
+  display: flex;
+  flex-direction: column;
+  animation: sf-strip 1s steps(10) infinite;
+}
+.sf-surface .sf-spin.starburst .strip {
+  animation-duration: 1.2s;
+}
+.sf-surface .sf-spin .strip > span {
+  display: block;
+  height: var(--sf-lh);
+  line-height: var(--sf-lh);
+}
+.sf-surface .sf-orbit {
+  position: relative;
+  flex: none;
+  width: 0.92em;
+  height: 0.92em;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px rgb(from currentColor r g b / 24%);
+  animation: sf-turn 0.9s steps(18) infinite;
+}
+.sf-surface .sf-orbit > i {
+  position: absolute;
+  top: -0.02em;
+  left: 50%;
+  width: 0.3em;
+  height: 0.3em;
+  margin-left: -0.15em;
+  border-radius: 50%;
+  background: currentColor;
+}
+.sf-surface .sf-dots {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.22em;
+  height: var(--sf-lh);
+}
+.sf-surface .sf-dots > i {
+  width: 0.32em;
+  height: 0.32em;
+  border-radius: 50%;
+  background: currentColor;
+  animation: sf-dot 1.25s ease-in-out infinite;
+}
+.sf-surface .sf-dots > i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.sf-surface .sf-dots > i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.sf-surface .sf-spindle {
+  display: inline-flex;
+  flex: none;
+  width: 1.1em;
+  height: 1.1em;
+  color: currentColor;
+}
+.sf-surface .sf-spindle svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.sf-surface .sf-spindle .spin {
+  transform-origin: 8px 8px;
+  animation: sf-spindle 1.4s ease-in-out infinite;
+}
+.sf-surface .sf-spindle .body {
+  fill: rgb(from currentColor r g b / 22%);
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+}
+.sf-surface .sf-spindle .thread {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linecap: round;
+  opacity: 0.75;
+}
+@container style(--sf-spindle: still) {
+  .sf-spindle .spin {
+    animation: none;
+  }
+}
+@keyframes sf-strip {
+  to {
+    transform: translateY(-100%);
+  }
+}
+@keyframes sf-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.75);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes sf-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes sf-spindle {
+  0%,
+  100% {
+    transform: scaleX(1);
+  }
+  50% {
+    transform: scaleX(0.28);
+  }
+}
+
+/* ─── shimmer ─────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-shimmer {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--sh-mid, var(--t2));
+  white-space: pre;
+}
+.sf-surface .sf-shimmer .sf-fx-shimmer {
+  --sh-l: var(--sh-lo, var(--t3));
+  --sh-m: var(--sh-mid, var(--t2));
+  --sh-h: var(--sh-hi, var(--t1));
+  background-color: var(--sh-l);
+  background-image: linear-gradient(
+    90deg,
+    var(--sh-l) 0%,
+    color-mix(in srgb, var(--sh-l) 60%, var(--sh-m)) 14%,
+    var(--sh-m) 30%,
+    color-mix(in srgb, var(--sh-m) 45%, var(--sh-h)) 41%,
+    var(--sh-h) 50%,
+    color-mix(in srgb, var(--sh-m) 45%, var(--sh-h)) 59%,
+    var(--sh-m) 70%,
+    color-mix(in srgb, var(--sh-l) 60%, var(--sh-m)) 86%,
+    var(--sh-l) 100%
+  );
+  background-size: var(--sh-band, 5em) 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: sf-sh 2s linear infinite;
+}
+.sf-surface .sf-shimmer.kitt .sf-fx-shimmer {
+  animation-direction: alternate;
+}
+.sf-surface .sf-shimmer.sf-settled .sf-fx-shimmer {
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  animation: none;
+}
+@keyframes sf-sh {
+  from {
+    background-position: calc(-1 * var(--sh-band, 5em)) 0;
+  }
+  to {
+    background-position: calc(100% + var(--sh-band, 5em)) 0;
+  }
+}
+
+/* ─── elapsed / rate ──────────────────────────────────────────────────────── */
+
+.sf-surface .sf-elapsed,
+.sf-surface .sf-rate {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sf-surface .sf-elapsed {
+  color: var(--t3);
+}
+.sf-surface .sf-rate {
+  color: var(--t2);
+}
+.sf-surface .sf-elapsed[data-tone],
+.sf-surface .sf-rate[data-tone] {
+  color: var(--tc);
+}
+
+/* ─── progress ────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  min-width: 0;
+}
+.sf-surface .sf-progress .track {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--l2);
+  overflow: hidden;
+}
+.sf-surface .sf-progress .fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.3s var(--ease);
+}
+.sf-surface .sf-progress.indeterminate .fill {
+  width: 30%;
+  animation: sf-indet 1.3s var(--ease) infinite;
+}
+.sf-surface .sf-progress[data-tone]:not([data-tone="neutral"]) .fill {
+  background: var(--tc);
+}
+.sf-surface .sf-progress .lbl {
+  flex: none;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@keyframes sf-indet {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+/* ─── effort ──────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-effort {
+  --eff: var(--t3);
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.sf-surface .sf-effort[data-level="minimal"] {
+  --eff: var(--omp-thinkingMinimal, var(--sf-c-muted));
+}
+.sf-surface .sf-effort[data-level="low"] {
+  --eff: var(--omp-thinkingLow, var(--sf-c-info));
+}
+.sf-surface .sf-effort[data-level="medium"] {
+  --eff: var(--omp-thinkingMedium, var(--sf-c-accent));
+}
+.sf-surface .sf-effort[data-level="high"] {
+  --eff: var(--omp-thinkingHigh, var(--sf-c-warning));
+}
+.sf-surface .sf-effort[data-level="xhigh"],
+.sf-surface .sf-effort[data-level="max"] {
+  --eff: var(--omp-thinkingXhigh, var(--sf-c-error));
+}
+.sf-surface .sf-eff {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.sf-surface .sf-eff .lo {
+  stop-color: var(--fire);
+}
+.sf-surface .sf-eff .hi {
+  stop-color: var(--fire-hi);
+}
+.sf-surface .sf-eff .track,
+.sf-surface .sf-eff .arc,
+.sf-surface .sf-eff .blaze {
+  fill: none;
+  stroke-width: 2;
+}
+.sf-surface .sf-eff .track {
+  stroke: var(--l3);
+  transition: opacity 0.4s;
+}
+.sf-surface .sf-effort.unknown .sf-eff .track {
+  stroke: var(--l4);
+  stroke-dasharray: 1.6 1.45;
+}
+.sf-surface .sf-eff .arc {
+  stroke: var(--eff);
+  stroke-dasharray: var(--rung) 6;
+  transition:
+    stroke-dasharray 0.5s var(--ease),
+    stroke 0.3s,
+    opacity 0.4s;
+  animation: sf-eff-in 0.6s var(--out);
+}
+.sf-surface .sf-effort[data-level="off"] .sf-eff .arc,
+.sf-surface .sf-effort.unknown .sf-eff .arc {
+  opacity: 0;
+}
+.sf-surface .sf-eff .blaze,
+.sf-surface .sf-eff .crown,
+.sf-surface .sf-eff .ember {
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+.sf-surface .sf-eff .crown,
+.sf-surface .sf-eff .ember {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+.sf-surface .sf-effort[data-level="max"] .sf-eff .track,
+.sf-surface .sf-effort[data-level="max"] .sf-eff .arc {
+  opacity: 0;
+}
+.sf-surface .sf-effort[data-level="max"] .sf-eff .blaze {
+  opacity: 1;
+}
+.sf-surface .sf-effort[data-level="max"] .sf-eff .crown {
+  opacity: 1;
+  animation: sf-flame 1.4s ease-in-out 0.5s infinite;
+}
+.sf-surface .sf-effort[data-level="max"] .sf-eff .ember {
+  opacity: 0.95;
+  animation: sf-ember 0.9s ease-in-out 0.5s infinite alternate;
+}
+@keyframes sf-eff-in {
+  from {
+    stroke-dasharray: 0 6;
+  }
+}
+@keyframes sf-flame {
+  0%,
+  100% {
+    transform: scale(1, 1) skewX(0deg);
+  }
+  30% {
+    transform: scale(0.94, 1.1) skewX(-4deg);
+  }
+  65% {
+    transform: scale(1.04, 0.92) skewX(3deg);
+  }
+}
+@keyframes sf-ember {
+  from {
+    transform: scale(0.82);
+    opacity: 0.7;
+  }
+  to {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+/* ─── meter ───────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-meter {
+  --mt: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-meter[data-level="warn"] {
+  --mt: var(--warn);
+}
+.sf-surface .sf-meter[data-level="bad"] {
+  --mt: var(--bad);
+}
+.sf-surface .sf-meter[data-tone]:not([data-tone="neutral"]) {
+  --mt: var(--tc);
+}
+.sf-surface .sf-col > .sf-meter[data-style="bar"] {
+  align-self: stretch;
+}
+.sf-surface .sf-mt-track {
+  position: relative;
+  flex: 1 1 60px;
+  min-width: 24px;
+  height: 4px;
+}
+.sf-surface .sf-meter[data-size="md"] .sf-mt-track {
+  height: 6px;
+}
+.sf-surface .sf-meter[data-size="lg"] .sf-mt-track {
+  height: 10px;
+}
+.sf-surface .sf-mt-in {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--l2);
+}
+.sf-surface .sf-mt-track.gapped .sf-mt-in {
+  border-radius: 0;
+  background: none;
+}
+.sf-surface .sf-mt-rail {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--l2);
+}
+.sf-surface .sf-meter.unknown .sf-mt-in {
+  background: none;
+  box-shadow: none;
+}
+.sf-surface .sf-meter.unknown .sf-mt-track::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 1px dashed var(--l4);
+}
+.sf-surface .sf-mt-fill,
+.sf-surface .sf-mt-part {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--pc, var(--mt));
+  transition:
+    width 0.4s var(--ease),
+    left 0.4s var(--ease),
+    background-color 0.3s;
+}
+.sf-surface .sf-mt-fill {
+  border-radius: 999px;
+}
+.sf-surface .sf-mt-part.first {
+  border-radius: 999px 0 0 999px;
+}
+.sf-surface .sf-mt-part.last {
+  border-radius: 0 999px 999px 0;
+}
+.sf-surface .sf-mt-part.first.last {
+  border-radius: 999px;
+}
+.sf-surface .sf-mt-part + .sf-mt-part {
+  box-shadow: inset 1px 0 0 var(--panel);
+}
+.sf-surface .sf-mt-part.gap {
+  background: none;
+}
+.sf-surface .sf-mt-part.hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(from var(--panel) r g b / 55%) 0 1.5px,
+    transparent 1.5px 4px
+  );
+}
+.sf-surface .sf-mt-mark {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--t3);
+}
+.sf-surface .sf-mt-mark[data-tone] {
+  background: var(--tc);
+}
+.sf-surface .sf-mt-mark.icon {
+  top: 50%;
+  bottom: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sf-mt-gap, 14px);
+  height: var(--sf-mt-gap, 14px);
+  margin: calc(var(--sf-mt-gap, 14px) / -2) 0 0 calc(var(--sf-mt-gap, 14px) / -2);
+  background: none;
+  color: var(--t3);
+  font-size: 11px;
+  line-height: 1;
+}
+.sf-surface .sf-mt-mark.icon[data-tone] {
+  color: var(--tc);
+}
+.sf-surface .sf-mt-ring {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+.sf-surface .sf-meter[data-size="md"] .sf-mt-ring {
+  width: 16px;
+  height: 16px;
+}
+.sf-surface .sf-meter[data-size="lg"] .sf-mt-ring {
+  width: 24px;
+  height: 24px;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .track,
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .arc {
+  fill: none;
+  stroke-width: 2.6;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .track {
+  stroke: var(--l3);
+}
+.sf-surface .sf-meter.unknown[data-style="ring"] .sf-mt-ring .track {
+  stroke-dasharray: 1.6 1.4;
+  stroke: var(--l4);
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .arc {
+  stroke: var(--pc, var(--mt));
+  transition:
+    stroke-dasharray 0.4s var(--ease),
+    stroke-dashoffset 0.4s var(--ease),
+    stroke 0.3s;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .arc.gap {
+  stroke: transparent;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .arc.hatch {
+  stroke-opacity: 0.55;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .mark {
+  stroke: var(--t2);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+}
+.sf-surface .sf-meter[data-style="ring"] .sf-mt-ring .mark[data-tone] {
+  stroke: var(--tc);
+}
+.sf-surface .sf-mt-blocks {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(10, 8px);
+  gap: 2px;
+}
+.sf-surface .sf-meter[data-steps] .sf-mt-blocks {
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: 4px;
+}
+.sf-surface .sf-meter .sf-mt-blocks i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background-color: var(--l2);
+  transition: background-color 0.3s;
+}
+.sf-surface .sf-meter[data-steps] .sf-mt-blocks i {
+  width: 4px;
+  height: 12px;
+  background-color: var(--l3);
+}
+.sf-surface .sf-meter .sf-mt-blocks i.hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(from var(--panel) r g b / 55%) 0 1.5px,
+    transparent 1.5px 4px
+  );
+}
+.sf-surface .sf-meter .sf-mt-blocks i.on {
+  background-color: var(--pc, var(--mt));
+}
+.sf-surface .sf-mt-wave {
+  position: relative;
+  display: block;
+  flex: 1 1 60px;
+  min-width: 24px;
+  height: 16px;
+  color: var(--mt);
+}
+.sf-surface .sf-meter[data-size="md"] .sf-mt-wave {
+  height: 28px;
+}
+.sf-surface .sf-meter[data-size="lg"] .sf-mt-wave {
+  height: 44px;
+}
+.sf-surface .sf-mt-wave canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.sf-surface .sf-mt-lbl,
+.sf-surface .sf-mt-total {
+  flex: none;
+  white-space: nowrap;
+}
+.sf-surface .sf-mt-lbl {
+  color: var(--t3);
+}
+.sf-surface .sf-mt-total {
+  color: var(--t4);
+}
+.sf-surface .sf-mt-lbl + .sf-mt-total {
+  margin-left: -0.25em;
+}
+.sf-surface .sf-mt-lbl + .sf-mt-total::before {
+  content: "/";
+  margin-right: 0.25em;
+}
+
+/* ─── chart ───────────────────────────────────────────────────────────────── */
+
+.sf-surface .sf-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-chart .sum {
+  color: var(--t3);
+  font-size: 0.92em;
+}
+
+/* Heatmap. */
+.sf-surface .sf-chart .hm {
+  --cell: 11px;
+  --gap: 3px;
+  --rlw: 0px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--t3);
+}
+.sf-surface .sf-chart[data-size="sm"] .hm {
+  --cell: 8px;
+  --gap: 2px;
+}
+.sf-surface .sf-chart[data-size="lg"] .hm {
+  --cell: 13px;
+}
+.sf-surface .sf-chart .hm.has-rows {
+  --rlw: 3.2em;
+}
+.sf-surface .sf-chart .mls {
+  position: relative;
+  height: 1.3em;
+  margin-left: calc(var(--rlw) + var(--gap));
+}
+.sf-surface .sf-chart .ml {
+  position: absolute;
+  left: calc(var(--at) * (var(--cell) + var(--gap)));
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .grid {
+  display: flex;
+  gap: var(--gap);
+}
+.sf-surface .sf-chart .rls,
+.sf-surface .sf-chart .wk {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+.sf-surface .sf-chart .rls {
+  width: var(--rlw);
+}
+.sf-surface .sf-chart .rl {
+  height: var(--cell);
+  line-height: var(--cell);
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .wk {
+  animation: omp-cell 0.4s var(--out) both;
+  animation-delay: calc(var(--x) * 8ms);
+}
+.sf-surface .sf-chart .c {
+  --p: 0%;
+  width: var(--cell);
+  height: var(--cell);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--chart-c) var(--p), transparent);
+}
+.sf-surface .sf-chart .c[data-l="0"] {
+  background: var(--l1);
+  box-shadow: inset 0 0 0 1px var(--l1);
+}
+.sf-surface .sf-chart .c[data-l="1"] {
+  --p: 20%;
+}
+.sf-surface .sf-chart .c[data-l="2"] {
+  --p: 40%;
+}
+.sf-surface .sf-chart .c[data-l="3"] {
+  --p: 65%;
+}
+.sf-surface .sf-chart .c[data-l="4"] {
+  --p: 100%;
+}
+.sf-surface .sf-chart .c[data-l="n"] {
+  background: transparent;
+}
+
+/* Bars and spark. */
+.sf-surface .sf-chart .bars {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: calc(4 * var(--sf-lh));
+}
+.sf-surface .sf-chart[data-kind="bars"][data-size="sm"] .bars {
+  height: calc(2 * var(--sf-lh));
+}
+.sf-surface .sf-chart[data-kind="bars"][data-size="lg"] .bars {
+  height: calc(8 * var(--sf-lh));
+}
+.sf-surface .sf-chart[data-kind="spark"][data-size] .bars {
+  gap: 1px;
+  height: var(--sf-lh);
+}
+.sf-surface .sf-chart .b {
+  flex: 1 1 0;
+  max-width: 24px;
+  min-height: 1px;
+  height: calc(var(--v) * 100%);
+  border-radius: 2px 2px 0 0;
+  background: var(--chart-c);
+  transform-origin: bottom;
+  transition: height 0.3s var(--ease);
+}
+.sf-surface .sf-chart[data-kind="spark"] .b {
+  max-width: 4px;
+  border-radius: 1px 1px 0 0;
+}
+.sf-surface .sf-chart .b[data-tone] {
+  background: var(--tc);
+}
+.sf-surface .sf-chart .b.in {
+  animation: omp-bar 0.6s var(--out) both;
+  animation-delay: calc(min(var(--x), 24) * 20ms);
+}
+.sf-surface .sf-chart .mk {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(var(--v) * 100%);
+  height: 0;
+  border-top: 1px dashed var(--t3);
+  pointer-events: auto;
+}
+.sf-surface .sf-chart .mk[data-tone] {
+  border-top-color: var(--tc);
+}
+.sf-surface .sf-chart .mk::after {
+  content: "";
+  position: absolute;
+  inset: -3px 0;
+}
+@keyframes omp-bar {
+  from {
+    transform: scaleY(0);
+  }
+}
+@keyframes omp-cell {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Line and area. */
+.sf-surface .sf-chart .lg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--t2);
+  font-size: 0.92em;
+}
+.sf-surface .sf-chart .lgi {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  animation: sf-chart-fade 0.5s var(--out) both;
+}
+.sf-surface .sf-chart .lgi .dot,
+.sf-surface .sf-chart .lr .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sc);
+}
+.sf-surface .sf-chart .ln {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+.sf-surface .sf-chart .pc {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.sf-surface .sf-chart .plot {
+  position: relative;
+  height: var(--ph);
+}
+.sf-surface .sf-chart .gl {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.sf-surface .sf-chart .g,
+.sf-surface .sf-chart .gy {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(var(--g, var(--v)) * 100%);
+  border-top: 1px dashed var(--l2);
+}
+.sf-surface .sf-chart .g.base {
+  border-top-style: solid;
+  border-top-color: var(--l3);
+}
+.sf-surface .sf-chart .gx {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--x) * 100%);
+  border-left: 1px dashed var(--l2);
+}
+.sf-surface .sf-chart .sv {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.sf-surface .sf-chart .ag .s0 {
+  stop-color: var(--sc);
+  stop-opacity: 0.22;
+}
+.sf-surface .sf-chart .ag .s1 {
+  stop-color: var(--sc);
+  stop-opacity: 0;
+}
+.sf-surface .sf-chart[data-kind="area"] .ag .s0 {
+  stop-opacity: 0.42;
+}
+.sf-surface .sf-chart[data-kind="area"] .ag .s1 {
+  stop-opacity: 0.08;
+}
+.sf-surface .sf-chart .se .st {
+  fill: none;
+  stroke: var(--sc);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  stroke-dasharray: 1 1;
+  animation: sf-chart-draw 0.9s var(--out) both;
+  animation-delay: calc(var(--i) * 90ms);
+}
+.sf-surface .sf-chart .se .fa {
+  stroke: none;
+  animation: sf-chart-fade 0.9s var(--out) both;
+  animation-delay: calc(var(--i) * 90ms + 0.2s);
+}
+.sf-surface .sf-chart .end {
+  position: absolute;
+  left: calc(var(--x) * 100%);
+  bottom: calc(var(--v) * 100%);
+  width: 7px;
+  height: 7px;
+  margin: 0 0 -3.5px -3.5px;
+  border-radius: 50%;
+  background: var(--sc);
+  box-shadow: 0 0 0 2px var(--panel);
+  animation: sf-chart-pop 0.3s var(--out) both;
+  animation-delay: calc(0.6s + var(--i) * 90ms);
+}
+.sf-surface .sf-chart .ov {
+  position: absolute;
+  inset: 0;
+}
+.sf-surface .sf-chart .col {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--x0) * 100%);
+  width: calc((var(--x1) - var(--x0)) * 100%);
+}
+.sf-surface .sf-chart .col .vl,
+.sf-surface .sf-chart .col .pd {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.sf-surface .sf-chart .col .vl {
+  top: 0;
+  bottom: 0;
+  left: calc((var(--px) - var(--x0)) / (var(--x1) - var(--x0)) * 100%);
+  border-left: 1px solid var(--l4);
+}
+.sf-surface .sf-chart .col .pd {
+  left: calc((var(--px) - var(--x0)) / (var(--x1) - var(--x0)) * 100%);
+  bottom: calc(var(--v) * 100%);
+  width: 7px;
+  height: 7px;
+  margin: 0 0 -3.5px -3.5px;
+  border-radius: 50%;
+  background: var(--sc);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.sf-surface .sf-chart .col:hover .vl,
+.sf-surface .sf-chart .col:hover .pd {
+  opacity: 1;
+}
+.sf-surface .sf-chart .xl {
+  position: relative;
+  height: 1.3em;
+  color: var(--t3);
+  font-size: 0.85em;
+}
+.sf-surface .sf-chart .xl .x {
+  position: absolute;
+  left: calc(var(--x) * 100%);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .xl .x.s {
+  transform: none;
+}
+.sf-surface .sf-chart .xl .x.e {
+  transform: translateX(-100%);
+}
+.sf-surface .sf-chart .sd {
+  position: relative;
+  flex: none;
+  height: var(--ph);
+  min-width: 3em;
+}
+.sf-surface .sf-chart .lv {
+  position: absolute;
+  left: 0;
+  bottom: calc(var(--v) * 100%);
+  transform: translateY(50%);
+  color: var(--t1);
+  font-size: 0.92em;
+  font-weight: 600;
+  white-space: nowrap;
+  animation: sf-chart-fade 0.4s var(--out) 0.6s both;
+}
+@keyframes sf-chart-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes sf-chart-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes sf-chart-pop {
+  from {
+    transform: scale(0);
+  }
+}
+@keyframes sf-chart-spin {
+  from {
+    transform: rotate(-60deg);
+    opacity: 0;
+  }
+}
+
+/* Donut. */
+.sf-surface .sf-chart .dn {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.sf-surface .sf-chart .fig {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(var(--ring) + 24px);
+}
+.sf-surface .sf-chart .ring {
+  position: relative;
+  width: var(--ring);
+  height: var(--ring);
+}
+.sf-surface .sf-chart .dv {
+  width: 100%;
+  height: 100%;
+  animation: sf-chart-spin 0.7s var(--out) both;
+}
+.sf-surface .sf-chart .dv .tr,
+.sf-surface .sf-chart .dv .sg {
+  fill: none;
+  stroke-width: 12;
+}
+.sf-surface .sf-chart .dv .tr {
+  stroke: var(--l1);
+}
+.sf-surface .sf-chart .dv .sg {
+  stroke: var(--sc);
+  transition:
+    stroke-dasharray 0.4s var(--ease),
+    stroke-dashoffset 0.4s var(--ease);
+  animation: sf-chart-fade 0.5s var(--out) both;
+  animation-delay: calc(var(--i) * 60ms);
+}
+.sf-surface .sf-chart .dv.rd .sg {
+  stroke-linecap: round;
+}
+.sf-surface .sf-chart .ctr {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sf-surface .sf-chart .tot {
+  color: var(--t1);
+  font-weight: 600;
+  font-size: 1.05em;
+}
+.sf-surface .sf-chart[data-size="lg"] .tot {
+  font-size: 1.3em;
+}
+.sf-surface .sf-chart .cap {
+  color: var(--t3);
+  font-size: 0.88em;
+  text-align: center;
+}
+.sf-surface .sf-chart .leg {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 8em;
+}
+.sf-surface .sf-chart .lr {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  animation: sf-chart-fade 0.4s var(--out) both;
+  animation-delay: calc(var(--i) * 50ms);
+}
+.sf-surface .sf-chart .lr .t {
+  overflow: hidden;
+  color: var(--t2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .lr .v {
+  color: var(--t1);
+}
+
+/* Scatter. */
+.sf-surface .sf-chart .sc {
+  display: flex;
+  gap: 6px;
+  --ph: var(--plot-h);
+}
+.sf-surface .sf-chart .ya {
+  position: relative;
+  flex: none;
+  min-width: 2.4em;
+  height: var(--plot-h);
+  color: var(--t3);
+  font-size: 0.85em;
+  text-align: right;
+}
+.sf-surface .sf-chart .ya .y {
+  position: absolute;
+  right: 0;
+  bottom: calc(var(--v) * 100%);
+  transform: translateY(50%);
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .yn,
+.sf-surface .sf-chart .xn {
+  position: absolute;
+  color: var(--t4);
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .yn {
+  top: -0.6em;
+  right: 0;
+}
+.sf-surface .sf-chart .xn {
+  right: 0;
+}
+.sf-surface .sf-chart .xl .x.sf-hidden,
+.sf-surface .sf-chart .ya .y.sf-hidden {
+  display: none;
+}
+.sf-surface .sf-chart .fl {
+  fill: none;
+  stroke: var(--t3);
+  stroke-width: 1.25;
+  stroke-dasharray: 1 1;
+  vector-effect: non-scaling-stroke;
+  animation: sf-chart-draw 0.8s var(--out) 0.3s both;
+}
+.sf-surface .sf-chart .pt {
+  position: absolute;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  appearance: none;
+  font: inherit;
+  left: calc(var(--x) * 100%);
+  bottom: calc(var(--v) * 100%);
+  width: calc(var(--r) * 2px);
+  height: calc(var(--r) * 2px);
+  margin: 0 0 calc(var(--r) * -1px) calc(var(--r) * -1px);
+  border-radius: 50%;
+  background: rgb(from var(--sc) r g b / 78%);
+  box-shadow: 0 0 0 1px rgb(from var(--sc) r g b / 95%);
+  transition:
+    left 0.4s var(--ease),
+    bottom 0.4s var(--ease),
+    transform 0.15s;
+}
+.sf-surface .sf-chart .pt.in {
+  animation: sf-chart-pop 0.3s var(--out) both;
+  animation-delay: calc(var(--i) * 10ms);
+}
+.sf-surface .sf-chart .pt:hover {
+  transform: scale(1.35);
+}
+.sf-surface .sf-chart .pt[data-item] {
+  cursor: pointer;
+}
+.sf-surface .sf-chart .pt.dim {
+  opacity: 0.35;
+}
+.sf-surface .sf-chart .pt.sel {
+  opacity: 1;
+  box-shadow:
+    0 0 0 2px var(--panel),
+    0 0 0 3.5px var(--sc);
+}
+.sf-surface .sf-chart .lb {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.sf-surface .sf-chart .pl {
+  position: absolute;
+  left: calc(var(--lx) * 1px);
+  top: calc(var(--ly) * 1px);
+  display: flex;
+  flex-direction: column;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--chart-halo, transparent);
+  font-size: 11px;
+  line-height: 13px;
+  white-space: nowrap;
+}
+.sf-surface .sf-chart .pl.lf {
+  align-items: flex-end;
+}
+.sf-surface .sf-chart .pl .lt {
+  color: var(--t2);
+}
+.sf-surface .sf-chart .pl.sel .lt {
+  color: var(--t1);
+  font-weight: 600;
+}
+.sf-surface .sf-chart .pl .tg {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.sf-surface .sf-chart .pl .tg[data-tone] {
+  color: var(--tc);
+}
+
+/* ─── paused, covered, settled, reduced motion ───────────────────────────── */
+
+.sf-paused,
+.sf-covered {
+  --sf-spindle: still;
+  --sf-wave: still;
+}
+.sf-surface .sf-covered * {
+  animation-play-state: paused;
+}
+.sf-surface .sf-paused :is(.sf-spinner, .sf-shimmer, .sf-effort) * {
+  animation-play-state: paused;
+}
+.sf-surface .sf-spinner.sf-settled *,
+.sf-surface .sf-progress.sf-settled.indeterminate .fill {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface :is(.sf-spinner, .sf-progress, .sf-effort, .sf-chart) *,
+  .sf-surface .sf-meter * {
+    animation: none;
+    transition: none;
+  }
+  .sf-surface .sf-shimmer .sf-fx-shimmer {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+  .sf-surface .sf-progress.indeterminate .fill {
+    margin-left: 35%;
+  }
+}

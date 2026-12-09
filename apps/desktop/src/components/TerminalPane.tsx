@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fitTerminal, focusTerminal, getOrCreateTerminal } from "../lib/terminalPool";
+import { TerminalSurfaces } from "../tsp/view/TerminalSurfaces";
 
 interface Props {
   sessionId: string;
@@ -13,6 +14,8 @@ interface Props {
  */
 export function TerminalPane({ sessionId, activeTab, focused }: Props) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  // The pooled terminal exists once the mount effect has run; the surfaces render over it then.
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -23,6 +26,7 @@ export function TerminalPane({ sessionId, activeTab, focused }: Props) {
     if (entry.hostEl.parentElement !== mount) {
       mount.appendChild(entry.hostEl);
     }
+    setReady(true);
 
     let rafId = 0;
     const scheduleFit = () => {
@@ -58,10 +62,13 @@ export function TerminalPane({ sessionId, activeTab, focused }: Props) {
   }, [activeTab, focused, sessionId]);
 
   return (
-    <section
-      ref={mountRef}
-      aria-label={`Terminal session ${sessionId}`}
-      className="tern-term-host"
-    />
+    <div className="tern-term-stack">
+      <section
+        ref={mountRef}
+        aria-label={`Terminal session ${sessionId}`}
+        className="tern-term-host"
+      />
+      {ready ? <TerminalSurfaces sessionId={sessionId} /> : null}
+    </div>
   );
 }

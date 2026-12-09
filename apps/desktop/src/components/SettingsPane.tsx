@@ -3,7 +3,6 @@ import {
   ACCENT_PRESETS,
   type AppearanceConfig,
   type CornerStyle,
-  type CursorShape,
   DEFAULT_APPEARANCE,
   type LayoutStyle,
   LOADER_STYLES,
@@ -46,13 +45,7 @@ import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SettingsSearch } from "./SettingsSearch";
 import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
-import { TerminalFontSetting } from "./TerminalFontSetting";
-
-const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
-  { value: "block", label: "Block" },
-  { value: "bar", label: "Bar" },
-  { value: "underline", label: "Underline" },
-];
+import { ProgramSettings, TerminalSettings } from "./TerminalSettings";
 
 export function isFailedAlertDelivery(delivery: Pick<AlertDeliveryItem, "status">): boolean {
   return delivery.status.trim().toLowerCase() !== "sent";
@@ -761,19 +754,22 @@ export function SettingsPane({
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
             <p className="pro-section-desc">
-              Customize window chrome, accent, spacing density, and live terminal rendering. Changes
-              apply immediately and persist across restarts.
+              Customize window chrome, accent and spacing density. Changes apply immediately and
+              persist across restarts.
             </p>
           </div>
           <div className="pro-card">
             <div className="pro-row">
               <div className="pro-row-meta">
                 <span className="pro-row-label">Theme</span>
-                <span className="pro-row-hint">Dark Glass or warm Kami light surfaces.</span>
+                <span className="pro-row-hint">
+                  Dark Glass or warm Kami light surfaces, or follow macOS.
+                </span>
               </div>
               <SlidingSeg activeKey={appearance.theme}>
                 {(
                   [
+                    { id: "system", label: "System" },
                     { id: "dark", label: "Dark Glass" },
                     { id: "light", label: "Kami Light" },
                   ] as const
@@ -910,74 +906,6 @@ export function SettingsPane({
               </SlidingSeg>
             </div>
 
-            <TerminalFontSetting
-              value={appearance.termFontFamily}
-              onChange={(termFontFamily) => onChangeAppearance({ ...appearance, termFontFamily })}
-            />
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Terminal font size</span>
-                <span className="pro-row-hint">Cell size across all terminals.</span>
-              </div>
-              <div className="pro-stepper">
-                <button
-                  type="button"
-                  className="pro-stepper-btn"
-                  aria-label="Decrease terminal font size"
-                  disabled={appearance.termFontSize <= 11}
-                  onClick={() =>
-                    onChangeAppearance({
-                      ...appearance,
-                      termFontSize: Math.max(11, appearance.termFontSize - 1),
-                    })
-                  }
-                >
-                  −
-                </button>
-                <span className="pro-stepper-val">{appearance.termFontSize}px</span>
-                <button
-                  type="button"
-                  className="pro-stepper-btn"
-                  aria-label="Increase terminal font size"
-                  disabled={appearance.termFontSize >= 18}
-                  onClick={() =>
-                    onChangeAppearance({
-                      ...appearance,
-                      termFontSize: Math.min(18, appearance.termFontSize + 1),
-                    })
-                  }
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Terminal cursor</span>
-                <span className="pro-row-hint">
-                  Cursor shape and blink behavior in live shells.
-                </span>
-              </div>
-              <div className="pro-row-control">
-                <ProSelect
-                  ariaLabel="Terminal cursor shape"
-                  value={appearance.cursorStyle}
-                  options={CURSOR_OPTIONS}
-                  onChange={(cursorStyle) => onChangeAppearance({ ...appearance, cursorStyle })}
-                />
-                <span className="pro-row-hint">Blink</span>
-                <RuneSwitch
-                  checked={appearance.cursorBlink}
-                  ariaLabel="Blink terminal cursor"
-                  onToggle={() =>
-                    onChangeAppearance({ ...appearance, cursorBlink: !appearance.cursorBlink })
-                  }
-                />
-              </div>
-            </div>
-
             <div className="pro-row">
               <div className="pro-row-meta">
                 <span className="pro-row-label">Activity &amp; reasoning spinner</span>
@@ -1047,6 +975,10 @@ export function SettingsPane({
             </div>
           </div>
         </section>
+
+        <TerminalSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+        <ProgramSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
 
         <section data-settings-section="scope">
           <div className="pro-section-head">
