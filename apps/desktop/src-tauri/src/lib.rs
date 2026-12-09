@@ -1679,6 +1679,8 @@ struct DesktopState {
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
     intruder_attacks: std::sync::Mutex<BTreeMap<u64, IntruderAttackEntry>>,
     next_attack_id: std::sync::atomic::AtomicU64,
+    /// The operator chose this workspace in this session (the chooser gates the UI until then).
+    workspace_chosen: std::sync::atomic::AtomicBool,
 }
 
 /// Most recent attacks kept for re-opened Intruder tabs; older finished ones are dropped.
@@ -1850,9 +1852,60 @@ fn open_workspace(app: AppHandle, dir: PathBuf) -> Result<(), String> {
     let mut catalog = WorkspaceCatalog::load(&config_path);
     let workspace = DesktopWorkspace::open(&dir, &catalog)?;
     catalog.select(&workspace, now_ms());
+    catalog.skip_chooser_once = true;
     drop(workspace);
     catalog.save(&config_path).map_err(|err| err.to_string())?;
     app.restart()
+}
+
+/// Whether the operator has chosen a workspace in this session.
+#[tauri::command]
+fn is_workspace_chosen(state: tauri::State<'_, Arc<DesktopState>>) -> bool {
+    state
+        .workspace_chosen
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Native folder picker for the workspace chooser; `None` when cancelled.
+#[tauri::command]
+async fn pick_workspace_folder(app: AppHandle) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a Penta workspace folder")
+        .set_can_create_directories(true)
+        .pick_folder(move |folder| {
+            let _ = tx.send(folder.and_then(|f| f.into_path().ok()));
+        });
+    rx.await.ok().flatten()
+}
+
+/// Start working in `dir`: the open workspace continues, an empty or new folder becomes a new
+/// workspace named after it, and any other workspace opens after a restart.
+#[tauri::command]
+fn choose_workspace(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<DesktopState>>,
+    dir: PathBuf,
+) -> Result<(), String> {
+    if dir.canonicalize().ok().as_ref() == Some(&state.workspace_dir) {
+        state
+            .workspace_chosen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    let empty = std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none());
+    let dir = if empty {
+        let name = dir.file_name().map_or_else(
+            || "Workspace".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        create_workspace_dir(&dir, &name)?
+    } else {
+        dir
+    };
+    open_workspace(app, dir)
 }
 
 #[tauri::command]
@@ -5499,10 +5552,13 @@ pub fn run() {
             return;
         }
     };
-    if catalog.current != workspace.path
+    let workspace_chosen = std::mem::take(&mut catalog.skip_chooser_once);
+    if (workspace_chosen || catalog.current != workspace.path)
         && let Some(path) = config_path
     {
-        catalog.select(&workspace, now_ms());
+        if catalog.current != workspace.path {
+            catalog.select(&workspace, now_ms());
+        }
         if let Err(err) = catalog.save(&path) {
             eprintln!("could not save Penta desktop config: {err}");
         }
@@ -5544,10 +5600,12 @@ pub fn run() {
         pty_sessions: Mutex::new(BTreeMap::new()),
         intruder_attacks: std::sync::Mutex::new(BTreeMap::new()),
         next_attack_id: std::sync::atomic::AtomicU64::new(0),
+        workspace_chosen: std::sync::atomic::AtomicBool::new(workspace_chosen),
     });
 
     let live_state = Arc::clone(&state);
     let _ = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(move |app| {
             authz_cmds::spawn_live_checker(app.handle().clone(), live_state);
@@ -5564,6 +5622,9 @@ pub fn run() {
             list_starter_labs,
             get_workspace_info,
             get_workspace_catalog,
+            is_workspace_chosen,
+            pick_workspace_folder,
+            choose_workspace,
             create_workspace,
             open_workspace,
             forget_recent_workspace,

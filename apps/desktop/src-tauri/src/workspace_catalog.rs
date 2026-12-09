@@ -13,6 +13,10 @@ const MAX_RECENT: usize = 10;
 pub(super) struct WorkspaceCatalog {
     pub current: PathBuf,
     pub recent: Vec<RecentWorkspace>,
+    /// Set when the operator picked the workspace and Penta restarted to open it; the next
+    /// launch skips the workspace chooser once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_chooser_once: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -160,7 +164,7 @@ impl DesktopWorkspace {
             }
             _ => {
                 return Err(format!(
-                    "'{}' is not a valid Penta workspace.",
+                    "'{}' is not a Penta workspace. Choose a workspace folder, or an empty folder to start a new one.",
                     path.display()
                 ));
             }
@@ -303,7 +307,7 @@ mod tests {
         for current in [PathBuf::new(), temp.path().join("missing"), invalid] {
             let catalog = WorkspaceCatalog {
                 current,
-                recent: Vec::new(),
+                ..WorkspaceCatalog::default()
             };
             let workspace = catalog.startup(|| fallback.clone()).unwrap();
             assert_eq!(workspace.path, fallback.canonicalize().unwrap());

@@ -3762,3 +3762,116 @@ dialog.wb-modal:not([open]) {
   color: var(--accent);
   word-break: break-all;
 }
+
+/* Workspace chooser shown on launch, before the workbench. */
+.workspace-chooser {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--w-glass);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+}
+
+.workspace-chooser-drag {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--topbar-height);
+}
+
+.workspace-chooser-card {
+  width: min(560px, calc(100vw - 2 * var(--space-xl)));
+  display: grid;
+  gap: var(--space-md);
+  padding: var(--space-xl);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-tile);
+  background: var(--bg-elevated);
+}
+
+.workspace-chooser-card h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
+}
+
+.workspace-chooser-hint {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.workspace-chooser-list {
+  display: grid;
+  gap: var(--space-2xs);
+  max-height: 50vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.workspace-chooser-item {
+  display: grid;
+  gap: var(--space-3xs);
+  width: 100%;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-chooser-item:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+.workspace-chooser-item:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.workspace-chooser-item:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  background: var(--bg-hover);
+}
+
+.workspace-chooser-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+
+.workspace-chooser-badge {
+  padding: 0 var(--space-2xs);
+  border-radius: var(--radius-pill);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-size: var(--text-xs);
+}
+
+.workspace-chooser-path {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-chooser-error {
+  margin: 0;
+  color: var(--sem-err);
+  font-size: var(--text-sm);
+}
+
+.workspace-chooser-actions {
+  display: flex;
+  justify-content: flex-end;
+}
