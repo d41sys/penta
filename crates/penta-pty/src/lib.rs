@@ -948,6 +948,41 @@ mod tests {
         Ok(())
     }
 
+    /// macOS's /etc/zshrc derives HISTFILE from ZDOTDIR while it still points at the integration
+    /// folder; the history must stay in the user's own file all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_integration_keeps_history_in_the_users_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !Path::new("/bin/zsh").exists() {
+            return Ok(());
+        }
+        let home = std::env::temp_dir().join(format!("penta-pty-histfile-{}", std::process::id()));
+        std::fs::create_dir_all(&home)?;
+        let out = integrated_output(
+            "histfile",
+            "/bin/zsh",
+            Some(&home),
+            b"echo \"hf=[$HISTFILE]\"\n",
+            |out| out.matches("\x1b]133;A\x1b\\").count() >= 2,
+        )
+        .await?;
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            !out.contains("shell-integration/zsh/.zsh_history"),
+            "{out:?}"
+        );
+        let system_sets_it = std::fs::read_to_string("/etc/zshrc")
+            .is_ok_and(|rc| rc.contains("HISTFILE=${ZDOTDIR:-$HOME}"));
+        if system_sets_it {
+            assert!(
+                out.contains(&format!("hf=[{}/.zsh_history]", home.display())),
+                "{out:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// A background job started by the startup files keeps the probe's output pipe open after
     /// the shell exits; the probe still answers, well before the job ends.
     #[cfg(unix)]
