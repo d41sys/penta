@@ -2474,6 +2474,9 @@ fn testing_browser_args(
         [
             "--no-first-run",
             "--no-default-browser-check",
+            // Without it Chrome shows "unsupported command-line flag ... stability and security
+            // will suffer" for the CA pin above; `--test-type` skips its startup warning bars.
+            "--test-type",
             // Keep Chrome's own update/sync calls out of the history and the intercept queue.
             "--disable-background-networking",
             "--disable-component-update",
