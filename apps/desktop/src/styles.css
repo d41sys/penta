@@ -1777,6 +1777,14 @@ body > .penta-ask {
   gap: var(--space-xl);
 }
 
+/* Settings category tabs: one row, scrolling sideways when the pane is narrow. */
+.pro-settings-tabs {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
 .pro-section-head {
   display: flex;
   flex-direction: column;

@@ -3,16 +3,20 @@ import {
   OPEN_SETTINGS_EVENT,
   openSettingsEntry,
   SETTINGS_SECTION_LABELS,
+  SETTINGS_TABS,
   type SettingsEntry,
   type SettingsScope,
   type SettingsSectionId,
+  type SettingsTabId,
   searchSettings,
   sectionsOf,
   settingsSectionSelector,
+  tabOfSection,
   takePendingSettingsSection,
 } from "../lib/settingsRegistry";
 import { PANE_CATALOG } from "../lib/splitTree";
 import { MagnifierIcon } from "./PentaIcons";
+import { SlidingSeg } from "./SlidingSeg";
 
 const SCOPES: ReadonlyArray<{ id: SettingsScope | "all"; label: string }> = [
   { id: "all", label: "All" },
@@ -25,20 +29,39 @@ function breadcrumb(item: SettingsEntry): string {
   return PANE_CATALOG.find((pane) => pane.kind === item.pane)?.title ?? item.pane;
 }
 
+/** The tab Settings shows next time it opens: the one the user left it on. */
+let lastTab: SettingsTabId = "general";
+
 /**
- * Search box over the settings registry. Typing hides Settings sections with no match;
- * picking a result scrolls to its section, or opens the pane that owns it.
+ * Settings navigation: category tabs over the registry's sections, and a search box. The
+ * active tab shows its sections only; typing or picking a scope shows matching sections from
+ * every tab instead. Picking a result switches to its tab and scrolls to its section, or opens
+ * the pane that owns it.
  */
 export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLElement | null> }) {
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<SettingsScope | "all">("all");
+  const [tab, setTabState] = useState<SettingsTabId>(lastTab);
   const results = useMemo(() => searchSettings(query, scope), [query, scope]);
   const filtering = query.trim() !== "" || scope !== "all";
-  const visible = useMemo(() => sectionsOf(results), [results]);
+  const visible = useMemo(
+    () =>
+      filtering
+        ? sectionsOf(results)
+        : new Set(SETTINGS_TABS.find((t) => t.id === tab)?.sections ?? []),
+    [filtering, results, tab],
+  );
+
+  const setTab = (next: SettingsTabId) => {
+    lastTab = next;
+    setTabState(next);
+  };
 
   useEffect(() => {
     const jump = (section: SettingsSectionId | null) => {
       if (!section) return;
+      lastTab = tabOfSection(section);
+      setTabState(lastTab);
       requestAnimationFrame(() => {
         const el = containerRef.current?.querySelector<HTMLElement>(
           settingsSectionSelector(section),
@@ -59,13 +82,31 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [containerRef]);
 
-  const hiddenRule = filtering
-    ? `[data-settings-section]${[...visible].map((id) => `:not(${settingsSectionSelector(id)})`).join("")} { display: none; }`
-    : "";
+  const hiddenRule = `[data-settings-section]${[...visible].map((id) => `:not(${settingsSectionSelector(id)})`).join("")} { display: none; }`;
 
   return (
     <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
-      {hiddenRule && <style>{hiddenRule}</style>}
+      <style>{hiddenRule}</style>
+      <SlidingSeg activeKey={filtering ? "search" : tab} className="pro-settings-tabs">
+        {SETTINGS_TABS.map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={!filtering && tab === id}
+            className={`wb-seg-btn ${!filtering && tab === id ? "active" : ""}`}
+            onClick={() => {
+              setTab(id);
+              setQuery("");
+              setScope("all");
+              // `.pro-settings-wrap`, the parent of the container, is what scrolls.
+              containerRef.current?.parentElement?.scrollTo({ top: 0 });
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </SlidingSeg>
       <div className="wb-toolbar-group" style={{ width: "100%" }}>
         <MagnifierIcon size={14} aria-hidden="true" style={{ color: "var(--ink-muted)" }} />
         <input

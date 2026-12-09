@@ -300,3 +300,37 @@ export function takePendingSettingsSection(): SettingsSectionId | null {
 export function settingsSectionSelector(section: SettingsSectionId): string {
   return `[data-settings-section="${section}"]`;
 }
+
+export type SettingsTabId =
+  | "general"
+  | "appearance"
+  | "terminal"
+  | "keyboard"
+  | "programs"
+  | "target"
+  | "agent"
+  | "workspace";
+
+interface SettingsTab {
+  id: SettingsTabId;
+  label: string;
+  /** The sections the tab shows, in page order. */
+  sections: readonly SettingsSectionId[];
+}
+
+/** The category tabs of the Settings pane; every section belongs to exactly one. */
+export const SETTINGS_TABS: readonly SettingsTab[] = [
+  { id: "general", label: "General", sections: ["general"] },
+  { id: "appearance", label: "Appearance", sections: ["appearance"] },
+  { id: "terminal", label: "Terminal", sections: ["terminal", "prompt", "widgets"] },
+  { id: "keyboard", label: "Keyboard", sections: ["keyboard"] },
+  { id: "programs", label: "Programs", sections: ["programs"] },
+  { id: "target", label: "Target", sections: ["scope", "noise"] },
+  { id: "agent", label: "Agent & AI", sections: ["agent", "llm-alerts"] },
+  { id: "workspace", label: "Workspace", sections: ["vault", "storage", "rest-api"] },
+];
+
+/** The tab that shows `section`. */
+export function tabOfSection(section: SettingsSectionId): SettingsTabId {
+  return SETTINGS_TABS.find((tab) => tab.sections.includes(section))?.id ?? "general";
+}

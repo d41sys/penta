@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   SETTINGS_REGISTRY,
+  SETTINGS_SECTION_LABELS,
+  SETTINGS_TABS,
   type SettingsEntry,
   searchSettings,
   sectionsOf,
@@ -79,5 +81,12 @@ describe("searchSettings", () => {
 
   it("keeps registry ids unique", () => {
     expect(new Set(ids([...SETTINGS_REGISTRY])).size).toBe(SETTINGS_REGISTRY.length);
+  });
+});
+
+describe("SETTINGS_TABS", () => {
+  it("puts every Settings section in exactly one tab, so none is unreachable", () => {
+    const tabbed = SETTINGS_TABS.flatMap((tab) => tab.sections);
+    expect([...tabbed].sort()).toEqual(Object.keys(SETTINGS_SECTION_LABELS).sort());
   });
 });
