@@ -51,7 +51,7 @@ describe("keyboard shortcuts derived from the catalog", () => {
     const items = buildKeyboardShortcuts(
       [],
       [
-        { id: "split", label: "Split Shell down", shortcut: "⌘⇧D" },
+        { id: "split", label: "Split Terminal down", shortcut: "⌘⇧D" },
         { id: "zoom", label: "Zoom in", shortcut: "⌘=" },
         { id: "btw", label: "Ask", shortcut: "/btw" },
       ],

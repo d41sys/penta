@@ -2721,6 +2721,7 @@ dependencies = [
 name = "penta-pty"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "nix",
  "penta-core",
  "portable-pty",
  "serde",

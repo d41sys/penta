@@ -2,7 +2,7 @@ import type { UiLocale } from "./appearance";
 
 const EN_DICT = {
   // Workbench panes
-  "pane.terminal": "Shell",
+  "pane.terminal": "Terminal",
   "pane.history": "HTTP History",
   "pane.intercept": "Intercept",
   "pane.repeater": "Repeater",

@@ -291,7 +291,7 @@ export function WorkflowPane({
                           className="wb-btn wb-btn-xs"
                         >
                           <SendSquareIcon size={12} />
-                          Run in Shell
+                          Run in Terminal
                         </button>
                       )}
                     </div>

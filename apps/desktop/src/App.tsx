@@ -215,11 +215,11 @@ export function App() {
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
 
-  // Default launch: single full-bleed Terminal tile (zsh 1), zero sidebar
+  // Default launch: single full-bleed Terminal tile (Terminal 1), zero sidebar
   const [tabs, setTabs] = useState<WorkspaceTab[]>([
     {
       id: "tab-1",
-      root: { type: "leaf", pane: { id: "shell-1", kind: "terminal", title: "zsh 1" } },
+      root: { type: "leaf", pane: { id: "shell-1", kind: "terminal", title: "Terminal 1" } },
       focusedPaneId: "shell-1",
     },
   ]);
@@ -437,7 +437,7 @@ export function App() {
   const makeLeaf = useCallback((kind: PaneKind): LeafPane => {
     if (kind === "terminal") {
       const n = nextShellRef.current++;
-      return { id: `shell-${n}`, kind: "terminal", title: `zsh ${n}` };
+      return { id: `shell-${n}`, kind: "terminal", title: `Terminal ${n}` };
     }
     const n = nextPaneRef.current++;
     const meta = PANE_CATALOG.find((p) => p.kind === kind);
@@ -1084,7 +1084,7 @@ export function App() {
       {
         id: "split-d-term",
         group: "Split Down",
-        label: "Split Shell down",
+        label: "Split Terminal down",
         keywords: "split vertical terminal shell",
         icon: <Rows2Icon size={14} />,
         shortcut: "⌘⇧D",

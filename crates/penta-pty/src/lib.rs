@@ -146,7 +146,19 @@ impl PtySession {
 
         let shell = default_shell();
         let mut cmd = CommandBuilder::new(&shell);
+        // A login shell reads /etc/zprofile and ~/.zprofile (PATH via path_helper), as
+        // Terminal.app does; apps opened from Finder start with a minimal environment.
+        if is_login_capable(&shell) {
+            cmd.arg("-l");
+        }
         cmd.cwd(&config.working_dir);
+        cmd.env("SHELL", &shell);
+        if ["LANG", "LC_ALL", "LC_CTYPE"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+        {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         for (k, v) in config.injected_env() {
             cmd.env(k, v);
         }
@@ -263,8 +275,33 @@ fn default_shell() -> String {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+        let account_shell = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+            .ok()
+            .flatten()
+            .map(|user| user.shell);
+        resolve_shell(std::env::var_os("SHELL"), account_shell)
     }
+}
+
+/// `$SHELL` when it is an absolute path, else the account's login shell (macOS does not set
+/// `$SHELL` for apps opened from Finder or the Dock), else `/bin/sh`.
+#[cfg(not(windows))]
+fn resolve_shell(env_shell: Option<std::ffi::OsString>, account_shell: Option<PathBuf>) -> String {
+    env_shell
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(account_shell)
+        .find(|p| p.is_absolute())
+        .map_or_else(|| "/bin/sh".to_string(), |p| p.display().to_string())
+}
+
+/// Shells that accept `-l` to start as a login shell.
+fn is_login_capable(shell: &str) -> bool {
+    let name = shell.rsplit('/').next().unwrap_or(shell);
+    matches!(
+        name,
+        "zsh" | "bash" | "sh" | "dash" | "ksh" | "mksh" | "fish" | "tcsh" | "csh"
+    )
 }
 
 #[cfg(test)]
@@ -325,6 +362,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_falls_back_to_the_account_shell_without_shell_env() {
+        let zsh = Some(PathBuf::from("/bin/zsh"));
+        assert_eq!(resolve_shell(None, zsh.clone()), "/bin/zsh");
+        assert_eq!(resolve_shell(Some("".into()), zsh.clone()), "/bin/zsh");
+        assert_eq!(
+            resolve_shell(Some("/opt/homebrew/bin/fish".into()), zsh),
+            "/opt/homebrew/bin/fish"
+        );
+        assert_eq!(resolve_shell(None, None), "/bin/sh");
+        assert!(is_login_capable("/bin/zsh") && !is_login_capable("/usr/bin/nu"));
     }
 
     #[tokio::test]

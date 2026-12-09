@@ -6,7 +6,7 @@ export const PANE_CATALOG: Array<{
   shortcut?: string;
   desc: string;
 }> = [
-  { kind: "terminal", title: "Shell", shortcut: "⌘T", desc: "Interactive native OS terminal" },
+  { kind: "terminal", title: "Terminal", shortcut: "⌘T", desc: "Interactive native OS terminal" },
   {
     kind: "history",
     title: "HTTP History",
