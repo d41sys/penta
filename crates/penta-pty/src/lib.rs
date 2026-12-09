@@ -1,6 +1,9 @@
 //! Cross-OS PTY terminal session bridge powered by `portable-pty` (Unix PTY + Windows ConPTY).
 
 pub mod transcript;
+mod utf8;
+
+pub use utf8::Utf8Stream;
 
 pub use transcript::{
     BoundedTranscriptLog, MAX_ESCAPE_SEQ_BYTES, MAX_SINGLE_ENTRY_BYTES, MAX_TRANSCRIPT_ENTRIES,
@@ -135,6 +138,26 @@ impl PtySession {
     #[must_use]
     pub const fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    /// Whether the shell itself holds the terminal's foreground, i.e. no job runs in it (the shell
+    /// is a session leader, so its pid is its process group). `None` where the OS cannot say.
+    #[must_use]
+    pub fn shell_in_foreground(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let shell = i32::try_from(self.child_pid?).ok()?;
+            let leader = self
+                .master
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_group_leader()?;
+            Some(leader == shell)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Spawn a real interactive shell inside `config.working_dir` and return the session + output stream.

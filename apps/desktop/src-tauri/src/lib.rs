@@ -3196,6 +3196,7 @@ async fn pty_ensure(
 
     let emit_sid = sid.clone();
     tokio::spawn(async move {
+        let mut decoder = penta_pty::Utf8Stream::default();
         while let Some(chunk) = rx.recv().await {
             {
                 let mut buf = scrollback.lock().await;
@@ -3205,7 +3206,10 @@ async fn pty_ensure(
                     buf.drain(..excess);
                 }
             }
-            let text = String::from_utf8_lossy(&chunk).into_owned();
+            let text = decoder.decode(&chunk);
+            if text.is_empty() {
+                continue;
+            }
             let _ = app.emit(
                 "pty://output",
                 PtyOutputEvent {
@@ -3301,6 +3305,19 @@ async fn pty_resize(
         pty.session.resize(cols, rows).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Whether the pane's shell has its terminal back (no job runs in it). The pane asks while a
+/// program's surface is live, to clean up after a program that died without closing it.
+#[tauri::command]
+async fn pty_shell_in_foreground(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<Option<bool>, String> {
+    let guard = state.pty_sessions.lock().await;
+    Ok(guard
+        .get(&session_id)
+        .and_then(|pty| pty.session.shell_in_foreground()))
 }
 
 #[tauri::command]
@@ -5670,6 +5687,7 @@ pub fn run() {
             pty_write,
             pty_paste_for_review,
             pty_resize,
+            pty_shell_in_foreground,
             evaluate_terminal_command,
             load_dual_graphs,
             list_traffic,
