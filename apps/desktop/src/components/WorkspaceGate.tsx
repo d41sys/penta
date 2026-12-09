@@ -62,10 +62,10 @@ function WorkspaceChooser({ onReady }: { onReady: () => void }) {
     <main className="workspace-chooser">
       <div className="workspace-chooser-drag" data-tauri-drag-region />
       <section className="workspace-chooser-card" aria-labelledby="workspace-chooser-title">
-        <h1 id="workspace-chooser-title">Choose a workspace</h1>
+        <h1 id="workspace-chooser-title">Open a folder</h1>
         <p className="workspace-chooser-hint">
-          Penta keeps captured traffic, findings and notes in the workspace folder, and the Terminal
-          starts there. Choose an existing workspace, or an empty folder to start a new one.
+          Choose the folder you are working in. The Terminal opens there, and Penta keeps captured
+          traffic, findings and notes in its .penta folder.
         </p>
         {listed.length > 0 && (
           <ul className="workspace-chooser-list">

@@ -84,12 +84,12 @@ impl WorkspaceCatalog {
     }
 
     pub(super) fn select(&mut self, workspace: &DesktopWorkspace, opened_at_ms: i64) {
-        self.current.clone_from(&workspace.path);
-        self.forget(&workspace.path);
+        self.current.clone_from(&workspace.folder);
+        self.forget(&workspace.folder);
         self.recent.insert(
             0,
             RecentWorkspace {
-                path: workspace.path.clone(),
+                path: workspace.folder.clone(),
                 name: workspace.name.clone(),
                 opened_at_ms,
             },
@@ -103,7 +103,7 @@ impl WorkspaceCatalog {
 
     pub(super) fn startup(
         &self,
-        default_dir: impl FnOnce() -> PathBuf,
+        default_folder: impl FnOnce() -> PathBuf,
     ) -> Result<DesktopWorkspace, String> {
         if self.current.is_absolute() {
             match DesktopWorkspace::open(&self.current, self) {
@@ -111,68 +111,71 @@ impl WorkspaceCatalog {
                 Err(err) => eprintln!("could not open current Penta workspace: {err}"),
             }
         }
-        let path = default_dir();
-        let path = path.canonicalize().unwrap_or(path);
-        let layout = WorkspaceLayout::from_root(&path);
-        let name = load_manifest(&layout)
-            .ok()
-            .map_or_else(|| "Default".to_owned(), |manifest| manifest.name);
-        DesktopWorkspace::load(path, name)
+        DesktopWorkspace::open(&default_folder(), self)
     }
 }
 
+/// An opened workspace: `folder` is what the operator chose (the Terminal starts there) and
+/// `path` holds Penta's data. A folder that is not itself a workspace keeps its data in
+/// `<folder>/.penta/workspace`.
 pub(super) struct DesktopWorkspace {
+    pub folder: PathBuf,
     pub path: PathBuf,
     pub name: String,
     pub store: WorkspaceStore,
     pub blobs: BlobStore,
 }
 
+fn data_dir_for(folder: &Path) -> PathBuf {
+    folder.join(".penta").join("workspace")
+}
+
 impl DesktopWorkspace {
-    pub(super) fn open(path: &Path, catalog: &WorkspaceCatalog) -> Result<Self, String> {
-        if !path.is_absolute() {
-            return Err("Enter an absolute workspace directory path.".to_owned());
+    pub(super) fn open(folder: &Path, catalog: &WorkspaceCatalog) -> Result<Self, String> {
+        if !folder.is_absolute() {
+            return Err("Enter an absolute folder path.".to_owned());
         }
-        let path = path
+        let folder = folder
             .canonicalize()
-            .map_err(|err| format!("Cannot open '{}': {err}", path.display()))?;
-        if !path.is_dir() {
-            return Err(format!(
-                "'{}' is not a workspace directory.",
-                path.display()
-            ));
+            .map_err(|err| format!("Cannot open '{}': {err}", folder.display()))?;
+        if !folder.is_dir() {
+            return Err(format!("'{}' is not a folder.", folder.display()));
         }
-        let layout = WorkspaceLayout::from_root(&path);
-        let name = match load_manifest(&layout) {
-            Ok(manifest) if manifest.api_version == "penta/v1" => manifest.name,
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound && path.join("workspace.db").is_file() =>
-            {
-                catalog
-                    .recent
-                    .iter()
-                    .find(|entry| entry.path == path)
-                    .map_or_else(
-                        || {
-                            path.file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
-                                .into_owned()
-                        },
-                        |entry| entry.name.clone(),
+        if let Some(name) = workspace_name(&folder, catalog)? {
+            // `<folder>/.penta/workspace` chosen directly opens as its folder.
+            let owner = folder
+                .parent()
+                .and_then(Path::parent)
+                .filter(|owner| data_dir_for(owner) == folder)
+                .map_or_else(|| folder.clone(), Path::to_path_buf);
+            return Self::load(owner, folder, name);
+        }
+        let data = data_dir_for(&folder);
+        let name = match workspace_name(&data, catalog)? {
+            Some(name) => name,
+            None => {
+                let name = folder.file_name().map_or_else(
+                    || "Workspace".to_owned(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                init_workspace(&data, &name, &[]).map_err(|err| {
+                    format!(
+                        "Cannot create workspace data in '{}': {err}",
+                        data.display()
                     )
-            }
-            _ => {
-                return Err(format!(
-                    "'{}' is not a Penta workspace. Choose a workspace folder, or an empty folder to start a new one.",
-                    path.display()
-                ));
+                })?;
+                // Captured traffic holds credentials; keep it out of the folder's git history.
+                let ignore = folder.join(".penta").join(".gitignore");
+                if !ignore.exists() {
+                    fs::write(&ignore, "*\n").map_err(|err| err.to_string())?;
+                }
+                name
             }
         };
-        Self::load(path, name)
+        Self::load(folder, data, name)
     }
 
-    fn load(path: PathBuf, name: String) -> Result<Self, String> {
+    fn load(folder: PathBuf, path: PathBuf, name: String) -> Result<Self, String> {
         let layout = WorkspaceLayout::from_root(&path);
         let legacy_db = path.join("workspace.db");
         let db_file = if legacy_db.exists() || !layout.config_file.exists() {
@@ -185,11 +188,49 @@ impl DesktopWorkspace {
         let blobs = BlobStore::open(layout.blobs_dir)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
         Ok(Self {
+            folder,
             path,
             name,
             store,
             blobs,
         })
+    }
+}
+
+/// The workspace name when `path` holds Penta data (a `penta/v1` manifest, or a legacy
+/// `workspace.db` without one), `None` when it holds none, and an error for a foreign manifest.
+fn workspace_name(path: &Path, catalog: &WorkspaceCatalog) -> Result<Option<String>, String> {
+    let layout = WorkspaceLayout::from_root(path);
+    match load_manifest(&layout) {
+        Ok(manifest) if manifest.api_version == "penta/v1" => Ok(Some(manifest.name)),
+        Ok(_) => Err(format!(
+            "'{}' has an unsupported penta.yaml.",
+            path.display()
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !path.join("workspace.db").is_file() {
+                return Ok(None);
+            }
+            Ok(Some(
+                catalog
+                    .recent
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .map_or_else(
+                        || {
+                            path.file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                                .into_owned()
+                        },
+                        |entry| entry.name.clone(),
+                    ),
+            ))
+        }
+        Err(err) => Err(format!(
+            "Cannot read the workspace manifest in '{}': {err}",
+            path.display()
+        )),
     }
 }
 
@@ -302,16 +343,54 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let fallback = temp.path().join("default");
         fs::create_dir(&fallback).unwrap();
-        let invalid = temp.path().join("not-a-workspace");
-        fs::create_dir(&invalid).unwrap();
-        for current in [PathBuf::new(), temp.path().join("missing"), invalid] {
+        let file = temp.path().join("a-file");
+        fs::write(&file, "x").unwrap();
+        for current in [PathBuf::new(), temp.path().join("missing"), file] {
             let catalog = WorkspaceCatalog {
                 current,
                 ..WorkspaceCatalog::default()
             };
             let workspace = catalog.startup(|| fallback.clone()).unwrap();
-            assert_eq!(workspace.path, fallback.canonicalize().unwrap());
-            assert_eq!(workspace.name, "Default");
+            assert_eq!(workspace.folder, fallback.canonicalize().unwrap());
+            assert_eq!(workspace.path, workspace.folder.join(".penta/workspace"));
+            assert_eq!(workspace.name, "default");
+        }
+    }
+
+    #[test]
+    fn any_folder_opens_with_its_data_in_a_git_ignored_penta_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("shop-app");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("README.md"), "mine").unwrap();
+        let catalog = WorkspaceCatalog::default();
+
+        let workspace = DesktopWorkspace::open(&project, &catalog).unwrap();
+        let folder = project.canonicalize().unwrap();
+        assert_eq!(workspace.folder, folder);
+        assert_eq!(workspace.path, folder.join(".penta/workspace"));
+        assert_eq!(workspace.name, "shop-app");
+        workspace.store.set_kv("kept", "yes", 1).unwrap();
+        drop(workspace);
+        assert_eq!(
+            fs::read_to_string(folder.join(".penta/.gitignore")).unwrap(),
+            "*\n"
+        );
+        let mut top: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        top.sort();
+        assert_eq!(top, [".penta", "README.md"]);
+
+        // Reopening the folder, or its data dir directly, reaches the same data and folder.
+        for path in [folder.clone(), folder.join(".penta/workspace")] {
+            let reopened = DesktopWorkspace::open(&path, &catalog).unwrap();
+            assert_eq!(reopened.folder, folder);
+            assert_eq!(
+                reopened.store.get_kv("kept").unwrap().as_deref(),
+                Some("yes")
+            );
         }
     }
 

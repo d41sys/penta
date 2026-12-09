@@ -1660,6 +1660,8 @@ pub struct PtyEnsurePayload {
 
 #[derive(Debug)]
 struct DesktopState {
+    /// The folder the operator chose; the Terminal starts here.
+    folder: PathBuf,
     workspace_dir: PathBuf,
     workspace_name: String,
     store: WorkspaceStore,
@@ -1837,7 +1839,7 @@ fn get_workspace_catalog(state: tauri::State<'_, Arc<DesktopState>>) -> Workspac
     let mut catalog = desktop_config_path()
         .as_deref()
         .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
-    catalog.current.clone_from(&state.workspace_dir);
+    catalog.current.clone_from(&state.folder);
     catalog
 }
 
@@ -1881,30 +1883,20 @@ async fn pick_workspace_folder(app: AppHandle) -> Option<PathBuf> {
     rx.await.ok().flatten()
 }
 
-/// Start working in `dir`: the open workspace continues, an empty or new folder becomes a new
-/// workspace named after it, and any other workspace opens after a restart.
+/// Start working in `dir`: the open folder continues in place; any other folder opens after a
+/// restart.
 #[tauri::command]
 fn choose_workspace(
     app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
     dir: PathBuf,
 ) -> Result<(), String> {
-    if dir.canonicalize().ok().as_ref() == Some(&state.workspace_dir) {
+    if dir.canonicalize().ok().as_ref() == Some(&state.folder) {
         state
             .workspace_chosen
             .store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(());
     }
-    let empty = std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none());
-    let dir = if empty {
-        let name = dir.file_name().map_or_else(
-            || "Workspace".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        create_workspace_dir(&dir, &name)?
-    } else {
-        dir
-    };
     open_workspace(app, dir)
 }
 
@@ -3169,7 +3161,7 @@ async fn pty_ensure(
         .await
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
-    let mut cfg = PtyConfig::for_workspace(state.workspace_dir.clone(), proxy_url);
+    let mut cfg = PtyConfig::for_workspace(state.folder.clone(), proxy_url);
     if let Some(c) = cols {
         cfg.cols = c;
     }
@@ -5527,12 +5519,14 @@ async fn run_regression_benchmark_cmd() -> penta_workflow::BenchmarkReport {
     penta_workflow::run_regression_benchmark().await
 }
 
-fn default_workspace_dir() -> PathBuf {
-    if let Some(config_path) = desktop_config_path() {
-        let p = config_path.with_file_name("workspace");
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
-        }
+/// The home folder, whose data lives in `~/.penta/workspace`; a temp folder without a home.
+fn default_folder() -> PathBuf {
+    if let Some(home) = desktop_config_path()
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        return home.to_path_buf();
     }
     let fallback = std::env::temp_dir().join("penta-desktop-workspace");
     let _ = std::fs::create_dir_all(&fallback);
@@ -5545,7 +5539,7 @@ pub fn run() {
     let mut catalog = config_path
         .as_deref()
         .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
-    let workspace = match catalog.startup(default_workspace_dir) {
+    let workspace = match catalog.startup(default_folder) {
         Ok(workspace) => workspace,
         Err(err) => {
             eprintln!("failed to initialize Penta workspace: {err}");
@@ -5553,10 +5547,10 @@ pub fn run() {
         }
     };
     let workspace_chosen = std::mem::take(&mut catalog.skip_chooser_once);
-    if (workspace_chosen || catalog.current != workspace.path)
+    if (workspace_chosen || catalog.current != workspace.folder)
         && let Some(path) = config_path
     {
-        if catalog.current != workspace.path {
+        if catalog.current != workspace.folder {
             catalog.select(&workspace, now_ms());
         }
         if let Err(err) = catalog.save(&path) {
@@ -5564,6 +5558,7 @@ pub fn run() {
         }
     }
     let DesktopWorkspace {
+        folder,
         path: workspace_dir,
         name: workspace_name,
         store,
@@ -5581,6 +5576,7 @@ pub fn run() {
         .unwrap_or(NoiseProfile::Balanced);
     let init_scope = load_desktop_scope(&workspace_dir, &store);
     let state = Arc::new(DesktopState {
+        folder,
         workspace_dir,
         workspace_name,
         store,

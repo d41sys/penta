@@ -91,7 +91,7 @@ export function WorkspacePathDialog({ mode, onClose }: Props) {
           <p className="pro-row-hint">
             {creating
               ? "Enter an absolute path to a new or empty directory. "
-              : "Enter the full path to a Penta workspace. "}
+              : "Enter the full path to a folder. "}
             Penta restarts to open the workspace.
           </p>
           {error && <p role="alert">{error}</p>}
