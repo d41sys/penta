@@ -499,7 +499,9 @@ export function TerminalSettings({
   return (
     <section data-settings-section="terminal">
       <div className="pro-section-head">
-        <h2 className="pro-section-title">{tr(locale, "settings.terminal")}</h2>
+        <h2 className="pro-section-title" data-repeats-tab="">
+          {tr(locale, "settings.terminal")}
+        </h2>
         <p className="pro-section-desc">{tr(locale, "settings.terminal.desc")}</p>
       </div>
       <TerminalPreview />
@@ -913,16 +915,6 @@ export function TerminalSettings({
           />
         </Row>
         <Row
-          label="Native prompt"
-          hint="Penta draws the shell's prompt line itself (zsh, bash), so it never wraps or smears on resize. Applies to new terminals."
-        >
-          <RuneSwitch
-            checked={a.nativePrompt}
-            ariaLabel="Native prompt"
-            onToggle={() => set("nativePrompt", !a.nativePrompt)}
-          />
-        </Row>
-        <Row
           label="Native completion"
           hint="Show Tab completions in a native popover; the shell (zsh) still decides what completes. Applies to new terminals."
         >
@@ -953,7 +945,9 @@ export function GeneralSettings({
   return (
     <section data-settings-section="general">
       <div className="pro-section-head">
-        <h2 className="pro-section-title">{tr(locale, "settings.general")}</h2>
+        <h2 className="pro-section-title" data-repeats-tab="">
+          {tr(locale, "settings.general")}
+        </h2>
         <p className="pro-section-desc">{tr(locale, "settings.general.desc")}</p>
       </div>
       <div className="pro-card">
@@ -1254,6 +1248,22 @@ export function TabsAndPanesRows({ appearance: a, onChange }: SectionProps) {
   );
 }
 
+/** The Native prompt switch, first row of the Native prompt section it turns on. */
+export function NativePromptRow({ appearance: a, onChange }: SectionProps) {
+  return (
+    <Row
+      label="Native prompt"
+      hint="Penta draws the shell's prompt line itself (zsh, bash), so it never wraps or smears on resize. Applies to new terminals."
+    >
+      <RuneSwitch
+        checked={a.nativePrompt}
+        ariaLabel="Native prompt"
+        onToggle={() => onChange({ ...a, nativePrompt: !a.nativePrompt })}
+      />
+    </Row>
+  );
+}
+
 const CHAT_STYLES: Array<Choice<TspChatStyle>> = [
   { value: "reader", label: "Reader" },
   { value: "spine", label: "Spine" },
@@ -1319,7 +1329,9 @@ export function ProgramSettings({
   return (
     <section data-settings-section="programs">
       <div className="pro-section-head">
-        <h2 className="pro-section-title">{tr(locale, "settings.programs")}</h2>
+        <h2 className="pro-section-title" data-repeats-tab="">
+          {tr(locale, "settings.programs")}
+        </h2>
         <p className="pro-section-desc">{tr(locale, "settings.programs.desc")}</p>
       </div>
       <div className="pro-card">

@@ -5,7 +5,6 @@ import {
   SETTINGS_SECTION_LABELS,
   SETTINGS_TABS,
   type SettingsEntry,
-  type SettingsScope,
   type SettingsSectionId,
   type SettingsTabId,
   searchSettings,
@@ -27,12 +26,6 @@ import {
   Widget5Icon,
 } from "./PentaIcons";
 import { SlidingSeg } from "./SlidingSeg";
-
-const SCOPES: ReadonlyArray<{ id: SettingsScope | "all"; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "user", label: "User" },
-  { id: "workspace", label: "Workspace" },
-];
 
 function breadcrumb(item: SettingsEntry): string {
   if (item.pane === "settings") return SETTINGS_SECTION_LABELS[item.section];
@@ -61,18 +54,17 @@ let lastTab: SettingsTabId = "general";
 
 /**
  * Settings navigation: category tabs over the registry's sections, and a search box. The
- * active tab shows its sections only; typing or picking a scope shows matching sections from
- * every tab instead. Picking a result switches to its tab and scrolls to its section, or opens
- * the pane that owns it.
+ * active tab shows its sections only, without the heading that repeats the tab's name; typing
+ * shows matching sections from every tab instead, headings included. Picking a result switches
+ * to its tab and scrolls to its section, or opens the pane that owns it.
  */
 export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLElement | null> }) {
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<SettingsScope | "all">("all");
   const [tab, setTabState] = useState<SettingsTabId>(lastTab);
   // Which side a switched-to tab's sections slide in from: -1 left, 1 right, 0 straight up.
   const [slide, setSlide] = useState(0);
-  const results = useMemo(() => searchSettings(query, scope), [query, scope]);
-  const filtering = query.trim() !== "" || scope !== "all";
+  const results = useMemo(() => searchSettings(query), [query]);
+  const filtering = query.trim() !== "";
   const visible = useMemo(
     () =>
       filtering
@@ -108,7 +100,6 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
       if (item.pane !== "settings") return;
       takePendingSettingsSection();
       setQuery("");
-      setScope("all");
       jump(item.section);
     };
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
@@ -116,13 +107,15 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
   }, [containerRef]);
 
   const hiddenRule = `[data-settings-section]${[...visible].map((id) => `:not(${settingsSectionSelector(id)})`).join("")} { display: none; }`;
+  // Under its tab a section titled like the tab drops that title; search results keep theirs.
+  const titleRule = filtering ? "" : "[data-repeats-tab] { display: none; }";
   // Sections a search reveals rise in place; a tab switch's come from the side of the new tab.
   const slideRule = `.pro-settings-inner { --pro-tab-dir: ${filtering ? 0 : slide}; }`;
 
   // A fragment: the tab bar must sit directly in the settings column to stay sticky in it.
   return (
     <>
-      <style>{`${hiddenRule}\n${slideRule}`}</style>
+      <style>{`${hiddenRule}\n${titleRule}\n${slideRule}`}</style>
       <SlidingSeg activeKey={filtering ? "search" : tab} className="pro-settings-tabs">
         {SETTINGS_TABS.map(({ id, label }) => {
           const Icon = TAB_ICONS[id];
@@ -136,7 +129,6 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
               onClick={() => {
                 setTab(id);
                 setQuery("");
-                setScope("all");
                 // `.pro-settings-wrap`, the parent of the container, is what scrolls.
                 containerRef.current?.parentElement?.scrollTo({ top: 0 });
               }}
@@ -164,23 +156,6 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
               if (e.key === "Escape") setQuery("");
             }}
           />
-          <fieldset
-            aria-label="Settings scope"
-            className="wb-toolbar-group"
-            style={{ border: 0, margin: 0, padding: 0 }}
-          >
-            {SCOPES.map(({ id, label }) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={scope === id}
-                className={`wb-btn wb-btn-xs ${scope === id ? "wb-btn-primary" : "wb-btn-ghost"}`}
-                onClick={() => setScope(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </fieldset>
         </div>
         {query.trim() !== "" && (
           <ul
@@ -202,7 +177,7 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
                 <button
                   type="button"
                   className="wb-btn wb-btn-xs"
-                  title={`${breadcrumb(item)} › ${item.label} (${item.scope})`}
+                  title={`${breadcrumb(item)} › ${item.label}${item.scope === "workspace" ? " (saved in this workspace)" : ""}`}
                   onClick={() => openSettingsEntry(item)}
                 >
                   <span className="wb-muted">{breadcrumb(item)} ›</span> {item.label}

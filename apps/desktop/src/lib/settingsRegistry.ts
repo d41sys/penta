@@ -1,7 +1,7 @@
 import type { PaneKind } from "./types";
 
 /** Who a setting belongs to: this installation's user, or the open workspace. */
-export type SettingsScope = "user" | "workspace";
+type SettingsScope = "user" | "workspace";
 
 /** Top-level blocks of the Settings pane; each `<section>` carries `data-settings-section`. */
 export type SettingsSectionId =
@@ -168,7 +168,7 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
   ),
   entry("program-notifications", "Program notifications", "terminal", "user", "osc 9 toast"),
   entry("fold-output", "Fold output longer than", "terminal", "user", "collapse lines command"),
-  entry("native-prompt", "Native prompt", "terminal", "user", "zsh bash bar new terminals"),
+  entry("native-prompt", "Native prompt", "prompt", "user", "zsh bash bar new terminals"),
   entry(
     "native-completion",
     "Native completion",
@@ -242,7 +242,13 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
     "workspace",
     "identification header origin",
   ),
-  entry("rest-api", "REST API", "rest-api", "user", "http automation integration ci endpoint"),
+  entry(
+    "rest-api",
+    "Listen for requests",
+    "rest-api",
+    "user",
+    "rest api enable http automation integration ci endpoint",
+  ),
   entry("rest-api-key", "REST API key", "rest-api", "user", "token secret regenerate header"),
   entry(
     "intercept-rules",
@@ -290,14 +296,12 @@ function tokenScore(token: string, item: SettingsEntry): number {
  */
 export function searchSettings(
   query: string,
-  scope: SettingsScope | "all" = "all",
   registry: readonly SettingsEntry[] = SETTINGS_REGISTRY,
 ): SettingsEntry[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const inScope = registry.filter((item) => scope === "all" || item.scope === scope);
-  if (tokens.length === 0) return inScope;
+  if (tokens.length === 0) return [...registry];
   const scored: Array<{ item: SettingsEntry; score: number; index: number }> = [];
-  inScope.forEach((item, index) => {
+  registry.forEach((item, index) => {
     let score = 0;
     for (const token of tokens) {
       const s = tokenScore(token, item);

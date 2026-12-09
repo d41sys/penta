@@ -52,6 +52,7 @@ import {
   EffectRows,
   GeneralSettings,
   InterfaceFontRows,
+  NativePromptRow,
   ProgramSettings,
   TabsAndPanesRows,
   TerminalSettings,
@@ -764,7 +765,9 @@ export function SettingsPane({
 
         <section data-settings-section="appearance">
           <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
+            <h2 className="pro-section-title" data-repeats-tab="">
+              {tr(locale, "settings.appearance")}
+            </h2>
             <p className="pro-section-desc">
               Customize window chrome, accent and spacing density. Changes apply immediately and
               persist across restarts.
@@ -1003,6 +1006,7 @@ export function SettingsPane({
             <p className="pro-section-desc">{tr(locale, "settings.prompt.desc")}</p>
           </div>
           <div className="pro-card">
+            <NativePromptRow appearance={appearance} onChange={onChangeAppearance} />
             <PromptSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
           </div>
         </section>

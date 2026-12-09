@@ -1798,6 +1798,7 @@ body > .penta-ask {
 }
 
 .pro-settings-tabs .wb-seg-btn {
+  flex: 1 0 auto;
   gap: var(--space-2xs);
 }
 

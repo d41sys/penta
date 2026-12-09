@@ -46,12 +46,7 @@ describe("searchSettings", () => {
         pane: "settings",
       },
     ];
-    expect(ids(searchSettings("proxy", "all", registry))).toEqual([
-      "exact",
-      "prefix",
-      "word",
-      "kw",
-    ]);
+    expect(ids(searchSettings("proxy", registry))).toEqual(["exact", "prefix", "word", "kw"]);
   });
 
   it("requires every token to match and ignores case and spacing", () => {
@@ -64,11 +59,7 @@ describe("searchSettings", () => {
     expect(ids(searchSettings("token")).slice(0, 1)).toEqual(["vault"]);
   });
 
-  it("filters by user or workspace scope", () => {
-    const user = searchSettings("", "user");
-    expect(user.length).toBeGreaterThan(0);
-    expect(user.every((item) => item.scope === "user")).toBe(true);
-    expect(ids(searchSettings("theme", "workspace"))).toEqual([]);
+  it("returns every setting for an empty query", () => {
     expect(searchSettings("")).toHaveLength(SETTINGS_REGISTRY.length);
   });
 

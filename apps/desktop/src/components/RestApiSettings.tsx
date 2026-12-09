@@ -62,7 +62,7 @@ export function RestApiSettings({
     <div className="pro-card">
       <div className="pro-row">
         <div className="pro-row-meta">
-          <span className="pro-row-label">REST API</span>
+          <span className="pro-row-label">Listen for requests</span>
           <span className="pro-row-hint">
             Off by default. Listens on 127.0.0.1 only; every request needs the key in the{" "}
             <code>{header}</code> header.
