@@ -26,6 +26,8 @@ export interface AppearanceConfig {
   density: UiDensity;
   corners: CornerStyle;
   termFontSize: number;
+  /** Terminal font family; empty uses the built-in Geist Mono. */
+  termFontFamily: string;
   cursorStyle: CursorShape;
   cursorBlink: boolean;
   spinnerStyle: LoaderStyle;
@@ -57,6 +59,7 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   density: "default",
   corners: "round",
   termFontSize: 13,
+  termFontFamily: "",
   cursorStyle: "block",
   cursorBlink: true,
   spinnerStyle: "orbit",
@@ -66,6 +69,62 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
 };
 
 const STORAGE_KEY = "penta-appearance-v1";
+
+/** Monospace fonts offered in Settings when installed. */
+export const TERMINAL_FONT_CANDIDATES = [
+  "SF Mono",
+  "Menlo",
+  "Monaco",
+  "Andale Mono",
+  "Courier New",
+  "JetBrains Mono",
+  "JetBrainsMono Nerd Font",
+  "Fira Code",
+  "FiraCode Nerd Font",
+  "Cascadia Code",
+  "Source Code Pro",
+  "IBM Plex Mono",
+  "Hack",
+  "Hack Nerd Font",
+  "MesloLGS NF",
+  "MesloLGS Nerd Font",
+  "Iosevka",
+  "Inconsolata",
+  "Roboto Mono",
+  "Ubuntu Mono",
+  "Victor Mono",
+  "DejaVu Sans Mono",
+];
+
+/** One font family name: no quotes, commas or CSS punctuation, at most 64 characters. */
+export function normalizeFontFamily(raw: string): string {
+  return raw
+    .replace(/[\p{Cc}"'`,;{}\\]/gu, "")
+    .trim()
+    .slice(0, 64);
+}
+
+/** The terminal font stack: the chosen family first, then `fallback`. */
+export function terminalFontStack(family: string, fallback: string): string {
+  const name = normalizeFontFamily(family);
+  return name ? `"${name}", ${fallback}` : fallback;
+}
+
+/**
+ * Whether the browser engine can render `family`: text drawn in it must differ in width from
+ * both generic fallbacks, which is what an unknown family resolves to.
+ */
+export function isFontAvailable(family: string): boolean {
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (!ctx) return false;
+  const sample = "mmmmmmmmmmlli0O@#WW";
+  return ["monospace", "serif"].some((generic) => {
+    ctx.font = `72px ${generic}`;
+    const base = ctx.measureText(sample).width;
+    ctx.font = `72px "${family}", ${generic}`;
+    return ctx.measureText(sample).width !== base;
+  });
+}
 
 export function loadAppearance(): AppearanceConfig {
   if (typeof window === "undefined") {
@@ -92,6 +151,8 @@ export function loadAppearance(): AppearanceConfig {
               cfg.density === "compact" || cfg.density === "comfortable" ? cfg.density : "default",
             corners: cfg.corners === "sharp" || cfg.corners === "soft" ? cfg.corners : "round",
             termFontSize: fontSize,
+            termFontFamily:
+              typeof cfg.termFontFamily === "string" ? normalizeFontFamily(cfg.termFontFamily) : "",
             cursorStyle:
               cfg.cursorStyle === "bar" || cfg.cursorStyle === "underline"
                 ? cfg.cursorStyle

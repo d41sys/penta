@@ -1,7 +1,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import type { CursorShape } from "./appearance";
+import { type CursorShape, terminalFontStack } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
 import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
 
@@ -157,6 +157,15 @@ const pool = new Map<string, PooledTerminal>();
 let currentTheme: ThemeMode = "dark";
 let currentAccentHex: string | null = null;
 let currentTermFontSize = 13;
+let currentTermFontFamily = "";
+
+/** The app's `--font-mono` stack (Geist Mono), the fallback after a chosen terminal font. */
+function builtInMonoFont(): string {
+  return (
+    getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() ||
+    "ui-monospace, Menlo, monospace"
+  );
+}
 let currentCursorStyle: CursorShape = "block";
 let currentCursorBlink = true;
 let currentMeta = { proxyAddr: null as string | null, labBaseUrl: null as string | null };
@@ -180,12 +189,14 @@ export function setTerminalPoolAppearance(opts: {
   theme: ThemeMode;
   accentHex: string;
   fontSize: number;
+  fontFamily: string;
   cursorStyle: CursorShape;
   cursorBlink: boolean;
 }): void {
   currentTheme = opts.theme;
   currentAccentHex = opts.accentHex;
   currentTermFontSize = opts.fontSize;
+  currentTermFontFamily = opts.fontFamily;
   currentCursorStyle = opts.cursorStyle;
   currentCursorBlink = opts.cursorBlink;
   const pal = themePalette(opts.theme);
@@ -193,9 +204,12 @@ export function setTerminalPoolAppearance(opts: {
     if (entry.disposed) {
       continue;
     }
-    const sizeChanged = entry.term.options.fontSize !== opts.fontSize;
+    const fontFamily = terminalFontStack(opts.fontFamily, builtInMonoFont());
+    const sizeChanged =
+      entry.term.options.fontSize !== opts.fontSize || entry.term.options.fontFamily !== fontFamily;
     entry.term.options.theme = pal;
     entry.term.options.fontSize = opts.fontSize;
+    entry.term.options.fontFamily = fontFamily;
     entry.term.options.cursorStyle = opts.cursorStyle;
     entry.term.options.cursorBlink = opts.cursorBlink;
     if (sizeChanged) {
@@ -215,19 +229,13 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
   hostEl.style.height = "100%";
   hostEl.style.overflow = "hidden";
 
-  const monoFont =
-    typeof window !== "undefined"
-      ? getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() ||
-        "ui-monospace, Menlo, monospace"
-      : "ui-monospace, Menlo, monospace";
-
   const term = new Terminal({
     cols: 100,
     rows: 26,
     convertEol: false,
     cursorBlink: currentCursorBlink,
     cursorStyle: currentCursorStyle,
-    fontFamily: monoFont,
+    fontFamily: terminalFontStack(currentTermFontFamily, builtInMonoFont()),
     fontSize: currentTermFontSize,
     lineHeight: 1.38,
     letterSpacing: 0,

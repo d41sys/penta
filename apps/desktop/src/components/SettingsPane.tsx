@@ -46,6 +46,7 @@ import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SettingsSearch } from "./SettingsSearch";
 import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
+import { TerminalFontSetting } from "./TerminalFontSetting";
 
 const CURSOR_OPTIONS: Array<{ value: CursorShape; label: string }> = [
   { value: "block", label: "Block" },
@@ -909,12 +910,15 @@ export function SettingsPane({
               </SlidingSeg>
             </div>
 
+            <TerminalFontSetting
+              value={appearance.termFontFamily}
+              onChange={(termFontFamily) => onChangeAppearance({ ...appearance, termFontFamily })}
+            />
+
             <div className="pro-row">
               <div className="pro-row-meta">
                 <span className="pro-row-label">Terminal font size</span>
-                <span className="pro-row-hint">
-                  Geist Mono Variable cell size across all shells.
-                </span>
+                <span className="pro-row-hint">Cell size across all terminals.</span>
               </div>
               <div className="pro-stepper">
                 <button
@@ -1029,7 +1033,8 @@ export function SettingsPane({
 
             <div className="pro-row-footer">
               <span className="pro-footer-status mono">
-                Geist Mono {appearance.termFontSize}px, {appearance.layout}
+                {appearance.termFontFamily || "Geist Mono"} {appearance.termFontSize}px,{" "}
+                {appearance.layout}
               </span>
               <button
                 type="button"

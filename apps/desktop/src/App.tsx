@@ -400,6 +400,7 @@ export function App() {
       theme: appearance.theme,
       accentHex: resolveAccentHex(appearance.accent, appearance.theme),
       fontSize: appearance.termFontSize,
+      fontFamily: appearance.termFontFamily,
       cursorStyle: appearance.cursorStyle,
       cursorBlink: appearance.cursorBlink,
     });
