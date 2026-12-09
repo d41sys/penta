@@ -84,8 +84,9 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
 
   const hiddenRule = `[data-settings-section]${[...visible].map((id) => `:not(${settingsSectionSelector(id)})`).join("")} { display: none; }`;
 
+  // A fragment: the tab bar must sit directly in the settings column to stay sticky in it.
   return (
-    <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
+    <>
       <style>{hiddenRule}</style>
       <SlidingSeg activeKey={filtering ? "search" : tab} className="pro-settings-tabs">
         {SETTINGS_TABS.map(({ id, label }) => (
@@ -107,69 +108,71 @@ export function SettingsSearch({ containerRef }: { containerRef: RefObject<HTMLE
           </button>
         ))}
       </SlidingSeg>
-      <div className="wb-toolbar-group" style={{ width: "100%" }}>
-        <MagnifierIcon size={14} aria-hidden="true" style={{ color: "var(--ink-muted)" }} />
-        <input
-          type="search"
-          className="wb-input"
-          style={{ flex: 1 }}
-          aria-label="Search settings"
-          placeholder="Search settings: theme, scope, proxy, API key…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            const first = results[0];
-            if (e.key === "Enter" && first && query.trim()) openSettingsEntry(first);
-            if (e.key === "Escape") setQuery("");
-          }}
-        />
-        <fieldset
-          aria-label="Settings scope"
-          className="wb-toolbar-group"
-          style={{ border: 0, margin: 0, padding: 0 }}
-        >
-          {SCOPES.map(({ id, label }) => (
-            <button
-              key={id}
-              type="button"
-              aria-pressed={scope === id}
-              className={`wb-btn wb-btn-xs ${scope === id ? "wb-btn-primary" : "wb-btn-ghost"}`}
-              onClick={() => setScope(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </fieldset>
-      </div>
-      {query.trim() !== "" && (
-        <ul
-          aria-label="Matching settings"
-          style={{
-            listStyle: "none",
-            margin: 0,
-            padding: 0,
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 6,
-          }}
-        >
-          {results.length === 0 && (
-            <li className="wb-muted">No setting matches “{query.trim()}”.</li>
-          )}
-          {results.slice(0, 12).map((item) => (
-            <li key={item.id}>
+      <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
+        <div className="wb-toolbar-group" style={{ width: "100%" }}>
+          <MagnifierIcon size={14} aria-hidden="true" style={{ color: "var(--ink-muted)" }} />
+          <input
+            type="search"
+            className="wb-input"
+            style={{ flex: 1 }}
+            aria-label="Search settings"
+            placeholder="Search settings: theme, scope, proxy, API key…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              const first = results[0];
+              if (e.key === "Enter" && first && query.trim()) openSettingsEntry(first);
+              if (e.key === "Escape") setQuery("");
+            }}
+          />
+          <fieldset
+            aria-label="Settings scope"
+            className="wb-toolbar-group"
+            style={{ border: 0, margin: 0, padding: 0 }}
+          >
+            {SCOPES.map(({ id, label }) => (
               <button
+                key={id}
                 type="button"
-                className="wb-btn wb-btn-xs"
-                title={`${breadcrumb(item)} › ${item.label} (${item.scope})`}
-                onClick={() => openSettingsEntry(item)}
+                aria-pressed={scope === id}
+                className={`wb-btn wb-btn-xs ${scope === id ? "wb-btn-primary" : "wb-btn-ghost"}`}
+                onClick={() => setScope(id)}
               >
-                <span className="wb-muted">{breadcrumb(item)} ›</span> {item.label}
+                {label}
               </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
+            ))}
+          </fieldset>
+        </div>
+        {query.trim() !== "" && (
+          <ul
+            aria-label="Matching settings"
+            style={{
+              listStyle: "none",
+              margin: 0,
+              padding: 0,
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            {results.length === 0 && (
+              <li className="wb-muted">No setting matches “{query.trim()}”.</li>
+            )}
+            {results.slice(0, 12).map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  title={`${breadcrumb(item)} › ${item.label} (${item.scope})`}
+                  onClick={() => openSettingsEntry(item)}
+                >
+                  <span className="wb-muted">{breadcrumb(item)} ›</span> {item.label}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
   );
 }

@@ -1777,12 +1777,18 @@ body > .penta-ask {
   gap: var(--space-xl);
 }
 
-/* Settings category tabs: one row, scrolling sideways when the pane is narrow. */
+/* Settings category tabs: a full-width strip pinned to the scroller's top edge (its top padding
+   pulled back in, so no row peeks above), over the pinned terminal preview; scrolls sideways
+   when the pane is narrow. */
 .pro-settings-tabs {
-  align-self: flex-start;
-  max-width: 100%;
+  position: sticky;
+  top: calc(-1 * var(--space-lg));
+  z-index: 3;
+  flex-shrink: 0;
   overflow-x: auto;
   scrollbar-width: none;
+  /* .wb-seg's translucent layer over the opaque base, so rows scrolling under stay hidden */
+  background: linear-gradient(var(--layer-02), var(--layer-02)), var(--w-glass-base);
 }
 
 .pro-section-head {
@@ -2014,8 +2020,8 @@ body > .penta-ask {
 /* Settings › Terminal: a live sample terminal that stays in view while options scroll past */
 .pro-term-preview {
   position: sticky;
-  /* the scroller's top padding, so no option row peeks above the pinned preview */
-  top: calc(-1 * var(--space-lg));
+  /* right under the pinned settings tabs (.wb-seg is 32px tall) at the scroller's top edge */
+  top: calc(32px - var(--space-lg));
   z-index: 2;
   height: 200px;
   margin-bottom: var(--space-sm);
