@@ -15,6 +15,7 @@ hickory-resolver.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
+shell-words.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

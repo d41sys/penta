@@ -10,6 +10,7 @@ pub mod risk;
 pub mod sandbox;
 pub mod scope;
 pub mod shell_ast;
+pub mod shell_launch;
 pub mod signing;
 
 pub use approval_rules::{
@@ -38,6 +39,7 @@ pub use shell_ast::{
     ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
     parse_shell_commands,
 };
+pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch};
 pub use signing::{
     ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
     SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,
