@@ -1791,6 +1791,44 @@ body > .penta-ask {
   background: linear-gradient(var(--layer-02), var(--layer-02)), var(--w-glass-base);
 }
 
+.pro-settings-tabs .wb-seg-btn {
+  gap: var(--space-2xs);
+}
+
+/* Settings motion. Scrolls the app starts (tab switch, jump to a section) glide; a switched-to
+   tab's sections slide in from its side (--pro-tab-dir, set by SettingsSearch) only while they
+   appear, so a dropdown inside (position: fixed) is never trapped by a lingering transform. */
+@media (prefers-reduced-motion: no-preference) {
+  .pro-settings-wrap {
+    scroll-behavior: smooth;
+  }
+  .pro-settings-inner [data-settings-section] {
+    animation: pro-settings-section-in var(--dur-glide) var(--ease-glide) backwards;
+  }
+}
+
+@keyframes pro-settings-section-in {
+  from {
+    opacity: 0;
+    transform: translate(calc(var(--pro-tab-dir, 0) * 24px), 6px);
+  }
+}
+
+/* The pinned tabs lift off the rows as they start scrolling under them. */
+@supports (animation-timeline: scroll()) {
+  .pro-settings-tabs {
+    animation: pro-settings-tabs-lift linear both;
+    animation-timeline: scroll(nearest block);
+    animation-range: 0px 40px;
+  }
+}
+
+@keyframes pro-settings-tabs-lift {
+  to {
+    box-shadow: var(--shadow-popover);
+  }
+}
+
 .pro-section-head {
   display: flex;
   flex-direction: column;
