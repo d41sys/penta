@@ -5,10 +5,11 @@
  */
 
 import { type CSSProperties, type MouseEvent, memo, type ReactNode, useRef } from "react";
+import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import { xterm256 } from "../theme/ompTheme";
 import { useNode, useSurface } from "../view/context";
-import { cx, openExternal, safeHref } from "../view/node";
+import { cx } from "../view/node";
 import {
   ANSI_CHUNK,
   type AnsiColor,

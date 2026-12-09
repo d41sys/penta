@@ -19,9 +19,10 @@ import type {
   Text,
 } from "mdast";
 import { type MouseEvent, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { safeHref } from "../../lib/externalLinks";
 import type { TspSpan } from "../protocol";
 import { useSurface, useTspSettings, useViewState } from "../view/context";
-import { cx, emitAction, type KindViewProps, safeHref, str } from "../view/node";
+import { cx, emitAction, type KindViewProps, str } from "../view/node";
 import { openHovercard } from "../view/popups";
 import { linkTitle, onLinkClick, PathText, SpanRun, splitIcons } from "../view/spans";
 import { HlText } from "./code";

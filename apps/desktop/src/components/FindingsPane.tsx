@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { offerAgentAttachment } from "../lib/agentTasks";
+import { askInApp } from "../lib/ask";
 import {
   type BenchRequestDraft,
   benchDraftFrom,
@@ -588,7 +589,11 @@ export function FindingsPane({
 
   const handleBulkDelete = async () => {
     const ids = [...checked];
-    if (!window.confirm(`Delete ${ids.length} issue(s)? Their recorded traffic is kept.`)) {
+    const confirmed = await askInApp(document.body, {
+      message: `Delete ${ids.length} issue(s)? Their recorded traffic is kept.`,
+      confirmLabel: "Delete",
+    });
+    if (!confirmed) {
       return;
     }
     try {

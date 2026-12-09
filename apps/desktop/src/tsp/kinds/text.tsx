@@ -1,8 +1,9 @@
 /** Text and code kinds: https://docs.stencil.so/tern/elements/text.html */
 
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { openExternal } from "../../lib/externalLinks";
 import type { TspCiteSource, TspSpan } from "../protocol";
-import { cx, type KindView, type KindViewProps, num, openExternal } from "../view/node";
+import { cx, type KindView, type KindViewProps, num } from "../view/node";
 import {
   type CiteLook,
   citeSources,

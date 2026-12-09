@@ -252,6 +252,18 @@ export interface PtyEnsurePayload {
   session_id: string;
   replay_utf8: string;
   existed: boolean;
+  /** The nonce the shell's completion script echoes; null when the session has none. */
+  completion_token: string | null;
+}
+
+/** How `pty_ensure` starts a new session's shell (ignored when the session already runs). */
+export interface PtySpawnOptions {
+  /** The Shell setting; empty runs the login shell. */
+  shell: string;
+  nativePrompt: boolean;
+  nativeCompletion: boolean;
+  promptBlankLine: boolean;
+  promptCollapse: boolean;
 }
 
 export interface WorkspaceCatalog {

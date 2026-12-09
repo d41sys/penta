@@ -38,22 +38,47 @@ pub(crate) async fn list_terminal_fonts() -> Result<Vec<String>, String> {
     .map_err(|err| err.to_string())
 }
 
-/// The file bytes of `family`'s upright face nearest to regular (or bold) weight. A bold request
-/// returns no bytes when the family has no face of weight 600 or more.
+/// The face to send among one family's `(weight, italic)` faces: the italic (or upright) face
+/// nearest to regular (or bold) weight. None when the family has no face of that slant, or for a
+/// bold request when its nearest face is lighter than 600: the caller then draws another face
+/// as it is rather than have the engine synthesize one.
+fn pick_face(faces: &[(u16, bool)], bold: bool, italic: bool) -> Option<usize> {
+    let target: u16 = if bold { 700 } else { 400 };
+    let (index, weight) = faces
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, slanted))| *slanted == italic)
+        .map(|(index, (weight, _))| (index, *weight))
+        .min_by_key(|(_, weight)| weight.abs_diff(target))?;
+    (!bold || weight >= 600).then_some(index)
+}
+
+/// The file bytes of `family`'s face nearest to regular (or bold) weight, upright or italic
+/// (oblique counts as italic). No bytes when the family has no face of that slant, or for a
+/// bold request when it has no face of weight 600 or more.
 #[tauri::command]
-pub(crate) async fn terminal_font_face(family: String, bold: bool) -> Result<Response, String> {
+pub(crate) async fn terminal_font_face(
+    family: String,
+    bold: bool,
+    italic: bool,
+) -> Result<Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let db = system_fonts();
-        let target: u16 = if bold { 700 } else { 400 };
-        let face = db
+        let faces: Vec<&FaceInfo> = db
             .faces()
-            .filter(|face| face.style == Style::Normal && face.index == 0)
+            .filter(|face| face.index == 0)
             .filter(|face| family_name(face).is_some_and(|name| name.eq_ignore_ascii_case(&family)))
-            .min_by_key(|face| face.weight.0.abs_diff(target))
-            .ok_or_else(|| format!("\"{family}\" is not installed."))?;
-        if bold && face.weight.0 < 600 {
-            return Ok(Vec::new());
+            .collect();
+        if faces.is_empty() {
+            return Err(format!("\"{family}\" is not installed."));
         }
+        let kinds: Vec<(u16, bool)> = faces
+            .iter()
+            .map(|face| (face.weight.0, face.style != Style::Normal))
+            .collect();
+        let Some(face) = pick_face(&kinds, bold, italic).and_then(|index| faces.get(index)) else {
+            return Ok(Vec::new());
+        };
         let bytes = db
             .with_face_data(face.id, |data, _| {
                 (data.len() <= MAX_FONT_BYTES).then(|| data.to_vec())
@@ -65,4 +90,31 @@ pub(crate) async fn terminal_font_face(family: String, bold: bool) -> Result<Res
     .await
     .map_err(|err| err.to_string())?
     .map(Response::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_face;
+
+    const FAMILY: &[(u16, bool)] = &[(300, false), (400, false), (700, false), (400, true)];
+
+    #[test]
+    fn italic_picks_the_italic_face_even_for_bold() {
+        assert_eq!(pick_face(FAMILY, false, true), Some(3));
+        // The only italic is regular weight: bold italic gets no bytes and draws another face.
+        assert_eq!(pick_face(FAMILY, true, true), None);
+    }
+
+    #[test]
+    fn upright_requests_never_get_the_italic_face() {
+        assert_eq!(pick_face(FAMILY, false, false), Some(1));
+        assert_eq!(pick_face(FAMILY, true, false), Some(2));
+    }
+
+    #[test]
+    fn a_family_without_italic_or_bold_gets_no_bytes() {
+        let upright = &[(400, false), (500, false)];
+        assert_eq!(pick_face(upright, false, true), None);
+        assert_eq!(pick_face(upright, true, false), None);
+    }
 }

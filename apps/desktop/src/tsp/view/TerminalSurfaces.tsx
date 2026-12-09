@@ -17,11 +17,11 @@ import {
   useSyncExternalStore,
   type WheelEvent,
 } from "react";
+import { pasteIntoTerminal } from "../../lib/terminal/ioFeature";
 import {
   attachTerminalAnchors,
   focusTerminal,
   forwardKeyToTerminal,
-  pasteIntoTerminal,
   reserveTerminalAnchorRows,
   scrollTerminalLines,
   subscribeTerminalAnchors,

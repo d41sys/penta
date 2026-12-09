@@ -1,4 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type CommandId,
+  chordKeycaps,
+  KEY_COMMANDS,
+  type ResolvedKeymap,
+  resolveKeymap,
+} from "../lib/keymap";
 import { PANE_CATALOG } from "../lib/splitTree";
 import { CloseIcon, InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
 
@@ -7,7 +14,8 @@ export type ShortcutCategory = "workbench" | "views" | "messages" | "editors";
 export interface KeyboardShortcutItem {
   id: string;
   category: ShortcutCategory;
-  keys: readonly string[];
+  /** Each chord that runs it, as keycaps: `[["Cmd", "K"]]`. */
+  chords: readonly (readonly string[])[];
   label: string;
   description: string;
 }
@@ -32,153 +40,89 @@ const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
   editors: "Editors",
 };
 
-const GLYPHS: Readonly<Record<string, string>> = {
-  "⌘": "Cmd/Ctrl",
-  "⇧": "Shift",
-  "⌥": "Alt",
-  "⏎": "Enter",
-};
-
-/** Split a palette badge such as `⌘⇧D` into keycaps: `["Cmd/Ctrl", "Shift", "D"]`. */
-export function parseShortcutGlyphs(shortcut: string): string[] {
-  const keys: string[] = [];
-  let rest = "";
-  for (const char of shortcut) {
-    const named = GLYPHS[char];
-    if (named) keys.push(named);
-    else rest += char;
-  }
-  if (rest) keys.push(rest.length === 1 ? rest.toUpperCase() : rest);
-  return keys;
-}
-
-/** Chords handled by the workbench itself rather than a pane or palette entry. */
-const WORKBENCH_SHORTCUTS: readonly KeyboardShortcutItem[] = [
-  {
-    id: "workbench-command-palette",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "K"],
-    label: "Command palette",
-    description: "Search views, settings, actions and workspaces.",
-  },
-  {
-    id: "workbench-keyboard-shortcuts",
-    category: "workbench",
-    keys: ["?"],
-    label: "Keyboard shortcuts",
-    description: "Show this list. Cmd/Ctrl+/ works too, even while typing.",
-  },
-  {
-    id: "workbench-split-right",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "D"],
-    label: "Split shell right",
-    description: "Open a shell beside the focused pane.",
-  },
-  {
-    id: "workbench-split-down",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "Shift", "D"],
-    label: "Split shell down",
-    description: "Open a shell below the focused pane.",
-  },
-  {
-    id: "workbench-close-pane",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "W"],
-    label: "Close pane",
-    description: "Close the focused pane, or its tab when it is the last pane.",
-  },
+/** Keys handled inside panes and editors, which the keymap does not cover. */
+const PANE_SHORTCUTS: readonly KeyboardShortcutItem[] = [
   {
     id: "messages-send-repeater",
     category: "messages",
-    keys: ["Cmd/Ctrl", "R"],
+    chords: [["Cmd/Ctrl", "R"]],
     label: "Send to Repeater",
     description: "Send the selected request from History, Intercept or a viewer to Repeater.",
   },
   {
     id: "messages-actions-menu",
     category: "messages",
-    keys: ["Shift", "F10"],
+    chords: [["Shift", "F10"]],
     label: "Message actions menu",
     description: "Open the send-to menu for the selected message (or the context-menu key).",
   },
   {
     id: "editors-repeater-send",
     category: "editors",
-    keys: ["Cmd/Ctrl", "Enter"],
+    chords: [["Cmd/Ctrl", "Enter"]],
     label: "Send request",
     description: "Send the request in the Repeater editor.",
   },
   {
     id: "editors-history-filter",
     category: "editors",
-    keys: ["Cmd/Ctrl", "F"],
+    chords: [["Cmd/Ctrl", "F"]],
     label: "Filter history",
     description: "Focus the HTTP History filter; Escape clears it.",
   },
   {
     id: "editors-save-note",
     category: "editors",
-    keys: ["Cmd/Ctrl", "S"],
+    chords: [["Cmd/Ctrl", "S"]],
     label: "Save note",
     description: "Save the open note in Notes & Files.",
   },
 ];
 
-interface CatalogEntry {
-  kind: string;
-  title: string;
-  shortcut?: string;
-  desc: string;
-}
+const COMMAND_DESCRIPTIONS: Readonly<Partial<Record<CommandId, string>>> = {
+  "palette.toggle": "Search views, settings, actions and workspaces.",
+  "shortcuts.toggle": "Show this list. Its unmodified key works outside text fields.",
+  "pane.close": "Close the focused pane, or its tab when it is the last pane.",
+  "split.right": "Open a shell beside the focused pane.",
+  "split.down": "Open a shell below the focused pane.",
+  "font.bigger": "Make terminal text larger.",
+  "font.smaller": "Make terminal text smaller.",
+  "font.reset": "Return terminal text to its set size.",
+};
 
-interface PaletteShortcut {
-  id: string;
-  label: string;
-  shortcut?: string;
-}
+const PANE_DESCRIPTIONS: ReadonlyMap<string, string> = new Map(
+  PANE_CATALOG.map((pane) => [`open.${pane.kind}`, pane.desc]),
+);
 
 /**
- * The shortcuts that really exist: fixed workbench chords, one per pane in the catalog that
- * declares a shortcut, and any palette entry with a badge whose keys are not listed yet.
+ * The shortcuts that really exist: every keymap command with a chord (the user's own from
+ * Settings → Keyboard included), then the keys panes and editors handle themselves.
  */
 export function buildKeyboardShortcuts(
-  catalog: readonly CatalogEntry[] = PANE_CATALOG,
-  palette: readonly PaletteShortcut[] = [],
+  keymap: ResolvedKeymap,
+  mac?: boolean,
 ): KeyboardShortcutItem[] {
-  const items = [...WORKBENCH_SHORTCUTS];
-  const taken = new Set(items.map((item) => item.keys.join("+")));
-  const add = (item: KeyboardShortcutItem) => {
-    const combo = item.keys.join("+");
-    if (taken.has(combo)) return;
-    taken.add(combo);
-    items.push(item);
-  };
-  for (const pane of catalog) {
-    if (!pane.shortcut) continue;
-    add({
-      id: `view-${pane.kind}`,
-      category: "views",
-      keys: parseShortcutGlyphs(pane.shortcut),
-      label: `Open ${pane.title}`,
-      description: pane.desc,
+  const items: KeyboardShortcutItem[] = [];
+  for (const command of KEY_COMMANDS) {
+    const chords = keymap.chordsOf(command.id);
+    if (chords.length === 0) continue;
+    items.push({
+      id: `command-${command.id}`,
+      category: command.group === "views" ? "views" : "workbench",
+      chords: chords.map((chord) => chordKeycaps(chord, mac)),
+      label: command.label,
+      description:
+        COMMAND_DESCRIPTIONS[command.id] ??
+        PANE_DESCRIPTIONS.get(command.id) ??
+        "Also in the command palette.",
     });
   }
-  for (const action of palette) {
-    if (!action.shortcut || !/^[⌘⇧⌥]/.test(action.shortcut)) continue;
-    add({
-      id: `palette-${action.id}`,
-      category: "workbench",
-      keys: parseShortcutGlyphs(action.shortcut),
-      label: action.label,
-      description: "Also in the command palette.",
-    });
-  }
-  return items;
+  return [...items, ...PANE_SHORTCUTS];
 }
 
-export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = buildKeyboardShortcuts();
+export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = buildKeyboardShortcuts(
+  resolveKeymap({}),
+);
 
 /**
  * Filter keyboard shortcuts by optional category and case-insensitive search query
@@ -198,16 +142,17 @@ export function filterKeyboardShortcuts(
       return true;
     }
     const categoryLabel = SHORTCUT_CATEGORY_LABELS[item.category].toLowerCase();
-    const joinedPlus = item.keys.join("+").toLowerCase();
-    const joinedSpace = item.keys.join(" ").toLowerCase();
+    const keycaps = item.chords.flat();
+    const joinedPlus = item.chords.map((keys) => keys.join("+").toLowerCase());
+    const joinedSpace = item.chords.map((keys) => keys.join(" ").toLowerCase());
     return (
       item.label.toLowerCase().includes(normalizedQuery) ||
       item.description.toLowerCase().includes(normalizedQuery) ||
       item.category.toLowerCase().includes(normalizedQuery) ||
       categoryLabel.includes(normalizedQuery) ||
-      joinedPlus.includes(normalizedQuery) ||
-      joinedSpace.includes(normalizedQuery) ||
-      item.keys.some((keycap) => keycap.toLowerCase().includes(normalizedQuery))
+      joinedPlus.some((joined) => joined.includes(normalizedQuery)) ||
+      joinedSpace.some((joined) => joined.includes(normalizedQuery)) ||
+      keycaps.some((keycap) => keycap.toLowerCase().includes(normalizedQuery))
     );
   });
 }
@@ -407,8 +352,8 @@ export function KeyboardShortcutsModal({
                   margin: "2px 0 0",
                 }}
               >
-                Every shortcut Penta handles today, from the workbench, the view catalog and the
-                command palette. Press Escape to close.
+                Every shortcut Penta handles, your own from Settings → Keyboard included. Press
+                Escape to close.
               </p>
             </div>
           </div>
@@ -598,11 +543,23 @@ export function KeyboardShortcutsModal({
                               {item.description}
                             </div>
                           </div>
-                          <span className="rune-keybind neutral" style={{ flexShrink: 0 }}>
-                            {buildKeycapTokens(item.id, item.keys).map((token) => (
-                              <kbd key={token.id} className="rune-keycap">
-                                {token.keycap}
-                              </kbd>
+                          <span
+                            className="rune-keybind neutral"
+                            style={{ flexShrink: 0, gap: "var(--space-xs)" }}
+                          >
+                            {item.chords.map((keys, index) => (
+                              <span key={keys.join("+")} className="rune-keybind">
+                                {index > 0 && (
+                                  <span style={{ color: "var(--ink-muted)" }} aria-hidden="true">
+                                    or
+                                  </span>
+                                )}
+                                {buildKeycapTokens(item.id, keys).map((token) => (
+                                  <kbd key={token.id} className="rune-keycap">
+                                    {token.keycap}
+                                  </kbd>
+                                ))}
+                              </span>
                             ))}
                           </span>
                         </li>

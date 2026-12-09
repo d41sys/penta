@@ -95,7 +95,8 @@ describe("appearance persistence & DOM sync", () => {
   it("persists appearance and updates documentElement.lang", () => {
     const storage = createMemoryStorage();
     vi.stubGlobal("window", { localStorage: storage });
-    const root = { dataset: {} as Record<string, string>, lang: "" };
+    const style = { setProperty: () => {}, removeProperty: () => {} };
+    const root = { dataset: {} as Record<string, string>, lang: "", style };
     vi.stubGlobal("document", { documentElement: root });
 
     const next = { ...DEFAULT_APPEARANCE, theme: "system" as const, locale: "vi" as const };

@@ -62,7 +62,7 @@ export function TerminalPane({ sessionId, activeTab, focused }: Props) {
   }, [activeTab, focused, sessionId]);
 
   return (
-    <div className="tern-term-stack">
+    <div className="tern-term-stack" data-focused={focused}>
       <section
         ref={mountRef}
         aria-label={`Terminal session ${sessionId}`}

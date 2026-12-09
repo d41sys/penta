@@ -189,6 +189,8 @@ describe("Tauri v2 least-privilege capability manifest", () => {
       "core:event:allow-unlisten",
       "core:window:allow-start-dragging",
       "core:window:allow-toggle-maximize",
+      "global-shortcut:allow-register",
+      "global-shortcut:allow-unregister",
     ]);
   });
 });

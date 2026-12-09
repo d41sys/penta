@@ -5,9 +5,13 @@ export type SettingsScope = "user" | "workspace";
 
 /** Top-level blocks of the Settings pane; each `<section>` carries `data-settings-section`. */
 export type SettingsSectionId =
+  | "general"
   | "appearance"
   | "terminal"
   | "programs"
+  | "prompt"
+  | "widgets"
+  | "keyboard"
   | "scope"
   | "vault"
   | "agent"
@@ -28,9 +32,13 @@ export interface SettingsEntry {
 }
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSectionId, string>> = {
+  general: "General",
   appearance: "Appearance",
   terminal: "Terminal",
   programs: "Programs",
+  prompt: "Native prompt",
+  widgets: "Widget bar",
+  keyboard: "Keyboard",
   scope: "Target scope",
   vault: "Credential vault",
   agent: "Autonomous agent",
@@ -51,6 +59,11 @@ const entry = (
 
 /** Every setting an operator can search for, in the order Settings shows them. */
 export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
+  entry("general", "General", "general", "user", "shell links selection closing"),
+  entry("shell", "Shell", "general", "user", "login zsh bash fish command new terminals"),
+  entry("link-click", "Open links with", "general", "user", "url click cmd command hyperlink"),
+  entry("copy-on-select", "Copy on select", "general", "user", "clipboard selection"),
+  entry("confirm-close", "Confirm before closing", "general", "user", "quit close running ask"),
   entry("appearance", "Appearance", "appearance", "user", "look ui display"),
   entry("theme", "Theme", "appearance", "user", "dark light mode system colour color"),
   entry("accent", "Accent color", "appearance", "user", "colour highlight swatch"),
@@ -58,14 +71,32 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
   entry("language", "Language", "appearance", "user", "locale i18n translation"),
   entry("density", "Density", "appearance", "user", "spacing compact comfortable size"),
   entry("corners", "Corners", "appearance", "user", "radius rounded square"),
+  entry("ui-font-size", "UI font size", "appearance", "user", "interface text zoom scale"),
+  entry("ui-font", "UI font", "appearance", "user", "interface family typeface sans"),
+  entry("code-font", "Code font", "appearance", "user", "monospace family typeface editor diff"),
   entry("spinner", "Activity spinner", "appearance", "user", "loader animation reasoning"),
   entry("glass", "Glass backdrop", "appearance", "user", "blur transparency translucent"),
   entry("privacy-blur", "Privacy blur", "appearance", "user", "screen share hide secrets"),
+  entry("cursor-trail", "Cursor trail", "appearance", "user", "effect warp comet blaze sparks"),
+  entry("cursor-pulse", "Cursor pulse", "appearance", "user", "effect ripple sonic boom jump"),
+  entry("bell-ripple", "Bell ripple", "appearance", "user", "beep effect flash"),
+  entry(
+    "glass-opacity",
+    "Glass opacity",
+    "appearance",
+    "user",
+    "transparency translucent pane background",
+  ),
+  entry("unfocused-dim", "Dim unfocused panes", "appearance", "user", "split contrast focus"),
   entry("terminal", "Terminal", "terminal", "user", "shell console xterm"),
   entry("terminal-palette", "Terminal palette", "terminal", "user", "colour color theme omp ansi"),
   entry("terminal-font", "Terminal font", "terminal", "user", "shell family typeface"),
+  entry("terminal-font-bold", "Bold font", "terminal", "user", "family typeface weight"),
+  entry("terminal-font-italic", "Italic font", "terminal", "user", "family typeface oblique"),
+  entry("terminal-font-bold-italic", "Bold italic font", "terminal", "user", "family typeface"),
   entry("terminal-font-size", "Terminal font size", "terminal", "user", "shell text zoom"),
   entry("terminal-font-weight", "Terminal font weight", "terminal", "user", "bold thin heavy"),
+  entry("font-thicken", "Thicken text", "terminal", "user", "font smoothing weight strength"),
   entry("terminal-line-height", "Line height", "terminal", "user", "row spacing cell height"),
   entry("terminal-letter-spacing", "Letter spacing", "terminal", "user", "cell width tracking"),
   entry("terminal-padding", "Terminal padding", "terminal", "user", "margin edge space"),
@@ -78,13 +109,41 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
     "user",
     "shell block bar underline blink",
   ),
+  entry("pointer-shape", "Pointer", "terminal", "user", "mouse ibeam arrow"),
   entry("terminal-scrollback", "Scrollback", "terminal", "user", "history lines buffer"),
   entry("terminal-scroll", "Scroll speed", "terminal", "user", "wheel trackpad smooth"),
   entry("terminal-scrollbar", "Scrollbar", "terminal", "user", "scroll bar hide"),
-  entry("copy-on-select", "Copy on select", "terminal", "user", "clipboard selection"),
   entry("option-as-meta", "Option as Meta", "terminal", "user", "alt key modifier esc"),
   entry("visual-bell", "Visual bell", "terminal", "user", "beep flash"),
   entry("paste-confirm", "Confirm risky pastes", "terminal", "user", "paste safety clipboard"),
+  entry("large-paste", "Confirm large pastes", "terminal", "user", "paste size kb clipboard"),
+  entry("sanitize-paste", "Sanitize control codes", "terminal", "user", "paste escape symbols"),
+  entry(
+    "paste-newlines",
+    "Paste line breaks without Enter",
+    "terminal",
+    "user",
+    "nel newline multiline run",
+  ),
+  entry("quote-urls", "Quote URLs at the prompt", "terminal", "user", "paste link shell"),
+  entry("hyperlinks", "Program links", "terminal", "user", "osc 8 hyperlink url open"),
+  entry("clipboard-write", "Programs copy to the clipboard", "terminal", "user", "osc 52 tmux"),
+  entry("program-notifications", "Program notifications", "terminal", "user", "osc 9 toast"),
+  entry("fold-output", "Fold output longer than", "terminal", "user", "collapse lines command"),
+  entry("native-prompt", "Native prompt", "terminal", "user", "zsh bash bar new terminals"),
+  entry(
+    "native-completion",
+    "Native completion",
+    "terminal",
+    "user",
+    "tab complete popover zsh new terminals",
+  ),
+  entry("prompt", "Native prompt bar", "prompt", "user", "style segments starship powerline"),
+  entry("prompt-style", "Prompt style", "prompt", "user", "starship lean pure powerline theme"),
+  entry("prompt-segments", "Prompt segments", "prompt", "user", "git dir node status time parts"),
+  entry("widgets", "Widget bar", "widgets", "user", "status bar cwd git size lines footer"),
+  entry("keyboard", "Keyboard shortcuts", "keyboard", "user", "keys keybindings chords keymap"),
+  entry("global-hotkey", "Global hotkey", "keyboard", "user", "show hide summon quake system"),
   entry("programs", "Programs", "programs", "user", "tsp omp surfaces agent"),
   entry("native-surfaces", "Native program surfaces", "programs", "user", "tsp omp tern"),
   entry("chat-style", "Chat style", "programs", "user", "reader spine console omp"),

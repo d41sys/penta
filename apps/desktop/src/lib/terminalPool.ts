@@ -13,8 +13,17 @@ import {
   terminalFontStack,
 } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
-import { ensureTerminalFont } from "./terminalFonts";
-import type { PtyEnsurePayload, PtyOutputEvent, ThemeMode } from "./types";
+import { TERMINAL_FEATURES, type TerminalContext, type TerminalFeature } from "./terminal/features";
+import { currentUiZoom } from "./terminal/look";
+import { compensatedFontSize, withAlpha } from "./terminal/lookMath";
+import { resolvePromptLook } from "./terminal/prompt/settings";
+import {
+  attachShellIntegration,
+  type ShellIntegration,
+  type ShellPhase,
+} from "./terminal/shellIntegration";
+import { ensureTerminalFont, loadTerminalFontSlots } from "./terminalFonts";
+import type { PtyEnsurePayload, PtyOutputEvent, PtySpawnOptions, ThemeMode } from "./types";
 
 const TERN_DARK_XTERM: ITheme = {
   background: "#151820",
@@ -64,11 +73,24 @@ const TERN_LIGHT_XTERM: ITheme = {
   brightWhite: "#0f172a",
 };
 
-interface PooledTerminal {
-  sessionId: string;
+/** What a terminal's pty told it, read by its features through their context. */
+interface SessionState {
+  replaying: boolean;
+  completionToken: string | null;
+}
+
+/** A terminal drawn per the current appearance, with its shell integration and features. */
+interface StyledTerminal {
   hostEl: HTMLDivElement;
   term: Terminal;
   fit: FitAddon;
+  shell: ShellIntegration;
+  features: TerminalFeature[];
+  session: SessionState;
+}
+
+interface PooledTerminal extends StyledTerminal {
+  sessionId: string;
   previewLine: string;
   sawFirstPrompt: boolean;
   initRafId: number | null;
@@ -209,11 +231,14 @@ let currentTheme: ThemeMode = "dark";
 /** The font family terminals render with: the requested one once it has loaded, else built-in. */
 let currentTermFontFamily = "";
 let requestedTermFontFamily = "";
+/** The synthesized family for the Bold, Italic and Bold italic fonts once loaded, else "". */
+let currentTermSlots = "";
+let requestedTermSlots = "";
 
-/** The app's `--font-mono` stack (Geist Mono), the fallback after a chosen terminal font. */
+/** The built-in `--font-mono` stack (Geist Mono), the fallback after a chosen terminal font. */
 function builtInMonoFont(): string {
   return (
-    getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() ||
+    getComputedStyle(document.documentElement).getPropertyValue("--font-mono-builtin").trim() ||
     "ui-monospace, Menlo, monospace"
   );
 }
@@ -280,13 +305,18 @@ function optionIsMeta(mode: OptionAsMeta, location: number): boolean {
 
 function terminalOptions(): ITerminalOptions {
   const a = currentAppearance;
+  const stack = terminalFontStack(currentTermFontFamily, builtInMonoFont());
+  const palette = terminalPalette();
+  // Glass: the pane's background lets the window's glass through (Ghostty's background-opacity).
+  const glass = a.glassOpacity / 100;
   return {
     cursorBlink: a.cursorBlink,
     cursorStyle: a.cursorStyle,
     cursorWidth: a.cursorWidth,
     cursorInactiveStyle: a.cursorInactiveStyle,
-    fontFamily: terminalFontStack(currentTermFontFamily, builtInMonoFont()),
-    fontSize: a.termFontSize,
+    fontFamily: currentTermSlots ? `"${currentTermSlots}", ${stack}` : stack,
+    // The interface zoom scales the grid too; the terminal keeps its own font size on screen.
+    fontSize: compensatedFontSize(a.termFontSize, currentUiZoom()),
     fontWeight: a.termFontWeight,
     fontWeightBold: a.termFontWeightBold,
     lineHeight: a.termLineHeight,
@@ -297,7 +327,11 @@ function terminalOptions(): ITerminalOptions {
     minimumContrastRatio: a.termMinContrast,
     drawBoldTextInBrightColors: a.termBoldAsBright,
     macOptionIsMeta: optionIsMeta(a.optionAsMeta, 0),
-    theme: terminalPalette(),
+    allowTransparency: glass < 1,
+    theme:
+      glass < 1 && palette.background
+        ? { ...palette, background: withAlpha(palette.background, glass) }
+        : palette,
   };
 }
 
@@ -324,6 +358,13 @@ function styleTerminal(term: Terminal, hostEl: HTMLDivElement, options: ITermina
   if (style) {
     style.padding = padding;
   }
+  // Faces of the synthesized family draw as they are: bold and italic are never synthesized.
+  hostEl.toggleAttribute("data-font-slots", currentTermSlots !== "");
+  // Unfocused splits recede under a wash of the palette's background (styles.css).
+  const wash = terminalPalette().background;
+  if (wash) {
+    document.documentElement.style.setProperty("--penta-term-wash", wash);
+  }
   if (hostEl.dataset.scrollbar !== currentAppearance.scrollbar) {
     hostEl.dataset.scrollbar = currentAppearance.scrollbar;
     // WebKit keeps a scrollbar's kind (system or ::-webkit-scrollbar) until overflow changes.
@@ -337,47 +378,6 @@ function styleTerminal(term: Terminal, hostEl: HTMLDivElement, options: ITermina
   return resized;
 }
 
-/** Text over this many characters asks before it is pasted. */
-const LARGE_PASTE = 5000;
-
-export type PasteRisk = "control-codes" | "multi-line" | "large";
-
-/**
- * Why pasting `text` needs a confirmation, or null. Control codes (Escape and other C0/C1
- * controls besides tab and line breaks) could drive the program; line breaks run commands
- * unless the program turned on bracketed paste.
- */
-export function pasteRisk(text: string, bracketed: boolean): PasteRisk | null {
-  let lineBreak = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0x0a || code === 0x0d) {
-      lineBreak = true;
-    } else if ((code < 0x20 && code !== 0x09) || (code >= 0x7f && code <= 0x9f)) {
-      return "control-codes";
-    }
-  }
-  if (lineBreak && !bracketed) {
-    return "multi-line";
-  }
-  return text.length > LARGE_PASTE ? "large" : null;
-}
-
-const PASTE_WARNINGS: Record<PasteRisk, string> = {
-  "control-codes":
-    "The clipboard holds control characters (such as Escape) that the program would read as keys.",
-  "multi-line": "The clipboard holds several lines; each line break runs the line before it.",
-  large: "The clipboard holds a large amount of text.",
-};
-
-/** Whether `text` may be pasted into `term`: safe, confirmation off, or confirmed by the user. */
-function confirmPaste(term: Terminal, text: string): boolean {
-  const risk = currentAppearance.pasteConfirm
-    ? pasteRisk(text, term.modes.bracketedPasteMode)
-    : null;
-  return risk === null || window.confirm(`${PASTE_WARNINGS[risk]}\n\nPaste it anyway?`);
-}
-
 function ringVisualBell(hostEl: HTMLDivElement): void {
   hostEl.removeAttribute("data-bell");
   // Restart the flash animation when bells come in quick succession.
@@ -385,8 +385,14 @@ function ringVisualBell(hostEl: HTMLDivElement): void {
   hostEl.dataset.bell = "";
 }
 
-/** A terminal in its own host element, drawn and behaving per the current appearance. */
-function createStyledTerminal(): { hostEl: HTMLDivElement; term: Terminal; fit: FitAddon } {
+/**
+ * A terminal in its own host element, drawn and behaving per the current appearance, with its
+ * shell integration and every terminal feature attached; `write` sends input to its pty.
+ */
+function createStyledTerminal(
+  sessionId: string | null,
+  write: (data: string) => void,
+): StyledTerminal {
   const hostEl = document.createElement("div");
   hostEl.className = "penta-term";
   const options = terminalOptions();
@@ -428,18 +434,31 @@ function createStyledTerminal(): { hostEl: HTMLDivElement; term: Terminal; fit: 
       { once: true },
     );
   });
-  hostEl.addEventListener(
-    "paste",
-    (event) => {
-      const text = event.clipboardData?.getData("text/plain");
-      if (text && !confirmPaste(term, text)) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    },
-    true,
-  );
-  return { hostEl, term, fit };
+  const shell = attachShellIntegration(term);
+  const session: SessionState = { replaying: false, completionToken: null };
+  const ctx: TerminalContext = {
+    sessionId,
+    term,
+    hostEl,
+    shell,
+    appearance: () => currentAppearance,
+    theme: () => currentTheme,
+    write,
+    replaying: () => session.replaying,
+    completionToken: () => session.completionToken,
+  };
+  const features = TERMINAL_FEATURES.map((attach) => attach(ctx));
+  return { hostEl, term, fit, shell, features, session };
+}
+
+/** Disposes `styled`'s features and shell integration, then the terminal itself. */
+function disposeStyledTerminal(styled: StyledTerminal): void {
+  for (const feature of styled.features) {
+    feature.dispose();
+  }
+  styled.shell.dispose();
+  styled.term.dispose();
+  styled.hostEl.remove();
 }
 
 export function setTerminalPoolMeta(proxyAddr: string | null, labBaseUrl: string | null): void {
@@ -459,11 +478,27 @@ export function setTerminalPoolAppearance(appearance: AppearanceConfig, theme: T
       applyPoolAppearance();
     });
   }
+  const slots = JSON.stringify([
+    appearance.termFontFamily,
+    appearance.termFontFamilyBold,
+    appearance.termFontFamilyItalic,
+    appearance.termFontFamilyBoldItalic,
+    appearance.termFontWeight,
+    appearance.termFontWeightBold,
+  ]);
+  if (slots !== requestedTermSlots) {
+    requestedTermSlots = slots;
+    void loadTerminalFontSlots(appearance).then((family) => {
+      if (requestedTermSlots !== slots) return;
+      currentTermSlots = family;
+      applyPoolAppearance();
+    });
+  }
   applyPoolAppearance();
 }
 
 /** Preview terminals in Settings: drawn like the pool's, never attached to a pty. */
-const previews = new Set<{ hostEl: HTMLDivElement; term: Terminal; fit: FitAddon }>();
+const previews = new Set<StyledTerminal>();
 
 function applyPoolAppearance(): void {
   const options = terminalOptions();
@@ -475,10 +510,16 @@ function applyPoolAppearance(): void {
       fitTerminal(entry.sessionId);
     }
     entry.tsp.themeChanged();
+    for (const feature of entry.features) {
+      feature.appearanceChanged?.();
+    }
   }
   for (const preview of previews) {
     if (styleTerminal(preview.term, preview.hostEl, options)) {
       preview.fit.fit();
+    }
+    for (const feature of preview.features) {
+      feature.appearanceChanged?.();
     }
   }
 }
@@ -496,7 +537,7 @@ const PREVIEW_TEXT = [
 
 /** Mounts a sample terminal into `mount` that follows appearance changes; returns its unmount. */
 export function mountTerminalPreview(mount: HTMLElement): () => void {
-  const preview = createStyledTerminal();
+  const preview = createStyledTerminal(null, () => {});
   mount.appendChild(preview.hostEl);
   preview.term.write(PREVIEW_TEXT);
   previews.add(preview);
@@ -512,8 +553,7 @@ export function mountTerminalPreview(mount: HTMLElement): () => void {
   return () => {
     ro.disconnect();
     previews.delete(preview);
-    preview.term.dispose();
-    preview.hostEl.remove();
+    disposeStyledTerminal(preview);
   };
 }
 
@@ -523,12 +563,15 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     return existing;
   }
 
-  const { hostEl, term, fit } = createStyledTerminal();
+  const styled = createStyledTerminal(sessionId, (data) => {
+    if (isTauriRuntime() && !entry.disposed) {
+      void writePty(entry, data);
+    }
+  });
+  const { term } = styled;
   const entry: PooledTerminal = {
+    ...styled,
     sessionId,
-    hostEl,
-    term,
-    fit,
     previewLine: "",
     sawFirstPrompt: false,
     initRafId: null,
@@ -539,7 +582,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
       write: (data) => writePty(entry, data),
       cols: () => term.cols,
       cell: () => cellSize(entry),
-      fontSize: () => currentAppearance.termFontSize,
+      fontSize: () => compensatedFontSize(currentAppearance.termFontSize, currentUiZoom()),
       dark: () => currentTheme === "dark",
       reduceMotion: prefersReducedMotion,
       enabled: () => getTspViewSettings().enabled,
@@ -549,6 +592,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     stopExitWatch: () => {},
   };
   entry.stopExitWatch = watchProgramExit(entry);
+  trackCommands(entry);
 
   /** Grid text after TSP is split out; trims the shell's first blank line before its prompt. */
   const writeGrid = (data: string) => {
@@ -639,14 +683,42 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
           if (!attached || entry.disposed) {
             return;
           }
+          const promptLook = resolvePromptLook(currentAppearance.prompt);
+          const options: PtySpawnOptions = {
+            shell: currentAppearance.shell,
+            nativePrompt: currentAppearance.nativePrompt,
+            nativeCompletion: currentAppearance.nativeCompletion,
+            promptBlankLine: promptLook.blankLine,
+            promptCollapse: promptLook.collapse,
+          };
           const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
             sessionId,
             cols: term.cols,
             rows: term.rows,
+            options,
           });
+          if (!entry.disposed && ensured) {
+            entry.session.completionToken = ensured.completion_token ?? null;
+          }
           if (!entry.disposed && ensured?.existed && ensured.replay_utf8) {
             entry.sawFirstPrompt = true;
+            entry.session.replaying = true;
             ingest(ensured.replay_utf8, true);
+            // Replay ends once xterm has parsed everything queued before this empty write.
+            entry.output = entry.output
+              .then(
+                () =>
+                  new Promise<void>((resolve) => {
+                    if (entry.disposed) {
+                      resolve();
+                    } else {
+                      term.write("", resolve);
+                    }
+                  }),
+              )
+              .finally(() => {
+                entry.session.replaying = false;
+              });
           }
           if (!entry.disposed) {
             fitTerminal(sessionId);
@@ -732,17 +804,6 @@ export function forwardKeyToTerminal(sessionId: string, event: KeyboardEvent): v
   textarea.dispatchEvent(replay);
 }
 
-/** Pastes text as the terminal would (bracketed when the program asked for it), once confirmed. */
-export function pasteIntoTerminal(sessionId: string, text: string): void {
-  const entry = pool.get(sessionId);
-  if (entry && !entry.disposed) {
-    if (confirmPaste(entry.term, text)) {
-      entry.term.paste(text);
-    }
-    entry.term.focus();
-  }
-}
-
 /** Writes raw input to a terminal's pty in order with its other writes (keys, TSP events). */
 export function writeTerminalInput(sessionId: string, data: string): void {
   const entry = pool.get(sessionId);
@@ -819,8 +880,7 @@ export function disposeTerminal(sessionId: string): void {
   unlisten?.();
   entry.stopExitWatch();
   entry.tsp.dispose();
-  entry.term.dispose();
-  entry.hostEl.remove();
+  disposeStyledTerminal(entry);
   pool.delete(sessionId);
   if (isTauriRuntime()) {
     void invokeNative("pty_close", { sessionId }).catch(() => {});
@@ -1267,6 +1327,138 @@ function watchProgramExit(entry: PooledTerminal): () => void {
     unsubscribe();
     if (timer !== null) {
       clearInterval(timer);
+    }
+  };
+}
+
+// ── Live state for the widget bar ───────────────────────────────────────────────────────────
+
+/** What a pooled terminal's shell and grid say right now, for the widget bar. */
+export interface TerminalLiveState {
+  phase: ShellPhase;
+  cwd: string | null;
+  promptData: Record<string, unknown> | null;
+  lastExit: number | null;
+  cols: number;
+  rows: number;
+  /** Lines in the normal buffer, scrollback included. */
+  lines: number;
+  /** The running command's line, or the last one's once it finished. */
+  command: string | null;
+  /** When the running command started (ms since the epoch); null while none runs. */
+  startedAt: number | null;
+  /** How long the last finished command took, by its OSC 133 marks. */
+  durationMs: number | null;
+}
+
+interface CommandTrack {
+  inputLine: number;
+  inputX: number;
+  command: string | null;
+  startedAt: number | null;
+  durationMs: number | null;
+}
+
+const commandTracks = new WeakMap<PooledTerminal, CommandTrack>();
+const MAX_COMMAND_LENGTH = 200;
+
+/** The text typed between the `B` mark (`inputLine`, `inputX`) and the row before `endLine`. */
+function typedCommand(term: Terminal, inputLine: number, inputX: number, endLine: number): string {
+  const buffer = term.buffer.normal;
+  let text = "";
+  const last = Math.max(inputLine, endLine - 1);
+  for (let y = inputLine; y <= last && text.length < MAX_COMMAND_LENGTH; y++) {
+    const line = buffer.getLine(y);
+    if (!line) {
+      break;
+    }
+    const row = line.translateToString(true, y === inputLine ? inputX : 0);
+    text += y > inputLine && !line.isWrapped ? ` ${row}` : row;
+  }
+  return text.trim().slice(0, MAX_COMMAND_LENGTH);
+}
+
+/** Records each command's line and timing from its OSC 133 marks, for as long as `entry` lives. */
+function trackCommands(entry: PooledTerminal): void {
+  const track: CommandTrack = {
+    inputLine: -1,
+    inputX: 0,
+    command: null,
+    startedAt: null,
+    durationMs: null,
+  };
+  commandTracks.set(entry, track);
+  entry.shell.on((event) => {
+    if (event.type === "input") {
+      track.inputLine = event.marker?.line ?? -1;
+      track.inputX = entry.term.buffer.normal.cursorX;
+    } else if (event.type === "command") {
+      const end = event.marker?.line ?? -1;
+      if (track.inputLine >= 0 && end >= 0) {
+        track.command = typedCommand(entry.term, track.inputLine, track.inputX, end) || null;
+      }
+      track.startedAt = Date.now();
+      track.durationMs = null;
+    } else if (event.type === "finished" && track.startedAt !== null) {
+      track.durationMs = Date.now() - track.startedAt;
+      track.startedAt = null;
+    }
+  });
+}
+
+/** The live state of `sessionId`'s terminal, or null when it has none. */
+export function terminalLiveState(sessionId: string): TerminalLiveState | null {
+  const entry = pool.get(sessionId);
+  if (!entry || entry.disposed) {
+    return null;
+  }
+  const track = commandTracks.get(entry);
+  const { shell, term } = entry;
+  return {
+    phase: shell.phase,
+    cwd: shell.cwd,
+    promptData: shell.promptData,
+    lastExit: shell.lastExit,
+    cols: term.cols,
+    rows: term.rows,
+    lines: term.buffer.normal.length,
+    command: track?.command ?? null,
+    startedAt: shell.phase === "running" ? (track?.startedAt ?? null) : null,
+    durationMs: track?.durationMs ?? null,
+  };
+}
+
+/**
+ * Calls `listener` at most once a frame after `sessionId`'s terminal changes what
+ * `terminalLiveState` reads (output, a resize, a shell mark); returns the unsubscribe.
+ */
+export function subscribeTerminalLiveState(sessionId: string, listener: () => void): () => void {
+  const entry = pool.get(sessionId);
+  if (!entry || entry.disposed) {
+    return () => {};
+  }
+  let frame = 0;
+  const notify = () => {
+    if (frame === 0) {
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        listener();
+      });
+    }
+  };
+  const disposables = [
+    entry.term.onWriteParsed(notify),
+    entry.term.onResize(notify),
+    entry.term.buffer.onBufferChange(notify),
+  ];
+  const unsubscribeShell = entry.shell.on(notify);
+  return () => {
+    if (frame !== 0) {
+      cancelAnimationFrame(frame);
+    }
+    unsubscribeShell();
+    for (const disposable of disposables) {
+      disposable.dispose();
     }
   };
 }

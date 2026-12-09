@@ -8,10 +8,11 @@
  */
 
 import type { CSSProperties, MouseEvent, ReactNode } from "react";
+import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspCiteSource, TspPropNode, TspSpan, TspText } from "../protocol";
 import ompDark from "../theme/omp/dark.json";
 import { useSurface } from "./context";
-import { cx, openExternal, safeHref } from "./node";
+import { cx } from "./node";
 import { openHovercard } from "./popups";
 
 const THEME_KEYS = new Set(Object.keys(ompDark.colors));

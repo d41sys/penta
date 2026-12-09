@@ -43,7 +43,7 @@ export interface TspViewSettings {
 }
 
 export const DEFAULT_TSP_SETTINGS: TspViewSettings = {
-  enabled: true,
+  enabled: false,
   chatStyle: "reader",
   foldWork: true,
   foldThinking: false,

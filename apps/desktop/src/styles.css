@@ -414,7 +414,7 @@
 }
 
 .tern-tile-term {
-  background: var(--term-bg);
+  background: var(--term-bg-glass);
 }
 
 .tern-tile.focused {
@@ -478,7 +478,7 @@
   width: 100%;
   height: 100%;
   padding: 0;
-  background: var(--term-bg);
+  background: var(--term-bg-glass);
   overflow: hidden;
 }
 
@@ -494,7 +494,7 @@
 }
 
 .xterm-viewport {
-  background-color: var(--term-bg);
+  background-color: var(--term-bg-glass);
 }
 
 /* A pooled or preview terminal; its padding sits on `.xterm`, set from the terminal appearance */
@@ -551,6 +551,108 @@
     animation-duration: 200ms;
     animation-timing-function: steps(1, end);
   }
+}
+
+/* Cursor trails, pulses and the bell's ripple (lib/terminal/cursorEffects.ts), over the grid */
+.penta-cursor-fx {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Bold, Italic and Bold italic fonts: their faces draw as they are, never synthesized */
+.penta-term[data-font-slots] .xterm {
+  font-synthesis: none;
+}
+
+/* Pointer shape (Settings): the arrow over terminals; links and column selection keep theirs */
+:root[data-term-pointer="arrow"] .penta-term .xterm:not(.xterm-cursor-pointer, .column-select) {
+  cursor: default;
+}
+
+/*
+ * Thicken text (Settings): heavier strokes for terminal and code text, never prose or chrome.
+ * macOS font smoothing (as Ghostty's font-thicken) plus a stroke scaled by the strength.
+ */
+:root[data-thicken="on"] :is(.penta-term .xterm-rows, pre, code, kbd, samp) {
+  -webkit-font-smoothing: subpixel-antialiased;
+  -webkit-text-stroke-width: var(--penta-thicken);
+}
+
+/*
+ * Unfocused dim (Settings): while a split shares the tab, panes without focus recede under a
+ * wash of the terminal background that takes that share of their contrast.
+ */
+.tern-split .tern-term-stack::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  background: var(--penta-term-wash, var(--term-bg));
+  opacity: 0;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.tern-split .tern-term-stack[data-focused="false"]::after {
+  opacity: var(--penta-unfocused-dim, 0);
+}
+
+/* An in-app confirmation (lib/ask.ts) over a terminal, or over the window from <body> */
+.penta-ask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-md);
+  background: rgba(0, 0, 0, 0.42);
+}
+
+body > .penta-ask {
+  position: fixed;
+  z-index: 1000;
+}
+
+.penta-ask-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  width: min(460px, 100%);
+  max-height: 100%;
+  padding: var(--space-md);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+}
+
+.penta-ask-message {
+  margin: 0;
+}
+
+.penta-ask-detail {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: var(--space-xs);
+  border-radius: 6px;
+  background: var(--surface-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.penta-ask-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-xs);
 }
 
 /* Draggable 8px Tile Gutters */
@@ -1749,6 +1851,26 @@
 
 .pro-row-control-fixed {
   width: min(320px, 54%);
+}
+
+.pro-text-input {
+  flex-shrink: 0;
+  width: min(240px, 46%);
+}
+
+.pro-num-input {
+  width: 88px;
+  text-align: right;
+}
+
+.pro-num-input::-webkit-inner-spin-button,
+.pro-num-input::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+.pro-num-input:disabled {
+  opacity: 0.45;
 }
 
 .pro-row-footer {

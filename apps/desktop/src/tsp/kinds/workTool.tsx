@@ -9,20 +9,12 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import type { TspSpan } from "../protocol";
 import { type SurfaceContextValue, useSurface, useViewState } from "../view/context";
 import type { KindViewProps } from "../view/node";
-import {
-  Children,
-  cx,
-  emitAction,
-  eventMods,
-  num,
-  openExternal,
-  safeHref,
-  str,
-} from "../view/node";
+import { Children, cx, emitAction, eventMods, num, str } from "../view/node";
 import { plainText, Spans } from "../view/spans";
 import { IconGlyph, keyCap } from "./icons";
 import { ToolFoldContext } from "./workFold";

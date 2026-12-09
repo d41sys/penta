@@ -45,7 +45,16 @@ import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SettingsSearch } from "./SettingsSearch";
 import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
-import { ProgramSettings, TerminalSettings } from "./TerminalSettings";
+import { KeyboardSettings } from "./settings/KeyboardSettings";
+import { PromptSettings } from "./settings/PromptSettings";
+import { WidgetSettings } from "./settings/WidgetSettings";
+import {
+  EffectRows,
+  GeneralSettings,
+  InterfaceFontRows,
+  ProgramSettings,
+  TerminalSettings,
+} from "./TerminalSettings";
 
 export function isFailedAlertDelivery(delivery: Pick<AlertDeliveryItem, "status">): boolean {
   return delivery.status.trim().toLowerCase() !== "sent";
@@ -750,6 +759,8 @@ export function SettingsPane({
           />
         )}
 
+        <GeneralSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
         <section data-settings-section="appearance">
           <div className="pro-section-head">
             <h2 className="pro-section-title">{tr(locale, "settings.appearance")}</h2>
@@ -906,6 +917,8 @@ export function SettingsPane({
               </SlidingSeg>
             </div>
 
+            <InterfaceFontRows appearance={appearance} onChange={onChangeAppearance} />
+
             <div className="pro-row">
               <div className="pro-row-meta">
                 <span className="pro-row-label">Activity &amp; reasoning spinner</span>
@@ -959,6 +972,8 @@ export function SettingsPane({
               />
             </div>
 
+            <EffectRows appearance={appearance} onChange={onChangeAppearance} />
+
             <div className="pro-row-footer">
               <span className="pro-footer-status mono">
                 {appearance.termFontFamily || "Geist Mono"} {appearance.termFontSize}px,{" "}
@@ -979,6 +994,20 @@ export function SettingsPane({
         <TerminalSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
 
         <ProgramSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+        <section data-settings-section="prompt">
+          <div className="pro-section-head">
+            <h2 className="pro-section-title">{tr(locale, "settings.prompt")}</h2>
+            <p className="pro-section-desc">{tr(locale, "settings.prompt.desc")}</p>
+          </div>
+          <div className="pro-card">
+            <PromptSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+          </div>
+        </section>
+
+        <WidgetSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+        <KeyboardSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
 
         <section data-settings-section="scope">
           <div className="pro-section-head">

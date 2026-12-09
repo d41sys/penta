@@ -169,6 +169,12 @@ const EN_DICT = {
   // Settings / Archive / Alerts / Noise
   "settings.language": "Interface language",
   "settings.language.desc": "Switch Penta Desktop labels between English and Vietnamese.",
+  "settings.general": "General",
+  "settings.general.desc":
+    "What new terminals run, which click opens a link, what a selection does, and when closing asks first.",
+  "settings.prompt": "Native prompt",
+  "settings.prompt.desc":
+    "How the prompt bar Penta draws looks, when Native prompt is on in Terminal.",
   "settings.appearance": "Appearance",
   "settings.terminal": "Terminal",
   "settings.terminal.desc":
@@ -457,6 +463,12 @@ const VI_DICT: Record<I18nKey, string> = {
   // Settings / Archive / Alerts / Noise
   "settings.language": "Ngôn ngữ giao diện",
   "settings.language.desc": "Chuyển đổi giao diện Penta Desktop giữa Tiếng Anh và Tiếng Việt.",
+  "settings.general": "Chung",
+  "settings.general.desc":
+    "Terminal mới chạy gì, kiểu nhấp nào mở liên kết, vùng chọn làm gì và khi nào đóng cần hỏi trước.",
+  "settings.prompt": "Dấu nhắc gốc",
+  "settings.prompt.desc":
+    "Giao diện thanh dấu nhắc do Penta vẽ, khi bật Dấu nhắc gốc trong Terminal.",
   "settings.appearance": "Giao diện",
   "settings.terminal": "Terminal",
   "settings.terminal.desc":

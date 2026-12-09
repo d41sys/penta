@@ -1,4 +1,8 @@
 import {
+  register as registerGlobalShortcut,
+  unregister as unregisterGlobalShortcut,
+} from "@tauri-apps/plugin-global-shortcut";
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -71,6 +75,7 @@ import { HistoryPane } from "./components/traffic/HistoryPane";
 import { InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import { WebSocketsPane } from "./components/traffic/WebSocketsPane";
+import { WidgetBar } from "./components/WidgetBar";
 import { WorkflowPane } from "./components/WorkflowPane";
 import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
 import { registerAgentMessageAction } from "./lib/agentTasks";
@@ -84,6 +89,7 @@ import {
   systemPrefersDark,
   zoomTermFontSize,
 } from "./lib/appearance";
+import { askInApp } from "./lib/ask";
 import { registerAuthzMessageAction } from "./lib/authz";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
@@ -95,7 +101,17 @@ import {
   STARTER_PLUGINS,
 } from "./lib/ipc";
 import { registerJwtAttackMessageAction } from "./lib/jwt";
+import {
+  type CommandId,
+  eventChord,
+  formatChord,
+  isPlainChord,
+  normalizeChord,
+  resolveKeymap,
+  toAccelerator,
+} from "./lib/keymap";
 import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
+import { onNotify } from "./lib/notify";
 import { registerOrganizerMessageAction } from "./lib/organizer";
 import { registerPocMessageActions } from "./lib/poc";
 import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
@@ -123,6 +139,7 @@ import {
   tabDisplayTitle,
   updateRatio,
 } from "./lib/splitTree";
+import { applyUiLook } from "./lib/terminal/look";
 import {
   clearTerminal,
   disposeTerminal,
@@ -158,6 +175,7 @@ import type {
   WsFrameItem,
 } from "./lib/types";
 import { animateSlideEnter, useFlipIndicator } from "./lib/useFlipSlide";
+import { toggleWidgetBar, widgetBarShown } from "./lib/widgets";
 import { openWorkspace, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
 import { setTspViewSettings } from "./tsp/settings";
@@ -211,14 +229,6 @@ interface NativeRegistryPlugin {
   installed_on_path: boolean;
   guide_markdown: string;
 }
-
-/** ⌘ + key → terminal font size step (`0` resets), as in Tern. */
-const TERM_ZOOM_KEYS: Readonly<Partial<Record<string, -1 | 0 | 1>>> = {
-  "=": 1,
-  "+": 1,
-  "-": -1,
-  "0": 0,
-};
 
 export function App() {
   const [appearance, setAppearance] = useState<AppearanceConfig>(loadAppearance);
@@ -361,6 +371,9 @@ export function App() {
     [pushNotification],
   );
 
+  // Messages from terminals and their programs.
+  useEffect(() => onNotify(showToast), [showToast]);
+
   useEffect(() => {
     let active = true;
     void invokeNative<WorkspaceCatalog>("get_workspace_catalog")
@@ -416,9 +429,18 @@ export function App() {
   );
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  // The widget bar follows the focused pane while it is a terminal.
+  const focusedTerminalId =
+    activeTab &&
+    listLeaves(activeTab.root).some(
+      (leaf) => leaf.id === activeTab.focusedPaneId && leaf.kind === "terminal",
+    )
+      ? activeTab.focusedPaneId
+      : null;
 
   useEffect(() => {
     applyAppearanceToDocument(appearance, theme);
+    applyUiLook(appearance);
     saveAppearance(appearance);
     setTerminalPoolAppearance(appearance, theme);
     setTspViewSettings(appearance.programs);
@@ -570,7 +592,7 @@ export function App() {
     [tabs, activeTabId, makeLeaf],
   );
 
-  const handleCloseTab = useCallback(
+  const closeTabNow = useCallback(
     (tabId: string) => {
       const target = tabs.find((t) => t.id === tabId);
       if (!target || tabs.length <= 1) {
@@ -590,7 +612,7 @@ export function App() {
     [tabs, activeTabId],
   );
 
-  const handleClosePane = useCallback(
+  const closePaneNow = useCallback(
     (tabId: string, paneId: string) => {
       const targetTab = tabs.find((t) => t.id === tabId);
       if (!targetTab) {
@@ -600,7 +622,7 @@ export function App() {
       const nextRoot = closeLeaf(targetTab.root, paneId);
       if (!nextRoot) {
         if (tabs.length > 1) {
-          handleCloseTab(tabId);
+          closeTabNow(tabId);
         }
         return;
       }
@@ -621,7 +643,77 @@ export function App() {
         ),
       );
     },
-    [tabs, handleCloseTab],
+    [tabs, closeTabNow],
+  );
+
+  // A confirmed close runs after the ask resolves: by then `tabs` may have changed.
+  const closeNowRef = useRef({ tab: closeTabNow, pane: closePaneNow });
+  closeNowRef.current = { tab: closeTabNow, pane: closePaneNow };
+
+  const confirmClose = appearance.confirmClose;
+  /** Whether closing these panes may go ahead, asking first as `confirmClose` says. */
+  const askBeforeClosing = useCallback(
+    async (leaves: readonly LeafPane[], name: string): Promise<boolean> => {
+      const terminals = leaves.filter((leaf) => leaf.kind === "terminal");
+      if (confirmClose === "never" || terminals.length === 0) {
+        return true;
+      }
+      let running = 0;
+      if (confirmClose === "running") {
+        // false: a job other than the shell holds the pty. null (no session yet) or a failed
+        // query count as an idle shell, so a close never hangs on the backend.
+        const shellInFront = await Promise.all(
+          terminals.map((leaf) =>
+            invokeNative<boolean | null>("pty_shell_in_foreground", { sessionId: leaf.id }).catch(
+              () => null,
+            ),
+          ),
+        );
+        running = shellInFront.filter((idle) => idle === false).length;
+        if (running === 0) {
+          return true;
+        }
+      }
+      return askInApp(document.body, {
+        message: `Close ${name}?`,
+        detail:
+          running === 0
+            ? "Its terminal session ends."
+            : running === 1
+              ? "A program is still running in it; closing ends it."
+              : `${running} programs are still running in it; closing ends them.`,
+        confirmLabel: "Close",
+      });
+    },
+    [confirmClose],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target || tabs.length <= 1) {
+        return;
+      }
+      void askBeforeClosing(listLeaves(target.root), `tab “${tabDisplayTitle(target.root)}”`).then(
+        (ok) => ok && closeNowRef.current.tab(tabId),
+      );
+    },
+    [tabs, askBeforeClosing],
+  );
+
+  const handleClosePane = useCallback(
+    (tabId: string, paneId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      const leaf = target ? listLeaves(target.root).find((l) => l.id === paneId) : undefined;
+      // The only pane of the only tab stays open, so there is nothing to ask about.
+      if (!target || !leaf || (tabs.length <= 1 && countLeaves(target.root) <= 1)) {
+        return;
+      }
+      void askBeforeClosing([leaf], leaf.title).then(
+        (ok) => ok && closeNowRef.current.pane(tabId, paneId),
+      );
+    },
+    [tabs, askBeforeClosing],
   );
 
   const sendCommandToTerminal = useCallback(
@@ -945,87 +1037,6 @@ export function App() {
     }
   }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, openBlockInNewTab, showToast]);
 
-  // Tern / Ghostty keyboard shortcuts
-  useEffect(() => {
-    const quickBlock: Record<string, PaneKind> = {
-      "1": "history",
-      "2": "intercept",
-      "3": "repeater",
-      "4": "findings",
-      "5": "graph",
-      "6": "agent",
-      "7": "tools",
-      "8": "notes",
-      ",": "settings",
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (workspaceDialog || !(e.metaKey || e.ctrlKey) || e.altKey) {
-        return;
-      }
-      const key = e.key.toLowerCase();
-      // ⌘= ⌘- ⌘0: terminal font size (Command only, so Ctrl chords stay with the shell)
-      const zoom = e.metaKey ? TERM_ZOOM_KEYS[e.key] : undefined;
-      if (zoom !== undefined) {
-        e.preventDefault();
-        setAppearance((prev) => ({
-          ...prev,
-          termFontSize: zoomTermFontSize(prev.termFontSize, zoom),
-        }));
-        return;
-      }
-      if (key === "k" && !e.shiftKey) {
-        e.preventDefault();
-        setPaletteOpen((o) => !o);
-        return;
-      }
-      if (key === "t" && !e.shiftKey) {
-        e.preventDefault();
-        openBlockInNewTab("terminal");
-        return;
-      }
-      if (key === "d") {
-        e.preventDefault();
-        splitFocusedWith("terminal", e.shiftKey ? "vertical" : "horizontal");
-        return;
-      }
-      if (key === "w" && !e.shiftKey && activeTab) {
-        e.preventDefault();
-        handleClosePane(activeTab.id, activeTab.focusedPaneId);
-        return;
-      }
-      if (!e.shiftKey && quickBlock[e.key]) {
-        e.preventDefault();
-        const kind = quickBlock[e.key];
-        if (kind) {
-          openBlockInNewTab(kind);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openBlockInNewTab, splitFocusedWith, handleClosePane, activeTab, workspaceDialog]);
-
-  // Shift+? outside text fields, or Cmd/Ctrl+/ anywhere, shows the shortcut list.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (workspaceDialog || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      const typing =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target?.isContentEditable === true ||
-        Boolean(target?.closest(".xterm"));
-      const chord = (e.metaKey || e.ctrlKey) && e.key === "/";
-      if (chord || (e.key === "?" && !e.metaKey && !e.ctrlKey && !typing)) {
-        e.preventDefault();
-        setPaletteOpen(false);
-        setShortcutsOpen((o) => !o);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [workspaceDialog]);
-
   useEffect(() => {
     const onOpen = (event: Event) =>
       openBlockInNewTab((event as CustomEvent<SettingsEntry>).detail.pane);
@@ -1086,6 +1097,154 @@ export function App() {
     [refreshLiveWorkspace, showToast],
   );
 
+  const keymap = useMemo(() => resolveKeymap(appearance.keybindings), [appearance.keybindings]);
+  const titleWithKeys = (text: string, id: CommandId) => {
+    const keys = keymap.label(id);
+    return keys ? `${text} (${keys})` : text;
+  };
+
+  const runCommand = useCallback(
+    (id: CommandId) => {
+      const zoom = (step: -1 | 0 | 1) =>
+        setAppearance((prev) => ({
+          ...prev,
+          termFontSize: zoomTermFontSize(prev.termFontSize, step),
+        }));
+      switch (id) {
+        case "palette.toggle":
+          setPaletteOpen((o) => !o);
+          return;
+        case "shortcuts.toggle":
+          setPaletteOpen(false);
+          setShortcutsOpen((o) => !o);
+          return;
+        case "pane.close":
+          if (activeTab) {
+            handleClosePane(activeTab.id, activeTab.focusedPaneId);
+          }
+          return;
+        case "split.right":
+          splitFocusedWith("terminal", "horizontal");
+          return;
+        case "split.down":
+          splitFocusedWith("terminal", "vertical");
+          return;
+        case "font.bigger":
+          zoom(1);
+          return;
+        case "font.smaller":
+          zoom(-1);
+          return;
+        case "font.reset":
+          zoom(0);
+          return;
+        case "theme.toggle":
+          setTheme((t) => (t === "dark" ? "light" : "dark"));
+          return;
+        case "notifications.toggle":
+          setNotifOpen((o) => !o);
+          return;
+        case "proxy.toggle":
+          void handleToggleProxy();
+          return;
+        case "intercept.toggle":
+          void handleToggleIntercept(!interceptEnabled);
+          return;
+        case "curl.import":
+          setCurlImportOpen(true);
+          return;
+        default: {
+          const pane = PANE_CATALOG.find((item) => `open.${item.kind}` === id);
+          if (pane) {
+            openBlockInNewTab(pane.kind);
+          }
+        }
+      }
+    },
+    [
+      activeTab,
+      handleClosePane,
+      splitFocusedWith,
+      setTheme,
+      handleToggleProxy,
+      handleToggleIntercept,
+      interceptEnabled,
+      openBlockInNewTab,
+    ],
+  );
+
+  // Keyboard shortcuts from the keymap (Settings → Keyboard), with Tern's defaults.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (workspaceDialog || e.isComposing) {
+        return;
+      }
+      const chord = eventChord(e);
+      const id = chord ? keymap.commandFor(chord) : undefined;
+      if (!chord || !id) {
+        return;
+      }
+      if (isPlainChord(chord)) {
+        // `?` and other unmodified keys type text in fields and terminals.
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target?.isContentEditable === true ||
+          target?.closest(".xterm")
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      runCommand(id);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [keymap, runCommand, workspaceDialog]);
+
+  // The global hotkey: registered here, toggled by the Rust handler (`toggle_main_window`).
+  const globalHotkey = appearance.globalHotkey;
+  useEffect(() => {
+    if (!globalHotkey || !isTauriRuntime()) {
+      return;
+    }
+    const chord = normalizeChord(globalHotkey);
+    const accelerator = chord ? toAccelerator(chord) : null;
+    if (!chord || !accelerator) {
+      showToast(
+        `The global hotkey “${globalHotkey}” needs ⌘, Ctrl or Alt with a letter, digit or named key`,
+        "error",
+      );
+      return;
+    }
+    let active = true;
+    let registered = false;
+    // The Rust plugin handler shows or hides the window on every press; nothing to do here.
+    registerGlobalShortcut(accelerator, () => undefined).then(
+      () => {
+        registered = true;
+        if (!active) {
+          void unregisterGlobalShortcut(accelerator);
+        }
+      },
+      (err: unknown) => {
+        if (active) {
+          showToast(
+            `Could not register the global hotkey ${formatChord(chord)}; another app may use it (${String(err)})`,
+            "error",
+          );
+        }
+      },
+    );
+    return () => {
+      active = false;
+      if (registered) {
+        void unregisterGlobalShortcut(accelerator);
+      }
+    };
+  }, [globalHotkey, showToast]);
+
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const renderIcon = (kind: PaneKind) => {
       const Icon = PANE_ICONS[kind];
@@ -1097,7 +1256,7 @@ export function App() {
       label: item.title,
       keywords: `${item.kind} tab open`,
       icon: renderIcon(item.kind),
-      shortcut: item.kind === "terminal" ? "⌘T" : item.shortcut,
+      shortcut: keymap.label(`open.${item.kind}`),
       run: () => openBlockInNewTab(item.kind),
     }));
     const splitRight: PaletteAction[] = PANE_CATALOG.map((item) => ({
@@ -1106,7 +1265,7 @@ export function App() {
       label: `Split ${item.title} right`,
       keywords: `split horizontal right ${item.kind}`,
       icon: <Columns2Icon size={14} />,
-      shortcut: item.kind === "terminal" ? "⌘D" : undefined,
+      shortcut: item.kind === "terminal" ? keymap.label("split.right") : undefined,
       run: () => splitFocusedWith(item.kind, "horizontal"),
     }));
     const splitDown: PaletteAction[] = [
@@ -1116,7 +1275,7 @@ export function App() {
         label: "Split Terminal down",
         keywords: "split vertical terminal shell",
         icon: <Rows2Icon size={14} />,
-        shortcut: "⌘⇧D",
+        shortcut: keymap.label("split.down"),
         run: () => splitFocusedWith("terminal", "vertical"),
       },
     ];
@@ -1127,6 +1286,7 @@ export function App() {
         label: proxyAddr ? "Stop MITM Proxy" : "Start MITM Proxy (:8788)",
         keywords: "proxy mitm intercept http",
         icon: <RadioMinimalisticIcon size={14} />,
+        shortcut: keymap.label("proxy.toggle"),
         run: () => void handleToggleProxy(),
       },
       {
@@ -1143,6 +1303,7 @@ export function App() {
         label: interceptEnabled ? "Turn intercept off" : "Turn intercept on",
         keywords: "intercept pause hold breakpoint proxy",
         icon: <RadioMinimalisticIcon size={14} />,
+        shortcut: keymap.label("intercept.toggle"),
         run: () => void handleToggleIntercept(!interceptEnabled),
       },
       {
@@ -1150,6 +1311,7 @@ export function App() {
         group: "Workspace & Daemons",
         label: "Import cURL into Repeater",
         keywords: "curl paste copy as curl repeater import request",
+        shortcut: keymap.label("curl.import"),
         run: () => setCurlImportOpen(true),
       },
       {
@@ -1166,6 +1328,7 @@ export function App() {
         label: "Toggle Notifications",
         keywords: "alerts bell activity log",
         icon: <BellIcon size={14} />,
+        shortcut: keymap.label("notifications.toggle"),
         run: () => setNotifOpen((o) => !o),
       },
       {
@@ -1174,13 +1337,27 @@ export function App() {
         label: theme === "dark" ? "Switch to Kami Light" : "Switch to Dark Glass",
         keywords: "theme appearance dark light",
         icon: theme === "dark" ? <Sun2Icon size={14} /> : <MoonIcon size={14} />,
+        shortcut: keymap.label("theme.toggle"),
         run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
+      },
+      {
+        id: "act-toggle-widget-bar",
+        group: "Workspace & Daemons",
+        label: "Show/hide widget bar",
+        keywords: "widgets status line bar footer directory branch toggle_widget_bar",
+        run: () => {
+          const hiding = widgetBarShown(appearance.widgets);
+          setAppearance((prev) => ({ ...prev, widgets: toggleWidgetBar(prev.widgets) }));
+          if (hiding) {
+            showToast("Widget bar hidden · Show/hide widget bar in the palette brings it back");
+          }
+        },
       },
       ...(
         [
-          { id: "act-font-bigger", label: "Increase Terminal Font Size", step: 1, keys: "⌘=" },
-          { id: "act-font-smaller", label: "Decrease Terminal Font Size", step: -1, keys: "⌘-" },
-          { id: "act-font-reset", label: "Reset Terminal Font Size", step: 0, keys: "⌘0" },
+          { id: "act-font-bigger", label: "Increase Terminal Font Size", command: "font.bigger" },
+          { id: "act-font-smaller", label: "Decrease Terminal Font Size", command: "font.smaller" },
+          { id: "act-font-reset", label: "Reset Terminal Font Size", command: "font.reset" },
         ] as const
       ).map(
         (item): PaletteAction => ({
@@ -1188,12 +1365,8 @@ export function App() {
           group: "Workspace & Daemons",
           label: item.label,
           keywords: "terminal font size zoom text",
-          shortcut: item.keys,
-          run: () =>
-            setAppearance((prev) => ({
-              ...prev,
-              termFontSize: zoomTermFontSize(prev.termFontSize, item.step),
-            })),
+          shortcut: keymap.label(item.command),
+          run: () => runCommand(item.command),
         }),
       ),
     ];
@@ -1236,12 +1409,13 @@ export function App() {
     workspaceActions,
     interceptEnabled,
     handleToggleIntercept,
+    appearance.widgets,
+    showToast,
+    keymap,
+    runCommand,
   ]);
 
-  const keyboardShortcuts = useMemo(
-    () => buildKeyboardShortcuts(PANE_CATALOG, paletteActions),
-    [paletteActions],
-  );
+  const keyboardShortcuts = useMemo(() => buildKeyboardShortcuts(keymap), [keymap]);
 
   const handleSaveNotes = async () => {
     await invokeNative("save_notes", { content: notes });
@@ -1665,7 +1839,7 @@ export function App() {
           id: "new-shell",
           label: "New shell tab",
           icon: <AddIcon size={14} />,
-          shortcut: "⌘T",
+          shortcut: keymap.label("open.terminal"),
           onSelect: () => openBlockInNewTab("terminal"),
         },
         {
@@ -1673,7 +1847,7 @@ export function App() {
           id: "split-r",
           label: "Split shell right",
           icon: <Columns2Icon size={14} />,
-          shortcut: "⌘D",
+          shortcut: keymap.label("split.right"),
           onSelect: () => {
             setActiveTabId(tabId);
             splitFocusedWith("terminal", "horizontal");
@@ -1684,7 +1858,7 @@ export function App() {
           id: "split-d",
           label: "Split shell down",
           icon: <Rows2Icon size={14} />,
-          shortcut: "⌘⇧D",
+          shortcut: keymap.label("split.down"),
           onSelect: () => {
             setActiveTabId(tabId);
             splitFocusedWith("terminal", "vertical");
@@ -1696,7 +1870,7 @@ export function App() {
           id: "close-tab",
           label: "Close tab",
           icon: <CloseIcon size={13} />,
-          shortcut: "⌘W",
+          shortcut: keymap.label("pane.close"),
           danger: true,
           disabled: tabs.length <= 1,
           onSelect: () => handleCloseTab(tabId),
@@ -1704,7 +1878,7 @@ export function App() {
       ];
       setContextMenu({ x: e.clientX, y: e.clientY, entries });
     },
-    [tabs.length, openBlockInNewTab, splitFocusedWith, handleCloseTab],
+    [tabs.length, openBlockInNewTab, splitFocusedWith, handleCloseTab, keymap],
   );
 
   const openPaneContextMenu = useCallback(
@@ -1767,7 +1941,7 @@ export function App() {
           id: "split-right",
           label: "Split shell right",
           icon: <Columns2Icon size={14} />,
-          shortcut: "⌘D",
+          shortcut: keymap.label("split.right"),
           onSelect: () => splitFocusedWith("terminal", "horizontal", pane.id),
         },
         {
@@ -1775,7 +1949,7 @@ export function App() {
           id: "split-down",
           label: "Split shell down",
           icon: <Rows2Icon size={14} />,
-          shortcut: "⌘⇧D",
+          shortcut: keymap.label("split.down"),
           onSelect: () => splitFocusedWith("terminal", "vertical", pane.id),
         },
         {
@@ -1783,7 +1957,7 @@ export function App() {
           id: "open-palette",
           label: "Command palette",
           icon: <MagnifierIcon size={14} />,
-          shortcut: "⌘K",
+          shortcut: keymap.label("palette.toggle"),
           onSelect: () => setPaletteOpen(true),
         },
       );
@@ -1819,7 +1993,7 @@ export function App() {
           id: "open-settings",
           label: "Settings & Appearance",
           icon: <SettingsIcon size={14} />,
-          shortcut: "⌘,",
+          shortcut: keymap.label("open.settings"),
           onSelect: () => openBlockInNewTab("settings"),
         },
       );
@@ -1832,7 +2006,7 @@ export function App() {
             id: "close-pane",
             label: `Close ${pane.title}`,
             icon: <CloseIcon size={13} />,
-            shortcut: "⌘W",
+            shortcut: keymap.label("pane.close"),
             danger: true,
             onSelect: () => handleClosePane(tabId, pane.id),
           },
@@ -1841,7 +2015,7 @@ export function App() {
 
       setContextMenu({ x: e.clientX, y: e.clientY, entries });
     },
-    [proxyAddr, theme, setTheme, splitFocusedWith, openBlockInNewTab, handleClosePane],
+    [proxyAddr, theme, setTheme, splitFocusedWith, openBlockInNewTab, handleClosePane, keymap],
   );
 
   useEffect(() => {
@@ -1939,7 +2113,7 @@ export function App() {
                     id: "workspace-settings",
                     label: "Workspace & Scope Settings",
                     icon: <SettingsIcon size={14} />,
-                    shortcut: "⌘,",
+                    shortcut: keymap.label("open.settings"),
                     onSelect: () => openBlockInNewTab("settings"),
                   },
                 ],
@@ -2041,7 +2215,9 @@ export function App() {
                 <span ref={addSliderRef} aria-hidden="true" className="tern-list-slider" />
                 <div className="tern-popover-head">
                   <span>Open tab or split</span>
-                  <RuneKeybind shortcut="⌘K" variant="ghost" />
+                  {keymap.label("palette.toggle") && (
+                    <RuneKeybind shortcut={keymap.label("palette.toggle") ?? ""} variant="ghost" />
+                  )}
                 </div>
                 {PANE_CATALOG.map((item) => {
                   const Icon = PANE_ICONS[item.kind];
@@ -2068,7 +2244,9 @@ export function App() {
                           {Icon && <Icon size={15} className="tern-pane-icon" />}
                           <span>{item.title}</span>
                         </span>
-                        {item.shortcut && <RuneKeybind shortcut={item.shortcut} />}
+                        {keymap.label(`open.${item.kind}`) && (
+                          <RuneKeybind shortcut={keymap.label(`open.${item.kind}`) ?? ""} />
+                        )}
                       </button>
                       <button
                         type="button"
@@ -2104,7 +2282,7 @@ export function App() {
             type="button"
             className="tern-tool-icon"
             aria-label="Split shell right"
-            title="Split right (⌘D)"
+            title={titleWithKeys("Split right", "split.right")}
             onClick={() => splitFocusedWith("terminal", "horizontal")}
           >
             <Columns2Icon size={16} />
@@ -2114,7 +2292,7 @@ export function App() {
             type="button"
             className="tern-tool-icon"
             aria-label="Split shell down"
-            title="Split down (⌘⇧D)"
+            title={titleWithKeys("Split down", "split.down")}
             onClick={() => splitFocusedWith("terminal", "vertical")}
           >
             <Rows2Icon size={16} />
@@ -2124,7 +2302,7 @@ export function App() {
             type="button"
             className="tern-tool-icon"
             aria-label="Open command palette"
-            title="Command palette (⌘K)"
+            title={titleWithKeys("Command palette", "palette.toggle")}
             onClick={() => setPaletteOpen(true)}
           >
             <MagnifierIcon size={16} />
@@ -2266,6 +2444,12 @@ export function App() {
           );
         })}
       </main>
+
+      <WidgetBar
+        settings={appearance.widgets}
+        sessionId={focusedTerminalId}
+        proxyAddr={proxyAddr}
+      />
 
       {toast && <RuneToast text={toast.text} tone={toast.tone} onClose={() => setToast(null)} />}
 

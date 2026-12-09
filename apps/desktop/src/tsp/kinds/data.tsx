@@ -1,17 +1,10 @@
 /** Data kinds: https://docs.stencil.so/tern/elements/data.html */
 
 import { type CSSProperties, type MouseEvent, type ReactNode, useState } from "react";
+import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import { useBlob, useSurface, useViewState } from "../view/context";
-import {
-  cx,
-  type KindView,
-  type KindViewProps,
-  num,
-  openExternal,
-  safeHref,
-  str,
-} from "../view/node";
+import { cx, type KindView, type KindViewProps, num, str } from "../view/node";
 import { plainText, Spans } from "../view/spans";
 import { ImageView } from "./dataImage";
 import { TableView } from "./dataTable";

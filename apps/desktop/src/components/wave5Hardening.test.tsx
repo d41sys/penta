@@ -22,6 +22,8 @@ vi.mock("@xterm/xterm", () => ({
   },
 }));
 
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
+
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class MockFitAddon {
     proposeDimensions() {

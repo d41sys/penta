@@ -14,7 +14,7 @@ import {
   useEffect,
   useRef,
 } from "react";
-import { sanitizeMarkdownUrl } from "../../lib/markdown";
+import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import { KIND_VIEWS } from "../kinds/registry";
 import {
@@ -87,17 +87,6 @@ export function str(value: unknown): string | undefined {
 /** A finite number prop, or undefined. */
 export function num(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-/** A link a click may follow: web and mail links only, like the rest of Penta's markdown. */
-export function safeHref(value: unknown): string | undefined {
-  return typeof value === "string" ? (sanitizeMarkdownUrl(value) ?? undefined) : undefined;
-}
-
-/** Opens a link outside Penta; anything `safeHref` refuses is never opened. */
-export function openExternal(href: unknown): void {
-  const safe = safeHref(href);
-  if (safe) window.open(safe, "_blank", "noopener,noreferrer");
 }
 
 /** Modifier keys of a pointer event, as `action.mods` names them. */

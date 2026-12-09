@@ -133,11 +133,14 @@
   --shadow-popover: 0 8px 18px -4px rgba(0, 0, 0, 0.52);
   --shadow-float: 0 12px 24px -6px rgba(0, 0, 0, 0.6);
 
-  --font-sans:
+  /* Built-in faces; the UI and code fonts (Settings) go ahead of them on <html>'s own style */
+  --font-sans-builtin:
     "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
     sans-serif;
-  --font-mono:
+  --font-mono-builtin:
     "Geist Mono Variable", "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: var(--font-sans-builtin);
+  --font-mono: var(--font-mono-builtin);
 
   --radius-xs: 4px;
   --radius-sm: 8px;
@@ -375,6 +378,18 @@
 /* Live Backdrop Mode */
 :root[data-backdrop="solid"] {
   --w-glass: var(--w-glass-base);
+}
+
+/*
+ * Glass opacity (Settings): how much of the terminal panes' background covers the window's glass
+ * behind them; at 1 (the default) the panes are opaque as they always were.
+ */
+:root {
+  --term-bg-glass: color-mix(
+    in srgb,
+    var(--term-bg) calc(var(--penta-glass-opacity, 1) * 100%),
+    transparent
+  );
 }
 
 /* Live Density Modes (--topbar-height stays locked at 44px to match native macOS traffic lights) */

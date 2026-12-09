@@ -1,7 +1,15 @@
 import type { SpinnerVariant } from "../components/PentaSpinner";
 import { DEFAULT_TSP_SETTINGS, parseTspSettings, type TspViewSettings } from "../tsp/settings";
 import { OMP_THEME_NAMES } from "../tsp/theme/ompTheme";
+import { type Keybindings, parseKeybindings } from "./keymap";
+import { cssFamilyList, thickenStroke } from "./terminal/lookMath";
+import {
+  DEFAULT_PROMPT_SETTINGS,
+  type PromptSettings,
+  parsePromptSettings,
+} from "./terminal/prompt/settings";
 import type { ThemeMode } from "./types";
+import { DEFAULT_WIDGET_BAR, parseWidgetBar, type WidgetBarSettings } from "./widgets";
 
 export type ThemePreference = "system" | ThemeMode;
 export type AccentPresetId = "cyan" | "cobalt" | "emerald" | "amber" | "rose" | "mono";
@@ -16,6 +24,18 @@ export type OptionAsMeta = "off" | "both" | "left" | "right";
 export type ScrollbarMode = "always" | "scrolling" | "never";
 export type LoaderStyle = Exclude<SpinnerVariant, "pulse">;
 export type UiLocale = "en" | "vi";
+/** The mouse pointer over terminals. */
+export type PointerShape = "ibeam" | "arrow";
+/** What the cursor leaves behind as it moves (Tern's `cursor.trail`). */
+export type CursorTrail = "off" | "warp" | "comet" | "blaze" | "sparks" | "echo";
+/** What the cursor sends out when it jumps (Tern's `cursor.pulse`). */
+export type CursorPulse = "off" | "ripple" | "sonic_boom" | "box_ripple" | "box_boom";
+/** Which click opens a terminal link; ⌘-click always does. */
+export type LinkClick = "click" | "cmd-click";
+/** What a program may do through an escape code: always, after the user confirms, or never. */
+export type Permission = "allow" | "ask" | "never";
+/** When closing a terminal asks first. */
+export type ConfirmClose = "never" | "running" | "always";
 
 export const LOADER_STYLES: Array<{ value: LoaderStyle; label: string }> = [
   { value: "orbit", label: "Orbit 3D" },
@@ -41,6 +61,15 @@ export const TERM_LIMITS = {
   minContrast: { min: 1, max: 21, step: 0.5 },
   cursorWidth: { min: 1, max: 4, step: 1 },
   scrollSpeed: { min: 25, max: 500, step: 25 },
+  /** The interface's font size in px; Penta's chrome is drawn for 13. */
+  uiFontSize: { min: 9, max: 24, step: 1 },
+  fontThickenStrength: { min: 0, max: 255, step: 1 },
+  /** Percent of contrast unfocused split panes give up. */
+  unfocusedDim: { min: 0, max: 60, step: 5 },
+  glassOpacity: { min: 0, max: 100, step: 5 },
+  largePasteKb: { min: 1, max: 10240, step: 1 },
+  /** A finished command's output longer than this folds; 0 never folds. */
+  foldOutputLines: { min: 0, max: 100000, step: 50 },
 } as const;
 
 export interface AppearanceConfig {
@@ -86,6 +115,65 @@ export interface AppearanceConfig {
   locale: UiLocale;
   /** How program surfaces (TSP) draw. */
   programs: TspViewSettings;
+  /** The widget bar along the window's foot: its widgets, look, and whether it is put away. */
+  widgets: WidgetBarSettings;
+  /** The interface's font size in px; null follows Penta's 13 px. */
+  uiFontSize: number | null;
+  /** Interface font family; empty uses the built-in sans. */
+  uiFont: string;
+  /** Monospace family outside the terminal grid (code views); empty uses the built-in mono. */
+  codeFont: string;
+  /** Families bold, italic and bold italic terminal text draw in; empty uses the terminal font's. */
+  termFontFamilyBold: string;
+  termFontFamilyItalic: string;
+  termFontFamilyBoldItalic: string;
+  /** Thicker glyphs for terminal and code text (macOS font smoothing), by `fontThickenStrength`. */
+  fontThicken: boolean;
+  fontThickenStrength: number;
+  pointerShape: PointerShape;
+  cursorTrail: CursorTrail;
+  cursorPulse: CursorPulse;
+  /** The bell also ripples out from the cursor, beside the edge flash. */
+  bellRipple: boolean;
+  /** Percent of contrast unfocused split panes give up; 0 keeps every pane at full contrast. */
+  unfocusedDim: number;
+  /**
+   * How much of the terminal panes' background covers the window's glass behind them, 0–100 %
+   * (Ghostty's `background-opacity`). The window itself is opaque: below 100 the panes show the
+   * window's own glass gradient, not the desktop.
+   */
+  glassOpacity: number;
+  linkClick: LinkClick;
+  /** Programs' OSC 8 hyperlinks: opened as clicked, after showing their address, or ignored. */
+  hyperlinks: Permission;
+  /** Programs writing the clipboard (OSC 52). Programs never read it. */
+  clipboardWrite: Permission;
+  /** Programs' desktop notifications (OSC 9, 99, 777) show as toasts. */
+  programNotifications: boolean;
+  /** Ask before pasting more than `largePasteKb` KB. */
+  confirmLargePaste: boolean;
+  largePasteKb: number;
+  /** Pasted control codes become visible symbols (U+2400 block), without asking. */
+  sanitizePaste: boolean;
+  /** Into a program that would run each line, line breaks paste as NEL, which runs nothing. */
+  pasteNewlinesWithoutEnter: boolean;
+  /** A URL pasted at the shell prompt is quoted, so `?` and `&` stay part of it. */
+  quoteUrlsAtPrompt: boolean;
+  confirmClose: ConfirmClose;
+  /** The shell new terminals run, with its flags; empty runs the login shell. */
+  shell: string;
+  /** A finished command's output longer than this many lines folds; 0 never folds. */
+  foldOutputLines: number;
+  /** Penta draws the shell's prompt bar itself (zsh, bash); applies to new terminals. */
+  nativePrompt: boolean;
+  /** The native prompt's style and the parts picked over it (Tern's `prompt_style`, `prompt_parts`). */
+  prompt: PromptSettings;
+  /** The shell's Tab completions show in a popover at the cursor (zsh); new terminals. */
+  nativeCompletion: boolean;
+  /** Shows or hides Penta from any app, e.g. `Alt+Space`; empty: none. */
+  globalHotkey: string;
+  /** Keyboard shortcuts over the defaults: command id → chords; an empty list unbinds. */
+  keybindings: Keybindings;
 }
 
 export interface AccentPreset {
@@ -137,6 +225,38 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   privacyBlur: false,
   locale: "en",
   programs: DEFAULT_TSP_SETTINGS,
+  widgets: DEFAULT_WIDGET_BAR,
+  uiFontSize: null,
+  uiFont: "",
+  codeFont: "",
+  termFontFamilyBold: "",
+  termFontFamilyItalic: "",
+  termFontFamilyBoldItalic: "",
+  fontThicken: false,
+  fontThickenStrength: 128,
+  pointerShape: "ibeam",
+  cursorTrail: "off",
+  cursorPulse: "off",
+  bellRipple: true,
+  unfocusedDim: 0,
+  glassOpacity: 100,
+  linkClick: "click",
+  hyperlinks: "ask",
+  clipboardWrite: "ask",
+  programNotifications: true,
+  confirmLargePaste: true,
+  largePasteKb: 5,
+  sanitizePaste: false,
+  pasteNewlinesWithoutEnter: false,
+  quoteUrlsAtPrompt: true,
+  confirmClose: "running",
+  shell: "",
+  foldOutputLines: 0,
+  nativePrompt: false,
+  prompt: DEFAULT_PROMPT_SETTINGS,
+  nativeCompletion: false,
+  globalHotkey: "",
+  keybindings: {},
 };
 
 const STORAGE_KEY = "penta-appearance-v1";
@@ -257,7 +377,73 @@ export function parseAppearance(raw: unknown): AppearanceConfig | null {
     privacyBlur: flag(cfg.privacyBlur, d.privacyBlur),
     locale: oneOf(cfg.locale, ["en", "vi"], d.locale),
     programs: parseTspSettings(cfg.programs),
+    widgets: parseWidgetBar(cfg.widgets),
+    uiFontSize:
+      cfg.uiFontSize === null || cfg.uiFontSize === undefined
+        ? null
+        : clampSetting(cfg.uiFontSize, L.uiFontSize, 13),
+    uiFont: typeof cfg.uiFont === "string" ? normalizeFontFamily(cfg.uiFont) : "",
+    codeFont: typeof cfg.codeFont === "string" ? normalizeFontFamily(cfg.codeFont) : "",
+    termFontFamilyBold:
+      typeof cfg.termFontFamilyBold === "string" ? normalizeFontFamily(cfg.termFontFamilyBold) : "",
+    termFontFamilyItalic:
+      typeof cfg.termFontFamilyItalic === "string"
+        ? normalizeFontFamily(cfg.termFontFamilyItalic)
+        : "",
+    termFontFamilyBoldItalic:
+      typeof cfg.termFontFamilyBoldItalic === "string"
+        ? normalizeFontFamily(cfg.termFontFamilyBoldItalic)
+        : "",
+    fontThicken: flag(cfg.fontThicken, d.fontThicken),
+    fontThickenStrength: clampSetting(
+      cfg.fontThickenStrength,
+      L.fontThickenStrength,
+      d.fontThickenStrength,
+    ),
+    pointerShape: oneOf(cfg.pointerShape, ["ibeam", "arrow"], d.pointerShape),
+    cursorTrail: oneOf(
+      cfg.cursorTrail,
+      ["off", "warp", "comet", "blaze", "sparks", "echo"],
+      d.cursorTrail,
+    ),
+    cursorPulse: oneOf(
+      cfg.cursorPulse,
+      ["off", "ripple", "sonic_boom", "box_ripple", "box_boom"],
+      d.cursorPulse,
+    ),
+    bellRipple: flag(cfg.bellRipple, d.bellRipple),
+    unfocusedDim: clampSetting(cfg.unfocusedDim, L.unfocusedDim, d.unfocusedDim),
+    glassOpacity: clampSetting(cfg.glassOpacity, L.glassOpacity, d.glassOpacity),
+    linkClick: oneOf(cfg.linkClick, ["click", "cmd-click"], d.linkClick),
+    hyperlinks: oneOf(cfg.hyperlinks, ["allow", "ask", "never"], d.hyperlinks),
+    clipboardWrite: oneOf(cfg.clipboardWrite, ["allow", "ask", "never"], d.clipboardWrite),
+    programNotifications: flag(cfg.programNotifications, d.programNotifications),
+    confirmLargePaste: flag(cfg.confirmLargePaste, d.confirmLargePaste),
+    largePasteKb: clampSetting(cfg.largePasteKb, L.largePasteKb, d.largePasteKb),
+    sanitizePaste: flag(cfg.sanitizePaste, d.sanitizePaste),
+    pasteNewlinesWithoutEnter: flag(cfg.pasteNewlinesWithoutEnter, d.pasteNewlinesWithoutEnter),
+    quoteUrlsAtPrompt: flag(cfg.quoteUrlsAtPrompt, d.quoteUrlsAtPrompt),
+    confirmClose: oneOf(cfg.confirmClose, ["never", "running", "always"], d.confirmClose),
+    shell: typeof cfg.shell === "string" ? normalizeShell(cfg.shell) : "",
+    foldOutputLines: clampSetting(cfg.foldOutputLines, L.foldOutputLines, d.foldOutputLines),
+    nativePrompt: flag(cfg.nativePrompt, d.nativePrompt),
+    prompt: parsePromptSettings(cfg.prompt),
+    nativeCompletion: flag(cfg.nativeCompletion, d.nativeCompletion),
+    globalHotkey: typeof cfg.globalHotkey === "string" ? cfg.globalHotkey.trim().slice(0, 64) : "",
+    keybindings: parseKeybindings(cfg.keybindings),
   };
+}
+
+/** A shell command line as typed: no control characters, at most 512 characters. */
+export function normalizeShell(raw: string): string {
+  let out = "";
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
+      out += ch;
+    }
+  }
+  return out.trim().slice(0, 512);
 }
 
 export function loadAppearance(): AppearanceConfig {
@@ -338,4 +524,19 @@ export function applyAppearanceToDocument(cfg: AppearanceConfig, theme: ThemeMod
   root.dataset.backdrop = cfg.glassBackdrop ? "glass" : "solid";
   root.dataset.privacy = cfg.privacyBlur ? "on" : "off";
   root.lang = cfg.locale;
+  // The UI and code fonts ahead of the built-in faces (tokens.css); the terminal keeps its own.
+  const families: Array<[string, string, string]> = [
+    ["--font-sans", cfg.uiFont, "var(--font-sans-builtin)"],
+    ["--font-mono", cfg.codeFont, "var(--font-mono-builtin)"],
+  ];
+  for (const [property, family, fallback] of families) {
+    const name = normalizeFontFamily(family);
+    if (name) root.style.setProperty(property, cssFamilyList(name, fallback));
+    else root.style.removeProperty(property);
+  }
+  root.dataset.termPointer = cfg.pointerShape;
+  root.dataset.thicken = cfg.fontThicken ? "on" : "off";
+  root.style.setProperty("--penta-thicken", `${thickenStroke(cfg.fontThickenStrength)}px`);
+  root.style.setProperty("--penta-unfocused-dim", `${cfg.unfocusedDim / 100}`);
+  root.style.setProperty("--penta-glass-opacity", `${cfg.glassOpacity / 100}`);
 }

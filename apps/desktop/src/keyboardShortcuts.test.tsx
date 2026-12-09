@@ -14,58 +14,47 @@ import {
   groupShortcutsByCategory,
   type KeyboardShortcutItem,
   KeyboardShortcutsModal,
-  parseShortcutGlyphs,
   shouldDismissShortcutsModal,
 } from "./components/KeyboardShortcutsModal";
+import { bindChord, resolveKeymap, unbindChord } from "./lib/keymap";
 import { PANE_CATALOG } from "./lib/splitTree";
 
-describe("keyboard shortcuts derived from the catalog", () => {
-  it("lists one Open entry per catalog pane that declares a shortcut, with its keys", () => {
-    const views = DEFAULT_KEYBOARD_SHORTCUTS.filter((item) => item.category === "views");
-    const declared = PANE_CATALOG.filter((pane) => pane.shortcut);
-    expect(views.map((item) => item.label)).toEqual(declared.map((pane) => `Open ${pane.title}`));
-    const history = views.find((item) => item.id === "view-history");
-    expect(history?.keys).toEqual(["Cmd/Ctrl", "1"]);
-    const settings = views.find((item) => item.id === "view-settings");
-    expect(settings?.keys).toEqual(["Cmd/Ctrl", ","]);
-  });
-
-  it("follows catalog changes and skips panes without a shortcut", () => {
-    const items = buildKeyboardShortcuts([
-      { kind: "a", title: "Alpha", shortcut: "⌘9", desc: "first" },
-      { kind: "b", title: "Beta", desc: "no key" },
-    ]);
-    const views = items.filter((item) => item.category === "views");
-    expect(views).toEqual([
-      {
-        id: "view-a",
-        category: "views",
-        keys: ["Cmd/Ctrl", "9"],
-        label: "Open Alpha",
-        description: "first",
-      },
-    ]);
-  });
-
-  it("adds palette badges once and never duplicates a chord already listed", () => {
-    const items = buildKeyboardShortcuts(
-      [],
-      [
-        { id: "split", label: "Split Terminal down", shortcut: "⌘⇧D" },
-        { id: "zoom", label: "Zoom in", shortcut: "⌘=" },
-        { id: "btw", label: "Ask", shortcut: "/btw" },
-      ],
+describe("keyboard shortcuts derived from the keymap", () => {
+  it("lists one Open entry per catalog pane that has a default shortcut, with its keys", () => {
+    const views = buildKeyboardShortcuts(resolveKeymap({}, true), true).filter(
+      (item) => item.category === "views",
     );
-    const combos = items.map((item) => item.keys.join("+"));
-    expect(new Set(combos).size).toBe(combos.length);
-    expect(items.find((item) => item.id === "palette-zoom")?.keys).toEqual(["Cmd/Ctrl", "="]);
-    expect(items.some((item) => item.id === "palette-split")).toBe(false);
-    expect(items.some((item) => item.id === "palette-btw")).toBe(false);
+    expect(views).toHaveLength(PANE_CATALOG.filter((pane) => pane.shortcut).length);
+    expect(views.find((item) => item.id === "command-open.history")?.chords).toEqual([
+      ["Cmd", "1"],
+    ]);
+    expect(views.find((item) => item.id === "command-open.settings")?.label).toBe("Open Settings");
   });
 
-  it("parses palette glyph badges into keycaps", () => {
-    expect(parseShortcutGlyphs("⌘⇧D")).toEqual(["Cmd/Ctrl", "Shift", "D"]);
-    expect(parseShortcutGlyphs("⌘,")).toEqual(["Cmd/Ctrl", ","]);
+  it("names keys for the platform and lists every chord of a command", () => {
+    const mac = buildKeyboardShortcuts(resolveKeymap({}, true), true);
+    const zoom = mac.find((item) => item.id === "command-font.bigger");
+    expect(zoom?.chords).toEqual([
+      ["Cmd", "="],
+      ["Cmd", "+"],
+    ]);
+    const other = buildKeyboardShortcuts(resolveKeymap({}, false), false);
+    expect(other.find((item) => item.id === "command-split.down")?.chords).toEqual([
+      ["Ctrl", "Shift", "D"],
+    ]);
+  });
+
+  it("follows the user's overrides and leaves unbound commands out", () => {
+    const moved = bindChord({}, "palette.toggle", "mod+p", true).bindings;
+    const bindings = unbindChord(moved, "pane.close", "mod+w", true);
+    const items = buildKeyboardShortcuts(resolveKeymap(bindings, true), true);
+    expect(items.find((item) => item.id === "command-palette.toggle")?.chords).toEqual([
+      ["Cmd", "K"],
+      ["Cmd", "P"],
+    ]);
+    expect(items.some((item) => item.id === "command-pane.close")).toBe(false);
+    const combos = items.flatMap((item) => item.chords.map((keys) => keys.join("+")));
+    expect(new Set(combos).size).toBe(combos.length);
   });
 });
 
@@ -81,7 +70,7 @@ describe("Issue #173 — KeyboardShortcutsModal pure helpers", () => {
       filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "cmd/ctrl+enter").map((i) => i.id),
     ).toEqual(["editors-repeater-send"]);
     expect(filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "?").map((i) => i.id)).toEqual([
-      "workbench-keyboard-shortcuts",
+      "command-shortcuts.toggle",
     ]);
     const messages = filterKeyboardShortcuts(DEFAULT_KEYBOARD_SHORTCUTS, "", "messages");
     expect(messages.every((item) => item.category === "messages")).toBe(true);
@@ -97,25 +86,25 @@ describe("Issue #173 — KeyboardShortcutsModal pure helpers", () => {
       {
         id: "ed-1",
         category: "editors",
-        keys: ["Cmd/Ctrl", "F"],
+        chords: [["Cmd/Ctrl", "F"]],
         label: "Filter",
         description: "",
       },
       {
         id: "wb-1",
         category: "workbench",
-        keys: ["Cmd/Ctrl", "K"],
+        chords: [["Cmd/Ctrl", "K"]],
         label: "Palette",
         description: "",
       },
       {
         id: "msg-1",
         category: "messages",
-        keys: ["Cmd/Ctrl", "R"],
+        chords: [["Cmd/Ctrl", "R"]],
         label: "Send",
         description: "",
       },
-      { id: "wb-2", category: "workbench", keys: ["?"], label: "Shortcuts", description: "" },
+      { id: "wb-2", category: "workbench", chords: [["?"]], label: "Shortcuts", description: "" },
     ];
     const grouped = groupShortcutsByCategory(shuffled);
     expect(grouped.map((g) => g.category)).toEqual(["workbench", "messages", "editors"]);
@@ -186,7 +175,7 @@ describe("Issue #173 — KeyboardShortcutsModal WCAG 2.1 AA rendering & XSS safe
       {
         id: "xss-item",
         category: "workbench",
-        keys: [xssPayload],
+        chords: [[xssPayload]],
         label: `Label ${xssPayload}`,
         description: `Desc ${scriptPayload}`,
       },

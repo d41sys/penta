@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
@@ -1644,6 +1644,8 @@ fn scope_for_lab_session(current: &ScopePolicy, lab_scope_host: String) -> Scope
 struct PtyEntry {
     session: PtySession,
     scrollback: Arc<Mutex<Vec<u8>>>,
+    /// Secret the session's completion script echoes (`PENTA_COMPLETE_TOKEN`).
+    completion_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1657,6 +1659,8 @@ pub struct PtyEnsurePayload {
     pub session_id: String,
     pub replay_utf8: String,
     pub existed: bool,
+    /// The session's completion secret: completion payloads without it are forged.
+    pub completion_token: Option<String>,
 }
 
 #[derive(Debug)]
@@ -3130,6 +3134,21 @@ async fn diff_auth_roles_request(
     .map_err(|e| e.to_string())
 }
 
+/// How a new Terminal session's shell starts; ignored when the session already runs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PtySpawnOptions {
+    /// The Shell setting (empty: the login shell).
+    shell: String,
+    native_prompt: bool,
+    native_completion: bool,
+    prompt_blank_line: bool,
+    prompt_collapse: bool,
+}
+
+/// Spawn (or reattach to) a Terminal session. A Shell setting that names no runnable shell is an
+/// error the pane shows. The other options become the shell's `PENTA_*` flags; like the shell,
+/// they apply to new sessions only.
 #[tauri::command]
 async fn pty_ensure(
     app: AppHandle,
@@ -3137,6 +3156,7 @@ async fn pty_ensure(
     session_id: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    options: Option<PtySpawnOptions>,
 ) -> Result<PtyEnsurePayload, String> {
     let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
     {
@@ -3151,6 +3171,7 @@ async fn pty_ensure(
                 session_id: sid,
                 replay_utf8,
                 existed: true,
+                completion_token: existing.completion_token.clone(),
             });
         }
         validate_pty_session_capacity(sessions.len())?;
@@ -3169,12 +3190,29 @@ async fn pty_ensure(
     if let Some(r) = rows {
         cfg.rows = r;
     }
+    let options = options.unwrap_or_default();
+    let shell_line = options.shell;
+    // The first bare shell name asks the login shell for its PATH, which may take a moment.
+    cfg.shell = tokio::task::spawn_blocking(move || penta_pty::resolve_shell_setting(&shell_line))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    cfg.integration_dir = shell_integration_dir();
+    cfg.native_prompt = options.native_prompt;
+    cfg.native_completion = options.native_completion;
+    cfg.prompt_blank_line = options.prompt_blank_line;
+    cfg.prompt_collapse = options.prompt_collapse;
+    // Completion payloads must echo this per-session secret (only the shell's environment has
+    // it), so a program printing a look-alike payload cannot drive the completion popover.
+    let completion_token = Some(penta_policy::generate_run_nonce());
+    cfg.completion_token.clone_from(&completion_token);
     let (session, mut rx) =
         PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
     let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
     let entry = PtyEntry {
         session,
         scrollback: Arc::clone(&scrollback),
+        completion_token: completion_token.clone(),
     };
     {
         let mut sessions = state.pty_sessions.lock().await;
@@ -3188,6 +3226,7 @@ async fn pty_ensure(
                 session_id: sid,
                 replay_utf8,
                 existed: true,
+                completion_token: existing.completion_token.clone(),
             });
         }
         validate_pty_session_capacity(sessions.len())?;
@@ -3224,7 +3263,25 @@ async fn pty_ensure(
         session_id: sid,
         replay_utf8: String::new(),
         existed: false,
+        completion_token,
     })
+}
+
+/// Install the shell integration scripts under `~/.penta/shell-integration` (Penta's own folder,
+/// next to `desktop.json`), once per run. Without it the shell still starts, just without
+/// integration.
+fn shell_integration_dir() -> Option<PathBuf> {
+    static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        let root = desktop_config_path()?.parent()?.to_path_buf();
+        if let Err(err) = std::fs::create_dir_all(&root) {
+            eprintln!("could not create {}: {err}", root.display());
+            return None;
+        }
+        penta_pty::install_shell_integration(&root)
+            .map_err(|err| eprintln!("{err}"))
+            .ok()
+    });
+    DIR.clone()
 }
 
 #[tauri::command]
@@ -3235,7 +3292,7 @@ async fn pty_spawn(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<PtyEnsurePayload, String> {
-    pty_ensure(app, state, session_id, cols, rows).await
+    pty_ensure(app, state, session_id, cols, rows, None).await
 }
 
 #[tauri::command]
@@ -3318,6 +3375,31 @@ async fn pty_shell_in_foreground(
     Ok(guard
         .get(&session_id)
         .and_then(|pty| pty.session.shell_in_foreground()))
+}
+
+/// Zooms the main webview to `factor` for the UI font size setting. App command rather than the
+/// `core:webview` zoom grant, so the frontend can only set a clamped zoom on its own webview.
+#[tauri::command]
+fn set_ui_zoom(webview: tauri::Webview, factor: f64) -> Result<(), String> {
+    if !factor.is_finite() {
+        return Err("zoom must be a finite number".to_string());
+    }
+    webview
+        .set_zoom(factor.clamp(0.5, 2.0))
+        .map_err(|e| e.to_string())
+}
+
+/// The command name of the job holding the pane's terminal (`vim`, `cargo`), or `None` while the
+/// shell itself does (or the session is unknown, or the OS cannot say).
+#[tauri::command]
+async fn pty_foreground_process(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    let guard = state.pty_sessions.lock().await;
+    Ok(guard
+        .get(&session_id)
+        .and_then(|pty| pty.session.foreground_process()))
 }
 
 #[tauri::command]
@@ -5551,6 +5633,35 @@ fn default_folder() -> PathBuf {
     fallback
 }
 
+/// The global hotkey (Settings → Keyboard): brings Penta to the front, or hides it when it is
+/// already in front, as Tern's `global_hotkey`. The webview registers the shortcut; this runs on
+/// every press so a hidden or throttled webview still answers it.
+fn toggle_main_window(app: &AppHandle, event: &tauri_plugin_global_shortcut::ShortcutEvent) {
+    use tauri::Manager;
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let frontmost = window.is_visible().unwrap_or(false)
+        && window.is_focused().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false);
+    if frontmost {
+        #[cfg(target_os = "macos")]
+        let _ = app.hide();
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.hide();
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 /// Launch the Tauri v2 desktop application with live EventBus forwarding.
 pub fn run() {
     let config_path = desktop_config_path();
@@ -5620,6 +5731,11 @@ pub fn run() {
     let live_state = Arc::clone(&state);
     let _ = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| toggle_main_window(app, &event))
+                .build(),
+        )
         .manage(state)
         .setup(move |app| {
             authz_cmds::spawn_live_checker(app.handle().clone(), live_state);
@@ -5688,6 +5804,8 @@ pub fn run() {
             pty_paste_for_review,
             pty_resize,
             pty_shell_in_foreground,
+            pty_foreground_process,
+            set_ui_zoom,
             evaluate_terminal_command,
             load_dual_graphs,
             list_traffic,
