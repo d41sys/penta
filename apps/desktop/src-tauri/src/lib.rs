@@ -3144,11 +3144,14 @@ struct PtySpawnOptions {
     native_completion: bool,
     prompt_blank_line: bool,
     prompt_collapse: bool,
+    /// The folder the shell starts in, as typed (`~` is home); the workspace folder when it is
+    /// empty or names no existing directory.
+    cwd: Option<String>,
 }
 
 /// Spawn (or reattach to) a Terminal session. A Shell setting that names no runnable shell is an
-/// error the pane shows. The other options become the shell's `PENTA_*` flags; like the shell,
-/// they apply to new sessions only.
+/// error the pane shows. `cwd` picks the start folder; the other options become the shell's
+/// `PENTA_*` flags. Like the shell, they apply to new sessions only.
 #[tauri::command]
 async fn pty_ensure(
     app: AppHandle,
@@ -3183,14 +3186,20 @@ async fn pty_ensure(
         .await
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
-    let mut cfg = PtyConfig::for_workspace(state.folder.clone(), proxy_url);
+    let options = options.unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let working_dir = options
+        .cwd
+        .as_deref()
+        .and_then(|requested| penta_policy::resolve_start_folder(requested, home.as_deref()))
+        .unwrap_or_else(|| state.folder.clone());
+    let mut cfg = PtyConfig::for_workspace(working_dir, proxy_url);
     if let Some(c) = cols {
         cfg.cols = c;
     }
     if let Some(r) = rows {
         cfg.rows = r;
     }
-    let options = options.unwrap_or_default();
     let shell_line = options.shell;
     // The first bare shell name asks the login shell for its PATH, which may take a moment.
     cfg.shell = tokio::task::spawn_blocking(move || penta_pty::resolve_shell_setting(&shell_line))
@@ -3206,8 +3215,16 @@ async fn pty_ensure(
     // it), so a program printing a look-alike payload cannot drive the completion popover.
     let completion_token = Some(penta_policy::generate_run_nonce());
     cfg.completion_token.clone_from(&completion_token);
-    let (session, mut rx) =
-        PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
+    // A start folder can exist yet refuse entry (`drwx------` of another user); then the shell
+    // starts in the workspace folder, as for any other folder it cannot use.
+    let spawned = match PtySession::spawn(&cfg, state.bus.clone()) {
+        Err(_) if cfg.working_dir != state.folder => {
+            cfg.working_dir.clone_from(&state.folder);
+            PtySession::spawn(&cfg, state.bus.clone())
+        }
+        spawned => spawned,
+    };
+    let (session, mut rx) = spawned.map_err(|e| e.to_string())?;
     let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
     let entry = PtyEntry {
         session,

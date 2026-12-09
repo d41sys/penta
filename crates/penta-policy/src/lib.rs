@@ -39,7 +39,7 @@ pub use shell_ast::{
     ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
     parse_shell_commands,
 };
-pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch};
+pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
 pub use signing::{
     ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
     SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,

@@ -1,7 +1,7 @@
 //! The Terminal's Shell setting: a command line (`/opt/homebrew/bin/fish -l`, `nu`) split into a
 //! program and its arguments without any shell evaluation, whose program must be an existing
 //! executable. Nothing falls back silently: a setting that names no runnable shell is an error the
-//! pane shows.
+//! pane shows. Also the folder a new shell starts in, which falls back to the caller's default.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,21 @@ pub fn resolve_shell_launch(
         program,
         args: words.collect(),
     }))
+}
+
+/// The folder a new shell starts in: `requested`, with a leading `~` or `~/` read against `home`,
+/// when that is an absolute path to an existing directory. `None` otherwise (empty, relative,
+/// `~user`, control characters, missing or not a directory), so the caller keeps its default.
+pub fn resolve_start_folder(requested: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if requested.chars().any(char::is_control) {
+        return None;
+    }
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let path = expand_home(requested, home).ok()?;
+    (path.is_absolute() && path.metadata().is_ok_and(|meta| meta.is_dir())).then_some(path)
 }
 
 fn expand_home(name: &str, home: Option<&Path>) -> Result<PathBuf, ShellLaunchError> {
@@ -208,6 +223,38 @@ mod tests {
         let relative = std::ffi::OsString::from("bin");
         assert!(resolve_shell_launch("plain", Some(&root), Some(&relative)).is_err());
         let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn start_folder_is_an_existing_absolute_directory_or_nothing() -> TestResult {
+        let home = scratch("start-folder")?;
+        let projects = home.join("projects");
+        std::fs::create_dir(&projects)?;
+        std::fs::write(home.join("notes.txt"), "x")?;
+        let at = |requested: &str| resolve_start_folder(requested, Some(&home));
+
+        assert_eq!(at(&projects.to_string_lossy()), Some(projects.clone()));
+        assert_eq!(at("~"), Some(home.clone()));
+        assert_eq!(at(" ~/projects "), Some(projects));
+        for refused in [
+            "",
+            "projects",
+            "~/missing",
+            "~/notes.txt",
+            "~other/projects",
+            "~/pro\njects",
+            "~/projects\n",
+            "\t~/projects",
+        ] {
+            assert_eq!(at(refused), None, "{refused:?}");
+        }
+        assert_eq!(resolve_start_folder("~/projects", None), None);
+        assert_eq!(
+            resolve_start_folder("~/projects", Some(Path::new("relative"))),
+            None
+        );
+        let _ = std::fs::remove_dir_all(home);
         Ok(())
     }
 }
