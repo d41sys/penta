@@ -14,6 +14,7 @@ import {
 } from "./appearance";
 import { invokeNative, isTauriRuntime, listenNative } from "./ipc";
 import { TERMINAL_FEATURES, type TerminalContext, type TerminalFeature } from "./terminal/features";
+import { trimBeforeFirstPrompt } from "./terminal/firstPrompt";
 import { currentUiZoom } from "./terminal/look";
 import { compensatedFontSize, withAlpha } from "./terminal/lookMath";
 import { resolvePromptLook } from "./terminal/prompt/settings";
@@ -142,7 +143,6 @@ const BEL = String.fromCharCode(0x07);
 const C1_CSI = String.fromCharCode(0x9b);
 const C1_ST = String.fromCharCode(0x9c);
 const C1_OSC = String.fromCharCode(0x9d);
-const RE_CLEAR_THEN_NL = new RegExp(`(${ESC}\\[[0-9;?]*J)(?:\\r?\\n)+`);
 const RE_OSC = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
 const RE_C1_OSC = new RegExp(
   `${C1_OSC}[^${BEL}${C1_ST}${ESC}]*(?:${BEL}|${C1_ST}|${ESC}\\\\)`,
@@ -199,29 +199,6 @@ export async function bindTerminalOutputListener(
   entry.unlisten?.();
   entry.unlisten = unlisten;
   return true;
-}
-
-/**
- * Guarantee fresh terminals start at exact (row 0, col 0):
- * - Suppress zsh PROMPT_SP partial-line padding (`%   ...\r \r`) that wraps to row 1 on font load.
- * - Strip any leading blank line emitted before the very first prompt and home cursor (`\x1b[H\x1b[2J`).
- * - Once the first visible prompt has printed, all subsequent output passes through untouched.
- */
-function stripInitialLeadingBlankLine(data: string): { out: string; sawContent: boolean } {
-  let out = data.replace(RE_CLEAR_THEN_NL, "$1");
-  out = out.replace(/^(?:\r?\n)+/, "");
-  const stripped = out
-    .replace(RE_OSC, "")
-    .replace(RE_CSI, "")
-    .replace(/% +\r ?\r/g, "")
-    .trim();
-  if (stripped.length === 0) {
-    // Keep invisible OSC metadata (title/cwd) but drop PROMPT_SP spaces that can wrap row 0
-    const oscOnly = (out.match(RE_OSC) ?? []).join("");
-    return { out: oscOnly, sawContent: false };
-  }
-  // Home cursor to row 0 col 0 right before the first prompt content
-  return { out: `${ESC}[H${ESC}[2J${out}`, sawContent: true };
 }
 
 const pool = new Map<string, PooledTerminal>();
@@ -600,7 +577,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
       term.write(data);
       return;
     }
-    const cleaned = stripInitialLeadingBlankLine(data);
+    const cleaned = trimBeforeFirstPrompt(data);
     if (cleaned.sawContent) {
       entry.sawFirstPrompt = true;
     }
