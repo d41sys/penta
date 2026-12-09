@@ -35,6 +35,10 @@ type FixedCommandId =
   | "pane.close"
   | "split.right"
   | "split.down"
+  | "pane.focus.left"
+  | "pane.focus.right"
+  | "pane.focus.up"
+  | "pane.focus.down"
   | "font.bigger"
   | "font.smaller"
   | "font.reset"
@@ -64,8 +68,38 @@ const FIXED_COMMANDS: readonly KeyCommand[] = [
   { id: "theme.toggle", group: "window", label: "Switch light / dark theme", defaults: [] },
   { id: "notifications.toggle", group: "window", label: "Notifications", defaults: [] },
   { id: "pane.close", group: "tabs", label: "Close pane", defaults: ["mod+w"] },
-  { id: "split.right", group: "splits", label: "Split terminal right", defaults: ["mod+d"] },
-  { id: "split.down", group: "splits", label: "Split terminal down", defaults: ["mod+shift+d"] },
+  {
+    id: "pane.focus.left",
+    group: "tabs",
+    label: "Focus the pane to the left",
+    defaults: ["mod+alt+arrowleft"],
+  },
+  {
+    id: "pane.focus.right",
+    group: "tabs",
+    label: "Focus the pane to the right",
+    defaults: ["mod+alt+arrowright"],
+  },
+  {
+    id: "pane.focus.up",
+    group: "tabs",
+    label: "Focus the pane above",
+    defaults: ["mod+alt+arrowup"],
+  },
+  {
+    id: "pane.focus.down",
+    group: "tabs",
+    label: "Focus the pane below",
+    defaults: ["mod+alt+arrowdown"],
+  },
+  // The ids keep their old names so saved keybindings still apply; Split placement picks the side.
+  { id: "split.right", group: "splits", label: "Split terminal", defaults: ["mod+d"] },
+  {
+    id: "split.down",
+    group: "splits",
+    label: "Split terminal the other way",
+    defaults: ["mod+shift+d"],
+  },
   {
     id: "font.bigger",
     group: "terminal",

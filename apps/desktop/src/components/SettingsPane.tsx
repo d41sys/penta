@@ -53,6 +53,7 @@ import {
   GeneralSettings,
   InterfaceFontRows,
   ProgramSettings,
+  TabsAndPanesRows,
   TerminalSettings,
 } from "./TerminalSettings";
 
@@ -973,6 +974,7 @@ export function SettingsPane({
             </div>
 
             <EffectRows appearance={appearance} onChange={onChangeAppearance} />
+            <TabsAndPanesRows appearance={appearance} onChange={onChangeAppearance} />
 
             <div className="pro-row-footer">
               <span className="pro-footer-status mono">

@@ -4125,3 +4125,118 @@ dialog.wb-modal:not([open]) {
   display: flex;
   justify-content: flex-end;
 }
+
+/* Tabs and panes (Tern round 2) */
+/* A tile focused from the keyboard (the pane focus keys) shows it by its border alone. */
+[data-pane-id]:focus {
+  outline: none;
+}
+
+/* Terminal pane headers (Settings → Pane headers): a slimmer .tern-pane-bar */
+.tern-term-header {
+  height: 28px;
+  padding: 0 var(--space-xs) 0 var(--space-sm);
+}
+
+.tern-term-header .tern-pane-title {
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.tern-term-header-title,
+.tern-term-header-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tern-term-header-title {
+  flex-shrink: 0;
+}
+
+.tern-term-header-meta {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.tern-term-header-meta::before {
+  content: "·";
+  margin-right: var(--space-xs);
+}
+
+/* Side tabs (Settings → Tabs): the same tab list in a column at the window's left */
+.tern-side-tabs {
+  --side-tabs-width: 184px;
+  flex: 0 0 var(--side-tabs-width);
+  min-height: 0;
+  margin-right: var(--tile-gap);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  scrollbar-width: none;
+  user-select: none;
+}
+
+.tern-side-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tern-tab-strip.side {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.tern-tab-strip.side .tern-tab {
+  flex-shrink: 0;
+  max-width: none;
+  justify-content: space-between;
+}
+
+.tern-tab-strip.side .tern-tab-label {
+  flex: 1;
+}
+
+/* Auto-hide: a thin strip at the left edge; the column slides out while the pointer rests on it */
+.tern-side-tabs.autohide {
+  --side-tabs-peek: max(var(--tile-gap), 6px);
+  position: absolute;
+  z-index: 40;
+  top: 0;
+  bottom: var(--tile-gap);
+  left: 0;
+  width: var(--side-tabs-width);
+  margin: 0;
+  padding: var(--space-xs);
+  background: var(--layer-01);
+  border: 1px solid var(--border-tile);
+  border-left: none;
+  border-radius: 0 var(--radius-tile) var(--radius-tile) 0;
+  box-shadow: var(--shadow-tile);
+  transform: translateX(calc(-100% + var(--side-tabs-peek)));
+}
+
+.tern-side-tabs.autohide:hover,
+.tern-side-tabs.autohide:focus-within {
+  transform: none;
+}
+
+.tern-side-tabs.autohide:not(:hover):not(:focus-within) .tern-tab-strip {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tern-side-tabs.autohide {
+    transition: transform var(--dur-panel) var(--ease-glide) 240ms;
+  }
+
+  .tern-side-tabs.autohide:hover,
+  .tern-side-tabs.autohide:focus-within {
+    transition-delay: 120ms;
+  }
+
+  .tern-side-tabs.autohide .tern-tab-strip {
+    transition: opacity var(--dur-short) var(--ease-out);
+  }
+}

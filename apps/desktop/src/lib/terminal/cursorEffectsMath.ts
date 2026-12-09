@@ -261,6 +261,39 @@ export function coverRadius(origin: Point, width: number, height: number): numbe
   );
 }
 
+/** How long the cursor takes to glide to its new cell, in ms (Tern's cursor glide). */
+export const GLIDE_MS = 110;
+
+/** The gliding cursor's rectangle `t` (0–1, linear time) of the way from `from` to `to`, eased out. */
+export function glideRect(from: Rect, to: Rect, t: number): Rect {
+  const k = easeOutCubic(t);
+  return {
+    x: lerp(from.x, to.x, k),
+    y: lerp(from.y, to.y, k),
+    w: lerp(from.w, to.w, k),
+    h: lerp(from.h, to.h, k),
+  };
+}
+
+/**
+ * The part of `cell` a cursor of `shape` covers, as xterm.js draws it: a bar `width` pixels wide
+ * on the cell's left, a one-pixel underline, or the whole cell (block, outline).
+ */
+export function cursorShapeRect(
+  shape: "block" | "bar" | "underline" | "outline",
+  cell: Rect,
+  width: number,
+): Rect {
+  switch (shape) {
+    case "bar":
+      return { x: cell.x, y: cell.y, w: Math.max(1, width), h: cell.h };
+    case "underline":
+      return { x: cell.x, y: cell.y + cell.h - 1, w: cell.w, h: 1 };
+    default:
+      return cell;
+  }
+}
+
 /** How long each effect plays, in ms. */
 export const DURATION_MS = {
   warp: 170,

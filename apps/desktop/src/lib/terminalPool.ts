@@ -1,4 +1,5 @@
 import { FitAddon } from "@xterm/addon-fit";
+import type { WebglAddon } from "@xterm/addon-webgl";
 import { type ITerminalOptions, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { TspSession } from "../tsp/session";
@@ -23,6 +24,7 @@ import {
   type ShellIntegration,
   type ShellPhase,
 } from "./terminal/shellIntegration";
+import { takeSpawnCwd } from "./terminal/spawnCwd";
 import { ensureTerminalFont, loadTerminalFontSlots } from "./terminalFonts";
 import type { PtyEnsurePayload, PtyOutputEvent, PtySpawnOptions, ThemeMode } from "./types";
 
@@ -80,6 +82,13 @@ interface SessionState {
   completionToken: string | null;
 }
 
+/** The WebGL renderer drawing a terminal, shared by every copy of its `StyledTerminal`. */
+interface RendererSlot {
+  webgl: WebglAddon | null;
+  /** WebGL failed to start: the terminal stays on the DOM renderer until WebGL is chosen again. */
+  failed: boolean;
+}
+
 /** A terminal drawn per the current appearance, with its shell integration and features. */
 interface StyledTerminal {
   hostEl: HTMLDivElement;
@@ -88,6 +97,7 @@ interface StyledTerminal {
   shell: ShellIntegration;
   features: TerminalFeature[];
   session: SessionState;
+  renderer: RendererSlot;
 }
 
 interface PooledTerminal extends StyledTerminal {
@@ -241,16 +251,18 @@ const ANSI_KEYS = [
 ] as const satisfies ReadonlyArray<keyof ITheme>;
 
 /**
- * Penta's palette with the accent as cursor, or an omp palette (its terminal background,
- * foreground and 16 ANSI colours, its accent as cursor and selection).
+ * The palette for the current light or dark appearance: Penta's with the accent as cursor, or an
+ * omp palette (its terminal background, foreground and 16 ANSI colours, its accent as cursor and
+ * selection).
  */
 function terminalPalette(): ITheme {
   const dark = currentTheme === "dark";
   const base = dark ? TERN_DARK_XTERM : TERN_LIGHT_XTERM;
-  if (currentAppearance.termPalette === PENTA_PALETTE) {
+  const name = dark ? currentAppearance.termPaletteDark : currentAppearance.termPaletteLight;
+  if (name === PENTA_PALETTE) {
     return { ...base, cursor: resolveAccentHex(currentAppearance.accent, currentTheme) };
   }
-  const omp = ompTheme(currentAppearance.termPalette, dark);
+  const omp = ompTheme(name, dark);
   const background = omp.terminal.background ?? base.background;
   const accent = omp.variables.accent || base.cursor;
   const palette: ITheme = {
@@ -327,13 +339,16 @@ const METRIC_OPTIONS = [
  * viewport paints it in the palette background) and the scrollbar mode; true when cells resized.
  */
 function styleTerminal(term: Terminal, hostEl: HTMLDivElement, options: ITerminalOptions): boolean {
-  const padding = `${currentAppearance.termPadding}px`;
+  const padX = `${currentAppearance.termPaddingX}px`;
+  const padY = `${currentAppearance.termPaddingY}px`;
   const style = term.element?.style;
   const resized =
-    style?.padding !== padding || METRIC_OPTIONS.some((key) => term.options[key] !== options[key]);
+    style?.paddingLeft !== padX ||
+    style?.paddingTop !== padY ||
+    METRIC_OPTIONS.some((key) => term.options[key] !== options[key]);
   term.options = options;
   if (style) {
-    style.padding = padding;
+    style.padding = `${padY} ${padX}`;
   }
   // Faces of the synthesized family draw as they are: bold and italic are never synthesized.
   hostEl.toggleAttribute("data-font-slots", currentTermSlots !== "");
@@ -353,6 +368,109 @@ function styleTerminal(term: Terminal, hostEl: HTMLDivElement, options: ITermina
     }
   }
   return resized;
+}
+
+/**
+ * `@xterm/addon-webgl`'s class, fetched the first time WebGL is chosen (its bundle also needs a
+ * browser global to load); `"unavailable"` when that fetch failed.
+ */
+let webglAddonClass: typeof WebglAddon | "unavailable" | null = null;
+let webglLoading = false;
+
+/** Fetches the WebGL add-on once, then fits (and so draws with it) every terminal on screen. */
+function loadWebglAddon(): void {
+  if (webglLoading) {
+    return;
+  }
+  webglLoading = true;
+  void import("@xterm/addon-webgl").then(
+    (module) => {
+      webglAddonClass = module.WebglAddon;
+      applyPoolAppearance();
+    },
+    () => {
+      webglAddonClass = "unavailable";
+    },
+  );
+}
+
+/**
+ * Puts `slot`'s terminal back on the DOM renderer when the appearance no longer asks for WebGL;
+ * true when it was on WebGL, so the cells may have resized.
+ */
+function releaseRenderer(slot: RendererSlot): boolean {
+  if (currentAppearance.termRenderer === "webgl") {
+    return false;
+  }
+  slot.failed = false;
+  if (!slot.webgl) {
+    return false;
+  }
+  slot.webgl.dispose();
+  slot.webgl = null;
+  return true;
+}
+
+/**
+ * Draws `term` with the renderer the appearance asks for. Called only for a terminal on screen
+ * (its fit), because WebKit keeps about 16 live WebGL contexts and a new one takes back the least
+ * recently drawn: hidden terminals must not claim them. WebGL loads `@xterm/addon-webgl`, which
+ * falls back to the DOM renderer if it fails to start (for good) or loses its context (until the
+ * terminal is next fitted while shown). True when the renderer changed, so the cells may have
+ * resized; the first WebGL request draws with the DOM until the add-on arrives.
+ */
+function applyRenderer(term: Terminal, slot: RendererSlot): boolean {
+  if (currentAppearance.termRenderer !== "webgl") {
+    return releaseRenderer(slot);
+  }
+  if (slot.webgl || slot.failed || webglAddonClass === "unavailable") {
+    return false;
+  }
+  if (webglAddonClass === null) {
+    loadWebglAddon();
+    return false;
+  }
+  let addon: WebglAddon | null = null;
+  try {
+    addon = new webglAddonClass();
+    term.loadAddon(addon);
+  } catch {
+    addon?.dispose();
+    slot.failed = true;
+    return false;
+  }
+  const loaded = addon;
+  slot.webgl = loaded;
+  // A context WebKit takes back for another terminal: draw with the DOM until the next fit.
+  loaded.onContextLoss(() => {
+    if (slot.webgl === loaded) {
+      slot.webgl = null;
+    }
+    // Disposing puts xterm.js's DOM renderer back and redraws every row with it.
+    loaded.dispose();
+  });
+  return true;
+}
+
+/**
+ * Draws the rows xterm.js queued for its next animation frame now. Resizing the WebGL canvas
+ * empties it, and fits run inside animation-frame and resize-observer callbacks, after this
+ * frame's redraw was due: without this the frame paints the empty canvas (and Tern, whose
+ * captures change the pixel ratio and so the fitted columns, captures exactly that frame).
+ */
+function drawQueuedRows(term: Terminal): void {
+  const core: unknown = Reflect.get(term, "_core");
+  const service: unknown =
+    core && typeof core === "object" ? Reflect.get(core, "_renderService") : undefined;
+  const debouncer: unknown =
+    service && typeof service === "object" ? Reflect.get(service, "_renderDebouncer") : undefined;
+  const flush: unknown =
+    debouncer && typeof debouncer === "object"
+      ? Reflect.get(debouncer, "_innerRefresh")
+      : undefined;
+  if (typeof flush === "function") {
+    flush.call(debouncer);
+  }
 }
 
 function ringVisualBell(hostEl: HTMLDivElement): void {
@@ -378,6 +496,12 @@ function createStyledTerminal(
   term.loadAddon(fit);
   term.open(hostEl);
   styleTerminal(term, hostEl, options);
+  const renderer: RendererSlot = { webgl: null, failed: false };
+  term.onResize(() => {
+    if (renderer.webgl) {
+      drawQueuedRows(term);
+    }
+  });
 
   // Option as Meta per side: only the Alt keydown itself says which Option key is held. Capture
   // listeners run before xterm.js reads the key, and leave its custom key handler to TSP fields.
@@ -425,7 +549,7 @@ function createStyledTerminal(
     completionToken: () => session.completionToken,
   };
   const features = TERMINAL_FEATURES.map((attach) => attach(ctx));
-  return { hostEl, term, fit, shell, features, session };
+  return { hostEl, term, fit, shell, features, session, renderer };
 }
 
 /** Disposes `styled`'s features and shell integration, then the terminal itself. */
@@ -434,6 +558,8 @@ function disposeStyledTerminal(styled: StyledTerminal): void {
     feature.dispose();
   }
   styled.shell.dispose();
+  styled.renderer.webgl?.dispose();
+  styled.renderer.webgl = null;
   styled.term.dispose();
   styled.hostEl.remove();
 }
@@ -479,11 +605,14 @@ const previews = new Set<StyledTerminal>();
 
 function applyPoolAppearance(): void {
   const options = terminalOptions();
+  // Shown terminals take WebGL in their fit; fitting skips hidden ones.
+  const webgl = currentAppearance.termRenderer === "webgl";
   for (const entry of pool.values()) {
     if (entry.disposed) {
       continue;
     }
-    if (styleTerminal(entry.term, entry.hostEl, options)) {
+    const resized = styleTerminal(entry.term, entry.hostEl, options);
+    if (releaseRenderer(entry.renderer) || resized || webgl) {
       fitTerminal(entry.sessionId);
     }
     entry.tsp.themeChanged();
@@ -492,12 +621,21 @@ function applyPoolAppearance(): void {
     }
   }
   for (const preview of previews) {
-    if (styleTerminal(preview.term, preview.hostEl, options)) {
-      preview.fit.fit();
+    const resized = styleTerminal(preview.term, preview.hostEl, options);
+    if (releaseRenderer(preview.renderer) || resized || webgl) {
+      fitPreview(preview);
     }
     for (const feature of preview.features) {
       feature.appearanceChanged?.();
     }
+  }
+}
+
+/** Fits a Settings preview to its mount, drawing it with the appearance's renderer while shown. */
+function fitPreview(preview: StyledTerminal): void {
+  if (preview.hostEl.isConnected && preview.hostEl.clientWidth > 0) {
+    applyRenderer(preview.term, preview.renderer);
+    preview.fit.fit();
   }
 }
 
@@ -518,11 +656,7 @@ export function mountTerminalPreview(mount: HTMLElement): () => void {
   mount.appendChild(preview.hostEl);
   preview.term.write(PREVIEW_TEXT);
   previews.add(preview);
-  const refit = () => {
-    if (preview.hostEl.isConnected) {
-      preview.fit.fit();
-    }
-  };
+  const refit = () => fitPreview(preview);
   refit();
   void document.fonts?.ready.then(refit);
   const ro = new ResizeObserver(refit);
@@ -540,6 +674,8 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
     return existing;
   }
 
+  // Taken here, not when the pty spawns, so every terminal made consumes its entry exactly once.
+  const spawnCwd = takeSpawnCwd(sessionId);
   const styled = createStyledTerminal(sessionId, (data) => {
     if (isTauriRuntime() && !entry.disposed) {
       void writePty(entry, data);
@@ -667,6 +803,7 @@ export function getOrCreateTerminal(sessionId: string): PooledTerminal {
             nativeCompletion: currentAppearance.nativeCompletion,
             promptBlankLine: promptLook.blankLine,
             promptCollapse: promptLook.collapse,
+            cwd: spawnCwd,
           };
           const ensured = await invokeNative<PtyEnsurePayload>("pty_ensure", {
             sessionId,
@@ -725,6 +862,7 @@ export function fitTerminal(sessionId: string): void {
   if (!el.isConnected || el.clientWidth < 40 || el.clientHeight < 36) {
     return;
   }
+  applyRenderer(entry.term, entry.renderer);
   try {
     const dims = entry.fit.proposeDimensions();
     if (dims && dims.cols >= 20 && dims.rows >= 3) {

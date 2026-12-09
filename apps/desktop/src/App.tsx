@@ -84,6 +84,7 @@ import {
   applyAppearanceToDocument,
   loadAppearance,
   resolveTheme,
+  type SplitPlacement,
   saveAppearance,
   subscribeSystemTheme,
   systemPrefersDark,
@@ -91,6 +92,7 @@ import {
 } from "./lib/appearance";
 import { askInApp } from "./lib/ask";
 import { registerAuthzMessageAction } from "./lib/authz";
+import { playCloseAnimation } from "./lib/closeAnimation";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
 import {
@@ -107,12 +109,19 @@ import {
   formatChord,
   isPlainChord,
   normalizeChord,
+  type ResolvedKeymap,
   resolveKeymap,
   toAccelerator,
 } from "./lib/keymap";
 import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
 import { onNotify } from "./lib/notify";
 import { registerOrganizerMessageAction } from "./lib/organizer";
+import {
+  focusTarget,
+  type PaneDirection,
+  type SplitDirection,
+  splitDirection,
+} from "./lib/paneNav";
 import { registerPocMessageActions } from "./lib/poc";
 import { guessScheme, parseHttpUrl } from "./lib/rawHttp";
 import {
@@ -140,6 +149,7 @@ import {
   updateRatio,
 } from "./lib/splitTree";
 import { applyUiLook } from "./lib/terminal/look";
+import { newTerminalCwd, rememberSpawnCwd } from "./lib/terminal/spawnCwd";
 import {
   clearTerminal,
   disposeTerminal,
@@ -148,6 +158,7 @@ import {
   sendLineToTerminal,
   setTerminalPoolAppearance,
   setTerminalPoolMeta,
+  terminalLiveState,
 } from "./lib/terminalPool";
 import type {
   AcpProvider,
@@ -175,6 +186,7 @@ import type {
   WsFrameItem,
 } from "./lib/types";
 import { animateSlideEnter, useFlipIndicator } from "./lib/useFlipSlide";
+import { feedWheel, IDLE_WHEEL_GATE, wheelTravel } from "./lib/wheelTabs";
 import { toggleWidgetBar, widgetBarShown } from "./lib/widgets";
 import { openWorkspace, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
@@ -228,6 +240,29 @@ interface NativeRegistryPlugin {
   ephemeral_supported: boolean;
   installed_on_path: boolean;
   guide_markdown: string;
+}
+
+/** The tile of `paneId` inside a tab's canvas. */
+function findPane(canvas: HTMLElement | undefined, paneId: string): HTMLElement | null {
+  return canvas?.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(paneId)}"]`) ?? null;
+}
+
+/** A tooltip with its shortcut, when it has one. */
+function withShortcut(text: string, keys: string | undefined): string {
+  return keys ? `${text} (${keys})` : text;
+}
+
+/** The shortcut that splits `direction` under Split placement; none while it depends on room. */
+function splitShortcut(
+  keymap: ResolvedKeymap,
+  placement: SplitPlacement,
+  direction: SplitDirection,
+): string | undefined {
+  if (placement === "room") {
+    return undefined;
+  }
+  const along: SplitDirection = placement === "right" ? "horizontal" : "vertical";
+  return keymap.label(direction === along ? "split.right" : "split.down");
 }
 
 export function App() {
@@ -326,7 +361,11 @@ export function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifOpen, setNotifOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const tabStripRef = useRef<HTMLDivElement | null>(null);
+  // One strip per tab position: a new container lets the gliding pills measure afresh.
+  const topStripRef = useRef<HTMLDivElement | null>(null);
+  const sideStripRef = useRef<HTMLDivElement | null>(null);
+  const sideTabs = appearance.tabsPosition === "side";
+  const tabStripRef = sideTabs ? sideStripRef : topStripRef;
   const tabIndicatorRef = useRef<HTMLDivElement | null>(null);
   const tabHoverRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -475,15 +514,24 @@ export function App() {
     };
   }, [addMenuOpen]);
 
-  const makeLeaf = useCallback((kind: PaneKind): LeafPane => {
-    if (kind === "terminal") {
-      const n = nextShellRef.current++;
-      return { id: `shell-${n}`, kind: "terminal", title: `Terminal ${n}` };
-    }
-    const n = nextPaneRef.current++;
-    const meta = PANE_CATALOG.find((p) => p.kind === kind);
-    return { id: `${kind}-${n}`, kind, title: meta?.title ?? kind };
-  }, []);
+  const focusedPaneId = activeTab?.focusedPaneId ?? "";
+  const { newTerminalFolder, startFolder } = appearance;
+  const makeLeaf = useCallback(
+    (kind: PaneKind): LeafPane => {
+      if (kind === "terminal") {
+        const n = nextShellRef.current++;
+        const id = `shell-${n}`;
+        // Its shell starts where New terminals says; null leaves it to the workspace folder.
+        const focusedCwd = terminalLiveState(focusedPaneId)?.cwd ?? null;
+        rememberSpawnCwd(id, newTerminalCwd(focusedCwd, null, newTerminalFolder, startFolder));
+        return { id, kind: "terminal", title: `Terminal ${n}` };
+      }
+      const n = nextPaneRef.current++;
+      const meta = PANE_CATALOG.find((p) => p.kind === kind);
+      return { id: `${kind}-${n}`, kind, title: meta?.title ?? kind };
+    },
+    [focusedPaneId, newTerminalFolder, startFolder],
+  );
 
   const openBlockInNewTab = useCallback(
     (kind: PaneKind) => {
@@ -592,58 +640,103 @@ export function App() {
     [tabs, activeTabId, makeLeaf],
   );
 
-  const closeTabNow = useCallback(
-    (tabId: string) => {
-      const target = tabs.find((t) => t.id === tabId);
-      if (!target || tabs.length <= 1) {
+  // The tabs as last changed, for closes that land after their exit animation.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+
+  /** Removes a tab and ends its terminals; false when it can't go (gone, or the last tab). */
+  const removeTab = useCallback((tabId: string): boolean => {
+    const current = tabsRef.current;
+    const target = current.find((t) => t.id === tabId);
+    if (!target || current.length <= 1) {
+      return false;
+    }
+    for (const leaf of listLeaves(target.root)) {
+      if (leaf.kind === "terminal") {
+        disposeTerminal(leaf.id);
+      }
+    }
+    const next = current.filter((t) => t.id !== tabId);
+    tabsRef.current = next;
+    setTabs((prev) => prev.filter((t) => t.id !== tabId));
+    setActiveTabId((active) => (active === tabId ? (next[0]?.id ?? active) : active));
+    return true;
+  }, []);
+
+  /** Removes a pane that has siblings and ends its terminal; false when it can't go. */
+  const removePane = useCallback((tabId: string, paneId: string): boolean => {
+    const target = tabsRef.current.find((t) => t.id === tabId);
+    const leaf = target ? listLeaves(target.root).find((l) => l.id === paneId) : undefined;
+    const nextRoot = target ? closeLeaf(target.root, paneId) : null;
+    if (!leaf || !nextRoot) {
+      return false;
+    }
+    if (leaf.kind === "terminal") {
+      disposeTerminal(leaf.id);
+    }
+    const fallback = listLeaves(nextRoot)[0]?.id ?? "";
+    const update = (t: WorkspaceTab): WorkspaceTab =>
+      t.id === tabId
+        ? {
+            ...t,
+            root: closeLeaf(t.root, paneId) ?? t.root,
+            focusedPaneId: t.focusedPaneId === paneId ? fallback : t.focusedPaneId,
+          }
+        : t;
+    tabsRef.current = tabsRef.current.map(update);
+    setTabs((prev) => prev.map(update));
+    return true;
+  }, []);
+
+  // Tabs and panes playing their exit, by `tab:<id>` / `pane:<id>`: a second close waits it out.
+  const closingRef = useRef(new Set<string>());
+  const closeAnimation = appearance.closeAnimation;
+  /** Plays the exit (Settings → Close animation) on `el`, then runs `remove` once. */
+  const closeAnimated = useCallback(
+    async (key: string, el: HTMLElement | null, remove: () => boolean) => {
+      if (closingRef.current.has(key)) {
         return;
       }
-      for (const leaf of listLeaves(target.root)) {
-        if (leaf.kind === "terminal") {
-          disposeTerminal(leaf.id);
+      closingRef.current.add(key);
+      try {
+        const { undo } = await playCloseAnimation(el, closeAnimation);
+        if (!remove()) {
+          undo();
         }
-      }
-      const next = tabs.filter((t) => t.id !== tabId);
-      setTabs(next);
-      if (activeTabId === tabId && next[0]) {
-        setActiveTabId(next[0].id);
+      } finally {
+        closingRef.current.delete(key);
       }
     },
-    [tabs, activeTabId],
+    [closeAnimation],
+  );
+
+  const closeTabNow = useCallback(
+    (tabId: string) => {
+      if (tabsRef.current.length <= 1) {
+        return;
+      }
+      // The open tab's canvas plays the exit; a tab in the background, its chip.
+      const el =
+        tabId === activeTabId ? tabCanvasRefs.current.get(tabId) : tabElsRef.current.get(tabId);
+      void closeAnimated(`tab:${tabId}`, el ?? null, () => removeTab(tabId));
+    },
+    [activeTabId, closeAnimated, removeTab],
   );
 
   const closePaneNow = useCallback(
     (tabId: string, paneId: string) => {
-      const targetTab = tabs.find((t) => t.id === tabId);
-      if (!targetTab) {
+      const target = tabsRef.current.find((t) => t.id === tabId);
+      if (!target) {
         return;
       }
-      const closingLeaf = listLeaves(targetTab.root).find((l) => l.id === paneId);
-      const nextRoot = closeLeaf(targetTab.root, paneId);
-      if (!nextRoot) {
-        if (tabs.length > 1) {
-          closeTabNow(tabId);
-        }
+      if (countLeaves(target.root) <= 1) {
+        closeTabNow(tabId);
         return;
       }
-      if (closingLeaf?.kind === "terminal") {
-        disposeTerminal(closingLeaf.id);
-      }
-      const remaining = listLeaves(nextRoot);
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                root: nextRoot,
-                focusedPaneId:
-                  t.focusedPaneId === paneId ? (remaining[0]?.id ?? "") : t.focusedPaneId,
-              }
-            : t,
-        ),
-      );
+      const el = findPane(tabCanvasRefs.current.get(tabId), paneId);
+      void closeAnimated(`pane:${paneId}`, el, () => removePane(tabId, paneId));
     },
-    [tabs, closeTabNow],
+    [closeTabNow, closeAnimated, removePane],
   );
 
   // A confirmed close runs after the ask resolves: by then `tabs` may have changed.
@@ -691,7 +784,7 @@ export function App() {
   const handleCloseTab = useCallback(
     (tabId: string) => {
       const target = tabs.find((t) => t.id === tabId);
-      if (!target || tabs.length <= 1) {
+      if (!target || tabs.length <= 1 || closingRef.current.has(`tab:${tabId}`)) {
         return;
       }
       void askBeforeClosing(listLeaves(target.root), `tab “${tabDisplayTitle(target.root)}”`).then(
@@ -705,8 +798,14 @@ export function App() {
     (tabId: string, paneId: string) => {
       const target = tabs.find((t) => t.id === tabId);
       const leaf = target ? listLeaves(target.root).find((l) => l.id === paneId) : undefined;
-      // The only pane of the only tab stays open, so there is nothing to ask about.
-      if (!target || !leaf || (tabs.length <= 1 && countLeaves(target.root) <= 1)) {
+      // The only pane of the only tab stays open, and one already closing needs no second ask.
+      if (
+        !target ||
+        !leaf ||
+        (tabs.length <= 1 && countLeaves(target.root) <= 1) ||
+        closingRef.current.has(`pane:${paneId}`) ||
+        closingRef.current.has(`tab:${tabId}`)
+      ) {
         return;
       }
       void askBeforeClosing([leaf], leaf.title).then(
@@ -1098,10 +1197,58 @@ export function App() {
   );
 
   const keymap = useMemo(() => resolveKeymap(appearance.keybindings), [appearance.keybindings]);
-  const titleWithKeys = (text: string, id: CommandId) => {
-    const keys = keymap.label(id);
-    return keys ? `${text} (${keys})` : text;
-  };
+  const titleWithKeys = (text: string, id: CommandId) => withShortcut(text, keymap.label(id));
+
+  const { splitPlacement, paneFocusEdge, newTabOpens } = appearance;
+  /** ⌘D's split (⌘⇧D: `otherWay`), as Split placement says for the focused pane's size. */
+  const splitPlaced = useCallback(
+    (otherWay: boolean) => {
+      const rect = activeTab
+        ? findPane(
+            tabCanvasRefs.current.get(activeTab.id),
+            activeTab.focusedPaneId,
+          )?.getBoundingClientRect()
+        : undefined;
+      const size = rect ? { width: rect.width, height: rect.height } : null;
+      splitFocusedWith("terminal", splitDirection(splitPlacement, size, otherWay));
+    },
+    [activeTab, splitPlacement, splitFocusedWith],
+  );
+
+  /** Moves focus to the pane `dir` of the focused one, past the tab's edge as the setting says. */
+  const moveFocus = useCallback(
+    (dir: PaneDirection) => {
+      const index = tabs.findIndex((t) => t.id === activeTabId);
+      const target = focusTarget(tabs, index, dir, paneFocusEdge, appearance.tabsPosition);
+      const tab = target ? tabs[target.tabIndex] : undefined;
+      if (!target || !tab) {
+        return;
+      }
+      setActiveTabId(tab.id);
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: target.paneId } : t)),
+      );
+      // A terminal pane focuses its xterm once it is the focused pane (TerminalPane); other
+      // blocks take the keyboard on their tile.
+      const leaf = listLeaves(tab.root).find((l) => l.id === target.paneId);
+      if (leaf && leaf.kind !== "terminal") {
+        requestAnimationFrame(() =>
+          findPane(tabCanvasRefs.current.get(tab.id), target.paneId)?.focus({
+            preventScroll: true,
+          }),
+        );
+      }
+    },
+    [tabs, activeTabId, paneFocusEdge, appearance.tabsPosition],
+  );
+
+  /** Puts the `+` chooser under its button. */
+  const placeAddMenu = useCallback(() => {
+    const rect = addBtnRef.current?.getBoundingClientRect();
+    if (rect) {
+      setAddMenuLeft(Math.min(rect.left, window.innerWidth - 300));
+    }
+  }, []);
 
   const runCommand = useCallback(
     (id: CommandId) => {
@@ -1124,10 +1271,22 @@ export function App() {
           }
           return;
         case "split.right":
-          splitFocusedWith("terminal", "horizontal");
+          splitPlaced(false);
           return;
         case "split.down":
-          splitFocusedWith("terminal", "vertical");
+          splitPlaced(true);
+          return;
+        case "pane.focus.left":
+          moveFocus("left");
+          return;
+        case "pane.focus.right":
+          moveFocus("right");
+          return;
+        case "pane.focus.up":
+          moveFocus("up");
+          return;
+        case "pane.focus.down":
+          moveFocus("down");
           return;
         case "font.bigger":
           zoom(1);
@@ -1155,7 +1314,14 @@ export function App() {
           return;
         default: {
           const pane = PANE_CATALOG.find((item) => `open.${item.kind}` === id);
-          if (pane) {
+          if (pane?.kind === "terminal" && newTabOpens === "chooser") {
+            // New tabs open the `+` chooser (Settings → New tab opens), its first row focused.
+            placeAddMenu();
+            setAddMenuOpen(true);
+            requestAnimationFrame(() =>
+              addPopoverRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus(),
+            );
+          } else if (pane) {
             openBlockInNewTab(pane.kind);
           }
         }
@@ -1164,11 +1330,14 @@ export function App() {
     [
       activeTab,
       handleClosePane,
-      splitFocusedWith,
+      splitPlaced,
+      moveFocus,
       setTheme,
       handleToggleProxy,
       handleToggleIntercept,
       interceptEnabled,
+      newTabOpens,
+      placeAddMenu,
       openBlockInNewTab,
     ],
   );
@@ -1265,7 +1434,8 @@ export function App() {
       label: `Split ${item.title} right`,
       keywords: `split horizontal right ${item.kind}`,
       icon: <Columns2Icon size={14} />,
-      shortcut: item.kind === "terminal" ? keymap.label("split.right") : undefined,
+      shortcut:
+        item.kind === "terminal" ? splitShortcut(keymap, splitPlacement, "horizontal") : undefined,
       run: () => splitFocusedWith(item.kind, "horizontal"),
     }));
     const splitDown: PaletteAction[] = [
@@ -1275,7 +1445,7 @@ export function App() {
         label: "Split Terminal down",
         keywords: "split vertical terminal shell",
         icon: <Rows2Icon size={14} />,
-        shortcut: keymap.label("split.down"),
+        shortcut: splitShortcut(keymap, splitPlacement, "vertical"),
         run: () => splitFocusedWith("terminal", "vertical"),
       },
     ];
@@ -1412,6 +1582,7 @@ export function App() {
     appearance.widgets,
     showToast,
     keymap,
+    splitPlacement,
     runCommand,
   ]);
 
@@ -1815,18 +1986,48 @@ export function App() {
     fullWidthInset: 4,
   });
 
-  // Directional tab-canvas slide ("trượt") on every tab switch (click, shortcut, palette, + menu, close)
+  // Directional tab-canvas slide ("trượt") on every tab switch (click, shortcut, palette, + menu,
+  // close) while Tab slide is on: sideways for tabs on top, up or down for side tabs.
+  const tabSlide = appearance.tabSlide;
   useLayoutEffect(() => {
     const nextIdx = tabs.findIndex((t) => t.id === activeTabId);
     const prev = prevActiveTabRef.current;
-    if (prev.id !== activeTabId && nextIdx !== -1) {
-      const dir = nextIdx >= prev.index ? "right" : "left";
+    if (tabSlide && prev.id !== activeTabId && nextIdx !== -1) {
+      const later = nextIdx >= prev.index;
+      const dir = sideTabs ? (later ? "down" : "up") : later ? "right" : "left";
       animateSlideEnter(tabCanvasRefs.current.get(activeTabId) ?? null, dir, 56, 300);
     }
     if (nextIdx !== -1) {
       prevActiveTabRef.current = { id: activeTabId, index: nextIdx };
     }
-  }, [activeTabId, tabs]);
+  }, [activeTabId, tabs, tabSlide, sideTabs]);
+
+  // Scroll over the tab list to switch tabs (Settings): one wheel or trackpad gesture, one tab.
+  const wheelTabs = appearance.wheelTabs;
+  const wheelStepRef = useRef<(step: 1 | -1) => void>(() => {});
+  wheelStepRef.current = (step) => {
+    const next = tabs[tabs.findIndex((t) => t.id === activeTabId) + step];
+    if (next) {
+      switchToTab(next.id);
+    }
+  };
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!wheelTabs || !strip) {
+      return;
+    }
+    let gate = IDLE_WHEEL_GATE;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const fed = feedWheel(gate, wheelTravel(e.deltaX, e.deltaY, e.deltaMode), e.timeStamp);
+      gate = fed.gate;
+      if (fed.step !== 0) {
+        wheelStepRef.current(fed.step);
+      }
+    };
+    strip.addEventListener("wheel", onWheel, { passive: false });
+    return () => strip.removeEventListener("wheel", onWheel);
+  }, [wheelTabs, tabStripRef]);
 
   const openTabContextMenu = useCallback(
     (tabId: string, e: React.MouseEvent) => {
@@ -1847,7 +2048,7 @@ export function App() {
           id: "split-r",
           label: "Split shell right",
           icon: <Columns2Icon size={14} />,
-          shortcut: keymap.label("split.right"),
+          shortcut: splitShortcut(keymap, splitPlacement, "horizontal"),
           onSelect: () => {
             setActiveTabId(tabId);
             splitFocusedWith("terminal", "horizontal");
@@ -1858,7 +2059,7 @@ export function App() {
           id: "split-d",
           label: "Split shell down",
           icon: <Rows2Icon size={14} />,
-          shortcut: keymap.label("split.down"),
+          shortcut: splitShortcut(keymap, splitPlacement, "vertical"),
           onSelect: () => {
             setActiveTabId(tabId);
             splitFocusedWith("terminal", "vertical");
@@ -1878,7 +2079,7 @@ export function App() {
       ];
       setContextMenu({ x: e.clientX, y: e.clientY, entries });
     },
-    [tabs.length, openBlockInNewTab, splitFocusedWith, handleCloseTab, keymap],
+    [tabs.length, openBlockInNewTab, splitFocusedWith, handleCloseTab, keymap, splitPlacement],
   );
 
   const openPaneContextMenu = useCallback(
@@ -1941,7 +2142,7 @@ export function App() {
           id: "split-right",
           label: "Split shell right",
           icon: <Columns2Icon size={14} />,
-          shortcut: keymap.label("split.right"),
+          shortcut: splitShortcut(keymap, splitPlacement, "horizontal"),
           onSelect: () => splitFocusedWith("terminal", "horizontal", pane.id),
         },
         {
@@ -1949,7 +2150,7 @@ export function App() {
           id: "split-down",
           label: "Split shell down",
           icon: <Rows2Icon size={14} />,
-          shortcut: keymap.label("split.down"),
+          shortcut: splitShortcut(keymap, splitPlacement, "vertical"),
           onSelect: () => splitFocusedWith("terminal", "vertical", pane.id),
         },
         {
@@ -2015,7 +2216,16 @@ export function App() {
 
       setContextMenu({ x: e.clientX, y: e.clientY, entries });
     },
-    [proxyAddr, theme, setTheme, splitFocusedWith, openBlockInNewTab, handleClosePane, keymap],
+    [
+      proxyAddr,
+      theme,
+      setTheme,
+      splitFocusedWith,
+      openBlockInNewTab,
+      handleClosePane,
+      keymap,
+      splitPlacement,
+    ],
   );
 
   useEffect(() => {
@@ -2069,6 +2279,69 @@ export function App() {
       el.removeEventListener("mousedown", onMouseDown);
     };
   }, []);
+
+  // The tab list, along the top or down the side (Settings → Tabs).
+  const tabList = (
+    <div
+      ref={tabStripRef}
+      role="tablist"
+      aria-label="Workspace tabs"
+      aria-orientation={sideTabs ? "vertical" : "horizontal"}
+      className={`tern-tab-strip ${sideTabs ? "side" : ""}`}
+      onMouseLeave={() => setHoveredTabId(null)}
+    >
+      <div ref={tabHoverRef} aria-hidden="true" className="tern-tab-hover" />
+      <div ref={tabIndicatorRef} aria-hidden="true" className="tern-tab-indicator" />
+      {tabs.map((tab) => {
+        const isActive = tab.id === activeTabId;
+        return (
+          <div
+            key={tab.id}
+            ref={(node) => {
+              if (node) {
+                tabElsRef.current.set(tab.id, node);
+              } else {
+                tabElsRef.current.delete(tab.id);
+              }
+            }}
+            role="tab"
+            aria-selected={isActive}
+            tabIndex={isActive ? 0 : -1}
+            className={`tern-tab ${isActive ? "active" : ""}`}
+            onMouseEnter={() => setHoveredTabId(tab.id)}
+            onClick={() => switchToTab(tab.id)}
+            onContextMenu={(e) => openTabContextMenu(tab.id, e)}
+            onAuxClick={(e) => {
+              if (e.button === 1 && tabs.length > 1) {
+                e.preventDefault();
+                handleCloseTab(tab.id);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                switchToTab(tab.id);
+              }
+            }}
+          >
+            <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
+            {tabs.length > 1 && (
+              <button
+                type="button"
+                className="tern-tab-close"
+                aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCloseTab(tab.id);
+                }}
+              >
+                <CloseIcon size={11} />
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div className="tern-shell">
@@ -2124,66 +2397,12 @@ export function App() {
             <span>{workspaceName}</span>
           </button>
 
-          <span className="tern-vsep" aria-hidden="true" />
-
-          <div
-            ref={tabStripRef}
-            role="tablist"
-            aria-label="Workspace tabs"
-            className="tern-tab-strip"
-            onMouseLeave={() => setHoveredTabId(null)}
-          >
-            <div ref={tabHoverRef} aria-hidden="true" className="tern-tab-hover" />
-            <div ref={tabIndicatorRef} aria-hidden="true" className="tern-tab-indicator" />
-            {tabs.map((tab) => {
-              const isActive = tab.id === activeTabId;
-              return (
-                <div
-                  key={tab.id}
-                  ref={(node) => {
-                    if (node) {
-                      tabElsRef.current.set(tab.id, node);
-                    } else {
-                      tabElsRef.current.delete(tab.id);
-                    }
-                  }}
-                  role="tab"
-                  aria-selected={isActive}
-                  tabIndex={isActive ? 0 : -1}
-                  className={`tern-tab ${isActive ? "active" : ""}`}
-                  onMouseEnter={() => setHoveredTabId(tab.id)}
-                  onClick={() => switchToTab(tab.id)}
-                  onContextMenu={(e) => openTabContextMenu(tab.id, e)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1 && tabs.length > 1) {
-                      e.preventDefault();
-                      handleCloseTab(tab.id);
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      switchToTab(tab.id);
-                    }
-                  }}
-                >
-                  <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
-                  {tabs.length > 1 && (
-                    <button
-                      type="button"
-                      className="tern-tab-close"
-                      aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleCloseTab(tab.id);
-                      }}
-                    >
-                      <CloseIcon size={11} />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          {!sideTabs && (
+            <>
+              <span className="tern-vsep" aria-hidden="true" />
+              {tabList}
+            </>
+          )}
 
           <div className="tern-add-wrap">
             <button
@@ -2193,10 +2412,7 @@ export function App() {
               aria-label="Open tab or split block"
               title="Open tab or split block"
               onClick={() => {
-                const rect = addBtnRef.current?.getBoundingClientRect();
-                if (rect) {
-                  setAddMenuLeft(Math.min(rect.left, window.innerWidth - 300));
-                }
+                placeAddMenu();
                 setAddMenuOpen((o) => !o);
               }}
             >
@@ -2282,7 +2498,7 @@ export function App() {
             type="button"
             className="tern-tool-icon"
             aria-label="Split shell right"
-            title={titleWithKeys("Split right", "split.right")}
+            title={withShortcut("Split right", splitShortcut(keymap, splitPlacement, "horizontal"))}
             onClick={() => splitFocusedWith("terminal", "horizontal")}
           >
             <Columns2Icon size={16} />
@@ -2292,7 +2508,7 @@ export function App() {
             type="button"
             className="tern-tool-icon"
             aria-label="Split shell down"
-            title={titleWithKeys("Split down", "split.down")}
+            title={withShortcut("Split down", splitShortcut(keymap, splitPlacement, "vertical"))}
             onClick={() => splitFocusedWith("terminal", "vertical")}
           >
             <Rows2Icon size={16} />
@@ -2391,6 +2607,14 @@ export function App() {
 
       {/* Full-Bleed Tiled Canvas (All Tabs Stay Mounted — Zero Terminal Reset) */}
       <main className="tern-stage">
+        {sideTabs && (
+          <nav
+            aria-label="Tabs"
+            className={`tern-side-tabs ${appearance.tabsAutohide ? "autohide" : ""}`}
+          >
+            {tabList}
+          </nav>
+        )}
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const leavesCount = countLeaves(tab.root);
@@ -2412,6 +2636,7 @@ export function App() {
                   node={tab.root}
                   leafCount={leavesCount}
                   focusedPaneId={tab.focusedPaneId}
+                  paneHeaders={appearance.paneHeaders}
                   onFocusPane={(paneId) =>
                     setTabs((prev) =>
                       prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: paneId } : t)),

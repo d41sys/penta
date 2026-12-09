@@ -3,7 +3,9 @@ import {
   classifyMove,
   cometStreak,
   coverRadius,
+  cursorShapeRect,
   echoes,
+  glideRect,
   moveCells,
   PULSE_MIN_CELLS,
   particleAt,
@@ -104,5 +106,57 @@ describe("bell ripple", () => {
   it("reaches the pane's farthest corner from the cursor", () => {
     expect(coverRadius({ x: 0, y: 0 }, 300, 400)).toBe(500);
     expect(coverRadius({ x: 150, y: 200 }, 300, 400)).toBe(250);
+  });
+});
+
+describe("glideRect", () => {
+  const from = at(2, 3);
+  const to = at(12, 5);
+
+  it("starts where the cursor was and ends in its new cell", () => {
+    expect(glideRect(from, to, 0)).toEqual(from);
+    expect(glideRect(from, to, 1)).toEqual(to);
+    expect(glideRect(from, to, 1.5)).toEqual(to);
+  });
+
+  it("eases out: most of the way is covered early, and it never overshoots", () => {
+    const half = glideRect(from, to, 0.5);
+    expect(half.x - from.x).toBeGreaterThan((to.x - from.x) * 0.5);
+    let last = from.x;
+    for (let t = 0.1; t <= 1; t += 0.1) {
+      const x = glideRect(from, to, t).x;
+      expect(x).toBeGreaterThanOrEqual(last);
+      expect(x).toBeLessThanOrEqual(to.x);
+      last = x;
+    }
+  });
+
+  it("morphs the size when the cells differ (a wide character)", () => {
+    const wide = { ...to, w: cell.w * 2 };
+    expect(glideRect(from, wide, 0.5).w).toBeGreaterThan(cell.w);
+    expect(glideRect(from, wide, 0.5).w).toBeLessThan(cell.w * 2);
+  });
+});
+
+describe("cursorShapeRect", () => {
+  const box = at(4, 1);
+
+  it("draws a bar its width on the cell's left, at least a pixel", () => {
+    expect(cursorShapeRect("bar", box, 3)).toEqual({ x: box.x, y: box.y, w: 3, h: cell.h });
+    expect(cursorShapeRect("bar", box, 0).w).toBe(1);
+  });
+
+  it("draws an underline as the cell's bottom pixel row", () => {
+    expect(cursorShapeRect("underline", box, 3)).toEqual({
+      x: box.x,
+      y: box.y + cell.h - 1,
+      w: cell.w,
+      h: 1,
+    });
+  });
+
+  it("covers the whole cell for a block or an outline", () => {
+    expect(cursorShapeRect("block", box, 3)).toEqual(box);
+    expect(cursorShapeRect("outline", box, 3)).toEqual(box);
   });
 });

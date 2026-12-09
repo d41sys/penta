@@ -1,13 +1,17 @@
+import type { Terminal } from "@xterm/xterm";
 import type { CursorPulse, CursorShape, CursorTrail } from "../appearance";
 import {
   center,
   classifyMove,
   cometStreak,
   coverRadius,
+  cursorShapeRect,
   DURATION_MS,
   easeOutCubic,
   easeOutExpo,
   echoes,
+  GLIDE_MS,
+  glideRect,
   moveCells,
   type Particle,
   type ParticleKind,
@@ -347,9 +351,67 @@ function decscusrShape(ps: number): CursorShape | null {
   return ps === 0 ? null : "block";
 }
 
+/** The cursor state xterm.js's renderers read (its core service). */
+interface CursorCore {
+  isCursorHidden: boolean;
+  readonly isCursorInitialized: boolean;
+}
+
+/** `term`'s cursor state, or null if xterm.js's internals moved. */
+function cursorCoreOf(term: Terminal): CursorCore | null {
+  const core: unknown = Reflect.get(term, "_core");
+  const service: unknown =
+    core && typeof core === "object" ? Reflect.get(core, "coreService") : undefined;
+  if (
+    !service ||
+    typeof service !== "object" ||
+    typeof Reflect.get(service, "isCursorHidden") !== "boolean" ||
+    typeof Reflect.get(service, "isCursorInitialized") !== "boolean"
+  ) {
+    return null;
+  }
+  return service as CursorCore;
+}
+
+/** xterm.js's own cursor, hidden while a glide draws it; what programs set (DECTCEM) is kept. */
+interface CursorVeil {
+  /** The program hid the cursor (CSI ? 25 l). */
+  programHidden(): boolean;
+  /** Puts the cursor state back as a plain field. */
+  restore(): void;
+}
+
 /**
- * Cursor trails and pulses and the bell's ripple (Tern's cursor trail, cursor pulse and bell
- * ripple), drawn on a canvas over the terminal. It animates only while an effect plays.
+ * Both of xterm.js's renderers draw the cursor only while `isCursorHidden` is false: reading it
+ * answers true while `veiled()` does too, and writes (the program's DECTCEM) land as before.
+ */
+function veilCursor(core: CursorCore, veiled: () => boolean): CursorVeil {
+  let hidden = core.isCursorHidden;
+  Object.defineProperty(core, "isCursorHidden", {
+    configurable: true,
+    enumerable: true,
+    get: () => hidden || veiled(),
+    set: (value: boolean) => {
+      hidden = value;
+    },
+  });
+  return {
+    programHidden: () => hidden,
+    restore: () => {
+      Object.defineProperty(core, "isCursorHidden", {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: hidden,
+      });
+    },
+  };
+}
+
+/**
+ * Cursor trails and pulses, the bell's ripple and the cursor's glide (Tern's cursor trail, cursor
+ * pulse, bell ripple and cursor glide), drawn on a canvas over the terminal. It animates only
+ * while an effect or a glide plays.
  */
 export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): TerminalFeature => {
   const { term, hostEl } = ctx;
@@ -363,6 +425,13 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
   let anchorAt = 0;
   /** The shape a program set with DECSCUSR, or null for the user's. */
   let programShape: CursorShape | null = null;
+  /** Glide: xterm.js's cursor state, hidden through `veil` while `veiled`, set up while on. */
+  const core = cursorCoreOf(term);
+  let veil: CursorVeil | null = null;
+  let veiled = false;
+  /** The cell the drawn cursor last rested in, and the glide under way (cell rectangles). */
+  let restCell: Rect | null = null;
+  let glide: { from: Rect; to: Rect; start: number; landed: boolean } | null = null;
 
   const shape = (): CursorShape => programShape ?? ctx.appearance().cursorStyle;
   const still = () => reducedMotion?.matches === true || document.hidden || !hostEl.isConnected;
@@ -382,23 +451,89 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
     return { w, h, x: box.left - host.left, y: box.top - host.top };
   };
 
-  /** The cursor's rectangle in the overlay, as its current shape draws it; null when off screen. */
-  const cursorRect = (): { rect: Rect; cell: { w: number; h: number } } | null => {
+  /** The cursor's cell in the overlay; null when off screen. */
+  const cursorCell = (): Rect | null => {
     const buffer = term.buffer.active;
     const row = buffer.cursorY + buffer.baseY - buffer.viewportY;
     const geo = cellAndOrigin();
     if (!geo || row < 0 || row >= term.rows) return null;
     const col = Math.min(buffer.cursorX, term.cols - 1);
-    const x = geo.x + col * geo.w;
-    const y = geo.y + row * geo.h;
-    const cell = { w: geo.w, h: geo.h };
+    return { x: geo.x + col * geo.w, y: geo.y + row * geo.h, w: geo.w, h: geo.h };
+  };
+
+  /** The cursor's rectangle in the overlay, as its current shape draws it; null when off screen. */
+  const cursorRect = (): { rect: Rect; cell: { w: number; h: number } } | null => {
+    const at = cursorCell();
+    if (!at) return null;
+    const cell = { w: at.w, h: at.h };
     switch (shape()) {
       case "bar":
-        return { rect: { x, y, w: Math.max(2, term.options.cursorWidth ?? 1), h: geo.h }, cell };
+        return { rect: { ...at, w: Math.max(2, term.options.cursorWidth ?? 1) }, cell };
       case "underline":
-        return { rect: { x, y: y + geo.h - 2, w: geo.w, h: 2 }, cell };
+        return { rect: { ...at, y: at.y + at.h - 2, h: 2 }, cell };
       default:
-        return { rect: { x, y, w: geo.w, h: geo.h }, cell };
+        return { rect: at, cell };
+    }
+  };
+
+  /** The shape xterm.js draws the cursor in now: the inactive style while unfocused. */
+  const drawnShape = () =>
+    term.element?.classList.contains("focus") === true
+      ? shape()
+      : (term.options.cursorInactiveStyle ?? "outline");
+
+  /** A glide may hide xterm.js's cursor: it would draw one, and motion is welcome. */
+  const canGlide = () =>
+    veil !== null &&
+    core?.isCursorInitialized === true &&
+    !veil.programHidden() &&
+    drawnShape() !== "none" &&
+    !ctx.replaying() &&
+    !still();
+
+  /** Gives the cursor back to xterm.js, redrawing its row. */
+  const unveil = () => {
+    if (!veiled) return;
+    veiled = false;
+    const buffer = term.buffer.active;
+    const row = buffer.cursorY + buffer.baseY - buffer.viewportY;
+    if (row >= 0 && row < term.rows) term.refresh(row, row);
+  };
+
+  const endGlide = () => {
+    glide = null;
+    unveil();
+  };
+
+  const drawGlide = (into: CanvasRenderingContext2D, now: number) => {
+    if (!glide) return;
+    if (glide.landed) {
+      // xterm.js has drawn its own cursor in the cell by this frame.
+      glide = null;
+      return;
+    }
+    const t = Math.min(1, (now - glide.start) / GLIDE_MS);
+    if (t === 1) {
+      // Landed: this frame still draws it, while xterm.js redraws its own for the next.
+      restCell = glide.to;
+      glide.landed = true;
+      unveil();
+    }
+    const style = drawnShape();
+    if (style === "none") return;
+    const r = cursorShapeRect(
+      style,
+      glideRect(glide.from, glide.to, t),
+      term.options.cursorWidth ?? 1,
+    );
+    const color = term.options.theme?.cursor ?? "#ffffff";
+    if (style === "outline") {
+      into.strokeStyle = color;
+      into.lineWidth = 1;
+      into.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    } else {
+      into.fillStyle = color;
+      into.fillRect(r.x, r.y, r.w, r.h);
     }
   };
 
@@ -440,7 +575,11 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
       effect.draw(g, Math.max(0, elapsed) / effect.duration, Math.max(0, elapsed) / 1000);
       g.restore();
     }
-    if (effects.length > 0) {
+    g.save();
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawGlide(g, now);
+    g.restore();
+    if (effects.length > 0 || glide) {
       frame = requestAnimationFrame(tick);
     } else {
       // Idle: free the backing store until the next effect.
@@ -461,10 +600,31 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
     if (kind !== "off") play(pulseEffect(kind, rect, cell, palette(), performance.now()));
   };
 
+  /** Glides from where the drawn cursor is towards the cell the cursor settled in. */
+  const settleGlide = (now: number) => {
+    if (!veil) return;
+    const to = cursorCell();
+    const from = glide ? glideRect(glide.from, glide.to, (now - glide.start) / GLIDE_MS) : restCell;
+    if (!veiled) {
+      restCell = to;
+      return;
+    }
+    if (!to || !from || (from.x === to.x && from.y === to.y) || !canGlide() || !ensureCanvas()) {
+      restCell = to;
+      endGlide();
+      return;
+    }
+    glide = { from, to, start: now, landed: false };
+    // Draw the first step now: xterm.js paints this frame without its cursor.
+    if (frame) cancelAnimationFrame(frame);
+    tick(now);
+  };
+
   /** Runs once per frame after the cursor moved: compares where it settled with where it was. */
   const settle = () => {
     pendingMove = 0;
     const now = performance.now();
+    settleGlide(now);
     const seen = cursorRect();
     const from = anchor;
     const rested = now - anchorAt;
@@ -485,20 +645,38 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
 
   const enabled = () => {
     const a = ctx.appearance();
-    return a.cursorTrail !== "off" || a.cursorPulse !== "off";
+    return a.cursorTrail !== "off" || a.cursorPulse !== "off" || veil !== null;
+  };
+
+  /** Takes over xterm.js's cursor while glide is on; off, leaves it exactly as it was. */
+  const syncGlide = () => {
+    const on = ctx.appearance().cursorGlide;
+    if (on && !veil && core) {
+      veil = veilCursor(core, () => veiled);
+      restCell = null;
+    } else if (!on && veil) {
+      endGlide();
+      veil.restore();
+      veil = null;
+    }
+  };
+  syncGlide();
+
+  /** Scrolling and resizing move the cursor on screen without it moving: start afresh. */
+  const restart = () => {
+    anchor = null;
+    restCell = null;
+    endGlide();
   };
 
   const disposables = [
     term.onCursorMove(() => {
+      // Hide xterm.js's cursor before it paints the new cell; the glide draws it from there.
+      if (!veiled && canGlide()) veiled = true;
       if (!pendingMove && enabled()) pendingMove = requestAnimationFrame(settle);
     }),
-    // Scrolling and resizing move the cursor on screen without it moving: start afresh.
-    term.onScroll(() => {
-      anchor = null;
-    }),
-    term.onResize(() => {
-      anchor = null;
-    }),
+    term.onScroll(restart),
+    term.onResize(restart),
     term.onBell(() => {
       const a = ctx.appearance();
       if (!a.visualBell || !a.bellRipple || still()) return;
@@ -531,12 +709,16 @@ export const cursorEffects: TerminalFeatureFactory = (ctx: TerminalContext): Ter
 
   return {
     appearanceChanged() {
+      syncGlide();
       if (!enabled()) anchor = null;
     },
     dispose() {
       for (const d of disposables) d.dispose();
       if (frame) cancelAnimationFrame(frame);
       if (pendingMove) cancelAnimationFrame(pendingMove);
+      glide = null;
+      veiled = false;
+      veil?.restore();
       canvas?.remove();
       effects.length = 0;
     },

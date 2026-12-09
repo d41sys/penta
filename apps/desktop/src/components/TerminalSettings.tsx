@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import {
   type AppearanceConfig,
+  type CloseAnimation,
   type ConfirmClose,
   type CursorInactiveStyle,
   type CursorPulse,
@@ -8,14 +9,24 @@ import {
   type CursorTrail,
   clampSetting,
   type LinkClick,
+  type LinkTarget,
+  type NewTabOpens,
+  type NewTerminalFolder,
   normalizeFontFamily,
   normalizeShell,
+  normalizeStartFolder,
   type OptionAsMeta,
+  type PaneFocusEdge,
+  type PaneHeaders,
   PENTA_PALETTE,
   type Permission,
   type PointerShape,
+  parseNotificationFilters,
   type ScrollbarMode,
+  type SplitPlacement,
+  type TabsPosition,
   TERM_LIMITS,
+  type TermRenderer,
   type UiLocale,
 } from "../lib/appearance";
 import { tr } from "../lib/i18n";
@@ -238,6 +249,46 @@ function TextField({
   );
 }
 
+/** A list typed one item per line, parsed and saved when the field loses focus. */
+function LinesField({
+  name,
+  value,
+  placeholder,
+  parse,
+  onChange,
+}: {
+  name: string;
+  value: string[];
+  placeholder: string;
+  parse: (lines: string[]) => string[];
+  onChange: (next: string[]) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    setDraft(null);
+    const next = parse(draft.split("\n"));
+    if (next.join("\n") !== value.join("\n")) onChange(next);
+  };
+  return (
+    <textarea
+      aria-label={name}
+      className="wb-input mono"
+      rows={3}
+      spellCheck={false}
+      autoCapitalize="off"
+      autoCorrect="off"
+      placeholder={placeholder}
+      value={draft ?? value.join("\n")}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") setDraft(null);
+      }}
+    />
+  );
+}
+
 let monoFonts: Promise<string[]> | null = null;
 
 /** Installed monospaced families as a `<datalist>` (empty outside Penta.app); listed once. */
@@ -299,6 +350,56 @@ const CONFIRM_CLOSE: Array<Choice<ConfirmClose>> = [
   { value: "never", label: "Never" },
   { value: "running", label: "Running programs" },
   { value: "always", label: "Always" },
+];
+
+const NEW_TERMINAL_FOLDERS: Array<Choice<NewTerminalFolder>> = [
+  { value: "focused", label: "Focused terminal's" },
+  { value: "workspace", label: "Workspace" },
+  { value: "custom", label: "Custom" },
+];
+
+const NEW_TAB_OPENS: Array<Choice<NewTabOpens>> = [
+  { value: "shell", label: "Shell" },
+  { value: "chooser", label: "Block chooser" },
+];
+
+const SPLIT_PLACEMENTS: Array<Choice<SplitPlacement>> = [
+  { value: "room", label: "Where there's room" },
+  { value: "right", label: "Right" },
+  { value: "below", label: "Below" },
+];
+
+const PANE_FOCUS_EDGES: Array<Choice<PaneFocusEdge>> = [
+  { value: "stay", label: "Stay" },
+  { value: "next-tab", label: "Next tab" },
+  { value: "wrap", label: "Wrap" },
+];
+
+const LINK_TARGETS: Array<Choice<LinkTarget>> = [
+  { value: "system", label: "System browser" },
+  { value: "testing-browser", label: "Testing browser" },
+];
+
+const TABS_POSITIONS: Array<Choice<TabsPosition>> = [
+  { value: "top", label: "Top" },
+  { value: "side", label: "Side" },
+];
+
+const PANE_HEADERS: Array<Choice<PaneHeaders>> = [
+  { value: "always", label: "Always" },
+  { value: "splits", label: "In splits" },
+  { value: "never", label: "Never" },
+];
+
+const CLOSE_ANIMATIONS: Array<Choice<CloseAnimation>> = [
+  { value: "crt", label: "CRT off" },
+  { value: "fade", label: "Fade" },
+  { value: "none", label: "None" },
+];
+
+const RENDERERS: Array<Choice<TermRenderer>> = [
+  { value: "dom", label: "DOM" },
+  { value: "webgl", label: "WebGL" },
 ];
 
 /** Penta's interface size when `uiFontSize` is null. */
@@ -403,12 +504,35 @@ export function TerminalSettings({
       </div>
       <TerminalPreview />
       <div className="pro-card">
-        <Row label="Palette" hint="Penta's colours, or one of omp's built-in terminal palettes.">
-          <ProSelect
-            ariaLabel="Terminal palette"
-            value={a.termPalette}
-            options={PALETTES}
-            onChange={(termPalette) => set("termPalette", termPalette)}
+        <Row
+          label="Palette"
+          hint="Penta's colours, or one of omp's built-in terminal palettes, for the dark and the light appearance."
+        >
+          <div className="pro-row-control">
+            <span className="pro-row-hint">Dark</span>
+            <ProSelect
+              ariaLabel="Terminal palette, dark appearance"
+              value={a.termPaletteDark}
+              options={PALETTES}
+              onChange={(termPaletteDark) => set("termPaletteDark", termPaletteDark)}
+            />
+            <span className="pro-row-hint">Light</span>
+            <ProSelect
+              ariaLabel="Terminal palette, light appearance"
+              value={a.termPaletteLight}
+              options={PALETTES}
+              onChange={(termPaletteLight) => set("termPaletteLight", termPaletteLight)}
+            />
+          </div>
+        </Row>
+        <Row
+          label="Renderer"
+          hint="What draws terminals. WebGL is faster with heavy output and falls back to the DOM if it fails; Thicken text has no effect under it."
+        >
+          <Seg
+            value={a.termRenderer}
+            options={RENDERERS}
+            onChange={(termRenderer) => set("termRenderer", termRenderer)}
           />
         </Row>
         <TerminalFontSetting
@@ -520,14 +644,27 @@ export function TerminalSettings({
             onChange={(termLetterSpacing) => set("termLetterSpacing", termLetterSpacing)}
           />
         </Row>
-        <Row label="Padding" hint="Space between the text and the pane edge.">
-          <Stepper
-            name="terminal padding"
-            value={a.termPadding}
-            limit={TERM_LIMITS.padding}
-            format={px}
-            onChange={(termPadding) => set("termPadding", termPadding)}
-          />
+        <Row
+          label="Padding"
+          hint="Space between the text and the pane's sides, and its top and bottom."
+        >
+          <div className="pro-row-control">
+            <Stepper
+              name="horizontal terminal padding"
+              value={a.termPaddingX}
+              limit={TERM_LIMITS.padding}
+              format={px}
+              onChange={(termPaddingX) => set("termPaddingX", termPaddingX)}
+            />
+            <span className="pro-row-hint">Vertical</span>
+            <Stepper
+              name="vertical terminal padding"
+              value={a.termPaddingY}
+              limit={TERM_LIMITS.padding}
+              format={px}
+              onChange={(termPaddingY) => set("termPaddingY", termPaddingY)}
+            />
+          </div>
         </Row>
         <Row
           label="Minimum contrast"
@@ -583,6 +720,13 @@ export function TerminalSettings({
             onChange={(cursorInactiveStyle) => set("cursorInactiveStyle", cursorInactiveStyle)}
           />
         </Row>
+        <Row label="Cursor glide" hint="The cursor glides to its new place instead of jumping.">
+          <RuneSwitch
+            checked={a.cursorGlide}
+            ariaLabel="Cursor glide"
+            onToggle={() => set("cursorGlide", !a.cursorGlide)}
+          />
+        </Row>
         <Row label="Pointer" hint="The mouse pointer over terminals.">
           <Seg
             value={a.pointerShape}
@@ -620,6 +764,16 @@ export function TerminalSettings({
             value={a.scrollbar}
             options={SCROLLBARS}
             onChange={(scrollbar) => set("scrollbar", scrollbar)}
+          />
+        </Row>
+        <Row
+          label="Overscroll"
+          hint="Scrolling rubber-bands past the top and bottom of the history; off, it stops dead there."
+        >
+          <RuneSwitch
+            checked={a.overscroll}
+            ariaLabel="Overscroll"
+            onToggle={() => set("overscroll", !a.overscroll)}
           />
         </Row>
         <Row
@@ -729,6 +883,23 @@ export function TerminalSettings({
             onToggle={() => set("programNotifications", !a.programNotifications)}
           />
         </Row>
+        <div className="pro-row pro-row-stack">
+          <div className="pro-row-meta">
+            <span className="pro-row-label">Notification filters</span>
+            <span className="pro-row-hint">
+              Program notifications any rule matches are dropped. One rule per line: all,
+              title:text, body:text, or text the title or the body contains. Case is ignored, and *
+              stands for any run of characters.
+            </span>
+          </div>
+          <LinesField
+            name="Notification filters"
+            value={a.notificationFilters}
+            placeholder={"title:build finished\nbody:tests*passed"}
+            parse={parseNotificationFilters}
+            onChange={(notificationFilters) => set("notificationFilters", notificationFilters)}
+          />
+        </div>
         <Row
           label="Fold output longer than"
           hint="A finished command's longer output folds to its first and last lines. 0 never folds and keeps every line. Applies to open terminals."
@@ -799,6 +970,58 @@ export function GeneralSettings({
           />
         </Row>
         <Row
+          label="New terminals start in"
+          hint={
+            a.newTerminalFolder === "custom"
+              ? "This folder, for new tabs and splits; ~ is your home. A missing folder starts in the workspace's."
+              : "The folder new tabs and splits start in. The focused terminal's needs shell integration to know it; otherwise the workspace's."
+          }
+        >
+          <div className="pro-row-control">
+            <Seg
+              value={a.newTerminalFolder}
+              options={NEW_TERMINAL_FOLDERS}
+              onChange={(newTerminalFolder) => set("newTerminalFolder", newTerminalFolder)}
+            />
+            {a.newTerminalFolder === "custom" && (
+              <TextField
+                name="Start folder"
+                value={a.startFolder}
+                placeholder="~/projects"
+                normalize={normalizeStartFolder}
+                onChange={(startFolder) => set("startFolder", startFolder)}
+              />
+            )}
+          </div>
+        </Row>
+        <Row label="⌘T opens" hint="A new tab with a shell, or the chooser of every block.">
+          <Seg
+            value={a.newTabOpens}
+            options={NEW_TAB_OPENS}
+            onChange={(newTabOpens) => set("newTabOpens", newTabOpens)}
+          />
+        </Row>
+        <Row
+          label="⌘D splits"
+          hint="Where the new pane goes: along the focused pane's longer side, or always right or below. ⌘⇧D splits the other way."
+        >
+          <Seg
+            value={a.splitPlacement}
+            options={SPLIT_PLACEMENTS}
+            onChange={(splitPlacement) => set("splitPlacement", splitPlacement)}
+          />
+        </Row>
+        <Row
+          label="At the edge of a tab"
+          hint="What moving focus past the last pane (⌘⌥ arrows) does: stay, go on to the next tab, or wrap to the other side."
+        >
+          <Seg
+            value={a.paneFocusEdge}
+            options={PANE_FOCUS_EDGES}
+            onChange={(paneFocusEdge) => set("paneFocusEdge", paneFocusEdge)}
+          />
+        </Row>
+        <Row
           label="Open links with"
           hint="Which click opens a link in terminal output; ⌘-click always does."
         >
@@ -806,6 +1029,16 @@ export function GeneralSettings({
             value={a.linkClick}
             options={LINK_CLICKS}
             onChange={(linkClick) => set("linkClick", linkClick)}
+          />
+        </Row>
+        <Row
+          label="Open web links in"
+          hint="The system browser, or Penta's testing browser, whose traffic goes through the proxy."
+        >
+          <Seg
+            value={a.linkTarget}
+            options={LINK_TARGETS}
+            onChange={(linkTarget) => set("linkTarget", linkTarget)}
           />
         </Row>
         <Row label="Copy on select" hint="Finishing a selection puts it on the clipboard.">
@@ -939,6 +1172,82 @@ export function EffectRows({ appearance: a, onChange }: SectionProps) {
           limit={TERM_LIMITS.unfocusedDim}
           format={percent}
           onChange={(unfocusedDim) => set("unfocusedDim", unfocusedDim)}
+        />
+      </Row>
+    </>
+  );
+}
+
+/** Appearance rows: where the tabs sit, how tabs and panes move, and terminal pane headers. */
+export function TabsAndPanesRows({ appearance: a, onChange }: SectionProps) {
+  const set = <K extends keyof AppearanceConfig>(key: K, value: AppearanceConfig[K]) =>
+    onChange({ ...a, [key]: value });
+  return (
+    <>
+      <Row
+        label="Tabs"
+        hint={
+          a.tabsPosition === "side"
+            ? "In a column at the window's left. Auto-hide tucks it into the edge until the pointer rests there."
+            : "Along the top of the window, or in a column at its left."
+        }
+      >
+        <div className="pro-row-control">
+          <Seg
+            value={a.tabsPosition}
+            options={TABS_POSITIONS}
+            onChange={(tabsPosition) => set("tabsPosition", tabsPosition)}
+          />
+          {a.tabsPosition === "side" && (
+            <>
+              <span className="pro-row-hint">Auto-hide</span>
+              <RuneSwitch
+                checked={a.tabsAutohide}
+                ariaLabel="Auto-hide side tabs"
+                onToggle={() => set("tabsAutohide", !a.tabsAutohide)}
+              />
+            </>
+          )}
+        </div>
+      </Row>
+      <Row
+        label="Scroll over tabs to switch"
+        hint="A wheel or trackpad scroll over the tabs selects the next or previous one."
+      >
+        <RuneSwitch
+          checked={a.wheelTabs}
+          ariaLabel="Scroll over tabs to switch"
+          onToggle={() => set("wheelTabs", !a.wheelTabs)}
+        />
+      </Row>
+      <Row
+        label="Slide between tabs"
+        hint="Switching tabs slides like a carousel; off, tabs swap at once."
+      >
+        <RuneSwitch
+          checked={a.tabSlide}
+          ariaLabel="Slide between tabs"
+          onToggle={() => set("tabSlide", !a.tabSlide)}
+        />
+      </Row>
+      <Row
+        label="Closing a pane"
+        hint="How a closing terminal leaves: switched off like a CRT, a short fade, or at once."
+      >
+        <Seg
+          value={a.closeAnimation}
+          options={CLOSE_ANIMATIONS}
+          onChange={(closeAnimation) => set("closeAnimation", closeAnimation)}
+        />
+      </Row>
+      <Row
+        label="Terminal pane headers"
+        hint="A header with the title, folder and git branch: always, only when a tab is split, or never."
+      >
+        <Seg
+          value={a.paneHeaders}
+          options={PANE_HEADERS}
+          onChange={(paneHeaders) => set("paneHeaders", paneHeaders)}
         />
       </Row>
     </>

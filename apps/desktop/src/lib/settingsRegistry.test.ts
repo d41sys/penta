@@ -60,7 +60,7 @@ describe("searchSettings", () => {
   });
 
   it("finds settings by keyword when the label does not mention the word", () => {
-    expect(ids(searchSettings("dark"))).toEqual(["theme"]);
+    expect(ids(searchSettings("dark"))).toEqual(["theme", "terminal-palette"]);
     expect(ids(searchSettings("token")).slice(0, 1)).toEqual(["vault"]);
   });
 

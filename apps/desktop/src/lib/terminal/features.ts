@@ -5,6 +5,7 @@ import { nativeCompletion } from "./completion";
 import { cursorEffects } from "./cursorEffects";
 import { attachOutputFold } from "./fold";
 import { ioFeature } from "./ioFeature";
+import { overscroll } from "./overscroll";
 import { nativePromptFeature } from "./prompt/feature";
 import type { ShellIntegration } from "./shellIntegration";
 
@@ -48,4 +49,5 @@ export const TERMINAL_FEATURES: readonly TerminalFeatureFactory[] = [
   nativeCompletion,
   nativePromptFeature,
   cursorEffects,
+  overscroll,
 ];

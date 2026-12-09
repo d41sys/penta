@@ -2,6 +2,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import type { IDisposable } from "@xterm/xterm";
 import { askInApp } from "../ask";
 import { openExternal, safeHref } from "../externalLinks";
+import { invokeNative } from "../ipc";
 import { notify } from "../notify";
 import type { TerminalContext, TerminalFeature } from "./features";
 import {
@@ -17,6 +18,7 @@ import {
   RateLimiter,
   sanitizeControls,
 } from "./io";
+import { compileNotificationFilters, type NotificationFilter } from "./notificationFilters";
 
 /** How much of a paste or a program's copy an ask shows. */
 const PREVIEW_CHARS = 2000;
@@ -40,8 +42,9 @@ function preview(text: string): string {
 
 /**
  * A terminal's input and output permissions: pastes checked and rewritten per the paste settings,
- * links opened per `linkClick` and `hyperlinks`, programs' clipboard writes (OSC 52) per
- * `clipboardWrite`, and their notifications (OSC 9, 99, 777) as rate-limited toasts.
+ * links opened per `linkClick`, `hyperlinks` and `linkTarget`, programs' clipboard writes (OSC 52)
+ * per `clipboardWrite`, and their notifications (OSC 9, 99, 777) as rate-limited toasts unless a
+ * `notificationFilters` rule drops them.
  */
 export function ioFeature(ctx: TerminalContext): TerminalFeature {
   const { term, hostEl } = ctx;
@@ -90,9 +93,24 @@ export function ioFeature(ctx: TerminalContext): TerminalFeature {
   const clickOpens = (event: MouseEvent) =>
     event.metaKey ||
     (ctx.appearance().linkClick === "click" && term.modes.mouseTrackingMode === "none");
+  // Web pages may open in the testing browser, through Penta's proxy; anything else (mail links,
+  // or outside Penta.app) opens the system's way.
+  const openLink = (href: string) => {
+    if (ctx.appearance().linkTarget !== "testing-browser" || !/^https?:\/\//i.test(href)) {
+      openExternal(href);
+      return;
+    }
+    invokeNative("open_testing_browser", { startUrl: href }).then(
+      (launch) => {
+        if (launch === null) openExternal(href);
+      },
+      (err: unknown) => notify(String(err), "error"),
+    );
+  };
   const webLinks = new WebLinksAddon((event, uri) => {
     if (clickOpens(event)) {
-      openExternal(uri);
+      const href = safeHref(uri);
+      if (href) openLink(href);
     }
   });
   term.loadAddon(webLinks);
@@ -104,7 +122,7 @@ export function ioFeature(ctx: TerminalContext): TerminalFeature {
         return;
       }
       if (ctx.appearance().hyperlinks === "allow") {
-        openExternal(href);
+        openLink(href);
         return;
       }
       void askInApp(hostEl, {
@@ -113,7 +131,7 @@ export function ioFeature(ctx: TerminalContext): TerminalFeature {
         confirmLabel: "Open",
         signal: closed.signal,
       }).then((open) => {
-        if (open) openExternal(href);
+        if (open) openLink(href);
       });
     },
     // An OSC 8 link's text need not say where it goes: hovering shows the address.
@@ -143,8 +161,19 @@ export function ioFeature(ctx: TerminalContext): TerminalFeature {
 
   const notifications = new RateLimiter(NOTIFY_BURST, NOTIFY_REFILL_MS, Date.now());
   const kitty = new KittyNotifications();
+  // Recompiled only when the rules change, so a settings edit applies to the next notification.
+  let filterRules: readonly string[] | null = null;
+  let filtered: NotificationFilter = () => false;
   const show = (note: ProgramNotification | null) => {
-    if (note && ctx.appearance().programNotifications && notifications.take(Date.now())) {
+    if (!note || !ctx.appearance().programNotifications) {
+      return;
+    }
+    const rules = ctx.appearance().notificationFilters;
+    if (rules !== filterRules) {
+      filterRules = rules;
+      filtered = compileNotificationFilters(rules);
+    }
+    if (!filtered(note) && notifications.take(Date.now())) {
       notify(note.title && note.body ? `${note.title}: ${note.body}` : note.title || note.body);
     }
   };

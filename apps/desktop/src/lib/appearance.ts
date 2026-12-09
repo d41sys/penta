@@ -36,6 +36,28 @@ export type LinkClick = "click" | "cmd-click";
 export type Permission = "allow" | "ask" | "never";
 /** When closing a terminal asks first. */
 export type ConfirmClose = "never" | "running" | "always";
+/** Which folder a new terminal starts in (Tern's `new_tabs` + `start_folder`). */
+export type NewTerminalFolder = "focused" | "workspace" | "custom";
+/** What ⌘T opens (Tern's `new_blocks`): a shell, or the block chooser. */
+export type NewTabOpens = "shell" | "chooser";
+/**
+ * Where ⌘D puts the new pane (Tern's `new_splits`): along the focused pane's longer side, or
+ * always right of it, or always below it. ⌘⇧D splits the other way; the toolbar's Split right
+ * and Split down buttons stay explicit.
+ */
+export type SplitPlacement = "room" | "right" | "below";
+/** What moving pane focus past the tab's edge does (Tern's `focus_edge`). */
+export type PaneFocusEdge = "stay" | "next-tab" | "wrap";
+/** When terminal panes wear a header (Tern's `pane_headers`). */
+export type PaneHeaders = "always" | "splits" | "never";
+/** How a closing terminal pane leaves (Tern's `crt_power_off`; off there is a short fade). */
+export type CloseAnimation = "crt" | "fade" | "none";
+/** Where the tab list sits (Tern's `tabs`). */
+export type TabsPosition = "top" | "side";
+/** Where web links in terminal output open (Tern's `link_target`). */
+export type LinkTarget = "system" | "testing-browser";
+/** What draws terminals (Tern's `renderer`): the DOM, or WebGL with a fallback to the DOM. */
+export type TermRenderer = "dom" | "webgl";
 
 export const LOADER_STYLES: Array<{ value: LoaderStyle; label: string }> = [
   { value: "orbit", label: "Orbit 3D" },
@@ -72,6 +94,9 @@ export const TERM_LIMITS = {
   foldOutputLines: { min: 0, max: 100000, step: 50 },
 } as const;
 
+/** At most this many notification filter rules, each at most this many characters. */
+const NOTIFICATION_FILTER_LIMITS = { rules: 50, length: 200 } as const;
+
 export interface AppearanceConfig {
   theme: ThemePreference;
   accent: AccentPresetId;
@@ -87,11 +112,15 @@ export interface AppearanceConfig {
   termLineHeight: number;
   /** Pixels added to every cell's width. */
   termLetterSpacing: number;
-  /** Space between the grid and the pane edge, in pixels. */
-  termPadding: number;
+  /** Space between the grid and the pane's left and right edges, in pixels (Tern's `padding_x`). */
+  termPaddingX: number;
+  /** Space between the grid and the pane's top and bottom edges, in pixels (Tern's `padding_y`). */
+  termPaddingY: number;
   termScrollback: number;
-  /** `penta`, or one of omp's built-in palette names. */
-  termPalette: string;
+  /** The palette under the dark appearance: `penta`, or one of omp's built-in palette names. */
+  termPaletteDark: string;
+  /** The palette under the light appearance, named as `termPaletteDark` is. */
+  termPaletteLight: string;
   /** Contrast xterm.js keeps between text and its background, 1 (off) to 21. */
   termMinContrast: number;
   termBoldAsBright: boolean;
@@ -174,6 +203,34 @@ export interface AppearanceConfig {
   globalHotkey: string;
   /** Keyboard shortcuts over the defaults: command id → chords; an empty list unbinds. */
   keybindings: Keybindings;
+  /** Which folder new terminals (tabs and splits) start in; `startFolder` names the custom one. */
+  newTerminalFolder: NewTerminalFolder;
+  /** The custom start folder as typed (`~` is home); used when `newTerminalFolder` is custom. */
+  startFolder: string;
+  newTabOpens: NewTabOpens;
+  splitPlacement: SplitPlacement;
+  paneFocusEdge: PaneFocusEdge;
+  paneHeaders: PaneHeaders;
+  /** Switching tabs slides the stage like a carousel; off, tabs swap at once (Tern's `tab_slide`). */
+  tabSlide: boolean;
+  closeAnimation: CloseAnimation;
+  /** A wheel or trackpad scroll over the tab list switches tabs (Tern's `wheel_tabs`). */
+  wheelTabs: boolean;
+  tabsPosition: TabsPosition;
+  /** Side tabs hide to a strip at the window's left edge and slide out on hover (Tern's `tabs_autohide`). */
+  tabsAutohide: boolean;
+  linkTarget: LinkTarget;
+  /**
+   * Program notifications any rule matches are dropped (kitty's `filter_notification`, with text
+   * instead of regexes): `all`, or `title:<text>`, `body:<text>`, or a bare `<text>` the title or
+   * the body contains; case-insensitive, `*` stands for any run of characters.
+   */
+  notificationFilters: string[];
+  /** The cursor glides to its new cell instead of jumping (Tern's cursor glide). */
+  cursorGlide: boolean;
+  /** Terminal scrolling rubber-bands past the top and bottom (Tern's `overscroll`). */
+  overscroll: boolean;
+  termRenderer: TermRenderer;
 }
 
 export interface AccentPreset {
@@ -204,9 +261,11 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   termFontWeightBold: 700,
   termLineHeight: 1.38,
   termLetterSpacing: 0,
-  termPadding: 10,
+  termPaddingX: 10,
+  termPaddingY: 10,
   termScrollback: 10000,
-  termPalette: PENTA_PALETTE,
+  termPaletteDark: PENTA_PALETTE,
+  termPaletteLight: PENTA_PALETTE,
   termMinContrast: 1,
   termBoldAsBright: true,
   cursorStyle: "block",
@@ -257,6 +316,22 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   nativeCompletion: false,
   globalHotkey: "",
   keybindings: {},
+  newTerminalFolder: "focused",
+  startFolder: "",
+  newTabOpens: "shell",
+  splitPlacement: "right",
+  paneFocusEdge: "stay",
+  paneHeaders: "never",
+  tabSlide: true,
+  closeAnimation: "fade",
+  wheelTabs: false,
+  tabsPosition: "top",
+  tabsAutohide: false,
+  linkTarget: "system",
+  notificationFilters: [],
+  cursorGlide: false,
+  overscroll: false,
+  termRenderer: "dom",
 };
 
 const STORAGE_KEY = "penta-appearance-v1";
@@ -348,9 +423,20 @@ export function parseAppearance(raw: unknown): AppearanceConfig | null {
     termFontWeightBold: clampSetting(cfg.termFontWeightBold, L.fontWeight, d.termFontWeightBold),
     termLineHeight: clampSetting(cfg.termLineHeight, L.lineHeight, d.termLineHeight),
     termLetterSpacing: clampSetting(cfg.termLetterSpacing, L.letterSpacing, d.termLetterSpacing),
-    termPadding: clampSetting(cfg.termPadding, L.padding, d.termPadding),
+    // Before the split into two, one `termPadding` and one `termPalette` served both.
+    termPaddingX: clampSetting(cfg.termPaddingX ?? cfg.termPadding, L.padding, d.termPaddingX),
+    termPaddingY: clampSetting(cfg.termPaddingY ?? cfg.termPadding, L.padding, d.termPaddingY),
     termScrollback: clampSetting(cfg.termScrollback, L.scrollback, d.termScrollback),
-    termPalette: oneOf(cfg.termPalette, [PENTA_PALETTE, ...OMP_THEME_NAMES], d.termPalette),
+    termPaletteDark: oneOf(
+      cfg.termPaletteDark ?? cfg.termPalette,
+      [PENTA_PALETTE, ...OMP_THEME_NAMES],
+      d.termPaletteDark,
+    ),
+    termPaletteLight: oneOf(
+      cfg.termPaletteLight ?? cfg.termPalette,
+      [PENTA_PALETTE, ...OMP_THEME_NAMES],
+      d.termPaletteLight,
+    ),
     termMinContrast: clampSetting(cfg.termMinContrast, L.minContrast, d.termMinContrast),
     termBoldAsBright: flag(cfg.termBoldAsBright, d.termBoldAsBright),
     cursorStyle: oneOf(cfg.cursorStyle, ["block", "bar", "underline"], d.cursorStyle),
@@ -431,7 +517,51 @@ export function parseAppearance(raw: unknown): AppearanceConfig | null {
     nativeCompletion: flag(cfg.nativeCompletion, d.nativeCompletion),
     globalHotkey: typeof cfg.globalHotkey === "string" ? cfg.globalHotkey.trim().slice(0, 64) : "",
     keybindings: parseKeybindings(cfg.keybindings),
+    newTerminalFolder: oneOf(
+      cfg.newTerminalFolder,
+      ["focused", "workspace", "custom"],
+      d.newTerminalFolder,
+    ),
+    startFolder: typeof cfg.startFolder === "string" ? normalizeStartFolder(cfg.startFolder) : "",
+    newTabOpens: oneOf(cfg.newTabOpens, ["shell", "chooser"], d.newTabOpens),
+    splitPlacement: oneOf(cfg.splitPlacement, ["room", "right", "below"], d.splitPlacement),
+    paneFocusEdge: oneOf(cfg.paneFocusEdge, ["stay", "next-tab", "wrap"], d.paneFocusEdge),
+    paneHeaders: oneOf(cfg.paneHeaders, ["always", "splits", "never"], d.paneHeaders),
+    tabSlide: flag(cfg.tabSlide, d.tabSlide),
+    closeAnimation: oneOf(cfg.closeAnimation, ["crt", "fade", "none"], d.closeAnimation),
+    wheelTabs: flag(cfg.wheelTabs, d.wheelTabs),
+    tabsPosition: oneOf(cfg.tabsPosition, ["top", "side"], d.tabsPosition),
+    tabsAutohide: flag(cfg.tabsAutohide, d.tabsAutohide),
+    linkTarget: oneOf(cfg.linkTarget, ["system", "testing-browser"], d.linkTarget),
+    notificationFilters: parseNotificationFilters(cfg.notificationFilters),
+    cursorGlide: flag(cfg.cursorGlide, d.cursorGlide),
+    overscroll: flag(cfg.overscroll, d.overscroll),
+    termRenderer: oneOf(cfg.termRenderer, ["dom", "webgl"], d.termRenderer),
   };
+}
+
+/** A folder path as typed: no control characters, trimmed, at most 1024 characters. */
+export function normalizeStartFolder(raw: string): string {
+  return raw
+    .replace(/\p{Cc}/gu, "")
+    .trim()
+    .slice(0, 1024);
+}
+
+/** Notification filter rules: trimmed, non-empty, control characters dropped, within the limits. */
+export function parseNotificationFilters(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const rules: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const rule = item
+      .replace(/\p{Cc}/gu, "")
+      .trim()
+      .slice(0, NOTIFICATION_FILTER_LIMITS.length);
+    if (rule) rules.push(rule);
+    if (rules.length === NOTIFICATION_FILTER_LIMITS.rules) break;
+  }
+  return rules;
 }
 
 /** A shell command line as typed: no control characters, at most 512 characters. */

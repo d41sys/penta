@@ -109,6 +109,16 @@ describe("defaults", () => {
     expect(keymap.commandFor("?")).toBe("shortcuts.toggle");
   });
 
+  it("moves focus between panes with ⌘⌥ and the arrows", () => {
+    const press = (arrow: string) =>
+      eventChord(key({ key: arrow, code: arrow, metaKey: true, altKey: true }), true);
+    expect(keymap.commandFor(press("ArrowLeft") ?? "")).toBe("pane.focus.left");
+    expect(keymap.commandFor(press("ArrowRight") ?? "")).toBe("pane.focus.right");
+    expect(keymap.commandFor(press("ArrowUp") ?? "")).toBe("pane.focus.up");
+    expect(keymap.commandFor(press("ArrowDown") ?? "")).toBe("pane.focus.down");
+    expect(keymap.label("pane.focus.left")).toBe("⌘⌥←");
+  });
+
   it("has no conflicts and no command changed", () => {
     expect(keymapConflicts({}, true)).toEqual([]);
     expect(KEY_COMMANDS.filter((c) => isCommandChanged({}, c.id, true))).toEqual([]);

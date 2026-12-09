@@ -264,6 +264,8 @@ export interface PtySpawnOptions {
   nativeCompletion: boolean;
   promptBlankLine: boolean;
   promptCollapse: boolean;
+  /** The folder the terminal starts in as typed (`~` is home); null uses the workspace folder. */
+  cwd: string | null;
 }
 
 export interface WorkspaceCatalog {

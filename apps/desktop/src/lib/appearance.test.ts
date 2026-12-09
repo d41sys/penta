@@ -17,7 +17,8 @@ describe("parseAppearance", () => {
       termFontWeightBold: 649,
       termLineHeight: 0.5,
       termLetterSpacing: 0.3,
-      termPadding: 41,
+      termPaddingX: 41,
+      termPaddingY: -3,
       termScrollback: 250000,
       termMinContrast: 4.4,
       cursorWidth: 0,
@@ -29,7 +30,8 @@ describe("parseAppearance", () => {
       termFontWeightBold: 600,
       termLineHeight: 1,
       termLetterSpacing: 0.5,
-      termPadding: 40,
+      termPaddingX: 40,
+      termPaddingY: 0,
       termScrollback: 100000,
       termMinContrast: 4.5,
       cursorWidth: 1,
@@ -47,7 +49,7 @@ describe("parseAppearance", () => {
   it("defaults unknown enum values and non-boolean flags field by field", () => {
     const cfg = parseAppearance({
       theme: "sepia",
-      termPalette: "not-a-palette",
+      termPaletteDark: "not-a-palette",
       cursorInactiveStyle: "blink",
       optionAsMeta: "LEFT",
       scrollbar: "auto",
@@ -56,17 +58,39 @@ describe("parseAppearance", () => {
     });
     expect(cfg).toMatchObject({
       theme: DEFAULT_APPEARANCE.theme,
-      termPalette: DEFAULT_APPEARANCE.termPalette,
+      termPaletteDark: DEFAULT_APPEARANCE.termPaletteDark,
       cursorInactiveStyle: DEFAULT_APPEARANCE.cursorInactiveStyle,
       optionAsMeta: DEFAULT_APPEARANCE.optionAsMeta,
       scrollbar: DEFAULT_APPEARANCE.scrollbar,
       copyOnSelect: DEFAULT_APPEARANCE.copyOnSelect,
       termBoldAsBright: false,
     });
-    expect(parseAppearance({ theme: "system", termPalette: "dark-nord" })).toMatchObject({
+    expect(parseAppearance({ theme: "system", termPaletteLight: "dark-nord" })).toMatchObject({
       theme: "system",
-      termPalette: "dark-nord",
+      termPaletteLight: "dark-nord",
     });
+  });
+
+  it("reads the single padding and palette saved before the split into both fields", () => {
+    expect(parseAppearance({ termPadding: 14, termPalette: "dark-nord" })).toMatchObject({
+      termPaddingX: 14,
+      termPaddingY: 14,
+      termPaletteDark: "dark-nord",
+      termPaletteLight: "dark-nord",
+    });
+    expect(
+      parseAppearance({ termPadding: 14, termPaddingY: 4, termPalette: "dark-nord" }),
+    ).toMatchObject({ termPaddingX: 14, termPaddingY: 4 });
+  });
+
+  it("keeps notification filter rules trimmed, non-empty and within the limits", () => {
+    const many = Array.from({ length: 80 }, (_, i) => `rule ${i}`);
+    const rules = parseAppearance({
+      notificationFilters: ["  title:build ", "", 7, "x".repeat(500), ...many],
+    })?.notificationFilters;
+    expect(rules?.slice(0, 2)).toEqual(["title:build", "x".repeat(200)]);
+    expect(rules).toHaveLength(50);
+    expect(parseAppearance({ notificationFilters: "all" })?.notificationFilters).toEqual([]);
   });
 
   it("parses program settings on their own, keeping valid fields of a partial object", () => {

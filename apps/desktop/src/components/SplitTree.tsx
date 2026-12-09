@@ -1,11 +1,15 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { PaneHeaders } from "../lib/appearance";
 import type { LeafPane, PaneKind, SplitNode } from "../lib/types";
 import { CloseIcon, PANE_ICONS } from "./PentaIcons";
+import { TerminalPaneHeader } from "./TerminalPaneHeader";
 
 interface Props {
   node: SplitNode;
   leafCount: number;
   focusedPaneId: string;
+  /** When terminal panes wear a header (Settings → Pane headers). */
+  paneHeaders: PaneHeaders;
   onFocusPane: (paneId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
   onClosePane: (paneId: string) => void;
@@ -25,6 +29,7 @@ export function SplitTree({
   node,
   leafCount,
   focusedPaneId,
+  paneHeaders,
   onFocusPane,
   onResizeSplit,
   onClosePane,
@@ -64,10 +69,14 @@ export function SplitTree({
     const { pane } = node;
     const focused = pane.id === focusedPaneId;
     const isTerminal = pane.kind === "terminal";
+    const terminalHeader =
+      isTerminal && (paneHeaders === "always" || (paneHeaders === "splits" && leafCount > 1));
 
     return (
       <section
         aria-label={pane.title}
+        data-pane-id={pane.id}
+        tabIndex={-1}
         className={`tern-tile ${isTerminal ? "tern-tile-term" : "tern-has-pane-bar"} ${focused ? "focused" : ""}`}
         onMouseDown={() => onFocusPane(pane.id)}
         onContextMenu={(e) => {
@@ -75,7 +84,15 @@ export function SplitTree({
           onContextMenuPane?.(pane, e);
         }}
       >
-        {/* Terminal tiles stay 100% pure and headerless; non-terminal blocks get a compact header */}
+        {/* Terminal tiles wear a header only as Pane headers says; other blocks always have one */}
+        {terminalHeader && (
+          <TerminalPaneHeader
+            sessionId={pane.id}
+            title={pane.title}
+            closable={leafCount > 1}
+            onClose={() => onClosePane(pane.id)}
+          />
+        )}
         {!isTerminal && (
           <div className="tern-pane-bar">
             <span className="tern-pane-title">
@@ -117,9 +134,11 @@ export function SplitTree({
         style={isHorizontal ? { width: `${pct}%` } : { height: `${pct}%` }}
       >
         <SplitTree
+          key={nodeKey(node.first)}
           node={node.first}
           leafCount={leafCount}
           focusedPaneId={focusedPaneId}
+          paneHeaders={paneHeaders}
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
           onClosePane={onClosePane}
@@ -152,9 +171,11 @@ export function SplitTree({
 
       <div className="tern-split-branch flex-rest">
         <SplitTree
+          key={nodeKey(node.second)}
           node={node.second}
           leafCount={leafCount}
           focusedPaneId={focusedPaneId}
+          paneHeaders={paneHeaders}
           onFocusPane={onFocusPane}
           onResizeSplit={onResizeSplit}
           onClosePane={onClosePane}
@@ -164,4 +185,13 @@ export function SplitTree({
       </div>
     </div>
   );
+}
+
+/**
+ * Who a branch shows: its pane, or its split. Keying children by it makes React unmount a closed
+ * pane's tile instead of reusing that element (and its finished close animation) for the sibling
+ * that moves into its place.
+ */
+function nodeKey(node: Props["node"]): string {
+  return node.type === "leaf" ? node.pane.id : node.id;
 }
