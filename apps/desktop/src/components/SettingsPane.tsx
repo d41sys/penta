@@ -42,7 +42,7 @@ import { ProSelect } from "./ProSelect";
 import { ProxyListenerSettings } from "./ProxyListenerSettings";
 import { RestApiSettings } from "./RestApiSettings";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
-import { SettingsSearch } from "./SettingsSearch";
+import { SettingsShell } from "./SettingsShell";
 import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
 import { KeyboardSettings } from "./settings/KeyboardSettings";
@@ -747,1270 +747,1231 @@ export function SettingsPane({
     }
   };
 
-  const settingsRootRef = useRef<HTMLDivElement | null>(null);
-
   return (
-    <div className="pro-settings-wrap">
-      <div className="pro-settings-inner" ref={settingsRootRef}>
-        <SettingsSearch containerRef={settingsRootRef} />
-        {statusNotice && (
-          <RuneCallout
-            tone={statusNotice.tone}
-            description={statusNotice.text}
-            onDismiss={() => setStatusNotice(null)}
-          />
-        )}
+    <SettingsShell>
+      {statusNotice && (
+        <RuneCallout
+          tone={statusNotice.tone}
+          description={statusNotice.text}
+          onDismiss={() => setStatusNotice(null)}
+        />
+      )}
 
-        <GeneralSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+      <GeneralSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
 
-        <section data-settings-section="appearance">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title" data-repeats-tab="">
-              {tr(locale, "settings.appearance")}
-            </h2>
-            <p className="pro-section-desc">
-              Customize window chrome, accent and spacing density. Changes apply immediately and
-              persist across restarts.
-            </p>
+      <section data-settings-section="appearance">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title" data-repeats-tab="">
+            {tr(locale, "settings.appearance")}
+          </h2>
+          <p className="pro-section-desc">
+            Customize window chrome, accent and spacing density. Changes apply immediately and
+            persist across restarts.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Theme</span>
+              <span className="pro-row-hint">
+                Dark Glass or warm Kami light surfaces, or follow macOS.
+              </span>
+            </div>
+            <SlidingSeg activeKey={appearance.theme}>
+              {(
+                [
+                  { id: "system", label: "System" },
+                  { id: "dark", label: "Dark Glass" },
+                  { id: "light", label: "Kami Light" },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`wb-seg-btn ${appearance.theme === t.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, theme: t.id })}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </SlidingSeg>
           </div>
-          <div className="pro-card">
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Theme</span>
-                <span className="pro-row-hint">
-                  Dark Glass or warm Kami light surfaces, or follow macOS.
-                </span>
-              </div>
-              <SlidingSeg activeKey={appearance.theme}>
-                {(
-                  [
-                    { id: "system", label: "System" },
-                    { id: "dark", label: "Dark Glass" },
-                    { id: "light", label: "Kami Light" },
-                  ] as const
-                ).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={`wb-seg-btn ${appearance.theme === t.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, theme: t.id })}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </SlidingSeg>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Accent color</span>
+              <span className="pro-row-hint">Focus rings, block icons, and terminal cursor.</span>
             </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Accent color</span>
-                <span className="pro-row-hint">Focus rings, block icons, and terminal cursor.</span>
-              </div>
-              <fieldset className="pro-swatch-row" aria-label="Accent color">
-                {ACCENT_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    aria-pressed={appearance.accent === preset.id}
-                    aria-label={preset.label}
-                    title={preset.label}
-                    className={`pro-swatch ${preset.id} ${appearance.accent === preset.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, accent: preset.id })}
-                  />
-                ))}
-              </fieldset>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Layout style</span>
-                <span className="pro-row-hint">
-                  Floating rounded islands or edge-to-edge flush panes.
-                </span>
-              </div>
-              <SlidingSeg activeKey={appearance.layout}>
-                {(
-                  [
-                    { id: "islands", label: "Islands" },
-                    { id: "flush", label: "Flush" },
-                  ] as Array<{ id: LayoutStyle; label: string }>
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`wb-seg-btn ${appearance.layout === item.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, layout: item.id })}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </SlidingSeg>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">{tr(locale, "settings.language")}</span>
-                <span className="pro-row-hint">{tr(locale, "settings.language.desc")}</span>
-              </div>
-              <SlidingSeg activeKey={appearance.locale}>
-                {(
-                  [
-                    { id: "en", label: "English" },
-                    { id: "vi", label: "Tiếng Việt" },
-                  ] as Array<{ id: UiLocale; label: string }>
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`wb-seg-btn ${appearance.locale === item.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, locale: item.id })}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </SlidingSeg>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Density</span>
-                <span className="pro-row-hint">Controls toolbar height and panel spacing.</span>
-              </div>
-              <SlidingSeg activeKey={appearance.density}>
-                {(
-                  [
-                    { id: "compact", label: "Compact" },
-                    { id: "default", label: "Default" },
-                    { id: "comfortable", label: "Comfortable" },
-                  ] as Array<{ id: UiDensity; label: string }>
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`wb-seg-btn ${appearance.density === item.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, density: item.id })}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </SlidingSeg>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Corners</span>
-                <span className="pro-row-hint">Corner radius for tiles, cards, and controls.</span>
-              </div>
-              <SlidingSeg activeKey={appearance.corners}>
-                {(
-                  [
-                    { id: "sharp", label: "Sharp" },
-                    { id: "soft", label: "Soft" },
-                    { id: "round", label: "Round" },
-                  ] as Array<{ id: CornerStyle; label: string }>
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`wb-seg-btn ${appearance.corners === item.id ? "active" : ""}`}
-                    onClick={() => onChangeAppearance({ ...appearance, corners: item.id })}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </SlidingSeg>
-            </div>
-
-            <InterfaceFontRows appearance={appearance} onChange={onChangeAppearance} />
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Activity &amp; reasoning spinner</span>
-                <span className="pro-row-hint">
-                  3D orbital loaders and cognitive reasoning indicators across Repeater, Scans, and
-                  Agent.
-                </span>
-              </div>
-              <div className="pro-row-control">
-                <span className="pro-spinner-preview" title="Live spinner preview">
-                  <PentaSpinner variant={appearance.spinnerStyle} size={20} />
-                </span>
-                <ProSelect
-                  ariaLabel="Activity spinner style"
-                  value={appearance.spinnerStyle}
-                  options={LOADER_STYLES}
-                  onChange={(spinnerStyle) => onChangeAppearance({ ...appearance, spinnerStyle })}
+            <fieldset className="pro-swatch-row" aria-label="Accent color">
+              {ACCENT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={appearance.accent === preset.id}
+                  aria-label={preset.label}
+                  title={preset.label}
+                  className={`pro-swatch ${preset.id} ${appearance.accent === preset.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, accent: preset.id })}
                 />
-              </div>
-            </div>
+              ))}
+            </fieldset>
+          </div>
 
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Glass backdrop</span>
-                <span className="pro-row-hint">
-                  Subtle atmospheric window frame behind floating tiles.
-                </span>
-              </div>
-              <RuneSwitch
-                checked={appearance.glassBackdrop}
-                ariaLabel="Toggle glass backdrop"
-                onToggle={() =>
-                  onChangeAppearance({ ...appearance, glassBackdrop: !appearance.glassBackdrop })
-                }
-              />
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Privacy blur</span>
-                <span className="pro-row-hint">
-                  Blur target hostnames and request URLs for demos; hover to reveal.
-                </span>
-              </div>
-              <RuneSwitch
-                checked={appearance.privacyBlur}
-                ariaLabel="Toggle privacy blur"
-                onToggle={() =>
-                  onChangeAppearance({ ...appearance, privacyBlur: !appearance.privacyBlur })
-                }
-              />
-            </div>
-
-            <EffectRows appearance={appearance} onChange={onChangeAppearance} />
-            <TabsAndPanesRows appearance={appearance} onChange={onChangeAppearance} />
-
-            <div className="pro-row-footer">
-              <span className="pro-footer-status mono">
-                {appearance.termFontFamily || "Geist Mono"} {appearance.termFontSize}px,{" "}
-                {appearance.layout}
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Layout style</span>
+              <span className="pro-row-hint">
+                Floating rounded islands or edge-to-edge flush panes.
               </span>
-              <button
-                type="button"
-                className="wb-btn wb-btn-ghost"
-                onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
-              >
-                <RefreshIcon size={13} />
-                Reset defaults
-              </button>
             </div>
+            <SlidingSeg activeKey={appearance.layout}>
+              {(
+                [
+                  { id: "islands", label: "Islands" },
+                  { id: "flush", label: "Flush" },
+                ] as Array<{ id: LayoutStyle; label: string }>
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`wb-seg-btn ${appearance.layout === item.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, layout: item.id })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </SlidingSeg>
           </div>
-        </section>
 
-        <TerminalSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
-
-        <ProgramSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
-
-        <section data-settings-section="prompt">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.prompt")}</h2>
-            <p className="pro-section-desc">{tr(locale, "settings.prompt.desc")}</p>
-          </div>
-          <div className="pro-card">
-            <NativePromptRow appearance={appearance} onChange={onChangeAppearance} />
-            <PromptSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
-          </div>
-        </section>
-
-        <WidgetSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
-
-        <KeyboardSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
-
-        <section data-settings-section="scope">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
-            <p className="pro-section-desc">
-              In-scope hosts are recorded and intercepted. Out-of-scope traffic from your browser
-              passes through untouched. Leave the allowlist empty to record everything. Scanners and
-              other automated tools only touch in-scope hosts.
-            </p>
-          </div>
-          <div className="pro-card">
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <label htmlFor="penta-scope-allow" className="pro-row-label">
-                  Allowed hosts
-                </label>
-                <span className="pro-row-hint">
-                  Comma-separated hosts, ports, or wildcards authorized for active testing.
-                </span>
-              </div>
-              <input
-                id="penta-scope-allow"
-                className="wb-input mono"
-                value={allowText}
-                onChange={(e) => setAllowText(e.target.value)}
-                placeholder="127.0.0.1:3000, *.target.local"
-              />
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">{tr(locale, "settings.language")}</span>
+              <span className="pro-row-hint">{tr(locale, "settings.language.desc")}</span>
             </div>
+            <SlidingSeg activeKey={appearance.locale}>
+              {(
+                [
+                  { id: "en", label: "English" },
+                  { id: "vi", label: "Tiếng Việt" },
+                ] as Array<{ id: UiLocale; label: string }>
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`wb-seg-btn ${appearance.locale === item.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, locale: item.id })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </SlidingSeg>
+          </div>
 
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <label htmlFor="penta-scope-deny" className="pro-row-label">
-                  Denied hosts
-                </label>
-                <span className="pro-row-hint">
-                  Never contacted, even from your browser. Overrides allowlist rules.
-                </span>
-              </div>
-              <input
-                id="penta-scope-deny"
-                className="wb-input mono"
-                value={denyText}
-                onChange={(e) => setDenyText(e.target.value)}
-                placeholder="prod.example.com, billing.target.local"
-              />
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Density</span>
+              <span className="pro-row-hint">Controls toolbar height and panel spacing.</span>
             </div>
+            <SlidingSeg activeKey={appearance.density}>
+              {(
+                [
+                  { id: "compact", label: "Compact" },
+                  { id: "default", label: "Default" },
+                  { id: "comfortable", label: "Comfortable" },
+                ] as Array<{ id: UiDensity; label: string }>
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`wb-seg-btn ${appearance.density === item.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, density: item.id })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </SlidingSeg>
+          </div>
 
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Allow loopback target</span>
-                <span className="pro-row-hint">
-                  Permit automated tools to reach{" "}
-                  <code className="penta-inline-code">127.0.0.1</code> for local targets and the
-                  Practice Lab.
-                </span>
-              </div>
-              <RuneSwitch
-                checked={loopback}
-                ariaLabel="Allow loopback target"
-                onToggle={() => setLoopback((prev) => !prev)}
-              />
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Corners</span>
+              <span className="pro-row-hint">Corner radius for tiles, cards, and controls.</span>
             </div>
+            <SlidingSeg activeKey={appearance.corners}>
+              {(
+                [
+                  { id: "sharp", label: "Sharp" },
+                  { id: "soft", label: "Soft" },
+                  { id: "round", label: "Round" },
+                ] as Array<{ id: CornerStyle; label: string }>
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`wb-seg-btn ${appearance.corners === item.id ? "active" : ""}`}
+                  onClick={() => onChangeAppearance({ ...appearance, corners: item.id })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </SlidingSeg>
+          </div>
 
-            <OutOfScopeRecordingSetting />
+          <InterfaceFontRows appearance={appearance} onChange={onChangeAppearance} />
 
-            <div className="pro-row-footer">
-              <span className="pro-footer-status mono">
-                <ShieldCheckIcon size={14} />
-                <span>
-                  {scopeHosts.length} allowed, {denyHosts.length} denied
-                </span>
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Activity &amp; reasoning spinner</span>
+              <span className="pro-row-hint">
+                3D orbital loaders and cognitive reasoning indicators across Repeater, Scans, and
+                Agent.
               </span>
+            </div>
+            <div className="pro-row-control">
+              <span className="pro-spinner-preview" title="Live spinner preview">
+                <PentaSpinner variant={appearance.spinnerStyle} size={20} />
+              </span>
+              <ProSelect
+                ariaLabel="Activity spinner style"
+                value={appearance.spinnerStyle}
+                options={LOADER_STYLES}
+                onChange={(spinnerStyle) => onChangeAppearance({ ...appearance, spinnerStyle })}
+              />
+            </div>
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Glass backdrop</span>
+              <span className="pro-row-hint">
+                Subtle atmospheric window frame behind floating tiles.
+              </span>
+            </div>
+            <RuneSwitch
+              checked={appearance.glassBackdrop}
+              ariaLabel="Toggle glass backdrop"
+              onToggle={() =>
+                onChangeAppearance({ ...appearance, glassBackdrop: !appearance.glassBackdrop })
+              }
+            />
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Privacy blur</span>
+              <span className="pro-row-hint">
+                Blur target hostnames and request URLs for demos; hover to reveal.
+              </span>
+            </div>
+            <RuneSwitch
+              checked={appearance.privacyBlur}
+              ariaLabel="Toggle privacy blur"
+              onToggle={() =>
+                onChangeAppearance({ ...appearance, privacyBlur: !appearance.privacyBlur })
+              }
+            />
+          </div>
+
+          <EffectRows appearance={appearance} onChange={onChangeAppearance} />
+          <TabsAndPanesRows appearance={appearance} onChange={onChangeAppearance} />
+
+          <div className="pro-row-footer">
+            <span className="pro-footer-status mono">
+              {appearance.termFontFamily || "Geist Mono"} {appearance.termFontSize}px,{" "}
+              {appearance.layout}
+            </span>
+            <button
+              type="button"
+              className="wb-btn wb-btn-ghost"
+              onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
+            >
+              <RefreshIcon size={13} />
+              Reset defaults
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <TerminalSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+      <ProgramSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+      <section data-settings-section="prompt">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">{tr(locale, "settings.prompt")}</h2>
+          <p className="pro-section-desc">{tr(locale, "settings.prompt.desc")}</p>
+        </div>
+        <div className="pro-card">
+          <NativePromptRow appearance={appearance} onChange={onChangeAppearance} />
+          <PromptSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+        </div>
+      </section>
+
+      <WidgetSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+      <KeyboardSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
+
+      <section data-settings-section="scope">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">{tr(locale, "settings.targetScope")}</h2>
+          <p className="pro-section-desc">
+            In-scope hosts are recorded and intercepted. Out-of-scope traffic from your browser
+            passes through untouched. Leave the allowlist empty to record everything. Scanners and
+            other automated tools only touch in-scope hosts.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <label htmlFor="penta-scope-allow" className="pro-row-label">
+                Allowed hosts
+              </label>
+              <span className="pro-row-hint">
+                Comma-separated hosts, ports, or wildcards authorized for active testing.
+              </span>
+            </div>
+            <input
+              id="penta-scope-allow"
+              className="wb-input mono"
+              value={allowText}
+              onChange={(e) => setAllowText(e.target.value)}
+              placeholder="127.0.0.1:3000, *.target.local"
+            />
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <label htmlFor="penta-scope-deny" className="pro-row-label">
+                Denied hosts
+              </label>
+              <span className="pro-row-hint">
+                Never contacted, even from your browser. Overrides allowlist rules.
+              </span>
+            </div>
+            <input
+              id="penta-scope-deny"
+              className="wb-input mono"
+              value={denyText}
+              onChange={(e) => setDenyText(e.target.value)}
+              placeholder="prod.example.com, billing.target.local"
+            />
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Allow loopback target</span>
+              <span className="pro-row-hint">
+                Permit automated tools to reach <code className="penta-inline-code">127.0.0.1</code>{" "}
+                for local targets and the Practice Lab.
+              </span>
+            </div>
+            <RuneSwitch
+              checked={loopback}
+              ariaLabel="Allow loopback target"
+              onToggle={() => setLoopback((prev) => !prev)}
+            />
+          </div>
+
+          <OutOfScopeRecordingSetting />
+
+          <div className="pro-row-footer">
+            <span className="pro-footer-status mono">
+              <ShieldCheckIcon size={14} />
+              <span>
+                {scopeHosts.length} allowed, {denyHosts.length} denied
+              </span>
+            </span>
+            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSaveScopeClick}>
+              {tr(locale, "settings.saveScope")}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section data-settings-section="vault">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">{tr(locale, "settings.credentialVault")}</h2>
+          <p className="pro-section-desc">
+            Sealed in Rust with AES-256-GCM per-row AAD and injected at dial time for Role Diff.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Role &amp; header</span>
+              <span className="pro-row-hint">Identity slot and HTTP header name to inject.</span>
+            </div>
+            <div className="pro-row-control pro-row-control-fixed">
+              <ProSelect
+                ariaLabel="Vault role"
+                value={vaultRole}
+                options={[
+                  { value: "user_a", label: "UserA" },
+                  { value: "user_b", label: "UserB" },
+                  { value: "admin", label: "Admin" },
+                  { value: "anon", label: "Anon" },
+                ]}
+                onChange={setVaultRole}
+              />
+              <input
+                aria-label="Vault header name"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 0 }}
+                value={vaultHeader}
+                onChange={(e) => setVaultHeader(e.target.value)}
+                placeholder="Authorization"
+              />
+            </div>
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Secret token</span>
+              <span className="pro-row-hint">
+                Bearer token or Cookie value (never stored plaintext).
+              </span>
+            </div>
+            <div className="pro-row-control pro-row-control-fixed">
+              <input
+                aria-label="Vault secret token"
+                type="password"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 0 }}
+                value={vaultSecret}
+                onChange={(e) => setVaultSecret(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    handleSealCredential();
+                  }
+                }}
+                placeholder="Bearer eyJ…"
+              />
               <button
                 type="button"
                 className="wb-btn wb-btn-primary"
-                onClick={handleSaveScopeClick}
+                disabled={!vaultSecret.trim()}
+                onClick={handleSealCredential}
               >
-                {tr(locale, "settings.saveScope")}
+                <LockKeyholeIcon size={13} />
+                Seal role
               </button>
             </div>
           </div>
-        </section>
 
-        <section data-settings-section="vault">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.credentialVault")}</h2>
-            <p className="pro-section-desc">
-              Sealed in Rust with AES-256-GCM per-row AAD and injected at dial time for Role Diff.
-            </p>
-          </div>
-          <div className="pro-card">
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Role &amp; header</span>
-                <span className="pro-row-hint">Identity slot and HTTP header name to inject.</span>
-              </div>
-              <div className="pro-row-control pro-row-control-fixed">
-                <ProSelect
-                  ariaLabel="Vault role"
-                  value={vaultRole}
-                  options={[
-                    { value: "user_a", label: "UserA" },
-                    { value: "user_b", label: "UserB" },
-                    { value: "admin", label: "Admin" },
-                    { value: "anon", label: "Anon" },
-                  ]}
-                  onChange={setVaultRole}
-                />
-                <input
-                  aria-label="Vault header name"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 0 }}
-                  value={vaultHeader}
-                  onChange={(e) => setVaultHeader(e.target.value)}
-                  placeholder="Authorization"
-                />
-              </div>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Secret token</span>
-                <span className="pro-row-hint">
-                  Bearer token or Cookie value (never stored plaintext).
-                </span>
-              </div>
-              <div className="pro-row-control pro-row-control-fixed">
-                <input
-                  aria-label="Vault secret token"
-                  type="password"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 0 }}
-                  value={vaultSecret}
-                  onChange={(e) => setVaultSecret(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      handleSealCredential();
-                    }
-                  }}
-                  placeholder="Bearer eyJ…"
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!vaultSecret.trim()}
-                  onClick={handleSealCredential}
-                >
-                  <LockKeyholeIcon size={13} />
-                  Seal role
-                </button>
-              </div>
-            </div>
-
-            <div className="pro-row">
-              <span className="pro-row-label">Sealed roles</span>
-              <div
-                className="pro-row-control"
-                style={{ flexWrap: "wrap", justifyContent: "flex-end" }}
-              >
-                {vaultRoles.length === 0 ? (
-                  <span className="pro-row-hint">No roles sealed in this workspace</span>
-                ) : (
-                  vaultRoles.map((r) => (
-                    <RuneBadge key={r.id} variant="accent" mono>
-                      {r.role} ({r.header_name})
-                    </RuneBadge>
-                  ))
-                )}
-              </div>
+          <div className="pro-row">
+            <span className="pro-row-label">Sealed roles</span>
+            <div
+              className="pro-row-control"
+              style={{ flexWrap: "wrap", justifyContent: "flex-end" }}
+            >
+              {vaultRoles.length === 0 ? (
+                <span className="pro-row-hint">No roles sealed in this workspace</span>
+              ) : (
+                vaultRoles.map((r) => (
+                  <RuneBadge key={r.id} variant="accent" mono>
+                    {r.role} ({r.header_name})
+                  </RuneBadge>
+                ))
+              )}
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <section data-settings-section="agent">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">Autonomous Agent</h2>
-            <p className="pro-section-desc">
-              LLM backend for the scoped tool-calling loop. Supports local Ollama or any
-              OpenAI/Anthropic-compatible endpoint.
-            </p>
-          </div>
-          <div className="pro-card">
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Provider &amp; model</span>
-                <span className="pro-row-hint">Select runtime preset and model identifier.</span>
-              </div>
-              <div className="pro-row-control pro-row-control-fixed">
-                <ProSelect
-                  ariaLabel="LLM Provider"
-                  value={llmConfig.provider}
-                  options={[
-                    { value: "ollama", label: "Ollama (local)" },
-                    { value: "anthropic", label: "Anthropic" },
-                    { value: "openai", label: "OpenAI compatible" },
-                  ]}
-                  onChange={(p) => {
-                    const defaults =
-                      p === "anthropic"
+      <section data-settings-section="agent">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">Autonomous Agent</h2>
+          <p className="pro-section-desc">
+            LLM backend for the scoped tool-calling loop. Supports local Ollama or any
+            OpenAI/Anthropic-compatible endpoint.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Provider &amp; model</span>
+              <span className="pro-row-hint">Select runtime preset and model identifier.</span>
+            </div>
+            <div className="pro-row-control pro-row-control-fixed">
+              <ProSelect
+                ariaLabel="LLM Provider"
+                value={llmConfig.provider}
+                options={[
+                  { value: "ollama", label: "Ollama (local)" },
+                  { value: "anthropic", label: "Anthropic" },
+                  { value: "openai", label: "OpenAI compatible" },
+                ]}
+                onChange={(p) => {
+                  const defaults =
+                    p === "anthropic"
+                      ? {
+                          baseUrl: "https://api.anthropic.com/v1/messages",
+                          model: "claude-sonnet-4-20250514",
+                        }
+                      : p === "ollama"
                         ? {
-                            baseUrl: "https://api.anthropic.com/v1/messages",
-                            model: "claude-sonnet-4-20250514",
+                            baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
+                            model: "llama3.1",
                           }
-                        : p === "ollama"
-                          ? {
-                              baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-                              model: "llama3.1",
-                            }
-                          : {
-                              baseUrl: "https://api.openai.com/v1/chat/completions",
-                              model: "gpt-4o",
-                            };
-                    onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
-                  }}
-                />
-                <input
-                  aria-label="LLM Model"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 0 }}
-                  value={llmConfig.model}
-                  onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
-                />
-              </div>
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Endpoint URL</span>
-                <span className="pro-row-hint">Chat completions or messages API endpoint.</span>
-              </div>
-              <input
-                aria-label="LLM Base URL"
-                className="wb-input mono pro-row-control-fixed"
-                value={llmConfig.baseUrl}
-                onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
+                        : {
+                            baseUrl: "https://api.openai.com/v1/chat/completions",
+                            model: "gpt-4o",
+                          };
+                  onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
+                }}
               />
-            </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">API key</span>
-                <span className="pro-row-hint">Optional for local Ollama instances.</span>
-              </div>
               <input
-                aria-label="LLM API Key"
-                type="password"
-                className="wb-input mono pro-row-control-fixed"
-                value={llmConfig.apiKey}
-                onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-                placeholder="Blank for local Ollama"
+                aria-label="LLM Model"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 0 }}
+                value={llmConfig.model}
+                onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
               />
             </div>
           </div>
-        </section>
 
-        <section data-settings-section="noise">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.noiseGovernor")}</h2>
-            <p className="pro-section-desc">
-              Pace outbound scan traffic per host with automatic 429/503 backoff and configure
-              persisted command approval rules protected by the code-owned Always-Allow Denylist.
-            </p>
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Endpoint URL</span>
+              <span className="pro-row-hint">Chat completions or messages API endpoint.</span>
+            </div>
+            <input
+              aria-label="LLM Base URL"
+              className="wb-input mono pro-row-control-fixed"
+              value={llmConfig.baseUrl}
+              onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
+            />
           </div>
-          <div className="pro-card">
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Noise profile</span>
-                <span className="pro-row-hint">
-                  {noiseSpec.requests_per_second} req/s, burst {noiseSpec.burst}, max{" "}
-                  {noiseSpec.max_concurrency} concurrent, {noiseSpec.backoff_on_429_ms}ms 429
-                  backoff
-                </span>
-              </div>
-              <SlidingSeg activeKey={noiseProfile}>
-                {(["off", "quiet", "balanced", "aggressive"] as const).map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`wb-seg-btn ${noiseProfile === p ? "active" : ""}`}
-                    onClick={() => void handleNoiseProfileChange(p)}
-                  >
-                    {`${p[0]?.toUpperCase() ?? ""}${p.slice(1)}`}
-                  </button>
-                ))}
-              </SlidingSeg>
-            </div>
 
-            <div className="pro-row pro-row-stack">
-              <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
-                <div className="pro-row-meta">
-                  <span className="pro-row-label">{tr(locale, "settings.hostPaceStats")}</span>
-                  <span className="pro-row-hint">
-                    {paceStats.length === 0
-                      ? tr(locale, "settings.hostStatsEmpty")
-                      : `${paceStats.length} active host(s) tracked by the Noise Governor.`}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
-                  disabled={refreshingPaceStats}
-                  aria-label={tr(locale, "settings.refreshStats")}
-                  onClick={() => void handleRefreshPaceStats()}
-                >
-                  <RefreshIcon size={12} />
-                  {tr(locale, "settings.refreshStats")}
-                </button>
-              </div>
-              {paceStats.length > 0 && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
-                  {paceStats.map((stat) => (
-                    <RuneBadge
-                      key={stat.host}
-                      variant={
-                        stat.backoff_active
-                          ? "danger"
-                          : stat.throttle_events > 0
-                            ? "warn"
-                            : "subtle"
-                      }
-                      mono
-                    >
-                      {stat.host}: {stat.requests_total} req
-                      {stat.throttle_events > 0 ? ` · ${stat.throttle_events} throttled` : ""}
-                      {stat.backoff_active ? " · backoff" : ""}
-                    </RuneBadge>
-                  ))}
-                </div>
-              )}
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">API key</span>
+              <span className="pro-row-hint">Optional for local Ollama instances.</span>
             </div>
+            <input
+              aria-label="LLM API Key"
+              type="password"
+              className="wb-input mono pro-row-control-fixed"
+              value={llmConfig.apiKey}
+              onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
+              placeholder="Blank for local Ollama"
+            />
+          </div>
+        </div>
+      </section>
 
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Persisted approval rules</span>
-                <span className="pro-row-hint">
-                  Interpreters and destructive binaries (bash, python, sudo, sqlmap, nmap) can never
-                  be permanently auto-allowed.
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-              >
-                <ProSelect
-                  ariaLabel="Approval match kind"
-                  value={ruleKind}
-                  options={[
-                    { value: "argv_prefix", label: "argv prefix" },
-                    { value: "string", label: "string" },
-                    { value: "regex", label: "regex" },
-                  ]}
-                  onChange={setRuleKind}
-                />
-                <ProSelect
-                  ariaLabel="Approval action"
-                  value={ruleAction}
-                  options={[
-                    { value: "ask", label: "Ask" },
-                    { value: "deny", label: "Deny" },
-                    { value: "allow", label: "Allow" },
-                  ]}
-                  onChange={setRuleAction}
-                />
-                <input
-                  aria-label="Approval rule pattern"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={rulePattern}
-                  onChange={(e) => setRulePattern(e.target.value)}
-                  placeholder="httpx -silent"
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!rulePattern.trim()}
-                  onClick={() => void handleAddApprovalRule()}
-                >
-                  <AddIcon size={13} />
-                  Add rule
-                </button>
-              </div>
-              {approvalRules.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
-                  {approvalRules.map((rule) => (
-                    <div
-                      key={rule.id}
-                      className="wb-toolbar-group"
-                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
-                    >
-                      <div className="wb-toolbar-group">
-                        <RuneBadge
-                          variant={
-                            rule.action === "deny"
-                              ? "danger"
-                              : rule.action === "allow"
-                                ? "ok"
-                                : "warn"
-                          }
-                        >
-                          {rule.action}
-                        </RuneBadge>
-                        <RuneBadge variant="subtle" mono>
-                          {rule.match_kind}
-                        </RuneBadge>
-                        <code className="penta-inline-code">{rule.pattern}</code>
-                      </div>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
-                        aria-label={`Delete rule ${rule.name}`}
-                        onClick={() => void handleDeleteApprovalRule(rule.id)}
-                      >
-                        <TrashBinMinimalisticIcon size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+      <section data-settings-section="noise">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">{tr(locale, "settings.noiseGovernor")}</h2>
+          <p className="pro-section-desc">
+            Pace outbound scan traffic per host with automatic 429/503 backoff and configure
+            persisted command approval rules protected by the code-owned Always-Allow Denylist.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Noise profile</span>
+              <span className="pro-row-hint">
+                {noiseSpec.requests_per_second} req/s, burst {noiseSpec.burst}, max{" "}
+                {noiseSpec.max_concurrency} concurrent, {noiseSpec.backoff_on_429_ms}ms 429 backoff
+              </span>
             </div>
-            <div className="pro-row">
+            <SlidingSeg activeKey={noiseProfile}>
+              {(["off", "quiet", "balanced", "aggressive"] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  className={`wb-seg-btn ${noiseProfile === p ? "active" : ""}`}
+                  onClick={() => void handleNoiseProfileChange(p)}
+                >
+                  {`${p[0]?.toUpperCase() ?? ""}${p.slice(1)}`}
+                </button>
+              ))}
+            </SlidingSeg>
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
               <div className="pro-row-meta">
-                <span className="pro-row-label">Loopback SOCKS5 proxy</span>
+                <span className="pro-row-label">{tr(locale, "settings.hostPaceStats")}</span>
                 <span className="pro-row-hint">
-                  {socks5Status.running
-                    ? `Listening on ${socks5Status.listen_addr ?? "127.0.0.1:10808"} (${socks5Status.connections_total} tunnels, scope-gated)`
-                    : "Opt-in RFC 1928 loopback CONNECT listener enforced by ScopePolicy and PinnedResolver."}
+                  {paceStats.length === 0
+                    ? tr(locale, "settings.hostStatsEmpty")
+                    : `${paceStats.length} active host(s) tracked by the Noise Governor.`}
                 </span>
               </div>
               <button
                 type="button"
-                className={`wb-btn ${socks5Status.running ? "wb-btn-danger" : ""}`}
-                onClick={() => void handleToggleSocks5()}
+                className="wb-btn wb-btn-xs"
+                disabled={refreshingPaceStats}
+                aria-label={tr(locale, "settings.refreshStats")}
+                onClick={() => void handleRefreshPaceStats()}
               >
-                {socks5Status.running ? "Stop SOCKS5" : "Start :10808"}
+                <RefreshIcon size={12} />
+                {tr(locale, "settings.refreshStats")}
               </button>
             </div>
+            {paceStats.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                {paceStats.map((stat) => (
+                  <RuneBadge
+                    key={stat.host}
+                    variant={
+                      stat.backoff_active ? "danger" : stat.throttle_events > 0 ? "warn" : "subtle"
+                    }
+                    mono
+                  >
+                    {stat.host}: {stat.requests_total} req
+                    {stat.throttle_events > 0 ? ` · ${stat.throttle_events} throttled` : ""}
+                    {stat.backoff_active ? " · backoff" : ""}
+                  </RuneBadge>
+                ))}
+              </div>
+            )}
+          </div>
 
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Asset interception rules (host / CIDR)</span>
-                <span className="pro-row-hint">
-                  Gate sensitive domains, IPs, or CIDRs with allow, ask, or block rules.
-                  {paceStats.length > 0
-                    ? ` Active paced hosts: ${paceStats.map((s) => `${s.host} (${s.requests_total} req)`).join(", ")}.`
-                    : ""}
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Persisted approval rules</span>
+              <span className="pro-row-hint">
+                Interpreters and destructive binaries (bash, python, sudo, sqlmap, nmap) can never
+                be permanently auto-allowed.
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <ProSelect
+                ariaLabel="Approval match kind"
+                value={ruleKind}
+                options={[
+                  { value: "argv_prefix", label: "argv prefix" },
+                  { value: "string", label: "string" },
+                  { value: "regex", label: "regex" },
+                ]}
+                onChange={setRuleKind}
+              />
+              <ProSelect
+                ariaLabel="Approval action"
+                value={ruleAction}
+                options={[
+                  { value: "ask", label: "Ask" },
+                  { value: "deny", label: "Deny" },
+                  { value: "allow", label: "Allow" },
+                ]}
+                onChange={setRuleAction}
+              />
+              <input
+                aria-label="Approval rule pattern"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={rulePattern}
+                onChange={(e) => setRulePattern(e.target.value)}
+                placeholder="httpx -silent"
+              />
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                disabled={!rulePattern.trim()}
+                onClick={() => void handleAddApprovalRule()}
               >
-                <ProSelect
-                  ariaLabel="Asset rule match kind"
-                  value={assetRuleKind}
-                  options={[
-                    { value: "domain_suffix", label: "Domain suffix" },
-                    { value: "host", label: "Exact host" },
-                    { value: "ip", label: "IP" },
-                    { value: "cidr", label: "CIDR" },
-                  ]}
-                  onChange={(v) => setAssetRuleKind(v as AssetInterceptRuleItem["match_kind"])}
-                />
-                <ProSelect
-                  ariaLabel="Asset rule action"
-                  value={assetRuleAction}
-                  options={[
-                    { value: "block", label: "Block" },
-                    { value: "ask", label: "Ask" },
-                    { value: "allow", label: "Allow" },
-                  ]}
-                  onChange={(v) => setAssetRuleAction(v as AssetInterceptRuleItem["action"])}
-                />
-                <input
-                  aria-label="Asset rule pattern"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={assetRulePattern}
-                  onChange={(e) => setAssetRulePattern(e.target.value)}
-                  placeholder="payments.example.com or 10.20.0.0/16"
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!assetRulePattern.trim()}
-                  onClick={() => void handleAddAssetRule()}
-                >
-                  <AddIcon size={13} />
-                  Add asset rule
-                </button>
+                <AddIcon size={13} />
+                Add rule
+              </button>
+            </div>
+            {approvalRules.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                {approvalRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                  >
+                    <div className="wb-toolbar-group">
+                      <RuneBadge
+                        variant={
+                          rule.action === "deny"
+                            ? "danger"
+                            : rule.action === "allow"
+                              ? "ok"
+                              : "warn"
+                        }
+                      >
+                        {rule.action}
+                      </RuneBadge>
+                      <RuneBadge variant="subtle" mono>
+                        {rule.match_kind}
+                      </RuneBadge>
+                      <code className="penta-inline-code">{rule.pattern}</code>
+                    </div>
+                    <button
+                      type="button"
+                      className="wb-term-icon-btn"
+                      aria-label={`Delete rule ${rule.name}`}
+                      onClick={() => void handleDeleteApprovalRule(rule.id)}
+                    >
+                      <TrashBinMinimalisticIcon size={13} />
+                    </button>
+                  </div>
+                ))}
               </div>
-              {assetRules.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
-                  {assetRules.map((ar) => (
+            )}
+          </div>
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Loopback SOCKS5 proxy</span>
+              <span className="pro-row-hint">
+                {socks5Status.running
+                  ? `Listening on ${socks5Status.listen_addr ?? "127.0.0.1:10808"} (${socks5Status.connections_total} tunnels, scope-gated)`
+                  : "Opt-in RFC 1928 loopback CONNECT listener enforced by ScopePolicy and PinnedResolver."}
+              </span>
+            </div>
+            <button
+              type="button"
+              className={`wb-btn ${socks5Status.running ? "wb-btn-danger" : ""}`}
+              onClick={() => void handleToggleSocks5()}
+            >
+              {socks5Status.running ? "Stop SOCKS5" : "Start :10808"}
+            </button>
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Asset interception rules (host / CIDR)</span>
+              <span className="pro-row-hint">
+                Gate sensitive domains, IPs, or CIDRs with allow, ask, or block rules.
+                {paceStats.length > 0
+                  ? ` Active paced hosts: ${paceStats.map((s) => `${s.host} (${s.requests_total} req)`).join(", ")}.`
+                  : ""}
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <ProSelect
+                ariaLabel="Asset rule match kind"
+                value={assetRuleKind}
+                options={[
+                  { value: "domain_suffix", label: "Domain suffix" },
+                  { value: "host", label: "Exact host" },
+                  { value: "ip", label: "IP" },
+                  { value: "cidr", label: "CIDR" },
+                ]}
+                onChange={(v) => setAssetRuleKind(v as AssetInterceptRuleItem["match_kind"])}
+              />
+              <ProSelect
+                ariaLabel="Asset rule action"
+                value={assetRuleAction}
+                options={[
+                  { value: "block", label: "Block" },
+                  { value: "ask", label: "Ask" },
+                  { value: "allow", label: "Allow" },
+                ]}
+                onChange={(v) => setAssetRuleAction(v as AssetInterceptRuleItem["action"])}
+              />
+              <input
+                aria-label="Asset rule pattern"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={assetRulePattern}
+                onChange={(e) => setAssetRulePattern(e.target.value)}
+                placeholder="payments.example.com or 10.20.0.0/16"
+              />
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                disabled={!assetRulePattern.trim()}
+                onClick={() => void handleAddAssetRule()}
+              >
+                <AddIcon size={13} />
+                Add asset rule
+              </button>
+            </div>
+            {assetRules.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                {assetRules.map((ar) => (
+                  <div
+                    key={ar.id}
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                  >
+                    <div className="wb-toolbar-group">
+                      <RuneBadge
+                        variant={
+                          ar.action === "block" ? "danger" : ar.action === "allow" ? "ok" : "warn"
+                        }
+                      >
+                        {ar.action}
+                      </RuneBadge>
+                      <RuneBadge variant="subtle" mono>
+                        {ar.match_kind}
+                      </RuneBadge>
+                      <code className="penta-inline-code">{ar.pattern}</code>
+                    </div>
+                    <button
+                      type="button"
+                      className="wb-term-icon-btn"
+                      aria-label={`Delete asset rule ${ar.pattern}`}
+                      onClick={() => void handleDeleteAssetRule(ar.id)}
+                    >
+                      <TrashBinMinimalisticIcon size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section data-settings-section="llm-alerts">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">LLM Failover Pool &amp; Outbound Alerts</h2>
+          <p className="pro-section-desc">
+            Configure ordered fallback LLM profiles with automatic 1m/5m/30m circuit breakers and
+            severity-filtered Slack, Discord, Telegram, or webhook alert channels.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Failover profile chain</span>
+              <span className="pro-row-hint">
+                Retries healthy backup profiles on 401/402/429/5xx before any output is emitted.
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <input
+                aria-label="Failover profile name"
+                className="wb-input"
+                style={{ width: 130 }}
+                value={poolName}
+                onChange={(e) => setPoolName(e.target.value)}
+                placeholder="Backup name"
+              />
+              <input
+                aria-label="Failover model"
+                className="wb-input mono"
+                style={{ width: 150 }}
+                value={poolModel}
+                onChange={(e) => setPoolModel(e.target.value)}
+                placeholder="model id"
+              />
+              <input
+                aria-label="Failover endpoint URL"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={poolUrl}
+                onChange={(e) => setPoolUrl(e.target.value)}
+                placeholder="https://api.openai.com/v1/chat/completions"
+              />
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                disabled={!poolModel.trim() || !poolUrl.trim()}
+                onClick={() => void handleAddPoolProfile()}
+              >
+                <AddIcon size={13} />
+                Add profile
+              </button>
+            </div>
+            {poolProfiles.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                {poolProfiles.map((p, idx) => {
+                  const br = breakers.find((b) => b.profile_id === p.id);
+                  return (
                     <div
-                      key={ar.id}
+                      key={p.id}
                       className="wb-toolbar-group"
                       style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
                     >
                       <div className="wb-toolbar-group">
-                        <RuneBadge
-                          variant={
-                            ar.action === "block" ? "danger" : ar.action === "allow" ? "ok" : "warn"
-                          }
-                        >
-                          {ar.action}
-                        </RuneBadge>
                         <RuneBadge variant="subtle" mono>
-                          {ar.match_kind}
+                          #{idx + 1}
                         </RuneBadge>
-                        <code className="penta-inline-code">{ar.pattern}</code>
+                        <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
+                          {p.name}
+                        </span>
+                        <code className="penta-inline-code">{p.model}</code>
+                        <RuneBadge variant={br?.is_open ? "danger" : "ok"}>
+                          {br?.is_open ? "tripped" : "healthy"}
+                        </RuneBadge>
                       </div>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
-                        aria-label={`Delete asset rule ${ar.pattern}`}
-                        onClick={() => void handleDeleteAssetRule(ar.id)}
-                      >
-                        <TrashBinMinimalisticIcon size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <section data-settings-section="llm-alerts">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">LLM Failover Pool &amp; Outbound Alerts</h2>
-            <p className="pro-section-desc">
-              Configure ordered fallback LLM profiles with automatic 1m/5m/30m circuit breakers and
-              severity-filtered Slack, Discord, Telegram, or webhook alert channels.
-            </p>
-          </div>
-          <div className="pro-card">
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Failover profile chain</span>
-                <span className="pro-row-hint">
-                  Retries healthy backup profiles on 401/402/429/5xx before any output is emitted.
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-              >
-                <input
-                  aria-label="Failover profile name"
-                  className="wb-input"
-                  style={{ width: 130 }}
-                  value={poolName}
-                  onChange={(e) => setPoolName(e.target.value)}
-                  placeholder="Backup name"
-                />
-                <input
-                  aria-label="Failover model"
-                  className="wb-input mono"
-                  style={{ width: 150 }}
-                  value={poolModel}
-                  onChange={(e) => setPoolModel(e.target.value)}
-                  placeholder="model id"
-                />
-                <input
-                  aria-label="Failover endpoint URL"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={poolUrl}
-                  onChange={(e) => setPoolUrl(e.target.value)}
-                  placeholder="https://api.openai.com/v1/chat/completions"
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!poolModel.trim() || !poolUrl.trim()}
-                  onClick={() => void handleAddPoolProfile()}
-                >
-                  <AddIcon size={13} />
-                  Add profile
-                </button>
-              </div>
-              {poolProfiles.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
-                  {poolProfiles.map((p, idx) => {
-                    const br = breakers.find((b) => b.profile_id === p.id);
-                    return (
-                      <div
-                        key={p.id}
-                        className="wb-toolbar-group"
-                        style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
-                      >
-                        <div className="wb-toolbar-group">
-                          <RuneBadge variant="subtle" mono>
-                            #{idx + 1}
-                          </RuneBadge>
-                          <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
-                            {p.name}
-                          </span>
-                          <code className="penta-inline-code">{p.model}</code>
-                          <RuneBadge variant={br?.is_open ? "danger" : "ok"}>
-                            {br?.is_open ? "tripped" : "healthy"}
-                          </RuneBadge>
-                        </div>
-                        <div className="wb-toolbar-group">
-                          {br?.is_open && (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => void handleResetBreaker(p.id)}
-                            >
-                              Reset
-                            </button>
-                          )}
+                      <div className="wb-toolbar-group">
+                        {br?.is_open && (
                           <button
                             type="button"
-                            className="wb-term-icon-btn"
-                            aria-label={`Remove profile ${p.name}`}
-                            onClick={() => void handleRemovePoolProfile(p.id)}
+                            className="wb-btn wb-btn-xs"
+                            onClick={() => void handleResetBreaker(p.id)}
                           >
-                            <TrashBinMinimalisticIcon size={13} />
+                            Reset
                           </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Outbound alert channels</span>
-                <span className="pro-row-hint">
-                  Dispatch verified findings matching minimum severity to Slack, Discord, Telegram,
-                  or custom webhooks.
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-              >
-                <ProSelect
-                  ariaLabel="Alert channel type"
-                  value={alertKind}
-                  options={[
-                    { value: "slack", label: "Slack" },
-                    { value: "discord", label: "Discord" },
-                    { value: "telegram", label: "Telegram" },
-                    { value: "ding_talk", label: "DingTalk" },
-                    { value: "feishu", label: "Feishu / Lark" },
-                    { value: "we_com", label: "WeCom" },
-                    { value: "webhook", label: "Webhook" },
-                  ]}
-                  onChange={setAlertKind}
-                />
-                <ProSelect
-                  ariaLabel="Alert minimum severity"
-                  value={alertSev}
-                  options={[
-                    { value: "critical", label: "Critical" },
-                    { value: "high", label: "High+" },
-                    { value: "medium", label: "Medium+" },
-                    { value: "low", label: "Low+" },
-                  ]}
-                  onChange={setAlertSev}
-                />
-                <input
-                  aria-label="Alert channel name"
-                  className="wb-input"
-                  style={{ width: 120 }}
-                  value={alertName}
-                  onChange={(e) => setAlertName(e.target.value)}
-                  placeholder="SecOps"
-                />
-                <input
-                  aria-label="Alert webhook URL"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={alertUrl}
-                  onChange={(e) => setAlertUrl(e.target.value)}
-                  placeholder="https://hooks.slack.com/services/..."
-                />
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  disabled={!alertUrl.trim()}
-                  onClick={() => void handleAddAlertChannel()}
-                >
-                  <AddIcon size={13} />
-                  Add channel
-                </button>
-              </div>
-              {alertChannels.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
-                  {alertChannels.map((ch) => (
-                    <div
-                      key={ch.id}
-                      className="wb-toolbar-group"
-                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
-                    >
-                      <div className="wb-toolbar-group">
-                        <RuneBadge variant="accent">{ch.kind}</RuneBadge>
-                        <RuneBadge variant="warn">{ch.min_severity}+</RuneBadge>
-                        <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
-                          {ch.name}
-                        </span>
-                      </div>
-                      <div className="wb-toolbar-group">
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          onClick={() => void handleDispatchTestAlert(ch)}
-                        >
-                          Test send
-                        </button>
+                        )}
                         <button
                           type="button"
                           className="wb-term-icon-btn"
-                          aria-label={`Delete alert channel ${ch.name}`}
-                          onClick={() => void handleDeleteAlertChannel(ch.id)}
+                          aria-label={`Remove profile ${p.name}`}
+                          onClick={() => void handleRemovePoolProfile(p.id)}
                         >
                           <TrashBinMinimalisticIcon size={13} />
                         </button>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-              {alertDeliveries.length > 0 && (
-                <div
-                  style={{
-                    marginTop: "var(--space-xs)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                  }}
-                >
-                  <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
-                    {tr(locale, "settings.alertDeliveries")} ({alertDeliveries.length})
-                  </span>
-                  {alertDeliveries.slice(0, 5).map((d) => {
-                    const failed = isFailedAlertDelivery(d);
-                    return (
-                      <div
-                        key={d.id}
-                        className="wb-toolbar-group"
-                        style={{ justifyContent: "space-between" }}
-                      >
-                        <div className="wb-toolbar-group">
-                          <RuneBadge variant={failed ? "danger" : "ok"} mono>
-                            {d.status} {d.http_status ?? ""}
-                          </RuneBadge>
-                          <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
-                          <span
-                            className="mono"
-                            style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
-                          >
-                            {d.latency_ms}ms {d.error_text}
-                          </span>
-                        </div>
-                        {failed && (
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            disabled={retryingDeliveryId === d.id}
-                            aria-label={`Retry alert delivery ${d.id} for ${d.channel_name}`}
-                            onClick={() => void handleRetryAlertDelivery(d)}
-                          >
-                            <RefreshIcon size={12} />
-                            {tr(locale, "settings.retryDelivery")}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <section data-settings-section="storage">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">{tr(locale, "settings.workspaceStorage")}</h2>
-            <p className="pro-section-desc">
-              SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed capture
-              blobs stored on disk.
-            </p>
-          </div>
-          <div className="pro-card">
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Directory</span>
-                <span className="pro-row-hint">Local engagement workspace path.</span>
+                  );
+                })}
               </div>
-              <code
-                className="penta-inline-code"
-                style={{ maxWidth: "60%", overflow: "hidden", textOverflow: "ellipsis" }}
+            )}
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Outbound alert channels</span>
+              <span className="pro-row-hint">
+                Dispatch verified findings matching minimum severity to Slack, Discord, Telegram, or
+                custom webhooks.
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <ProSelect
+                ariaLabel="Alert channel type"
+                value={alertKind}
+                options={[
+                  { value: "slack", label: "Slack" },
+                  { value: "discord", label: "Discord" },
+                  { value: "telegram", label: "Telegram" },
+                  { value: "ding_talk", label: "DingTalk" },
+                  { value: "feishu", label: "Feishu / Lark" },
+                  { value: "we_com", label: "WeCom" },
+                  { value: "webhook", label: "Webhook" },
+                ]}
+                onChange={setAlertKind}
+              />
+              <ProSelect
+                ariaLabel="Alert minimum severity"
+                value={alertSev}
+                options={[
+                  { value: "critical", label: "Critical" },
+                  { value: "high", label: "High+" },
+                  { value: "medium", label: "Medium+" },
+                  { value: "low", label: "Low+" },
+                ]}
+                onChange={setAlertSev}
+              />
+              <input
+                aria-label="Alert channel name"
+                className="wb-input"
+                style={{ width: 120 }}
+                value={alertName}
+                onChange={(e) => setAlertName(e.target.value)}
+                placeholder="SecOps"
+              />
+              <input
+                aria-label="Alert webhook URL"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={alertUrl}
+                onChange={(e) => setAlertUrl(e.target.value)}
+                placeholder="https://hooks.slack.com/services/..."
+              />
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary"
+                disabled={!alertUrl.trim()}
+                onClick={() => void handleAddAlertChannel()}
               >
-                {workspaceDir}
-              </code>
+                <AddIcon size={13} />
+                Add channel
+              </button>
             </div>
-
-            <div className="pro-row">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">BLAKE3 blob integrity</span>
-                <span className="pro-row-hint">
-                  {integrityStatus ??
-                    "Verify all captured blobs against their cryptographic digests."}
-                </span>
+            {alertChannels.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
+                {alertChannels.map((ch) => (
+                  <div
+                    key={ch.id}
+                    className="wb-toolbar-group"
+                    style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
+                  >
+                    <div className="wb-toolbar-group">
+                      <RuneBadge variant="accent">{ch.kind}</RuneBadge>
+                      <RuneBadge variant="warn">{ch.min_severity}+</RuneBadge>
+                      <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>{ch.name}</span>
+                    </div>
+                    <div className="wb-toolbar-group">
+                      <button
+                        type="button"
+                        className="wb-btn wb-btn-xs"
+                        onClick={() => void handleDispatchTestAlert(ch)}
+                      >
+                        Test send
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-term-icon-btn"
+                        aria-label={`Delete alert channel ${ch.name}`}
+                        onClick={() => void handleDeleteAlertChannel(ch.id)}
+                      >
+                        <TrashBinMinimalisticIcon size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
+            )}
+            {alertDeliveries.length > 0 && (
+              <div
+                style={{
+                  marginTop: "var(--space-xs)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
+                  {tr(locale, "settings.alertDeliveries")} ({alertDeliveries.length})
+                </span>
+                {alertDeliveries.slice(0, 5).map((d) => {
+                  const failed = isFailedAlertDelivery(d);
+                  return (
+                    <div
+                      key={d.id}
+                      className="wb-toolbar-group"
+                      style={{ justifyContent: "space-between" }}
+                    >
+                      <div className="wb-toolbar-group">
+                        <RuneBadge variant={failed ? "danger" : "ok"} mono>
+                          {d.status} {d.http_status ?? ""}
+                        </RuneBadge>
+                        <span style={{ fontSize: "var(--text-xs)" }}>{d.channel_name}</span>
+                        <span
+                          className="mono"
+                          style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                        >
+                          {d.latency_ms}ms {d.error_text}
+                        </span>
+                      </div>
+                      {failed && (
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          disabled={retryingDeliveryId === d.id}
+                          aria-label={`Retry alert delivery ${d.id} for ${d.channel_name}`}
+                          onClick={() => void handleRetryAlertDelivery(d)}
+                        >
+                          <RefreshIcon size={12} />
+                          {tr(locale, "settings.retryDelivery")}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section data-settings-section="storage">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">{tr(locale, "settings.workspaceStorage")}</h2>
+          <p className="pro-section-desc">
+            SQLite WAL database, FTS5 traffic index, notes, and BLAKE3 content-addressed capture
+            blobs stored on disk.
+          </p>
+        </div>
+        <div className="pro-card">
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Directory</span>
+              <span className="pro-row-hint">Local engagement workspace path.</span>
+            </div>
+            <code
+              className="penta-inline-code"
+              style={{ maxWidth: "60%", overflow: "hidden", textOverflow: "ellipsis" }}
+            >
+              {workspaceDir}
+            </code>
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">BLAKE3 blob integrity</span>
+              <span className="pro-row-hint">
+                {integrityStatus ??
+                  "Verify all captured blobs against their cryptographic digests."}
+              </span>
+            </div>
+            <div className="wb-toolbar-group">
+              <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
+                <VerifiedCheckIcon size={14} />
+                {tr(locale, "settings.verifyIntegrity")}
+              </button>
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={async () => {
+                  try {
+                    const res = await invokeNative<ArchiveSummaryItem>(
+                      "export_workspace_archive_cmd",
+                    );
+                    showStatus(
+                      res
+                        ? `Exported archive (${res.file_count} files, ${res.total_bytes} bytes) to ${res.archive_path}`
+                        : "Preview mode: exported checksum-verified .tar.gz workspace archive.",
+                      "ok",
+                    );
+                  } catch (err) {
+                    showStatus(`Archive export failed: ${String(err)}`, "danger");
+                  }
+                }}
+              >
+                {tr(locale, "settings.exportArchive")}
+              </button>
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={async () => {
+                  try {
+                    const res = await invokeNative<StorageGcSummaryItem>(
+                      "compact_and_gc_storage_cmd",
+                    );
+                    showStatus(
+                      res
+                        ? `Compacted SQLite + FTS5 and freed ${res.blob_gc.files_removed} orphan blob(s) (${res.blob_gc.bytes_freed} bytes).`
+                        : "Preview mode: ran FTS5 optimize, SQLite VACUUM, and orphan blob GC.",
+                      "ok",
+                    );
+                  } catch (err) {
+                    showStatus(`Storage compaction failed: ${String(err)}`, "danger");
+                  }
+                }}
+              >
+                {tr(locale, "settings.compactGc")}
+              </button>
+            </div>
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <label htmlFor="penta-restore-archive-path" className="pro-row-label">
+                {tr(locale, "settings.restoreArchiveLabel")}
+              </label>
+              <span className="pro-row-hint">{tr(locale, "settings.restoreArchiveDesc")}</span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <input
+                id="penta-restore-archive-path"
+                aria-label={tr(locale, "settings.restoreArchiveLabel")}
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 220 }}
+                value={restoreArchivePath}
+                onChange={(e) => setRestoreArchivePath(e.target.value)}
+                placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
+              />
+              <label className="pro-row-meta" style={{ flex: 1 }}>
+                <span className="pro-row-label">{tr(locale, "settings.restoreDestination")}</span>
+                <input
+                  className="wb-input mono"
+                  value={restoreDestination}
+                  onChange={(e) => setRestoreDestination(e.target.value)}
+                  placeholder="/path/to/restored-workspace"
+                />
+              </label>
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={
+                  !restoreArchivePath.trim() ||
+                  !restoreDestination.trim() ||
+                  restoringArchive ||
+                  openingRestoredWorkspace
+                }
+                onClick={() => void handleRestoreArchive()}
+              >
+                {tr(locale, "settings.restoreArchive")}
+              </button>
+            </div>
+            {restoredWorkspace && (
               <div className="wb-toolbar-group">
                 <button
                   type="button"
                   className="wb-btn"
-                  onClick={() => void handleIntegrityCheck()}
+                  title={restoredWorkspace}
+                  disabled={restoringArchive || openingRestoredWorkspace}
+                  onClick={() => void handleOpenRestoredWorkspace(restoredWorkspace)}
                 >
-                  <VerifiedCheckIcon size={14} />
-                  {tr(locale, "settings.verifyIntegrity")}
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn"
-                  onClick={async () => {
-                    try {
-                      const res = await invokeNative<ArchiveSummaryItem>(
-                        "export_workspace_archive_cmd",
-                      );
-                      showStatus(
-                        res
-                          ? `Exported archive (${res.file_count} files, ${res.total_bytes} bytes) to ${res.archive_path}`
-                          : "Preview mode: exported checksum-verified .tar.gz workspace archive.",
-                        "ok",
-                      );
-                    } catch (err) {
-                      showStatus(`Archive export failed: ${String(err)}`, "danger");
-                    }
-                  }}
-                >
-                  {tr(locale, "settings.exportArchive")}
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn"
-                  onClick={async () => {
-                    try {
-                      const res = await invokeNative<StorageGcSummaryItem>(
-                        "compact_and_gc_storage_cmd",
-                      );
-                      showStatus(
-                        res
-                          ? `Compacted SQLite + FTS5 and freed ${res.blob_gc.files_removed} orphan blob(s) (${res.blob_gc.bytes_freed} bytes).`
-                          : "Preview mode: ran FTS5 optimize, SQLite VACUUM, and orphan blob GC.",
-                        "ok",
-                      );
-                    } catch (err) {
-                      showStatus(`Storage compaction failed: ${String(err)}`, "danger");
-                    }
-                  }}
-                >
-                  {tr(locale, "settings.compactGc")}
+                  {tr(locale, "settings.openRestoredWorkspace")}
                 </button>
               </div>
+            )}
+          </div>
+
+          <ProxyListenerSettings workspaceDir={workspaceDir} onStatus={showStatus} />
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Assessment Identification User-Agent</span>
+              <span className="pro-row-hint">
+                Sends Penta-Assessment/1.0 (engagement=REF) strictly to the exact origins below.
+              </span>
             </div>
-
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <label htmlFor="penta-restore-archive-path" className="pro-row-label">
-                  {tr(locale, "settings.restoreArchiveLabel")}
-                </label>
-                <span className="pro-row-hint">{tr(locale, "settings.restoreArchiveDesc")}</span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-              >
-                <input
-                  id="penta-restore-archive-path"
-                  aria-label={tr(locale, "settings.restoreArchiveLabel")}
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 220 }}
-                  value={restoreArchivePath}
-                  onChange={(e) => setRestoreArchivePath(e.target.value)}
-                  placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
-                />
-                <label className="pro-row-meta" style={{ flex: 1 }}>
-                  <span className="pro-row-label">{tr(locale, "settings.restoreDestination")}</span>
-                  <input
-                    className="wb-input mono"
-                    value={restoreDestination}
-                    onChange={(e) => setRestoreDestination(e.target.value)}
-                    placeholder="/path/to/restored-workspace"
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="wb-btn"
-                  disabled={
-                    !restoreArchivePath.trim() ||
-                    !restoreDestination.trim() ||
-                    restoringArchive ||
-                    openingRestoredWorkspace
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <RuneSwitch
+                checked={identity.enabled}
+                ariaLabel="Toggle assessment User-Agent"
+                onToggle={() => setIdentity((prev) => ({ ...prev, enabled: !prev.enabled }))}
+              />
+              <input
+                aria-label="Engagement reference"
+                className="wb-input mono"
+                style={{ width: 150 }}
+                value={identity.engagement_ref}
+                onChange={(e) =>
+                  setIdentity((prev) => ({ ...prev, engagement_ref: e.target.value }))
+                }
+                placeholder="ENG-2026-01"
+              />
+              <input
+                aria-label="Allowed origins for assessment UA"
+                className="wb-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={identityOriginsText}
+                onChange={(e) => setIdentityOriginsText(e.target.value)}
+                placeholder="http://127.0.0.1:3000"
+              />
+              <button
+                type="button"
+                className="wb-btn"
+                onClick={async () => {
+                  const next: AssessmentIdentityItem = {
+                    ...identity,
+                    allowed_origins: identityOriginsText
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  };
+                  try {
+                    await invokeNative("save_assessment_identity_cmd", { identity: next });
+                    setIdentity(next);
+                    showStatus("Saved origin-scoped Assessment Identification User-Agent.", "ok");
+                  } catch (err) {
+                    showStatus(`Failed to save assessment identity: ${String(err)}`, "danger");
                   }
-                  onClick={() => void handleRestoreArchive()}
-                >
-                  {tr(locale, "settings.restoreArchive")}
-                </button>
-              </div>
-              {restoredWorkspace && (
-                <div className="wb-toolbar-group">
-                  <button
-                    type="button"
-                    className="wb-btn"
-                    title={restoredWorkspace}
-                    disabled={restoringArchive || openingRestoredWorkspace}
-                    onClick={() => void handleOpenRestoredWorkspace(restoredWorkspace)}
-                  >
-                    {tr(locale, "settings.openRestoredWorkspace")}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <ProxyListenerSettings workspaceDir={workspaceDir} onStatus={showStatus} />
-
-            <div className="pro-row pro-row-stack">
-              <div className="pro-row-meta">
-                <span className="pro-row-label">Assessment Identification User-Agent</span>
-                <span className="pro-row-hint">
-                  Sends Penta-Assessment/1.0 (engagement=REF) strictly to the exact origins below.
-                </span>
-              </div>
-              <div
-                className="wb-toolbar-group"
-                style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
+                }}
               >
-                <RuneSwitch
-                  checked={identity.enabled}
-                  ariaLabel="Toggle assessment User-Agent"
-                  onToggle={() => setIdentity((prev) => ({ ...prev, enabled: !prev.enabled }))}
-                />
-                <input
-                  aria-label="Engagement reference"
-                  className="wb-input mono"
-                  style={{ width: 150 }}
-                  value={identity.engagement_ref}
-                  onChange={(e) =>
-                    setIdentity((prev) => ({ ...prev, engagement_ref: e.target.value }))
-                  }
-                  placeholder="ENG-2026-01"
-                />
-                <input
-                  aria-label="Allowed origins for assessment UA"
-                  className="wb-input mono"
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={identityOriginsText}
-                  onChange={(e) => setIdentityOriginsText(e.target.value)}
-                  placeholder="http://127.0.0.1:3000"
-                />
-                <button
-                  type="button"
-                  className="wb-btn"
-                  onClick={async () => {
-                    const next: AssessmentIdentityItem = {
-                      ...identity,
-                      allowed_origins: identityOriginsText
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    };
-                    try {
-                      await invokeNative("save_assessment_identity_cmd", { identity: next });
-                      setIdentity(next);
-                      showStatus("Saved origin-scoped Assessment Identification User-Agent.", "ok");
-                    } catch (err) {
-                      showStatus(`Failed to save assessment identity: ${String(err)}`, "danger");
-                    }
-                  }}
-                >
-                  Save UA
-                </button>
-              </div>
+                Save UA
+              </button>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <section data-settings-section="rest-api">
-          <div className="pro-section-head">
-            <h2 className="pro-section-title">REST API</h2>
-            <p className="pro-section-desc">
-              Let scripts and CI jobs on this machine read history and issues, edit scope and start
-              scans over HTTP.
-            </p>
-          </div>
-          <RestApiSettings onStatus={showStatus} />
-        </section>
-      </div>
-    </div>
+      <section data-settings-section="rest-api">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">REST API</h2>
+          <p className="pro-section-desc">
+            Let scripts and CI jobs on this machine read history and issues, edit scope and start
+            scans over HTTP.
+          </p>
+        </div>
+        <RestApiSettings onStatus={showStatus} />
+      </section>
+    </SettingsShell>
   );
 }

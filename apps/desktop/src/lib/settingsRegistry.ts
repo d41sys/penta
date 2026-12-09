@@ -356,20 +356,32 @@ export type SettingsTabId =
 interface SettingsTab {
   id: SettingsTabId;
   label: string;
+  /** The sidebar heading the page is listed under. */
+  group: "Workbench" | "Engagement";
   /** The sections the tab shows, in page order. */
   sections: readonly SettingsSectionId[];
 }
 
-/** The category tabs of the Settings pane; every section belongs to exactly one. */
-export const SETTINGS_TABS: readonly SettingsTab[] = [
-  { id: "general", label: "General", sections: ["general"] },
-  { id: "appearance", label: "Appearance", sections: ["appearance"] },
-  { id: "terminal", label: "Terminal", sections: ["terminal", "prompt", "widgets"] },
-  { id: "keyboard", label: "Keyboard", sections: ["keyboard"] },
-  { id: "programs", label: "Programs", sections: ["programs"] },
-  { id: "target", label: "Target", sections: ["scope", "noise"] },
-  { id: "agent", label: "Agent & AI", sections: ["agent", "llm-alerts"] },
-  { id: "workspace", label: "Workspace", sections: ["vault", "storage", "rest-api"] },
+/** The pages of the Settings pane, in sidebar order; every section belongs to exactly one. */
+export const SETTINGS_TABS: readonly [SettingsTab, ...SettingsTab[]] = [
+  { id: "general", label: "General", group: "Workbench", sections: ["general"] },
+  { id: "appearance", label: "Appearance", group: "Workbench", sections: ["appearance"] },
+  {
+    id: "terminal",
+    label: "Terminal",
+    group: "Workbench",
+    sections: ["terminal", "prompt", "widgets"],
+  },
+  { id: "keyboard", label: "Keyboard", group: "Workbench", sections: ["keyboard"] },
+  { id: "programs", label: "Programs", group: "Workbench", sections: ["programs"] },
+  { id: "target", label: "Target", group: "Engagement", sections: ["scope", "noise"] },
+  { id: "agent", label: "Agent & AI", group: "Engagement", sections: ["agent", "llm-alerts"] },
+  {
+    id: "workspace",
+    label: "Workspace",
+    group: "Engagement",
+    sections: ["vault", "storage", "rest-api"],
+  },
 ];
 
 /** The tab that shows `section`. */

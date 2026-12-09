@@ -1762,11 +1762,171 @@ body > .penta-ask {
 }
 
 /* ── Grouped Settings Cards & Rune Tactile Switch ─────────────────── */
-.pro-settings-wrap {
+/* Settings, after Tern's settings window: the pages listed down the side under a search field,
+   the open page scrolling beside them; a narrow pane keeps only the page icons. */
+.pro-settings {
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
+  display: flex;
+}
+
+.pro-settings-nav {
+  width: 236px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: 14px 12px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  background: var(--layer-01);
+  box-shadow: inset -1px 0 0 var(--border-subtle);
+}
+
+.pro-settings-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.pro-settings-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--ink-muted);
+  background: var(--layer-02);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  transition: box-shadow 0.15s ease;
+}
+
+.pro-settings-find:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.pro-settings-find input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-bright);
+}
+
+.pro-settings-find input::placeholder {
+  color: var(--ink-muted);
+}
+
+.pro-settings-groups {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.pro-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pro-settings-group-head {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.pro-settings-nav-row {
+  position: relative;
+  z-index: 1;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.pro-settings-nav-row svg {
+  flex: none;
+  color: var(--ink-muted);
+  transition: color 0.15s ease;
+}
+
+.pro-settings-nav-row:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+  transition: none;
+}
+
+.pro-settings-nav-row:hover svg {
+  color: var(--ink-secondary);
+}
+
+/* The open page: the gliding card under it is its background. */
+.pro-settings-nav-row.active,
+.pro-settings-nav-row.active:hover {
+  background: transparent;
+  color: var(--ink-bright);
+}
+
+.pro-settings-nav-row.active svg {
+  color: var(--accent);
+}
+
+.pro-settings-nav-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.pro-settings-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pro-settings-nav-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  visibility: hidden;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  box-shadow:
+    0 0 0 1px var(--border-subtle),
+    var(--shadow-seg-active);
+  pointer-events: none;
+}
+
+.pro-settings-wrap {
+  --pro-wrap-top: 40px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   overflow: auto;
-  padding: var(--space-lg) var(--space-lg) var(--space-2xl);
+  padding: var(--pro-wrap-top) var(--space-xl) 96px;
   /* scrolls by wheel, trackpad and keys; no bar drawn */
   scrollbar-width: none;
 }
@@ -1783,32 +1943,68 @@ body > .penta-ask {
   gap: var(--space-xl);
 }
 
-/* Settings category tabs: a full-width strip pinned to the scroller's top edge (its top padding
-   pulled back in, so no row peeks above), over the pinned terminal preview; scrolls sideways
-   when the pane is narrow. */
-.pro-settings-tabs {
-  position: sticky;
-  top: calc(-1 * var(--space-lg));
-  z-index: 3;
-  flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  /* .wb-seg's translucent layer over the opaque base, so rows scrolling under stay hidden */
-  background: linear-gradient(var(--layer-02), var(--layer-02)), var(--w-glass-base);
+.pro-settings-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.pro-settings-tabs .wb-seg-btn {
-  flex: 1 0 auto;
-  gap: var(--space-2xs);
+.pro-settings-eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--accent);
 }
 
-/* Settings motion. Scrolls the app starts (tab switch, jump to a section) glide; a switched-to
-   tab's sections slide in from its side (--pro-tab-dir, set by SettingsSearch) only while they
-   appear, so a dropdown inside (position: fixed) is never trapped by a lingering transform. */
+.pro-settings-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--ink-bright);
+}
+
+.pro-settings-found {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: var(--space-2xs) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Narrow pane: the sidebar folds to a rail of page icons; search waits for room. */
+@container (max-width: 720px) {
+  .pro-settings-nav {
+    width: 56px;
+    padding: 14px 8px;
+    align-items: center;
+  }
+  .pro-settings-find,
+  .pro-settings-group-head,
+  .pro-settings-nav-label {
+    display: none;
+  }
+  .pro-settings-nav-row {
+    width: 36px;
+    justify-content: center;
+    padding: 0;
+  }
+  .pro-settings-wrap {
+    --pro-wrap-top: 32px;
+    padding-inline: var(--space-lg);
+  }
+}
+
+/* Settings motion. Scrolls the app starts (page switch, jump to a section) glide; a switched-to
+   page and its sections rise from the side of the sidebar it sits on (--pro-tab-dir, set by
+   SettingsShell) only while they appear, so a dropdown inside (position: fixed) is never trapped
+   by a lingering transform. */
 @media (prefers-reduced-motion: no-preference) {
   .pro-settings-wrap {
     scroll-behavior: smooth;
   }
+  .pro-settings-head,
   .pro-settings-inner [data-settings-section] {
     animation: pro-settings-section-in var(--dur-glide) var(--ease-glide) backwards;
   }
@@ -1817,22 +2013,7 @@ body > .penta-ask {
 @keyframes pro-settings-section-in {
   from {
     opacity: 0;
-    transform: translate(calc(var(--pro-tab-dir, 0) * 24px), 6px);
-  }
-}
-
-/* The pinned tabs lift off the rows as they start scrolling under them. */
-@supports (animation-timeline: scroll()) {
-  .pro-settings-tabs {
-    animation: pro-settings-tabs-lift linear both;
-    animation-timeline: scroll(nearest block);
-    animation-range: 0px 40px;
-  }
-}
-
-@keyframes pro-settings-tabs-lift {
-  to {
-    box-shadow: var(--shadow-popover);
+    transform: translateY(calc(6px + var(--pro-tab-dir, 0) * 14px));
   }
 }
 
@@ -1854,6 +2035,20 @@ body > .penta-ask {
   font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--ink-secondary);
+}
+
+/* A section titled like its page drops the title under that page, and its description reads as
+   the page's lead; search results, mixing pages, keep both. */
+.pro-settings.browsing [data-repeats-tab] {
+  display: none;
+}
+
+.pro-settings.browsing .pro-section-head:has(> [data-repeats-tab]) {
+  margin-top: calc(var(--space-2xs) - var(--space-xl));
+}
+
+.pro-settings.browsing .pro-section-head:has(> [data-repeats-tab]) .pro-section-desc {
+  font-size: var(--text-sm);
 }
 
 .pro-card {
@@ -2065,8 +2260,8 @@ body > .penta-ask {
 /* Settings › Terminal: a live sample terminal that stays in view while options scroll past */
 .pro-term-preview {
   position: sticky;
-  /* right under the pinned settings tabs (.wb-seg is 32px tall) at the scroller's top edge */
-  top: calc(32px - var(--space-lg));
+  /* flush with the scroller's top edge, its top padding pulled back in */
+  top: calc(-1 * var(--pro-wrap-top));
   z-index: 2;
   height: 200px;
   margin-bottom: var(--space-sm);
