@@ -13,7 +13,16 @@ import type { TspNodeRecord } from "../document";
 import type { TspSpan } from "../protocol";
 import { type SurfaceContextValue, useSurface, useViewState } from "../view/context";
 import type { KindViewProps } from "../view/node";
-import { Children, cx, emitAction, eventMods, num, safeHref, str } from "../view/node";
+import {
+  Children,
+  cx,
+  emitAction,
+  eventMods,
+  num,
+  openExternal,
+  safeHref,
+  str,
+} from "../view/node";
 import { plainText, Spans } from "../view/spans";
 import { IconGlyph, keyCap } from "./icons";
 import { ToolFoldContext } from "./workFold";
@@ -523,7 +532,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
       }
       case "open":
         if (href) {
-          window.open(href, "_blank", "noopener,noreferrer");
+          openExternal(href);
           return;
         }
         break;
@@ -542,7 +551,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
     onClick: (event: MouseEvent<HTMLElement>) => {
       if (href && event.metaKey && !rootClick) {
         event.stopPropagation();
-        window.open(href, "_blank", "noopener,noreferrer");
+        openExternal(href);
         return;
       }
       const head = event.target instanceof Element ? event.target.closest(".sf-tool-head") : null;

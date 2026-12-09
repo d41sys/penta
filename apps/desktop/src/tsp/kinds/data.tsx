@@ -3,7 +3,15 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, useState } from "react";
 import type { TspNodeRecord } from "../document";
 import { useBlob, useSurface, useViewState } from "../view/context";
-import { cx, type KindView, type KindViewProps, num, safeHref, str } from "../view/node";
+import {
+  cx,
+  type KindView,
+  type KindViewProps,
+  num,
+  openExternal,
+  safeHref,
+  str,
+} from "../view/node";
 import { plainText, Spans } from "../view/spans";
 import { ImageView } from "./dataImage";
 import { TableView } from "./dataTable";
@@ -18,11 +26,11 @@ function obj(value: unknown): Obj | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
 }
 
-/** Opens a web link outside Penta (the core opens `href` the same way). */
-function openExternal(event: MouseEvent<HTMLAnchorElement>, href: string): void {
+/** Follows a web link outside Penta, instead of navigating the webview. */
+function followLink(event: MouseEvent<HTMLAnchorElement>, href: string): void {
   event.preventDefault();
   event.stopPropagation();
-  window.open(href, "_blank", "noopener,noreferrer");
+  openExternal(href);
 }
 
 // kv
@@ -464,7 +472,7 @@ function MediaView({ node, root }: KindViewProps): ReactNode {
         </span>
         {rev && <span className="sf-media-rev">{rev === ":0" ? "index" : rev}</span>}
         {href && (
-          <a className="sf-media-open" href={href} onClick={(event) => openExternal(event, href)}>
+          <a className="sf-media-open" href={href} onClick={(event) => followLink(event, href)}>
             Open <IconGlyph name="open" />
           </a>
         )}
@@ -526,7 +534,7 @@ function WebView({ node, root }: KindViewProps): ReactNode {
           className="sf-web-box"
           href={href}
           style={height ? { height } : undefined}
-          onClick={(event) => openExternal(event, href)}
+          onClick={(event) => followLink(event, href)}
         >
           <div className="sf-web-page">{card}</div>
         </a>
@@ -539,7 +547,7 @@ function WebView({ node, root }: KindViewProps): ReactNode {
         <span className="sf-web-title">{title}</span>
         <span className="sf-web-host">{host}</span>
         {href && (
-          <a className="sf-web-visit" href={href} onClick={(event) => openExternal(event, href)}>
+          <a className="sf-web-visit" href={href} onClick={(event) => followLink(event, href)}>
             Visit
           </a>
         )}

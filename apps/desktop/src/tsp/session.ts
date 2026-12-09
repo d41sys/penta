@@ -99,9 +99,9 @@ export class TspSession {
   readonly #acks = new Map<string, number>();
   #ackScheduled = false;
   /**
-   * The program known to be reading the pty (its hello's `app`, or "program" after an `o`), else
-   * null. Nothing is written to the pty without one: a stray APC string in `cat` output must never
-   * make Penta type into the shell.
+   * The program that said hello on the pty (its `app`), else null. Nothing is written to the pty
+   * and no surface opens without one: a stray APC string in `cat` output must never make Penta
+   * type into the shell or draw over it.
    */
   #program: string | null = null;
   #programFeatures: readonly string[] = [];
@@ -519,8 +519,10 @@ export class TspSession {
       this.#error(`unknown mode ${String(mode)}`);
       return undefined;
     }
-    // An `o` without a hello still means a program reads the pty.
-    this.#program ??= "program";
+    // A replay is Penta's own record, and its ring buffer may have lost the hello off the front.
+    if (this.#program === null && !this.#replaying) {
+      return undefined;
+    }
     const existing = this.#docs.get(open.id);
     if (open.adopt) {
       // Adopting the live surface does nothing; a kept inline one reopens with its document.

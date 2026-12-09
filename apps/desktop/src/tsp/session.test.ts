@@ -104,7 +104,8 @@ describe("TspSession", () => {
 
   it("answers an adopt for an unknown surface with gone", async () => {
     const h = harness();
-    await h.session.ingest(apc("o", { id: "s:1", adopt: true }), h.grid);
+    await h.session.ingest(HELLO + apc("o", { id: "s:1", adopt: true }), h.grid);
+    h.writes.shift();
     expect(events(h.writes)).toEqual([{ ev: "gone", ids: ["s:1"] }]);
   });
 
@@ -125,7 +126,10 @@ describe("TspSession", () => {
 
   it("sends nothing for a surface after the program closed it", async () => {
     const h = harness();
-    await h.session.ingest(apc("o", { id: "s:1" }) + apc("x", { id: "s:1", keep: false }), h.grid);
+    await h.session.ingest(
+      HELLO + apc("o", { id: "s:1" }) + apc("x", { id: "s:1", keep: false }),
+      h.grid,
+    );
     const before = h.writes.length;
     h.session.emit("s:1", { ev: "action", id: "main", act: "x" });
     expect(h.writes).toHaveLength(before);
@@ -136,9 +140,14 @@ describe("TspSession", () => {
     const main = (sf: string) =>
       apc("f", { sf, s: 1, ops: [["add", "main", sf, null, { id: "main", k: "col" }]] });
 
-    /** The grid's steps in order; replies stay out of it, and `replies()` leaves out resizes. */
-    function withGrid() {
+    /**
+     * A program that said hello, with the grid's steps in order. Replies stay out of the order,
+     * and `replies()` leaves out resizes.
+     */
+    async function withGrid() {
       const h = harness(true, false, false);
+      await h.session.ingest(HELLO, h.grid);
+      h.writes.length = 0;
       const grid = {
         anchor: async (sf: string) => {
           h.order.push(`anchor:${sf}`);
@@ -162,7 +171,7 @@ describe("TspSession", () => {
     }
 
     it("anchors inline and flow surfaces in stream order, before the output after them", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(
         `a${apc("o", { id: "f", mode: "flow" })}b${apc("o", { id: "sc", mode: "screen" })}c`,
         h.grid,
@@ -171,13 +180,13 @@ describe("TspSession", () => {
     });
 
     it("holds grid output until the views have drawn a changed flow block", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(`${apc("o", { id: "f", mode: "flow" })}${main("f")}out`, h.grid);
       expect(h.order).toEqual(["anchor:f", "settle", "grid:out"]);
     });
 
     it("keeps flow surfaces at the prompt and discards inline and screen ones", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(
         apc("o", { id: "f", mode: "flow" }) +
           apc("x", { id: "f" }) +
@@ -201,7 +210,7 @@ describe("TspSession", () => {
     });
 
     it("closes the live inline surface as kept when another opens, and discards screens", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(
         apc("o", { id: "a" }) + apc("o", { id: "sc", mode: "screen" }) + apc("o", { id: "b" }),
         h.grid,
@@ -210,7 +219,7 @@ describe("TspSession", () => {
     });
 
     it("discards a screen surface on close whatever keep says, and undoes an inline anchor on keep:false", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(
         apc("o", { id: "i" }) +
           apc("o", { id: "sc", mode: "screen" }) +
@@ -223,7 +232,7 @@ describe("TspSession", () => {
     });
 
     it("adopts a kept inline surface with its document, and ignores an adopt of a live one", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(apc("o", { id: "i" }) + main("i") + apc("x", { id: "i" }), h.grid);
       const kept = h.session.document("i");
       await h.session.ingest(apc("o", { id: "i", adopt: true, title: "again" }), h.grid);
@@ -237,7 +246,7 @@ describe("TspSession", () => {
     });
 
     it("sends nothing about a surface opened with listen:false", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(
         apc("o", { id: "ls", mode: "flow", listen: false }) +
           apc("f", { sf: "ls", s: 1, ops: [["del", "nope"]] }),
@@ -248,7 +257,7 @@ describe("TspSession", () => {
     });
 
     it("reports a surface whose anchor row left the grid as gone", async () => {
-      const h = withGrid();
+      const h = await withGrid();
       await h.session.ingest(apc("o", { id: "f", mode: "flow" }), h.grid);
       h.session.anchorLost("f");
       expect(h.state()).toEqual([]);
@@ -257,15 +266,23 @@ describe("TspSession", () => {
   });
 
   describe("replies only reach a program", () => {
-    it("says nothing to the shell about TSP that cat printed, with no program attached", async () => {
+    it("draws nothing and says nothing for TSP that cat printed, with no program attached", async () => {
       const h = harness();
       await h.session.ingest(
-        apc("f", { sf: "$(touch /tmp/pwn)", s: 1, ops: [] }) +
+        apc("o", { id: "s:1", mode: "screen" }) +
+          apc("f", {
+            sf: "s:1",
+            s: 1,
+            ops: [["add", "main", "s:1", null, { id: "main", k: "col" }]],
+          }) +
+          apc("f", { sf: "$(touch /tmp/pwn)", s: 1, ops: [] }) +
           apc("q", { q: "blobs", ids: ["x"] }) +
           apc("s", { sf: "s:1", name: "a", css: "a{}" }),
         h.grid,
       );
       expect(h.writes).toEqual([]);
+      expect(h.session.document("s:1")).toBeUndefined();
+      expect(h.session.attached()).toBe(false);
     });
 
     it("forgets the program at the prompt, so later resizes and acks are not typed into the shell", async () => {

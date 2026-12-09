@@ -8,7 +8,7 @@ import { type CSSProperties, type MouseEvent, memo, type ReactNode, useRef } fro
 import type { TspNodeRecord } from "../document";
 import { xterm256 } from "../theme/ompTheme";
 import { useNode, useSurface } from "../view/context";
-import { cx, safeHref } from "../view/node";
+import { cx, openExternal, safeHref } from "../view/node";
 import {
   ANSI_CHUNK,
   type AnsiColor,
@@ -120,7 +120,7 @@ function Line({ screen, index }: { screen: AnsiScreen; index: number }): ReactNo
                 event.preventDefault();
                 if (event.metaKey && !window.getSelection()?.toString()) {
                   event.stopPropagation();
-                  window.open(href, "_blank", "noopener,noreferrer");
+                  openExternal(href);
                 }
               }}
             >

@@ -2,7 +2,7 @@
 
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TspCiteSource, TspSpan } from "../protocol";
-import { cx, type KindView, type KindViewProps, num } from "../view/node";
+import { cx, type KindView, type KindViewProps, num, openExternal } from "../view/node";
 import {
   type CiteLook,
   citeSources,
@@ -75,9 +75,7 @@ function SourcesList({ spans }: { spans: readonly TspSpan[] }): ReactNode {
             event.preventDefault();
             event.stopPropagation();
             if (event.shiftKey || window.getSelection()?.toString()) return;
-            if (/^(?:https?|mailto):/i.test(source.href)) {
-              window.open(source.href, "_blank", "noopener,noreferrer");
-            }
+            openExternal(source.href);
           }}
         >
           <span className="n">{numbers.get(source.href)}</span>

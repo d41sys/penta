@@ -94,6 +94,12 @@ export function safeHref(value: unknown): string | undefined {
   return typeof value === "string" ? (sanitizeMarkdownUrl(value) ?? undefined) : undefined;
 }
 
+/** Opens a link outside Penta; anything `safeHref` refuses is never opened. */
+export function openExternal(href: unknown): void {
+  const safe = safeHref(href);
+  if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+}
+
 /** Modifier keys of a pointer event, as `action.mods` names them. */
 export function eventMods(event: {
   shiftKey: boolean;
@@ -275,7 +281,7 @@ function useRootProps(node: TspNodeRecord, ctx: SurfaceContextValue): RootProps 
       if (click) {
         emitAction(ctx, node.id, click, { mods: eventMods(event) });
       } else if (href) {
-        window.open(href, "_blank", "noopener,noreferrer");
+        openExternal(href);
       }
     };
   }

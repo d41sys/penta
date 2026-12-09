@@ -11,7 +11,7 @@ import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import type { TspCiteSource, TspPropNode, TspSpan, TspText } from "../protocol";
 import ompDark from "../theme/omp/dark.json";
 import { useSurface } from "./context";
-import { cx, safeHref } from "./node";
+import { cx, openExternal, safeHref } from "./node";
 import { openHovercard } from "./popups";
 
 const THEME_KEYS = new Set(Object.keys(ompDark.colors));
@@ -273,7 +273,7 @@ export function onLinkClick(event: MouseEvent<HTMLElement>, href: string): void 
   event.preventDefault();
   if ((MAC ? event.metaKey : event.ctrlKey) && !event.shiftKey) {
     event.stopPropagation();
-    window.open(href, "_blank", "noopener,noreferrer");
+    openExternal(href);
   }
 }
 
@@ -281,13 +281,14 @@ export function onLinkClick(event: MouseEvent<HTMLElement>, href: string): void 
 
 export type CiteLook = "chip" | "pill" | "note";
 
-/** A span's sources that have an `href`. */
+/** A span's sources whose `href` is a link Penta may open, rewritten to its sanitized form. */
 export function citeSources(span: TspSpan): TspCiteSource[] {
   const cite = span.cite;
-  const list = Array.isArray(cite) ? cite : cite ? [cite] : [];
-  return (list as TspCiteSource[]).filter(
-    (source) => source && typeof source.href === "string" && source.href !== "",
-  );
+  const list = (Array.isArray(cite) ? cite : cite ? [cite] : []) as TspCiteSource[];
+  return list.flatMap((source) => {
+    const href = source ? safeHref(source.href) : undefined;
+    return href ? [{ ...source, href }] : [];
+  });
 }
 
 /**
@@ -351,8 +352,7 @@ function openSource(event: MouseEvent<HTMLElement>, href: string): void {
   event.preventDefault();
   event.stopPropagation();
   if (event.shiftKey || window.getSelection()?.toString()) return;
-  const safe = safeHref(href);
-  if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+  openExternal(href);
 }
 
 function Cited({
