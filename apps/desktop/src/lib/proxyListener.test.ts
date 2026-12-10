@@ -5,10 +5,19 @@ import {
   isLoopbackBind,
   moveRule,
   parseHostList,
+  parsePort,
   parseProxyEndpoint,
 } from "./proxyListener";
 
 describe("proxy listener helpers", () => {
+  it("accepts ports 1-65535 only, as typed by the operator", () => {
+    expect(parsePort(" 8443 ")).toBe(8443);
+    expect(parsePort("65535")).toBe(65535);
+    for (const bad of ["0", "65536", "", "44.3", "-1", "443x"]) {
+      expect(parsePort(bad)).toBeNull();
+    }
+  });
+
   it("splits pasted pass-through lists and drops duplicates", () => {
     expect(parseHostList("Bank.test\n*.pay.test, bank.test  api.test:8443\n")).toEqual([
       "bank.test",

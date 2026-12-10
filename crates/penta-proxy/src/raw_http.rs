@@ -373,6 +373,9 @@ pub(crate) fn record_exchange(
         response_headers_json: resp.headers.to_json(),
         scheme: TrafficScheme::from_scheme(if target.https { "https" } else { "http" }),
         tool: tool.traffic_tool(),
+        http_version: String::new(),
+        state: penta_core::TrafficState::Complete,
+        state_reason: String::new(),
     };
     let id = store
         .record_traffic_timed(

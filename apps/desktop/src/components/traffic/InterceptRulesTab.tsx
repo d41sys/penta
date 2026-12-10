@@ -29,6 +29,7 @@ import { methodClass, type ShowNotice } from "./trafficShared";
 
 const EMPTY_STATE: InterceptState = {
   proxy_running: false,
+  enabled: false,
   requests_enabled: false,
   responses_enabled: false,
   in_scope_only: true,
@@ -38,13 +39,13 @@ const EMPTY_STATE: InterceptState = {
 };
 
 /**
- * Native intercept settings: response switch, ordered rules, quick exclusions, bulk actions and
- * decision history. `refreshKey` changes whenever the app refreshes the queue, so the history
- * follows every forward or drop.
+ * Native intercept settings: phase switches, ordered rules, quick exclusions, bulk actions and
+ * decision history. `refreshKey` changes whenever the app refreshes the queue or the master
+ * switch, so the state follows every forward, drop or toggle.
  */
 export interface InterceptSettings {
   state: InterceptState;
-  setResponsesEnabled: (enabled: boolean) => Promise<void>;
+  setPhaseEnabled: (phase: "request" | "response", enabled: boolean) => Promise<void>;
   setInScopeOnly: (enabled: boolean) => Promise<void>;
   saveRules: (rules: InterceptRule[]) => Promise<void>;
   quickExclude: (id: number, kind: QuickExclusion) => Promise<void>;
@@ -83,8 +84,8 @@ export function useInterceptSettings(
 
   return {
     state,
-    setResponsesEnabled: (enabled: boolean) =>
-      run(() => invokeNative("set_intercept_phase_enabled", { phase: "response", enabled })),
+    setPhaseEnabled: (phase: "request" | "response", enabled: boolean) =>
+      run(() => invokeNative("set_intercept_phase_enabled", { phase, enabled })),
     setInScopeOnly: (enabled: boolean) =>
       run(() => invokeNative("set_intercept_in_scope_only", { enabled })),
     saveRules: (rules: InterceptRule[]) =>
@@ -386,7 +387,8 @@ const OUTCOME_LABEL: Record<InterceptDecision["outcome"], string> = {
 const REASON_LABEL: Record<string, string> = {
   queue_full: "queue full",
   timeout: "timed out",
-  intercept_disabled: "intercept switched off",
+  intercept_off: "intercept switched off",
+  intercept_disabled: "phase switched off",
   rules_changed: "rules changed",
   client_gone: "client disconnected",
 };

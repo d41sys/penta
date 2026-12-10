@@ -566,6 +566,9 @@ mod tests {
             response_headers_json: "{}".into(),
             scheme: TrafficScheme::Https,
             tool: TrafficTool::Proxy,
+            http_version: String::new(),
+            state: penta_core::TrafficState::Complete,
+            state_reason: String::new(),
         }
     }
 

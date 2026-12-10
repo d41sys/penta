@@ -233,6 +233,7 @@ fn routing(pattern: &str, proxy: UpstreamProxy) -> Result<ListenerRouting, Strin
             destination: HostPattern::parse(pattern)?,
             hop: UpstreamHop::Proxy(proxy),
         }],
+        ..ListenerRouting::default()
     })
 }
 

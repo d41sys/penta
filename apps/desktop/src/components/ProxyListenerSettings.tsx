@@ -10,6 +10,7 @@ import {
   moveRule,
   type ProxyCaInfo,
   parseHostList,
+  parsePort,
   parseProxyEndpoint,
   type RegeneratedCa,
   type UpstreamRuleKind,
@@ -44,6 +45,9 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
   const [view, setView] = useState<ListenerSettingsView | null>(null);
   const [draft, setDraft] = useState<ListenerSettings>(DEFAULT_LISTENER_SETTINGS);
   const [portText, setPortText] = useState(String(DEFAULT_LISTENER_SETTINGS.port));
+  const [invisiblePortText, setInvisiblePortText] = useState(
+    String(DEFAULT_LISTENER_SETTINGS.invisible_tls_port),
+  );
   const [passthroughText, setPassthroughText] = useState("");
   const [endpoints, setEndpoints] = useState<Record<string, string>>({});
   const [passwords, setPasswords] = useState<Record<string, string>>({});
@@ -60,6 +64,7 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
     setView(next);
     setDraft(next.settings);
     setPortText(String(next.settings.port));
+    setInvisiblePortText(String(next.settings.invisible_tls_port));
     setPassthroughText(next.settings.tls_passthrough.join("\n"));
     setEndpoints(
       Object.fromEntries(next.settings.upstream_rules.map((r) => [r.id, formatProxyEndpoint(r)])),
@@ -123,9 +128,14 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
 
   /** Build the settings to save, or report the first invalid field. */
   const collect = (): ListenerSettings | null => {
-    const port = Number(portText);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    const port = parsePort(portText);
+    if (port === null) {
       onStatus("Port must be a number from 1 to 65535.", "danger");
+      return null;
+    }
+    const invisibleTlsPort = parsePort(invisiblePortText);
+    if (invisibleTlsPort === null) {
+      onStatus("Invisible TLS target port must be a number from 1 to 65535.", "danger");
       return null;
     }
     const tlsPassthrough = parseHostList(passthroughText);
@@ -154,7 +164,13 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
       }
       rules.push({ ...rule, proxy_host: endpoint.host, proxy_port: endpoint.port });
     }
-    return { ...draft, port, tls_passthrough: tlsPassthrough, upstream_rules: rules };
+    return {
+      ...draft,
+      port,
+      invisible_tls_port: invisibleTlsPort,
+      tls_passthrough: tlsPassthrough,
+      upstream_rules: rules,
+    };
   };
 
   const save = async (confirmAllInterfaces: boolean) => {
@@ -317,6 +333,25 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
           value={passthroughText}
           onChange={(e) => setPassthroughText(e.target.value)}
           placeholder={"*.bank.example\nupdates.vendor.example:443"}
+        />
+      </div>
+
+      <div className="pro-row">
+        <div className="pro-row-meta">
+          <span className="pro-row-label">Invisible TLS target port</span>
+          <span className="pro-row-hint">
+            A client that sends TLS straight to the listener (no CONNECT, e.g. DNS or a firewall
+            points it at Penta) is decrypted for the host it names in SNI and forwarded to this
+            port. Clients without SNI are refused. Applies to new connections once saved.
+          </span>
+        </div>
+        <input
+          aria-label="Invisible TLS target port"
+          className="wb-input mono"
+          style={{ width: 90 }}
+          inputMode="numeric"
+          value={invisiblePortText}
+          onChange={(e) => setInvisiblePortText(e.target.value.trim())}
         />
       </div>
 

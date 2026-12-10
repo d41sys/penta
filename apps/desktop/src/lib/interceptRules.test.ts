@@ -3,6 +3,7 @@ import {
   describeRule,
   draftFromRule,
   EMPTY_RULE_DRAFT,
+  interceptSummary,
   moveRule,
   nextSelectedId,
   pathExtension,
@@ -132,5 +133,19 @@ describe("targetChangeError", () => {
     ];
     expect(targetChangeError(held, { headers: doubled("evil.test") })).toContain("Host: evil.test");
     expect(targetChangeError(held, { headers: doubled("shop.test") })).not.toBeNull();
+  });
+});
+
+describe("interceptSummary", () => {
+  it("reports the master switch first, then the phases it holds", () => {
+    const both = { requests: true, responses: true };
+    expect(interceptSummary(false, both)).toBe("Intercept off");
+    expect(interceptSummary(true, both)).toBe("Intercept on: requests + responses");
+    expect(interceptSummary(true, { requests: false, responses: true })).toBe(
+      "Intercept on: responses",
+    );
+    expect(interceptSummary(true, { requests: false, responses: false })).toBe(
+      "Intercept on: only responses you ask for",
+    );
   });
 });

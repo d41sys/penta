@@ -71,6 +71,8 @@ export interface PluginItem {
 }
 
 export type TrafficScheme = "http" | "https" | "unknown";
+/** Lifecycle of a History row (`penta_core::TrafficState`). */
+export type TrafficState = "pending" | "complete" | "failed" | "dropped" | "interrupted";
 export type TrafficTool =
   | "proxy"
   | "repeater"
@@ -94,6 +96,11 @@ export interface TrafficExchangeItem {
   responseRaw: string;
   scheme?: TrafficScheme;
   tool?: TrafficTool;
+  /** "HTTP/1.1", "HTTP/2", ...; "" when unknown. */
+  httpVersion?: string;
+  state?: TrafficState;
+  /** Why the exchange ended without a normal response; "" otherwise. */
+  stateReason?: string;
   requestHeaders?: HeaderLine[];
   /** Request body text; "" when none or binary. */
   requestBody?: string;
@@ -182,6 +189,8 @@ export type PendingInterceptItem = {
   body_b64: string;
   /** The body as text; null when it is binary. */
   body_text: string | null;
+  /** Protocol of the held message: the browser's for a request, the upstream's for a response. */
+  http_version?: string;
 } & ({ phase: "request" } | { phase: "response"; status_code: number });
 
 export type InterceptResolution =

@@ -419,6 +419,9 @@ mod tests {
             response_headers_json: "{}".into(),
             scheme: TrafficScheme::Https,
             tool: TrafficTool::Proxy,
+            http_version: String::new(),
+            state: crate::TrafficState::Complete,
+            state_reason: String::new(),
         })?;
         let item = store.stash_organizer_item(&NewOrganizerItem {
             collection_id: ORGANIZER_DEFAULT_COLLECTION_ID,

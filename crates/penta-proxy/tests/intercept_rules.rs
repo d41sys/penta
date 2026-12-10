@@ -35,6 +35,7 @@ fn pause(
             has_params: false,
             request_intercepted: false,
             intercept_response: false,
+            http_version: "HTTP/1.1",
         };
         ctrl.maybe_pause(InterceptPhase::Request, &ex, None, &HeaderList::new(), b"")
             .await
@@ -138,6 +139,10 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
     json_only.applies_to = InterceptRuleScope::Response;
     json_only.content_type_regex = Some("json".to_string());
     running.intercept.set_rules(vec![json_only])?;
+    running.intercept.set_enabled(true);
+    running
+        .intercept
+        .set_phase_enabled(InterceptPhase::Request, false);
     running
         .intercept
         .set_phase_enabled(InterceptPhase::Response, true);

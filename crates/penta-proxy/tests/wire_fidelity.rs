@@ -267,6 +267,10 @@ async fn gzip_response_is_held_unpacked_and_forwarded_unpacked() -> TestResult {
     let (up, _rx) = upstream(gzip_response(text)?).await?;
     let store = WorkspaceStore::open_in_memory()?;
     let proxy = proxy_for(up, &store).await?;
+    proxy.intercept.set_enabled(true);
+    proxy
+        .intercept
+        .set_phase_enabled(InterceptPhase::Request, false);
     proxy
         .intercept
         .set_phase_enabled(InterceptPhase::Response, true);

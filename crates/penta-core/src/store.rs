@@ -602,6 +602,16 @@ CREATE INDEX idx_traffic_tool ON traffic_exchanges(tool, id);
 const MIGRATION_0017_NAME: &str = "0017_header_lists";
 const MIGRATION_0017_SQL: &str = "-- rows rewritten by convert_legacy_header_rows\n";
 
+/// Exchange lifecycle (pending rows written before the response) and protocol version.
+/// Existing rows were all recorded after their response, so they default to complete.
+const MIGRATION_0018_NAME: &str = "0018_traffic_lifecycle";
+const MIGRATION_0018_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN state TEXT NOT NULL DEFAULT 'complete';
+ALTER TABLE traffic_exchanges ADD COLUMN state_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_exchanges ADD COLUMN http_version TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_pending ON traffic_exchanges(state) WHERE state = 'pending';
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -628,6 +638,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     (issues::MIGRATION_0016_NAME, issues::MIGRATION_0016_SQL),
     (MIGRATION_0017_NAME, MIGRATION_0017_SQL),
+    (MIGRATION_0018_NAME, MIGRATION_0018_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -770,6 +781,47 @@ impl rusqlite::types::FromSql for TrafficTool {
     }
 }
 
+/// Lifecycle of a recorded exchange. Live proxy exchanges are written `Pending` when the request
+/// goes upstream (or is held at Intercept) and finish in one of the other states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficState {
+    Pending,
+    #[default]
+    Complete,
+    /// Ended without a usable response (upstream error, client gone, proxy error).
+    Failed,
+    /// The operator dropped the request or the response at Intercept.
+    Dropped,
+    /// Still pending when the process stopped.
+    Interrupted,
+}
+
+impl TrafficState {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Dropped => "dropped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficState {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "pending" => Self::Pending,
+            "failed" => Self::Failed,
+            "dropped" => Self::Dropped,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Complete,
+        })
+    }
+}
+
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficRecord {
@@ -787,6 +839,14 @@ pub struct TrafficRecord {
     pub scheme: TrafficScheme,
     #[serde(default)]
     pub tool: TrafficTool,
+    /// Protocol of the recorded exchange: "HTTP/1.0" | "HTTP/1.1" | "HTTP/2"; "" when unknown.
+    #[serde(default)]
+    pub http_version: String,
+    #[serde(default)]
+    pub state: TrafficState,
+    /// Why the exchange ended without a normal response; "" for complete and pending rows.
+    #[serde(default)]
+    pub state_reason: String,
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
@@ -1243,8 +1303,9 @@ impl WorkspaceStore {
             "INSERT INTO traffic_exchanges
                 (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
                  request_headers_json, response_headers_json, scheme, tool,
-                 response_length, mime_type, page_title, duration_ms, extension)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 response_length, mime_type, page_title, duration_ms, extension,
+                 http_version, state, state_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 record.timestamp_ms,
                 record.method,
@@ -1262,27 +1323,140 @@ impl WorkspaceStore {
                 derived.page_title,
                 duration_ms.and_then(|d| i64::try_from(d).ok()),
                 derived.extension,
+                record.http_version,
+                record.state.as_db_str(),
+                record.state_reason,
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let req_excerpt = truncate_fts_body(req_body_text, 65_536);
-        let resp_excerpt = truncate_fts_body(resp_body_text, 65_536);
-        tx.execute(
-            "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        insert_traffic_fts(
+            &tx,
+            id,
+            record,
+            &request_headers,
+            &response_headers,
+            req_body_text,
+            resp_body_text,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Finish a `Pending` exchange recorded by [`Self::record_traffic_timed`]: every column
+    /// (except the start timestamp) and its FTS row are replaced by `record`. A row another
+    /// proxy's start marked `Interrupted` is finished too: the live exchange knows better.
+    ///
+    /// Returns `false` when the row is gone or already finished.
+    pub fn complete_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let request_headers = normalized_headers_json(&record.request_headers_json);
+        let response_headers = normalized_headers_json(&record.response_headers_json);
+        let derived = traffic_query::derive_traffic_metadata(
+            &record.path,
+            record.status_code,
+            &response_headers,
+            Some(resp_body_text),
+        );
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE traffic_exchanges SET
+                method = ?2, host = ?3, path = ?4, status_code = ?5, request_blob_hash = ?6,
+                response_blob_hash = ?7, request_headers_json = ?8, response_headers_json = ?9,
+                scheme = ?10, tool = ?11, response_length = ?12, mime_type = ?13, page_title = ?14,
+                duration_ms = ?15, extension = ?16, http_version = ?17, state = ?18,
+                state_reason = ?19
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')",
             params![
                 id,
                 record.method,
                 record.host,
                 record.path,
+                i64::from(record.status_code),
+                record.request_blob_hash,
+                record.response_blob_hash,
                 request_headers,
                 response_headers,
-                req_excerpt,
-                resp_excerpt,
+                record.scheme.as_http_str().unwrap_or_default(),
+                record.tool.as_db_str(),
+                derived.response_length,
+                derived.mime_db_str(),
+                derived.page_title,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+                derived.extension,
+                record.http_version,
+                record.state.as_db_str(),
+                record.state_reason,
             ],
         )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM traffic_fts WHERE traffic_id = ?1", params![id])?;
+        insert_traffic_fts(
+            &tx,
+            id,
+            record,
+            &request_headers,
+            &response_headers,
+            req_body_text,
+            resp_body_text,
+        )?;
         tx.commit()?;
-        Ok(id)
+        Ok(true)
+    }
+
+    /// End a `Pending` (or wrongly `Interrupted`) exchange without a response (`Failed`,
+    /// `Dropped`), keeping what was recorded when it started. Returns `false` when it was
+    /// gone or already finished.
+    pub fn finish_pending_traffic(
+        &self,
+        id: i64,
+        state: TrafficState,
+        reason: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = conn.execute(
+            "UPDATE traffic_exchanges SET state = ?2, state_reason = ?3, duration_ms = ?4
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')",
+            params![
+                id,
+                state.as_db_str(),
+                reason,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Mark every `Pending` exchange `Interrupted`. Run when a proxy starts and when the desktop
+    /// opens a workspace: rows left pending then normally belong to a session that stopped
+    /// mid-exchange. Should a proxy on the same workspace still be finishing one, its completion
+    /// wins over the mark.
+    pub fn interrupt_pending_traffic(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute(
+            "UPDATE traffic_exchanges
+             SET state = 'interrupted', state_reason = 'Penta stopped before the response arrived'
+             WHERE state = 'pending'",
+            [],
+        )?)
     }
 
     /// Fetch a single captured traffic exchange by primary key.
@@ -1293,7 +1467,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
              FROM traffic_exchanges WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], map_traffic_row)?;
@@ -1325,7 +1499,8 @@ impl WorkspaceStore {
             "SELECT t.id, t.timestamp_ms, t.method, t.host, t.path, t.status_code,
                     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
                     t.scheme, t.tool,
-                    snippet(traffic_fts, -1, '[', ']', '...', 16)
+                    snippet(traffic_fts, -1, '[', ']', '...', 16),
+                    t.http_version, t.state, t.state_reason
              FROM traffic_fts
              JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
              WHERE traffic_fts MATCH ?1
@@ -1575,7 +1750,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![clamp_query_limit(limit)], map_traffic_row)?;
@@ -4908,6 +5083,8 @@ fn convert_legacy_header_rows(tx: &rusqlite::Transaction<'_>) -> Result<(), Stor
     Ok(())
 }
 
+/// Map a traffic row selected with the columns of `get_traffic_by_id` (positions 0-11) plus
+/// `http_version`, `state` and `state_reason` (read by name, anywhere in the select list).
 fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
     let status: i64 = row.get(5)?;
     Ok(TrafficRecord {
@@ -4923,7 +5100,36 @@ fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
         response_headers_json: row.get(9)?,
         scheme: row.get(10)?,
         tool: row.get(11)?,
+        http_version: row.get("http_version")?,
+        state: row.get("state")?,
+        state_reason: row.get("state_reason")?,
     })
+}
+
+fn insert_traffic_fts(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    record: &TrafficRecord,
+    request_headers: &str,
+    response_headers: &str,
+    req_body_text: &str,
+    resp_body_text: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            record.method,
+            record.host,
+            record.path,
+            request_headers,
+            response_headers,
+            truncate_fts_body(req_body_text, 65_536),
+            truncate_fts_body(resp_body_text, 65_536),
+        ],
+    )?;
+    Ok(())
 }
 
 fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
@@ -5229,6 +5435,119 @@ mod hardening_unit_tests {
             "CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY);",
         );
         assert!(matches!(lookup_err, Err(StoreError::Sqlite(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_migration_marks_existing_rows_complete() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0018_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO traffic_exchanges (timestamp_ms, method, host, path, status_code)
+             VALUES (1000, 'GET', 'legacy.example', '/old', 200)",
+            [],
+        )?;
+        let id = conn.last_insert_rowid();
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(row) = store.get_traffic_by_id(id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert_eq!(row.state, TrafficState::Complete);
+        assert_eq!(row.http_version, "");
+        assert_eq!(row.state_reason, "");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rows_finish_once_and_a_live_finisher_beats_the_interrupt_sweep()
+    -> Result<(), StoreError> {
+        let dir =
+            std::env::temp_dir().join(format!("penta-store-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("workspace.db");
+        let pending = |p: &str| TrafficRecord {
+            method: "GET".to_string(),
+            host: "a.test:80".to_string(),
+            path: p.to_string(),
+            http_version: "HTTP/2".to_string(),
+            state: TrafficState::Pending,
+            ..TrafficRecord::default()
+        };
+        let complete = |p: &str| TrafficRecord {
+            status_code: 200,
+            response_headers_json: r#"[["Content-Type","text/plain"]]"#.to_string(),
+            state: TrafficState::Complete,
+            ..pending(p)
+        };
+        let live = WorkspaceStore::open(&path)?;
+        let done_id = live.record_traffic_timed(&pending("/done"), "", "", None)?;
+        let failed_id = live.record_traffic_timed(&pending("/failed"), "", "", None)?;
+        let slow_id = live.record_traffic_timed(&pending("/slow"), "", "", None)?;
+        let left_id = live.record_traffic_timed(&pending("/left"), "", "", None)?;
+        assert!(live.complete_traffic(
+            done_id,
+            &complete("/done"),
+            "",
+            "finished body",
+            Some(7)
+        )?);
+        assert!(
+            !live.complete_traffic(done_id, &complete("/done"), "", "again", Some(7))?,
+            "a finished row is not completed twice"
+        );
+        assert!(live.finish_pending_traffic(
+            failed_id,
+            TrafficState::Failed,
+            "upstream gone",
+            Some(3)
+        )?);
+        assert!(!live.finish_pending_traffic(done_id, TrafficState::Failed, "late", None)?);
+        assert_eq!(live.search_traffic_fts("finished", 10)?.len(), 1);
+        assert!(live.search_traffic_fts("again", 10)?.is_empty());
+
+        // Another process opening the workspace (CLI, MCP server) leaves live rows alone.
+        let other = WorkspaceStore::open(&path)?;
+        let row = |id| {
+            other
+                .get_traffic_by_id(id)?
+                .ok_or(StoreError::TrafficNotFound(id))
+        };
+        assert_eq!(row(slow_id)?.state, TrafficState::Pending);
+        // A second proxy starting sweeps them; the live exchange still finishes its row.
+        assert_eq!(other.interrupt_pending_traffic()?, 2);
+        assert_eq!(row(slow_id)?.state, TrafficState::Interrupted);
+        assert!(live.complete_traffic(slow_id, &complete("/slow"), "", "slow body", Some(9))?);
+
+        let done = row(done_id)?;
+        assert_eq!(done.state, TrafficState::Complete);
+        assert_eq!(done.status_code, 200);
+        assert_eq!(done.http_version, "HTTP/2");
+        let failed = row(failed_id)?;
+        assert_eq!(failed.state, TrafficState::Failed);
+        assert_eq!(failed.state_reason, "upstream gone");
+        let slow = row(slow_id)?;
+        assert_eq!(slow.state, TrafficState::Complete);
+        assert_eq!(
+            slow.state_reason, "",
+            "the interrupt reason does not survive completion"
+        );
+        assert_eq!(slow.status_code, 200);
+        let left = row(left_id)?;
+        assert_eq!(left.state, TrafficState::Interrupted);
+        assert!(!left.state_reason.is_empty());
+        drop((live, other));
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

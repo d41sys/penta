@@ -103,7 +103,7 @@ pub use store::{
     PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
     ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord,
     SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficTool, VaultSecretRow,
+    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
     WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
 };
 pub use wasm_re::{
@@ -192,6 +192,7 @@ mod tests {
                 "0015_organizer",
                 "0016_session_rules",
                 "0017_header_lists",
+                "0018_traffic_lifecycle",
             ]
         );
 
@@ -291,6 +292,9 @@ mod tests {
                 response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
                 scheme: TrafficScheme::Https,
                 tool: TrafficTool::Proxy,
+                http_version: String::new(),
+                state: crate::TrafficState::Complete,
+                state_reason: String::new(),
             },
             req_body,
             resp_body,

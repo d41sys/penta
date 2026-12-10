@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   appendPage,
   formatBytes,
-  formatDuration,
   HISTORY_COLUMNS,
   type NativeTrafficQueryFilter,
   nextSort,
@@ -18,13 +17,24 @@ import { buildTrafficUrl } from "../../lib/rawHttp";
 import type { TrafficExchangeItem } from "../../lib/types";
 import { useFlipIndicator } from "../../lib/useFlipSlide";
 import { useMessageActions } from "../MessageContextMenu";
+import { PentaSpinner } from "../PentaSpinner";
 import { RuneBadge } from "../RunePrimitives";
-import { type LoadedRows, mergeTail, newestLoadedId, patchRows } from "./historyLive";
+import {
+  exchangeDuration,
+  exchangeStatus,
+  type LoadedRows,
+  mergeTail,
+  newestLoadedId,
+  trafficEventEffect,
+  upsertRows,
+} from "./historyLive";
 import { methodClass } from "./trafficShared";
 
 const PAGE_SIZE = 200;
 /** Rows fetched per round when tailing new captures. */
 const TAIL_LIMIT = 500;
+/** A proxied browser captures in bursts; live events are coalesced over this window. */
+const LIVE_COALESCE_MS = 300;
 /** Rows per round when a non-id sort re-reads the loaded window (the store caps a page at 10k). */
 const WINDOW_CHUNK = 5000;
 const ID_ASCENDING: TrafficSort = { column: "id", descending: false };
@@ -60,6 +70,9 @@ export function exchangeToRow(e: TrafficExchangeItem): TrafficQueryRow {
       response_headers_json: JSON.stringify(e.responseHeaders ?? []),
       scheme: e.scheme ?? "unknown",
       tool: e.tool ?? "unknown",
+      http_version: e.httpVersion ?? "",
+      state: e.state ?? "complete",
+      state_reason: e.stateReason ?? "",
     },
     response_length: null,
     mime_type: null,
@@ -73,10 +86,11 @@ export function exchangeToRow(e: TrafficExchangeItem): TrafficQueryRow {
 }
 
 /**
- * Server-side traffic query with paging. Re-runs when the query or sort changes, tails new
- * captures on `traffic_exchange_captured` events, and falls back to `fallback` outside the
- * desktop runtime. Every fetch that changes the window runs on one queue, so a tail never merges
- * into a window a reload replaced.
+ * Server-side traffic query with paging. Re-runs when the query or sort changes, tails new rows
+ * on `traffic_exchange_started` events (they arrive pending), re-reads a row in place when its
+ * exchange finishes (`traffic_exchange_captured` / `traffic_exchange_failed`), and falls back to
+ * `fallback` outside the desktop runtime. Every fetch that changes the window runs on one queue,
+ * so a tail never merges into a window a reload replaced.
  */
 export function useTrafficQuery(
   query: NativeTrafficQuery,
@@ -174,6 +188,26 @@ export function useTrafficQuery(
     [commit, enqueue, fetchQuery],
   );
 
+  /** Re-read finished exchanges in place (or into a gap of an id-sorted window). */
+  const settle = useCallback(
+    (ids: number[]) =>
+      enqueue(async () => {
+        if (!nativeRef.current) return;
+        const seq = seqRef.current;
+        const request = requestRef.current;
+        const scoped = request.query.filter.ids;
+        const wanted = scoped ? ids.filter((id) => scoped.includes(id)) : ids;
+        if (wanted.length === 0) return;
+        const res = await fetchQuery(request, { offset: 0, limit: wanted.length }, { ids: wanted });
+        if (!res || seq !== seqRef.current) return;
+        commit(upsertRows(windowRef.current, wanted, res.rows, request.sort));
+        // A finish whose start this grid never saw is a new row: page it in by id.
+        const newest = newestLoadedId(windowRef.current.rows);
+        if (res.rows.some((r) => r.record.id > newest)) void tail();
+      }),
+    [commit, enqueue, fetchQuery, tail],
+  );
+
   useEffect(() => {
     void reload(JSON.parse(key) as QueryRequest);
   }, [key, reload]);
@@ -182,13 +216,21 @@ export function useTrafficQuery(
     let active = true;
     let timer: number | undefined;
     let unlisten: (() => void) | undefined;
-    void listenNative<{ kind?: string }>("penta://event", (ev) => {
-      if (ev?.kind !== "traffic_exchange_captured") return;
-      // A proxied browser captures in bursts; coalesce them into one tail.
-      timer ??= window.setTimeout(() => {
-        timer = undefined;
-        void tail();
-      }, 300);
+    let wantTail = false;
+    const finished = new Set<number>();
+    const flush = () => {
+      timer = undefined;
+      if (wantTail) void tail();
+      if (finished.size > 0) void settle([...finished]);
+      wantTail = false;
+      finished.clear();
+    };
+    void listenNative<{ kind?: string; payload?: unknown }>("penta://event", (ev) => {
+      const effect = trafficEventEffect(ev?.kind, ev?.payload);
+      if (!effect) return;
+      wantTail ||= effect.tail;
+      if (effect.settle !== null) finished.add(effect.settle);
+      timer ??= window.setTimeout(flush, LIVE_COALESCE_MS);
     }).then((stop) => {
       if (active) unlisten = stop;
       else stop();
@@ -198,7 +240,7 @@ export function useTrafficQuery(
       window.clearTimeout(timer);
       unlisten?.();
     };
-  }, [tail]);
+  }, [tail, settle]);
 
   useEffect(() => {
     if (nativeRef.current) return;
@@ -244,7 +286,7 @@ export function useTrafficQuery(
           { ids: scoped ? wanted.filter((id) => scoped.includes(id)) : wanted },
         );
         if (!res || seq !== seqRef.current) return;
-        commit(patchRows(windowRef.current, wanted, res.rows));
+        commit(upsertRows(windowRef.current, wanted, res.rows, request.sort));
       }),
     [commit, enqueue, fetchQuery],
   );
@@ -263,6 +305,26 @@ function statusClass(code: number): string {
   return "";
 }
 
+function StatusCell({ record }: { record: TrafficQueryRow["record"] }) {
+  const status = exchangeStatus(record);
+  if (status.tone === "pending") {
+    return (
+      <span title={status.title} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <PentaSpinner variant="pulse" size={10} label={status.title} />
+        <span style={{ color: "var(--ink-muted)" }}>{status.text}</span>
+      </span>
+    );
+  }
+  if (status.tone === "muted") {
+    return (
+      <span title={status.title} style={{ color: "var(--ink-muted)", fontStyle: "italic" }}>
+        {status.text}
+      </span>
+    );
+  }
+  return <span className={statusClass(record.status_code)}>{status.text}</span>;
+}
+
 type BadgeColor = "accent" | "danger" | "warn" | "ok" | "info";
 const ANNOTATION_BADGE: Record<string, BadgeColor> = {
   accent: "accent",
@@ -272,7 +334,7 @@ const ANNOTATION_BADGE: Record<string, BadgeColor> = {
   info: "info",
 };
 
-function renderCell(column: SortColumn, row: TrafficQueryRow) {
+function renderCell(column: SortColumn, row: TrafficQueryRow, nowMs: number) {
   const r = row.record;
   switch (column) {
     case "id":
@@ -288,11 +350,7 @@ function renderCell(column: SortColumn, row: TrafficQueryRow) {
     case "params":
       return <span>{row.has_params ? "yes" : ""}</span>;
     case "status":
-      return (
-        <span className={statusClass(r.status_code)}>
-          {r.status_code > 0 ? r.status_code : "—"}
-        </span>
-      );
+      return <StatusCell record={r} />;
     case "length":
       return <span className="mono">{formatBytes(row.response_length)}</span>;
     case "mime":
@@ -303,6 +361,8 @@ function renderCell(column: SortColumn, row: TrafficQueryRow) {
       return row.page_title;
     case "tls":
       return <span>{r.scheme === "https" ? "yes" : ""}</span>;
+    case "version":
+      return <span className="mono">{r.http_version}</span>;
     case "time":
       return (
         <span className="mono">
@@ -310,7 +370,7 @@ function renderCell(column: SortColumn, row: TrafficQueryRow) {
         </span>
       );
     case "duration":
-      return <span className="mono">{formatDuration(row.duration_ms)}</span>;
+      return <span className="mono">{exchangeDuration(row, nowMs)}</span>;
     case "color":
       return ANNOTATION_BADGE[row.color] ? (
         <RuneBadge variant={ANNOTATION_BADGE[row.color]}>{row.color}</RuneBadge>
@@ -350,6 +410,15 @@ export function TrafficGrid({
 }: TrafficGridProps) {
   const { bind, openMenu } = useMessageActions();
   const [hoveredId, setHoveredId] = useState<number | null>(null);
+  // Pending rows show their time so far; tick only while there are some.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasPending = useMemo(() => rows.some((r) => r.record.state === "pending"), [rows]);
+  useEffect(() => {
+    if (!hasPending) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasPending]);
   const parentRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const sliderRef = useRef<HTMLSpanElement | null>(null);
@@ -488,7 +557,7 @@ export function TrafficGrid({
               >
                 {visibleColumns.map((c) => (
                   <span key={c.id} style={CLIP_STYLE}>
-                    {renderCell(c.id, row)}
+                    {renderCell(c.id, row, nowMs)}
                   </span>
                 ))}
               </button>

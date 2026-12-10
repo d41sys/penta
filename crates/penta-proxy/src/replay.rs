@@ -646,6 +646,13 @@ pub(crate) async fn replay_once(
         response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(&scheme),
         tool: options.tool_source.traffic_tool(),
+        http_version: match http_version {
+            HttpVersion::Http11 => "HTTP/1.1",
+            HttpVersion::Http2 => "HTTP/2",
+        }
+        .to_string(),
+        state: penta_core::TrafficState::Complete,
+        state_reason: String::new(),
     };
     let traffic_id = store
         .record_traffic_timed(

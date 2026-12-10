@@ -1,4 +1,4 @@
-import type { TrafficScheme, TrafficTool } from "./types";
+import type { TrafficScheme, TrafficState, TrafficTool } from "./types";
 
 /** Wire shape of `penta_core::TrafficRecord`. */
 interface TrafficRecordNative {
@@ -14,6 +14,11 @@ interface TrafficRecordNative {
   response_headers_json: string;
   scheme: TrafficScheme;
   tool: TrafficTool;
+  /** "HTTP/1.0" | "HTTP/1.1" | "HTTP/2"; "" when unknown. */
+  http_version: string;
+  state: TrafficState;
+  /** Why the exchange ended without a normal response; "" otherwise. */
+  state_reason: string;
 }
 
 export type MimeClass = "html" | "script" | "css" | "json" | "xml" | "image" | "other";
@@ -120,6 +125,7 @@ export type SortColumn =
   | "title"
   | "tool"
   | "tls"
+  | "version"
   | "time"
   | "duration"
   | "color"
@@ -271,6 +277,7 @@ export const HISTORY_COLUMNS: readonly HistoryColumn[] = [
   { id: "extension", label: "Ext", width: "48px" },
   { id: "title", label: "Title", width: "minmax(0, 1fr)" },
   { id: "tls", label: "TLS", width: "40px" },
+  { id: "version", label: "Version", width: "68px" },
   { id: "time", label: "Time", width: "84px" },
   { id: "duration", label: "Duration", width: "72px" },
   { id: "color", label: "Color", width: "52px" },
@@ -283,6 +290,7 @@ export const DEFAULT_HISTORY_COLUMNS: readonly SortColumn[] = [
   "method",
   "url",
   "status",
+  "version",
   "length",
   "mime",
   "title",

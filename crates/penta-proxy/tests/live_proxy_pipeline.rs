@@ -94,8 +94,9 @@ async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
         tokio::pin!(pending_request);
         tokio::select! {
             response = &mut pending_request => panic!("request did not pause: {response:?}"),
-            event = events.recv() => assert_eq!(event?.kind, EventKind::TrafficInterceptPaused),
+            event = events.recv() => assert_eq!(event?.kind, EventKind::TrafficExchangeStarted),
         }
+        assert_eq!(events.recv().await?.kind, EventKind::TrafficInterceptPaused);
 
         running.update_scope(revoked);
         let pending = running.intercept.list_pending();

@@ -70,6 +70,8 @@ pub(crate) fn restore_intercept_rules(workspace_dir: &Path, intercept: &Intercep
 #[derive(Debug, Serialize)]
 pub(crate) struct InterceptStatePayload {
     proxy_running: bool,
+    /// The master switch; the phase settings below only hold messages while it is on.
+    enabled: bool,
     requests_enabled: bool,
     responses_enabled: bool,
     in_scope_only: bool,
@@ -87,6 +89,7 @@ pub(crate) async fn get_intercept_state(
     Ok(match guard.as_ref() {
         Some(proxy) => InterceptStatePayload {
             proxy_running: true,
+            enabled: proxy.intercept.is_enabled(),
             requests_enabled: proxy.intercept.phase_enabled(InterceptPhase::Request),
             responses_enabled: proxy.intercept.phase_enabled(InterceptPhase::Response),
             in_scope_only: proxy.intercept.in_scope_only(),
@@ -98,6 +101,7 @@ pub(crate) async fn get_intercept_state(
             let saved = load_settings(&state.workspace_dir)?;
             InterceptStatePayload {
                 proxy_running: false,
+                enabled: false,
                 requests_enabled: false,
                 responses_enabled: false,
                 in_scope_only: saved.in_scope_only,

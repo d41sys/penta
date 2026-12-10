@@ -25,7 +25,10 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
     let http_addr = http.local_addr()?;
     let https_addr = https.local_addr()?;
     let origin_ca = WorkspaceCa::generate("traffic-provenance-origin")?;
-    let acceptor = TlsAcceptor::from(origin_ca.server_config_for_host("127.0.0.1")?);
+    // The origin speaks HTTP/1 only, so it must not accept the proxy's h2 offer.
+    let mut origin_tls = (*origin_ca.server_config_for_host("127.0.0.1")?).clone();
+    origin_tls.alpn_protocols.clear();
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(origin_tls));
     let http_server = tokio::spawn(async move {
         for _ in 0..2 {
             let (stream, _) = http.accept().await?;

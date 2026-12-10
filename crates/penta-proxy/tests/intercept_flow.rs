@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use penta_policy::{ScopePolicy, ScopeRule, ScopeRuleSpec};
 use penta_proxy::{
-    HookHttpRequest, HookHttpResponse, INTERCEPT_DROPPED_TAG, InterceptOutcome, InterceptPhase,
-    InterceptResolution, InterceptResolveError, InterceptRule, InterceptRuleAction,
-    InterceptRuleScope, PendingIntercept, ProxyConfig, ProxyPipelineControls, RequestResponseHook,
-    RunningProxy, SessionJarStore, start_proxy_with_pipeline,
+    HookHttpRequest, HookHttpResponse, InterceptOutcome, InterceptPhase, InterceptResolution,
+    InterceptResolveError, InterceptRule, InterceptRuleAction, InterceptRuleScope,
+    PendingIntercept, ProxyConfig, ProxyPipelineControls, RequestResponseHook, RunningProxy,
+    SessionJarStore, start_proxy_with_pipeline,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -318,9 +318,16 @@ async fn dropped_messages_are_recorded_and_the_client_gets_a_502_page() -> TestR
     let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
     proxy.intercept.set_enabled(true);
 
-    // Request phase: nothing goes upstream; History has the request with no response.
+    // Request phase: nothing goes upstream; History shows the held request as pending, then
+    // keeps it dropped with no response.
     let client = tokio::spawn(send(proxy.addr, get(up, "/drop-req")));
     let req = held(&proxy, InterceptPhase::Request).await?;
+    let held_row = store
+        .list_traffic(10)?
+        .into_iter()
+        .find(|r| r.path == "/drop-req")
+        .ok_or("a held request is in History while it waits")?;
+    assert_eq!(held_row.state, TrafficState::Pending);
     proxy.intercept.resolve(
         req.id,
         InterceptResolution::Drop {
@@ -342,7 +349,9 @@ async fn dropped_messages_are_recorded_and_the_client_gets_a_502_page() -> TestR
     );
 
     // Response phase: History keeps the real upstream response.
-    proxy.intercept.set_enabled(false);
+    proxy
+        .intercept
+        .set_phase_enabled(InterceptPhase::Request, false);
     proxy
         .intercept
         .set_phase_enabled(InterceptPhase::Response, true);
@@ -359,25 +368,28 @@ async fn dropped_messages_are_recorded_and_the_client_gets_a_502_page() -> TestR
     assert!(!resp.contains("{\"ok\":true}"), "{resp}");
 
     let rows = store.list_traffic(10)?;
-    let annotations = store.list_traffic_annotations()?;
     let row = |path: &str| {
         rows.iter()
             .find(|r| r.path == path)
             .ok_or_else(|| format!("{path} not recorded"))
     };
     let dropped_req = row("/drop-req")?;
+    assert_eq!(
+        dropped_req.id, held_row.id,
+        "the pending row is the one finished"
+    );
+    assert_eq!(dropped_req.state, TrafficState::Dropped);
+    assert!(
+        dropped_req.state_reason.contains("test <drop>"),
+        "{dropped_req:?}"
+    );
     assert_eq!(dropped_req.status_code, 0);
     assert!(dropped_req.response_blob_hash.is_none());
     let dropped_resp = row("/drop-resp")?;
+    assert_eq!(dropped_resp.state, TrafficState::Dropped);
     assert_eq!(dropped_resp.status_code, 200);
     assert!(dropped_resp.response_blob_hash.is_some());
-    for r in [dropped_req, dropped_resp] {
-        let ann = annotations.get(&r.id).ok_or("no dropped marker")?;
-        assert!(
-            ann.tags.iter().any(|t| t == INTERCEPT_DROPPED_TAG),
-            "{ann:?}"
-        );
-    }
+    assert_eq!(rows.len(), 2, "one row per exchange");
     proxy.shutdown();
     Ok(())
 }
@@ -536,5 +548,73 @@ async fn history_scope_filter_reads_the_full_url() -> TestResult {
     )?;
     let paths: Vec<&str> = result.rows.iter().map(|r| r.record.path.as_str()).collect();
     assert_eq!(paths, ["/api/users"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_master_switch_keeps_phase_settings_and_releases_everything_held() -> TestResult {
+    let (up, _seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    let ctrl = &proxy.intercept;
+    ctrl.set_phase_enabled(InterceptPhase::Request, false);
+    ctrl.set_phase_enabled(InterceptPhase::Response, true);
+    ctrl.set_enabled(true);
+
+    // Responses on: a response is held, then forwarded.
+    let first = tokio::spawn(send(proxy.addr, get(up, "/r1")));
+    let response = held(&proxy, InterceptPhase::Response).await?;
+    ctrl.resolve(response.id, InterceptResolution::FORWARD)?;
+    assert!(
+        tokio::time::timeout(STEP, first)
+            .await???
+            .starts_with("HTTP/1.1 200")
+    );
+
+    // Master off: nothing is held, though the Response setting is still on.
+    ctrl.set_enabled(false);
+    assert!(!ctrl.is_enabled());
+    assert!(ctrl.phase_enabled(InterceptPhase::Response));
+    for i in 0..3 {
+        let resp =
+            tokio::time::timeout(STEP, send(proxy.addr, get(up, &format!("/off{i}")))).await??;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    }
+    assert!(ctrl.list_pending().is_empty());
+
+    // Master on again: the phase setting survived, so the next response is held.
+    ctrl.set_enabled(true);
+    let second = tokio::spawn(send(proxy.addr, get(up, "/r2")));
+    let response = held(&proxy, InterceptPhase::Response).await?;
+    assert_eq!(response.path, "/r2");
+    ctrl.resolve(response.id, InterceptResolution::FORWARD)?;
+    tokio::time::timeout(STEP, second).await???;
+
+    // Master off while a request and a response are held: both reach their clients.
+    ctrl.set_phase_enabled(InterceptPhase::Request, true);
+    let with_response = tokio::spawn(send(proxy.addr, get(up, "/held-response")));
+    let request = held(&proxy, InterceptPhase::Request).await?;
+    ctrl.resolve(request.id, InterceptResolution::FORWARD)?;
+    held(&proxy, InterceptPhase::Response).await?;
+    let with_request = tokio::spawn(send(proxy.addr, get(up, "/held-request")));
+    tokio::time::timeout(STEP, async {
+        while ctrl.list_pending().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    ctrl.set_enabled(false);
+    for client in [with_response, with_request] {
+        let resp = tokio::time::timeout(STEP, client).await???;
+        assert!(resp.ends_with("{\"ok\":true}"), "{resp}");
+    }
+    let released: Vec<_> = ctrl.history().into_iter().take(2).collect();
+    assert!(
+        released
+            .iter()
+            .all(|d| d.automatic_reason.as_deref() == Some("intercept_off")),
+        "{released:?}"
+    );
+    proxy.shutdown();
     Ok(())
 }

@@ -59,9 +59,11 @@ export function LoggerPane({
   const queryError = expressionError ? null : error;
   const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
   const selectedRowId = selectedRow?.record.id ?? null;
+  // A pending row finishes in place: re-read its detail when its state changes.
+  const selectedState = selectedRow?.record.state;
 
   useEffect(() => {
-    if (selectedRowId === null) return;
+    if (selectedRowId === null || !selectedState) return;
     let active = true;
     void findTraffic(selectedRowId)
       .then((item) => {
@@ -75,7 +77,7 @@ export function LoggerPane({
     return () => {
       active = false;
     };
-  }, [selectedRowId]);
+  }, [selectedRowId, selectedState]);
 
   const shown = detail?.id === selectedRowId ? detail : null;
   const setColumnsPersisted = (next: SortColumn[]) => {

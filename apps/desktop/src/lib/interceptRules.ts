@@ -38,6 +38,9 @@ export interface InterceptDecision {
 
 export interface InterceptState {
   proxy_running: boolean;
+  /** The master switch; the phase settings only hold messages while it is on. */
+  enabled: boolean;
+  /** Phase settings, kept while the master switch is off. */
   requests_enabled: boolean;
   responses_enabled: boolean;
   /** Out-of-scope messages pass without holding, before any rule runs. */
@@ -46,6 +49,18 @@ export interface InterceptState {
   history: InterceptDecision[];
   /** Messages forwarded without holding because the queue was full, since the proxy started. */
   queue_full_forwarded: number;
+}
+
+/** What intercept holds right now, for the pane header and the toggle toast. */
+export function interceptSummary(
+  enabled: boolean,
+  phases: { requests: boolean; responses: boolean },
+): string {
+  if (!enabled) return "Intercept off";
+  const held = [phases.requests && "requests", phases.responses && "responses"].filter(Boolean);
+  return held.length > 0
+    ? `Intercept on: ${held.join(" + ")}`
+    : "Intercept on: only responses you ask for";
 }
 
 /** Editable text form of a rule; lists are comma-separated. */

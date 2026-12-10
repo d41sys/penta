@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use penta_core::{Actor, EventKind};
 use penta_proxy::{
-    CA_CERT_FILE, CA_DOWNLOAD_URL, CaCertFormat, HostPattern, ListenerRouting, UpstreamHop,
-    UpstreamProxy, UpstreamProxyKind, UpstreamRule, WorkspaceCa,
+    CA_CERT_FILE, CA_DOWNLOAD_URL, CaCertFormat, DEFAULT_INVISIBLE_TLS_PORT, HostPattern,
+    ListenerRouting, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule, WorkspaceCa,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,9 @@ pub(crate) struct ListenerSettings {
     /// Refuse upstream certificates that fail verification. Off by default: such targets are
     /// reached anyway and the History item records why the certificate was not trusted.
     verify_upstream_tls: bool,
+    /// Port a TLS client that connects straight to the listener (invisible proxying, no
+    /// CONNECT) is forwarded to; the host comes from the TLS SNI.
+    invisible_tls_port: u16,
 }
 
 impl Default for ListenerSettings {
@@ -66,6 +69,7 @@ impl Default for ListenerSettings {
             tls_passthrough: Vec::new(),
             upstream_rules: Vec::new(),
             verify_upstream_tls: false,
+            invisible_tls_port: DEFAULT_INVISIBLE_TLS_PORT,
         }
     }
 }
@@ -78,6 +82,9 @@ impl ListenerSettings {
             })?;
         if self.port == 0 {
             return Err("proxy port must be between 1 and 65535".to_string());
+        }
+        if self.invisible_tls_port == 0 {
+            return Err("invisible TLS target port must be between 1 and 65535".to_string());
         }
         Ok(SocketAddr::new(ip, self.port))
     }
@@ -215,6 +222,7 @@ fn build_routing(
     Ok(ListenerRouting {
         tls_passthrough,
         upstream_rules,
+        invisible_tls_port: settings.invisible_tls_port,
     })
 }
 
@@ -550,6 +558,28 @@ mod tests {
             routing.is_ok_and(|r| r.upstream_for("x.corp.test", 443).is_none()
                 && r.is_tls_passthrough("www.bank.test", 443))
         );
+    }
+
+    #[test]
+    fn invisible_tls_port_defaults_to_443_and_reaches_the_routing() -> Result<(), String> {
+        let saved_before: ListenerSettings =
+            serde_json::from_str(r#"{"bind_address":"127.0.0.1","port":8788}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(saved_before.invisible_tls_port, 443);
+        let settings = ListenerSettings {
+            invisible_tls_port: 8443,
+            ..ListenerSettings::default()
+        };
+        assert_eq!(
+            build_routing(&settings, &BTreeMap::new())?.invisible_tls_port,
+            8443
+        );
+        let zero = ListenerSettings {
+            invisible_tls_port: 0,
+            ..ListenerSettings::default()
+        };
+        assert!(normalize_settings(zero, false).is_err());
+        Ok(())
     }
 
     #[test]

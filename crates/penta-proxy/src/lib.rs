@@ -20,6 +20,7 @@ pub mod discovery;
 pub mod egress;
 pub mod encoding;
 pub mod enrich;
+mod in_flight;
 pub mod intercept;
 pub mod intruder;
 pub mod jwt_attack;
@@ -54,11 +55,11 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Request, Response, StatusCode, Uri, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficAnnotationRecord, TrafficRecord,
-    TrafficScheme, TrafficTool, WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
+    TrafficTool, WorkspaceStore,
 };
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
@@ -68,6 +69,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
+
+use crate::in_flight::{ExchangeStart, InFlightSlot};
 
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_audit::{
@@ -166,7 +169,8 @@ pub use rewrite::{
     RewriteTraceEntry, load_rewrite_variables, save_rewrite_variables, validate_rewrite_rule,
 };
 pub use routing::{
-    HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule,
+    DEFAULT_INVISIBLE_TLS_PORT, HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy,
+    UpstreamProxyKind, UpstreamRule,
 };
 pub use sequencer::{
     BitPositionStat, CharPositionStat, CompiledTokenLocation, EntropyReport, FipsStatus,
@@ -376,7 +380,7 @@ impl RunningProxy {
     }
 
     pub fn shutdown(mut self) {
-        self.intercept.disable_all();
+        self.intercept.set_enabled(false);
         self.ws.disable();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -479,6 +483,9 @@ pub async fn start_proxy_with_options(
     let ca_spki_sha256 = ca.spki_sha256_base64();
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
 
+    // Rows still pending belong to a proxy that stopped before their exchange finished. A live
+    // proxy sharing this workspace still finishes its own rows: completion accepts interrupted.
+    let _ = store.interrupt_pending_traffic();
     let rewrite = RewriteEngine::new();
     rewrite.set_variables(load_rewrite_variables(&store));
     for failure in rewrite.load_from_store(&store) {
@@ -514,20 +521,8 @@ pub async fn start_proxy_with_options(
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { continue; };
-                    let state = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let svc = service_fn(move |req| {
-                            let state = Arc::clone(&state);
-                            async move { handle_proxy_request(req, state, None, false).await }
-                        });
-                        let _ = http1::Builder::new()
-                            .preserve_header_case(true)
-                            .serve_connection(io, svc)
-                            .with_upgrades()
-                            .await;
-                    });
+                    let Ok((stream, peer)) = accepted else { continue; };
+                    tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
                 }
             }
         }
@@ -547,23 +542,223 @@ pub async fn start_proxy_with_options(
     })
 }
 
+/// TLS record content type `handshake`: the first byte a TLS client sends.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+/// Most bytes buffered while waiting for a whole ClientHello from an invisible TLS client.
+const MAX_CLIENT_HELLO_BYTES: usize = 64 * 1024;
+const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One accepted listener connection. A client that opens with a TLS ClientHello (no CONNECT)
+/// is proxied invisibly; anything else is HTTP/1 proxy traffic (absolute-form, CONNECT, or
+/// origin-form with a `Host` header).
+async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: Arc<ProxyState>) {
+    let mut first = [0_u8; 1];
+    match stream.peek(&mut first).await {
+        Ok(0) | Err(_) => return,
+        Ok(_) if first[0] == TLS_HANDSHAKE_RECORD => {
+            serve_invisible_tls(stream, peer, state).await;
+            return;
+        }
+        Ok(_) => {}
+    }
+    let svc = service_fn(move |req| {
+        let state = Arc::clone(&state);
+        async move { handle_proxy_request(req, state).await }
+    });
+    let _ = http1::Builder::new()
+        .preserve_header_case(true)
+        .serve_connection(TokioIo::new(stream), svc)
+        .with_upgrades()
+        .await;
+}
+
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
-    mitm_host: Option<(String, u16)>,
-    upstream_tls: bool,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state).await);
     }
-    Ok(forward_http_request(req, state, mitm_host, upstream_tls).await)
+    Ok(forward_http_request(req, state, None, false).await)
 }
 
+/// A TLS client that connected straight to the listener: the target host is the ClientHello's
+/// SNI and the port the listener's invisible TLS port. Scope, pass-through, upstream routing and
+/// DNS pinning then apply exactly as for a CONNECT to that host. Refusals are logged on the bus
+/// (there is no HTTP exchange to answer yet) and the connection is closed.
+async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ProxyState>) {
+    let hello = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, read_client_hello(&mut stream)).await;
+    let (hello, sni) = match hello {
+        Ok(Ok(read)) => read,
+        Ok(Err(reason)) => return log_invisible_tls_refusal(&state, peer, None, &reason),
+        Err(_) => {
+            return log_invisible_tls_refusal(
+                &state,
+                peer,
+                None,
+                "no complete ClientHello within 10 seconds",
+            );
+        }
+    };
+    let Some(host) = sni else {
+        return log_invisible_tls_refusal(
+            &state,
+            peer,
+            None,
+            "the ClientHello has no SNI host name, so the target is unknown",
+        );
+    };
+    let port = state.routing_snapshot().invisible_tls_port;
+    match plan_tls_target(&state, &host, port).await {
+        Ok(TlsPlan::Tunnel(mut upstream)) => {
+            if upstream.write_all(&hello).await.is_ok() {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            }
+        }
+        Ok(TlsPlan::Mitm(server_cfg)) => {
+            let client = PrefixedStream {
+                prefix: Bytes::from(hello),
+                inner: stream,
+            };
+            serve_mitm(client, server_cfg, state, host, port).await;
+        }
+        Err(refusal) => {
+            log_invisible_tls_refusal(
+                &state,
+                peer,
+                Some(&format!("{host}:{port}")),
+                refusal.reason(),
+            );
+        }
+    }
+}
+
+fn log_invisible_tls_refusal(
+    state: &ProxyState,
+    peer: SocketAddr,
+    target: Option<&str>,
+    reason: &str,
+) {
+    state.bus.publish_with_payload(
+        Actor::System,
+        EventKind::AssetUpdated,
+        format!(
+            "Invisible TLS connection from {peer}{} refused: {reason}",
+            target.map_or_else(String::new, |t| format!(" to {t}"))
+        ),
+        json!({
+            "invisible_tls_refused": true,
+            "peer": peer.to_string(),
+            "target": target,
+            "reason": reason,
+        }),
+    );
+}
+
+/// Read from `stream` until a whole ClientHello is buffered; returns the bytes read (to replay
+/// into the TLS acceptor or a pass-through tunnel) and the SNI host name, if any.
+async fn read_client_hello(stream: &mut TcpStream) -> Result<(Vec<u8>, Option<String>), String> {
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut buffered = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| format!("reading the ClientHello failed: {err}"))?;
+        if n == 0 {
+            return Err("the client closed before sending a whole ClientHello".to_string());
+        }
+        buffered.extend_from_slice(&chunk[..n]);
+        if buffered.len() > MAX_CLIENT_HELLO_BYTES {
+            return Err(format!(
+                "the ClientHello is larger than {MAX_CLIENT_HELLO_BYTES} bytes"
+            ));
+        }
+        let mut rest = &chunk[..n];
+        while !rest.is_empty() {
+            match acceptor.read_tls(&mut rest) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => return Err(format!("not a TLS ClientHello: {err}")),
+            }
+        }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => {
+                let sni = accepted.client_hello().server_name().map(str::to_string);
+                return Ok((buffered, sni));
+            }
+            Ok(None) => {}
+            Err((err, _)) => return Err(format!("not a TLS ClientHello: {err}")),
+        }
+    }
+}
+
+/// A client stream whose first bytes were already read (the ClientHello) and are replayed.
+struct PrefixedStream<S> {
+    prefix: Bytes,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if !this.prefix.is_empty() {
+            let n = buf.remaining().min(this.prefix.len());
+            buf.put_slice(&this.prefix.split_to(n));
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Forward one proxied request. Its History row is written pending once the request is ready to
+/// go upstream; a row the exchange leaves pending fails with the proxy's own answer as reason.
 async fn forward_http_request(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    mitm_host: Option<(String, u16)>,
+    upstream_tls: bool,
+) -> Response<Full<Bytes>> {
+    let mut in_flight = InFlightSlot::default();
+    let resp = forward_http_exchange(req, state, mitm_host, upstream_tls, &mut in_flight).await;
+    in_flight.fail_with_response(resp).await
+}
+
+async fn forward_http_exchange(
     mut req: Request<Incoming>,
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    in_flight: &mut InFlightSlot,
 ) -> Response<Full<Bytes>> {
     let mut method_str = req.method().as_str().to_string();
     let (host, port, mut path_and_query) =
@@ -585,7 +780,7 @@ async fn forward_http_request(
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
                 Ok(stream) => stream,
-                Err(resp) => return resp,
+                Err(refusal) => return refusal.into_response(),
             };
         return passthrough_http(req, upstream, &host_port, &path_and_query).await;
     }
@@ -712,6 +907,33 @@ async fn forward_http_request(
     req_headers = hook_req.headers;
     req_bytes = hook_req.body;
 
+    // The exchange is in History from here on: pending while held at Intercept and in flight.
+    // Host-level scope already let this request through; path/protocol rules decide whether
+    // it is recorded when out-of-scope traffic is passed through unrecorded.
+    let record_this = !state.passthrough_out_of_scope
+        || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
+    let traffic_tool = if from_crawler {
+        TrafficTool::Crawler
+    } else {
+        TrafficTool::Proxy
+    };
+    let client_http_version = in_flight::version_label(parts.version);
+    if record_this {
+        in_flight.begin(
+            &state,
+            &ExchangeStart {
+                scheme: scheme_str,
+                host_port: &host_port,
+                method: &method_str,
+                path_and_query: &path_and_query,
+                headers: &req_headers,
+                body: &req_bytes,
+                tool: traffic_tool,
+                http_version: client_http_version,
+            },
+        );
+    }
+
     // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
     // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
     let intercept_in_scope =
@@ -732,6 +954,7 @@ async fn forward_http_request(
                     has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
                     request_intercepted: false,
                     intercept_response: false,
+                    http_version: client_http_version,
                 },
                 None,
                 &req_headers,
@@ -774,19 +997,18 @@ async fn forward_http_request(
             }
         }
         Some(InterceptResolution::Drop { reason }) => {
-            record_dropped_request(
-                &state,
-                scheme_str,
-                &host_port,
-                &method_str,
-                &path_and_query,
-                &req_headers,
-                req_bytes,
-            );
+            if let Some(pending) = in_flight.take() {
+                pending.drop_request(&reason);
+            }
             return intercept_dropped_response(&reason);
         }
     }
-    frame_request(&mut req_headers, &method_str, req_bytes.len());
+    frame_request(
+        &mut req_headers,
+        &method_str,
+        req_bytes.len(),
+        parts.version,
+    );
     let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
     // Interception may outlast a scope change, and request hooks can change the method.
@@ -851,9 +1073,6 @@ async fn forward_http_request(
     let wire_req_bytes = vault_injected
         .as_ref()
         .map_or_else(|| req_bytes.clone(), |inj| inj.body.clone());
-
-    // Vault injection can change the body length.
-    frame_request(&mut wire_headers, &method_str, wire_req_bytes.len());
 
     if let Err(err) = egress::validate_request_target_path(&wire_path) {
         return error_response(StatusCode::BAD_REQUEST, &err);
@@ -939,34 +1158,18 @@ async fn forward_http_request(
     };
 
     let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
-    let mut upstream_builder = Request::builder().method(wire_method).uri(&wire_uri);
-    let mut has_host = false;
-    for (name, value) in wire_headers.iter() {
-        if name.eq_ignore_ascii_case("proxy-connection") {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
-        upstream_builder = upstream_builder.header(name, value);
-    }
-    if !has_host {
-        upstream_builder = upstream_builder.header(hyper::header::HOST, &host_port);
-    }
-    if let Some(auth_val) = proxy_auth_hdr {
-        upstream_builder = upstream_builder.header("Proxy-Authorization", auth_val);
-    }
+    // An HTTP/2 client names the target in `:authority`; HTTP/1 falls back to `host:port`.
+    let authority = parts
+        .uri
+        .authority()
+        .map_or_else(|| host_port.clone(), |a| a.as_str().to_string());
 
-    let Ok(upstream_req) = upstream_builder.body(Full::new(Bytes::from(wire_req_bytes))) else {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to build upstream request",
-        );
-    };
-
+    // HTTPS upstreams are offered h2 and http/1.1 and spoken to in what they pick; plain HTTP
+    // upstreams speak HTTP/1.1. Framing follows the version actually used (vault injection can
+    // also change the body length), and the recorded request matches the wire.
     let mut upstream_cert_error = None;
-    let upstream_resp = if upstream_tls {
-        let tls = match connect_upstream_tls(stream, &host).await {
+    let upstream_result = if upstream_tls {
+        let tls = match connect_upstream_tls_alpn(stream, &host, &[b"h2", b"http/1.1"]).await {
             Ok(tls) => {
                 upstream_cert_error = tls.cert_error;
                 tls.stream
@@ -988,52 +1191,69 @@ async fn forward_http_request(
         ) {
             return error_response(StatusCode::BAD_GATEWAY, &reason);
         }
-        let (mut sender, conn) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(tls)).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream HTTPS HTTP/1 handshake failed: {err}"),
-                    );
-                }
-            };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        match sender.send_request(upstream_req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream HTTPS request failed: {err}"),
-                );
-            }
-        }
+        let version = if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        };
+        frame_request(&mut req_headers, &method_str, req_bytes.len(), version);
+        frame_request(
+            &mut wire_headers,
+            &method_str,
+            wire_req_bytes.len(),
+            version,
+        );
+        let upstream_req = match build_upstream_request(
+            wire_method,
+            &wire_uri,
+            &wire_headers,
+            &authority,
+            proxy_auth_hdr.as_deref(),
+            wire_req_bytes,
+            version,
+        ) {
+            Ok(req) => req,
+            Err((status, reason)) => return error_response(status, &reason),
+        };
+        send_upstream(tls, upstream_req, version)
+            .await
+            .map(|resp| (resp, version))
     } else {
-        let (mut sender, conn) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream HTTP handshake failed: {err}"),
-                    );
-                }
-            };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        match sender.send_request(upstream_req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream request failed: {err}"),
-                );
-            }
+        frame_request(
+            &mut req_headers,
+            &method_str,
+            req_bytes.len(),
+            Version::HTTP_11,
+        );
+        frame_request(
+            &mut wire_headers,
+            &method_str,
+            wire_req_bytes.len(),
+            Version::HTTP_11,
+        );
+        let upstream_req = match build_upstream_request(
+            wire_method,
+            &wire_uri,
+            &wire_headers,
+            &authority,
+            proxy_auth_hdr.as_deref(),
+            wire_req_bytes,
+            Version::HTTP_11,
+        ) {
+            Ok(req) => req,
+            Err((status, reason)) => return error_response(status, &reason),
+        };
+        send_upstream(stream, upstream_req, Version::HTTP_11)
+            .await
+            .map(|resp| (resp, Version::HTTP_11))
+    };
+    let (upstream_resp, upstream_version) = match upstream_result {
+        Ok(sent) => sent,
+        Err(err) => {
+            return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {err}"));
         }
     };
+    let http_version = in_flight::version_label(upstream_resp.version());
 
     let mut status_code = upstream_resp.status().as_u16();
     let mut resp_headers = capture_headers(upstream_resp.headers());
@@ -1101,6 +1321,7 @@ async fn forward_http_request(
         has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
         request_intercepted,
         intercept_response,
+        http_version,
     };
     if resp_headers.contains("content-encoding")
         && ((!from_crawler
@@ -1209,6 +1430,7 @@ async fn forward_http_request(
         status_code,
         &method_str,
         resp_bytes.len(),
+        upstream_version,
     );
 
     // 5. Persist evidence receipt (metadata -> SQLite + FTS5, raw bodies -> BLAKE3 blobs)
@@ -1228,11 +1450,23 @@ async fn forward_http_request(
         request_headers_json: req_headers.to_json(),
         response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(scheme_str),
-        tool: if from_crawler {
-            TrafficTool::Crawler
+        tool: traffic_tool,
+        http_version: http_version.to_string(),
+        state: if dropped_reason.is_some() {
+            TrafficState::Dropped
         } else {
-            TrafficTool::Proxy
+            TrafficState::Complete
         },
+        state_reason: dropped_reason
+            .as_deref()
+            .map_or_else(String::new, |reason| {
+                let reason = reason.trim();
+                if reason.is_empty() {
+                    "response dropped at Intercept".to_string()
+                } else {
+                    format!("response dropped at Intercept: {reason}")
+                }
+            }),
     };
     let req_text = encoding::decode_body_for_text(
         req_headers.get_joined("content-encoding").as_deref(),
@@ -1250,15 +1484,9 @@ async fn forward_http_request(
         set_cookie_headers: &[],
         timestamp_ms: ts_ms,
     };
-    // Host-level scope already let this request through; path/protocol rules decide whether
-    // it is recorded when out-of-scope traffic is passed through unrecorded.
-    let record_this = !state.passthrough_out_of_scope
-        || policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
-    let recorded_traffic_id = if record_this
-        && let Ok(traffic_id) =
-            state
-                .store
-                .record_traffic_timed(&record, &req_text, &resp_text, Some(duration_ms))
+    let recorded_traffic_id = if let Some(traffic_id) = in_flight
+        .take()
+        .and_then(|pending| pending.complete(&record, &req_text, &resp_text, duration_ms))
     {
         let _ = passive::scan_and_persist_passive_alerts_with_context(
             &state.store,
@@ -1286,6 +1514,7 @@ async fn forward_http_request(
                 "host": host_port,
                 "path": path_and_query,
                 "status": status_code,
+                "state": record.state,
             }),
         );
         Some(traffic_id)
@@ -1319,12 +1548,19 @@ async fn forward_http_request(
     }
 
     if let Some(reason) = dropped_reason {
-        if let Some(id) = recorded_traffic_id {
-            mark_dropped(&state.store, id, InterceptPhase::Response);
-        }
         return intercept_dropped_response(&reason);
     }
 
+    // The client may speak the other HTTP version than the upstream did.
+    if (parts.version == Version::HTTP_2) != (upstream_version == Version::HTTP_2) {
+        frame_response(
+            &mut resp_headers,
+            status_code,
+            &method_str,
+            resp_bytes_obj.len(),
+            parts.version,
+        );
+    }
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
     for (name, value) in resp_headers.iter() {
@@ -1495,6 +1731,9 @@ where
                     response_headers_json: resp_headers.to_json(),
                     scheme,
                     tool: TrafficTool::Proxy,
+                    http_version: "HTTP/1.1".to_string(),
+                    state: TrafficState::Complete,
+                    state_reason: String::new(),
                 },
                 "",
                 "websocket-upgrade",
@@ -1539,62 +1778,21 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     };
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
-    let host_port = format!("{host}:{port}");
-
-    let policy = state.scope_snapshot();
-    let tls_passthrough = state.routing_snapshot().is_tls_passthrough(&host, port)
-        && (state.passthrough_out_of_scope
-            || matches!(
-                policy.evaluate_host(&host_port, ActionRisk::Active),
-                PolicyDecision::Allow
-            ));
-    if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
-        return match connect_passthrough(&state, &policy, &host, port, &host_port).await {
-            Ok(upstream) => tunnel_connect(req, upstream),
-            Err(resp) => resp,
-        };
-    }
-    match policy.evaluate_host(&host_port, ActionRisk::Active) {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-            return denied_response(&reason);
-        }
-    }
-
-    if let Err(reason) = state.pipeline.check_asset_intercept(&host_port, None) {
-        return denied_response(&reason);
-    }
-
-    let server_cfg = match state.ca.server_config_for_host(&host) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("MITM cert error: {err}"),
-            );
-        }
+    let plan = match plan_tls_target(&state, &host, port).await {
+        Ok(plan) => plan,
+        Err(refusal) => return refusal.into_response(),
     };
 
     tokio::spawn(async move {
-        if let Ok(upgraded) = hyper::upgrade::on(req).await {
-            let acceptor = TlsAcceptor::from(server_cfg);
-            if let Ok(tls_stream) = acceptor.accept(TokioIo::new(upgraded)).await {
-                let io = TokioIo::new(tls_stream);
-                let target_hint = Some((host, port));
-                let svc = service_fn(move |inner_req| {
-                    let state = Arc::clone(&state);
-                    let hint = target_hint.clone();
-                    async move {
-                        Ok::<_, hyper::Error>(
-                            forward_http_request(inner_req, state, hint, true).await,
-                        )
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .with_upgrades()
-                    .await;
+        let Ok(upgraded) = hyper::upgrade::on(req).await else {
+            return;
+        };
+        let mut client = TokioIo::new(upgraded);
+        match plan {
+            TlsPlan::Tunnel(mut upstream) => {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
+            TlsPlan::Mitm(server_cfg) => serve_mitm(client, server_cfg, state, host, port).await,
         }
     });
 
@@ -1606,6 +1804,100 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         })
 }
 
+/// What the proxy does with a TLS connection to `host:port` (CONNECT or invisible TLS).
+enum TlsPlan {
+    /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
+    Tunnel(TcpStream),
+    /// Decrypt with this leaf config and serve the requests inside.
+    Mitm(Arc<rustls::ServerConfig>),
+}
+
+/// Why a connection was refused: a CONNECT answers with it, invisible TLS logs it.
+enum Refusal {
+    Denied(String),
+    Failed(StatusCode, String),
+}
+
+impl Refusal {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Denied(reason) | Self::Failed(_, reason) => reason,
+        }
+    }
+
+    fn into_response(self) -> Response<Full<Bytes>> {
+        match self {
+            Self::Denied(reason) => denied_response(&reason),
+            Self::Failed(status, reason) => error_response(status, &reason),
+        }
+    }
+}
+
+/// Pass-through hosts and out-of-scope targets (with passthrough on) are tunneled; other targets
+/// must be allowed by scope and asset-intercept rules and are decrypted with a CA-signed leaf.
+async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<TlsPlan, Refusal> {
+    let host_port = format!("{host}:{port}");
+    let policy = state.scope_snapshot();
+    let tls_passthrough = state.routing_snapshot().is_tls_passthrough(host, port)
+        && (state.passthrough_out_of_scope
+            || matches!(
+                policy.evaluate_host(&host_port, ActionRisk::Active),
+                PolicyDecision::Allow
+            ));
+    if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
+        return connect_passthrough(state, &policy, host, port, &host_port)
+            .await
+            .map(TlsPlan::Tunnel);
+    }
+    match policy.evaluate_host(&host_port, ActionRisk::Active) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(Refusal::Denied(reason));
+        }
+    }
+    state
+        .pipeline
+        .check_asset_intercept(&host_port, None)
+        .map_err(Refusal::Denied)?;
+    state
+        .ca
+        .server_config_for_host(host)
+        .map(TlsPlan::Mitm)
+        .map_err(|err| {
+            Refusal::Failed(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("MITM cert error: {err}"),
+            )
+        })
+}
+
+/// Decrypt a client connection with `server_cfg` (ALPN `h2` and `http/1.1`) and serve every
+/// request inside through [`forward_http_request`], HTTP/1.1 or HTTP/2 as the client chose.
+/// HTTP/1 upgrades (WebSocket) work; extended CONNECT is not offered on HTTP/2.
+async fn serve_mitm<S>(
+    client: S,
+    server_cfg: Arc<rustls::ServerConfig>,
+    state: Arc<ProxyState>,
+    host: String,
+    port: u16,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(tls) = TlsAcceptor::from(server_cfg).accept(client).await else {
+        return;
+    };
+    let target = (host, port);
+    let svc = service_fn(move |req| {
+        let state = Arc::clone(&state);
+        let target = target.clone();
+        async move { Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true).await) }
+    });
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let _ = builder
+        .serve_connection_with_upgrades(TokioIo::new(tls), svc)
+        .await;
+}
+
 /// Dial an out-of-scope target for passthrough. Out of scope is not a licence to bypass the
 /// operator's explicit blocks: denylist and asset-intercept rules still refuse, and with an
 /// upstream/Tor proxy configured a direct dial would leak the real address, so it refuses too.
@@ -1615,21 +1907,21 @@ async fn connect_passthrough(
     host: &str,
     port: u16,
     host_port: &str,
-) -> Result<TcpStream, Response<Full<Bytes>>> {
+) -> Result<TcpStream, Refusal> {
     if policy.denies(host_port) {
-        return Err(denied_response(&format!(
+        return Err(Refusal::Denied(format!(
             "target '{host_port}' matches workspace denylist"
         )));
     }
     state
         .pipeline
         .check_asset_intercept(host_port, None)
-        .map_err(|reason| denied_response(&reason))?;
+        .map_err(Refusal::Denied)?;
     if let Some(proxy) = state.routing_snapshot().upstream_for(host, port) {
         return proxy.dial(host, port, true).await.map_err(|err| {
-            error_response(
+            Refusal::Failed(
                 StatusCode::BAD_GATEWAY,
-                &format!("upstream proxy {proxy} failed: {err}"),
+                format!("upstream proxy {proxy} failed: {err}"),
             )
         });
     }
@@ -1639,16 +1931,16 @@ async fn connect_passthrough(
         .as_ref()
         .is_some_and(|pool| !pool.is_empty())
     {
-        return Err(denied_response(&format!(
+        return Err(Refusal::Denied(format!(
             "'{host_port}' is out of scope; out-of-scope passthrough is off while an upstream proxy is configured"
         )));
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
         .await
         .map_err(|err| {
-            error_response(
+            Refusal::Failed(
                 StatusCode::BAD_GATEWAY,
-                &format!("DNS resolution failed for '{host}': {err}"),
+                format!("DNS resolution failed for '{host}': {err}"),
             )
         })?
         .collect();
@@ -1656,12 +1948,12 @@ async fn connect_passthrough(
         state
             .pipeline
             .check_asset_intercept(host_port, Some(addr.ip()))
-            .map_err(|reason| denied_response(&reason))?;
+            .map_err(Refusal::Denied)?;
     }
     TcpStream::connect(addrs.as_slice()).await.map_err(|err| {
-        error_response(
+        Refusal::Failed(
             StatusCode::BAD_GATEWAY,
-            &format!("upstream connect failed: {err}"),
+            format!("upstream connect failed: {err}"),
         )
     })
 }
@@ -1718,22 +2010,6 @@ async fn passthrough_http(
             &format!("upstream response failed: {err}"),
         ),
     }
-}
-
-/// Blind TCP tunnel for an out-of-scope CONNECT: TLS stays end to end and nothing is recorded.
-fn tunnel_connect(req: Request<Incoming>, mut upstream: TcpStream) -> Response<Full<Bytes>> {
-    tokio::spawn(async move {
-        if let Ok(upgraded) = hyper::upgrade::on(req).await {
-            let mut client = TokioIo::new(upgraded);
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .body(Full::new(Bytes::new()))
-        .unwrap_or_else(|_| {
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "connect response failed")
-        })
 }
 
 fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTraceEntry]) {
@@ -1848,10 +2124,26 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
 }
 
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`
-/// line goes; `Content-Length` is set when there is a body or the method carries one.
-pub(crate) fn frame_request(headers: &mut HeaderList, method: &str, body_len: usize) {
+/// line goes; on HTTP/1 `Content-Length` is set when there is a body or the method carries one.
+/// HTTP/2 frames bodies itself, so it gets no length line and no connection-specific headers;
+/// HTTP/1 gets the `Cookie` fields an HTTP/2 client split joined back into one line.
+pub(crate) fn frame_request(
+    headers: &mut HeaderList,
+    method: &str,
+    body_len: usize,
+    version: Version,
+) {
     headers.remove("transfer-encoding");
     headers.remove("content-length");
+    if version == Version::HTTP_2 {
+        strip_connection_specific(headers);
+        return;
+    }
+    // HTTP/2 may split `Cookie` into several fields (RFC 9113 §8.2.3); HTTP/1 needs one line.
+    if headers.get_all("cookie").nth(1).is_some() {
+        let joined = headers.get_all("cookie").collect::<Vec<_>>().join("; ");
+        headers.set("cookie", joined);
+    }
     if body_len > 0
         || ["POST", "PUT", "PATCH"]
             .iter()
@@ -1861,21 +2153,137 @@ pub(crate) fn frame_request(headers: &mut HeaderList, method: &str, body_len: us
     }
 }
 
-/// Response framing: like [`frame_request`], with `Content-Length` set unless the status
-/// (1xx/204/304) or a HEAD request means no body.
+/// Response framing: like [`frame_request`], with `Content-Length` set on HTTP/1 unless the
+/// status (1xx/204/304) or a HEAD request means no body.
 pub(crate) fn frame_response(
     headers: &mut HeaderList,
     status: u16,
     request_method: &str,
     body_len: usize,
+    version: Version,
 ) {
     headers.remove("transfer-encoding");
     headers.remove("content-length");
+    if version == Version::HTTP_2 {
+        strip_connection_specific(headers);
+        return;
+    }
     let bodiless = (100..200).contains(&status)
         || matches!(status, 204 | 304)
         || request_method.eq_ignore_ascii_case("HEAD");
     if !bodiless {
         headers.push("Content-Length", body_len.to_string());
+    }
+}
+
+/// Remove the headers HTTP/2 forbids (RFC 9113 §8.2.2); `TE: trailers` is the one `TE` kept.
+fn strip_connection_specific(headers: &mut HeaderList) {
+    headers.retain(|name, value| {
+        !(["connection", "keep-alive", "proxy-connection", "upgrade"]
+            .iter()
+            .any(|h| name.eq_ignore_ascii_case(h))
+            || (name.eq_ignore_ascii_case("te") && !value.trim().eq_ignore_ascii_case("trailers")))
+    });
+}
+
+/// The request sent upstream. HTTP/2 carries the authority (the `Host` line, else `authority`)
+/// as `:authority` and sends no `Host` line; HTTP/1 adds `Host` when it is missing. A `Host`
+/// that is not a bare `host[:port]` is refused for HTTP/2 rather than spliced into the URI,
+/// where it could move the path or add userinfo behind History's back.
+fn build_upstream_request(
+    method: Method,
+    wire_uri: &str,
+    headers: &HeaderList,
+    authority: &str,
+    proxy_authorization: Option<&str>,
+    body: Vec<u8>,
+    version: Version,
+) -> Result<Request<Full<Bytes>>, (StatusCode, String)> {
+    let h2 = version == Version::HTTP_2;
+    let host_line = headers.get("host");
+    let mut builder = if h2 {
+        let wanted = host_line.unwrap_or(authority).trim();
+        let authority = wanted
+            .parse::<hyper::http::uri::Authority>()
+            .ok()
+            .filter(|a| !a.as_str().contains('@'))
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Host '{wanted}' is not a host[:port] and cannot be the HTTP/2 :authority"
+                    ),
+                )
+            })?;
+        let uri = Uri::builder()
+            .scheme("https")
+            .authority(authority)
+            .path_and_query(wire_uri)
+            .build()
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request target: {err}"),
+                )
+            })?;
+        Request::builder().method(method).uri(uri)
+    } else {
+        Request::builder().method(method).uri(wire_uri)
+    };
+    for (name, value) in headers.iter() {
+        if name.eq_ignore_ascii_case("proxy-connection")
+            || (h2 && name.eq_ignore_ascii_case("host"))
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    if !h2 && host_line.is_none() {
+        builder = builder.header(hyper::header::HOST, authority);
+    }
+    if let Some(auth) = proxy_authorization {
+        builder = builder.header(hyper::header::PROXY_AUTHORIZATION, auth);
+    }
+    builder.body(Full::new(Bytes::from(body))).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to build upstream request: {err}"),
+        )
+    })
+}
+
+/// Send `req` over `io` as HTTP/2 or HTTP/1.1.
+async fn send_upstream<S>(
+    io: S,
+    req: Request<Full<Bytes>>,
+    version: Version,
+) -> Result<Response<Incoming>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if version == Version::HTTP_2 {
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+                .await
+                .map_err(|err| format!("HTTP/2 handshake failed: {err}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|err| format!("HTTP/2 request failed: {err}"))
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|err| format!("HTTP/1 handshake failed: {err}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|err| format!("request failed: {err}"))
     }
 }
 
@@ -1895,9 +2303,6 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
         .body(Full::new(Bytes::from(msg.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))))
 }
-
-/// History tag on exchanges the operator dropped at Intercept.
-pub const INTERCEPT_DROPPED_TAG: &str = "intercept-dropped";
 
 /// What the client gets for a message the operator dropped at Intercept.
 fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
@@ -1922,96 +2327,6 @@ fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
         .header(hyper::header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(body)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Dropped"))))
-}
-
-/// Tag a History row as dropped at Intercept, keeping any annotation already on it.
-fn mark_dropped(store: &WorkspaceStore, traffic_id: i64, phase: InterceptPhase) {
-    let note = match phase {
-        InterceptPhase::Request => "Dropped at Intercept: the request was never sent upstream.",
-        InterceptPhase::Response => {
-            "Dropped at Intercept: the client got a 502 instead of this response."
-        }
-    };
-    let existing = store
-        .list_traffic_annotations()
-        .ok()
-        .and_then(|mut all| all.remove(&traffic_id));
-    let mut ann = existing.unwrap_or_else(|| TrafficAnnotationRecord {
-        traffic_id,
-        color: "danger".to_string(),
-        bookmarked: false,
-        tags: Vec::new(),
-        note: String::new(),
-        updated_at_ms: 0,
-    });
-    if !ann.tags.iter().any(|t| t == INTERCEPT_DROPPED_TAG) {
-        ann.tags.push(INTERCEPT_DROPPED_TAG.to_string());
-    }
-    ann.note = if ann.note.is_empty() {
-        note.to_string()
-    } else {
-        format!("{note} {}", ann.note)
-    };
-    ann.updated_at_ms = now_ms();
-    let _ = store.upsert_traffic_annotation(&ann);
-}
-
-/// Record a request the operator dropped at Intercept: request only, no response.
-fn record_dropped_request(
-    state: &ProxyState,
-    scheme_str: &str,
-    host_port: &str,
-    method: &str,
-    path_and_query: &str,
-    req_headers: &HeaderList,
-    req_bytes: Vec<u8>,
-) {
-    if state.passthrough_out_of_scope
-        && !state
-            .scope_snapshot()
-            .url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
-    {
-        return;
-    }
-    let req_bytes = Bytes::from(req_bytes);
-    let record = TrafficRecord {
-        id: 0,
-        timestamp_ms: now_ms(),
-        method: method.to_string(),
-        host: host_port.to_string(),
-        path: path_and_query.to_string(),
-        status_code: 0,
-        request_blob_hash: maybe_store_blob(state, &req_bytes),
-        response_blob_hash: None,
-        request_headers_json: req_headers.to_json(),
-        response_headers_json: HeaderList::new().to_json(),
-        scheme: TrafficScheme::from_scheme(scheme_str),
-        tool: TrafficTool::Proxy,
-    };
-    let req_text = encoding::decode_body_for_text(
-        req_headers.get_joined("content-encoding").as_deref(),
-        &req_bytes,
-    );
-    let Ok(traffic_id) = state
-        .store
-        .record_traffic_timed(&record, &req_text, "", None)
-    else {
-        return;
-    };
-    mark_dropped(&state.store, traffic_id, InterceptPhase::Request);
-    state.bus.publish_with_payload(
-        Actor::System,
-        EventKind::TrafficExchangeCaptured,
-        format!("{method} {host_port}{path_and_query} -> dropped at Intercept"),
-        json!({
-            "traffic_id": traffic_id,
-            "method": method,
-            "host": host_port,
-            "path": path_and_query,
-            "status": 0,
-            "dropped": true,
-        }),
-    );
 }
 
 /// Answer a request to [`CA_DOWNLOAD_HOST`] from the proxy itself.

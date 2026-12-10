@@ -6,6 +6,7 @@ import type {
   TrafficEntry,
   TrafficExchangeItem,
   TrafficScheme,
+  TrafficState,
   TrafficTool,
 } from "./types";
 
@@ -53,6 +54,9 @@ interface NativeTrafficDetail {
     status_code: number;
     scheme?: TrafficScheme;
     tool?: TrafficTool;
+    http_version?: string;
+    state?: TrafficState;
+    state_reason?: string;
     request_headers_json: string;
     response_headers_json: string;
   };
@@ -81,6 +85,9 @@ function toTrafficExchange({
     statusCode: record.status_code,
     scheme: record.scheme,
     tool: record.tool,
+    httpVersion: record.http_version,
+    state: record.state,
+    stateReason: record.state_reason,
     requestHeaders,
     requestBody: request_body,
     requestBodyB64: request_body_b64,
@@ -97,6 +104,7 @@ function toTrafficExchange({
       statusCode: record.status_code,
       headers: responseHeaders,
       body: response_body,
+      httpVersion: record.http_version || undefined,
     }),
   };
 }

@@ -28,6 +28,9 @@ const AGENT_WORK: readonly LiveTarget[] = ["findings", "graphs"];
  */
 const TARGETS_BY_KIND: Record<string, readonly LiveTarget[]> = {
   traffic_exchange_captured: ["traffic", "mentor"],
+  // Started exchanges are pending rows: History grids tail them on their own, and the App cache
+  // takes them once they finish.
+  traffic_exchange_failed: ["traffic"],
   traffic_intercept_paused: ["intercepts"],
   traffic_intercept_resolved: ["intercepts"],
   web_socket_frame_captured: ["ws"],
@@ -61,4 +64,19 @@ export function mergeExchanges<T extends { id: number }>(prev: T[], fresh: T[], 
   const merged = [...fresh, ...prev.filter((e) => !ids.has(e.id))];
   merged.sort((a, b) => b.id - a.id);
   return merged.slice(0, cap);
+}
+
+/**
+ * Exchange ids the App cache must (re)load: those captured after its newest one, plus cached
+ * rows still pending, which finish in place rather than as new ids.
+ */
+export function exchangeIdsToLoad(
+  cached: readonly { id: number; state?: string }[],
+  newer: readonly number[],
+): number[] {
+  const ids = new Set(newer);
+  for (const e of cached) {
+    if (e.state === "pending") ids.add(e.id);
+  }
+  return [...ids];
 }

@@ -143,6 +143,7 @@ async fn tls_passthrough_host_is_tunneled_without_interception() -> TestResult {
         ListenerRouting {
             tls_passthrough: vec![HostPattern::parse("localhost")?],
             upstream_rules: Vec::new(),
+            ..ListenerRouting::default()
         },
     )
     .await?;
@@ -339,6 +340,7 @@ async fn upstream_rules_route_first_match_and_fall_back_to_direct() -> TestResul
                 // Same destination as the SOCKS rule above; the first match must win.
                 rule(&format!("127.0.0.1:{}", origin.port()), UpstreamHop::Direct)?,
             ],
+            ..ListenerRouting::default()
         },
     )
     .await?;

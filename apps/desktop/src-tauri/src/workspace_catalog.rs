@@ -190,6 +190,9 @@ impl DesktopWorkspace {
         };
         let store = WorkspaceStore::open(db_file)
             .map_err(|err| format!("Cannot open workspace database: {err}"))?;
+        // Rows a crashed session left pending would otherwise spin until the proxy starts; a
+        // proxy elsewhere that is still finishing one overrides the mark when it completes.
+        let _ = store.interrupt_pending_traffic();
         let blobs = BlobStore::open(layout.blobs_dir)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
         Ok(Self {

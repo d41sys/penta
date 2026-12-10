@@ -408,13 +408,30 @@ pub struct UpstreamRule {
     pub hop: UpstreamHop,
 }
 
+/// Port a TLS client that connects to the listener directly (invisible proxying, no CONNECT)
+/// is forwarded to; the host comes from the ClientHello's SNI.
+pub const DEFAULT_INVISIBLE_TLS_PORT: u16 = 443;
+
 /// Listener routing applied to every connection; replaceable while the proxy runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerRouting {
-    /// CONNECT targets matching any pattern are tunneled without TLS interception or recording.
+    /// CONNECT targets (and invisible TLS SNI hosts) matching any pattern are tunneled without
+    /// TLS interception or recording.
     pub tls_passthrough: Vec<HostPattern>,
     /// Ordered rules; the first matching destination wins, and no match means a direct dial.
     pub upstream_rules: Vec<UpstreamRule>,
+    /// Target port for invisible TLS clients; see [`DEFAULT_INVISIBLE_TLS_PORT`].
+    pub invisible_tls_port: u16,
+}
+
+impl Default for ListenerRouting {
+    fn default() -> Self {
+        Self {
+            tls_passthrough: Vec::new(),
+            upstream_rules: Vec::new(),
+            invisible_tls_port: DEFAULT_INVISIBLE_TLS_PORT,
+        }
+    }
 }
 
 impl ListenerRouting {
@@ -482,6 +499,7 @@ mod tests {
                 rule("*.onion", UpstreamHop::Proxy(tor.clone())),
                 rule("*.corp", UpstreamHop::Proxy(tor)),
             ],
+            ..ListenerRouting::default()
         };
         assert_eq!(routing.upstream_for("intranet.corp", 443), None);
         assert_eq!(routing.upstream_for("git.corp", 443), Some(&corp));

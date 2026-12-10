@@ -187,6 +187,8 @@ pub struct InterceptExchange<'a> {
     pub request_intercepted: bool,
     /// Response phase: the operator asked to hold this response whatever the switches and rules say.
     pub intercept_response: bool,
+    /// `HTTP/1.1` or `HTTP/2`: the browser's version for a request, the upstream's for a response.
+    pub http_version: &'a str,
 }
 
 /// Snapshot of a live HTTP message paused waiting for operator decision.
@@ -206,6 +208,8 @@ pub struct PendingIntercept {
     pub body_b64: String,
     /// The body as text when it is UTF-8; `None` for binary bodies.
     pub body_text: Option<String>,
+    /// `HTTP/1.1` or `HTTP/2`: the browser's version for a request, the upstream's for a response.
+    pub http_version: String,
 }
 
 /// Operator resolution for a paused HTTP message.
@@ -302,8 +306,8 @@ pub struct InterceptDecision {
     pub path: String,
     pub status_code: Option<u16>,
     pub outcome: InterceptOutcome,
-    /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_disabled`,
-    /// `rules_changed`, `client_gone`.
+    /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_off`,
+    /// `intercept_disabled` (its phase was switched off), `rules_changed`, `client_gone`.
     pub automatic_reason: Option<String>,
 }
 
@@ -657,6 +661,8 @@ fn check_request_target(
 /// Thread-safe live breakpoint controller attached to `RunningProxy`.
 #[derive(Clone)]
 pub struct InterceptController {
+    /// Master switch; the phase flags below only count while it is on.
+    enabled: Arc<AtomicBool>,
     requests: Arc<AtomicBool>,
     responses: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
@@ -672,6 +678,7 @@ pub struct InterceptController {
 impl std::fmt::Debug for InterceptController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterceptController")
+            .field("enabled", &self.enabled.load(Ordering::Relaxed))
             .field("requests", &self.requests.load(Ordering::Relaxed))
             .field("responses", &self.responses.load(Ordering::Relaxed))
             .field("max_pending", &self.max_pending)
@@ -683,7 +690,9 @@ impl InterceptController {
     #[must_use]
     pub fn new(bus: EventBus) -> Self {
         Self {
-            requests: Arc::new(AtomicBool::new(false)),
+            enabled: Arc::new(AtomicBool::new(false)),
+            // Burp's defaults: once intercept is on, requests pause and responses pass.
+            requests: Arc::new(AtomicBool::new(true)),
             responses: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
             rules: Arc::new(Mutex::new(RuleSet::default())),
@@ -719,17 +728,30 @@ impl InterceptController {
         }
     }
 
-    /// Whether request interception is on.
+    /// The master switch: with it off nothing is held, whatever the phase settings say.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.phase_enabled(InterceptPhase::Request)
+        self.enabled.load(Ordering::SeqCst)
     }
 
-    /// Switch request interception; see [`Self::set_phase_enabled`].
+    /// Turn intercept on or off without touching the phase settings, so turning it back on
+    /// restores them. Off forwards every held message (`intercept_off`), requested responses too.
     pub fn set_enabled(&self, enabled: bool) {
-        self.set_phase_enabled(InterceptPhase::Request, enabled);
+        let drained: Vec<PendingEntry> = {
+            let mut map = lock(&self.pending);
+            self.enabled.store(enabled, Ordering::SeqCst);
+            if enabled {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *map).into_values().collect()
+            }
+        };
+        for entry in drained {
+            self.finish(entry, InterceptResolution::FORWARD, Some("intercept_off"));
+        }
     }
 
+    /// The phase setting, kept while the master switch is off.
     #[must_use]
     pub fn phase_enabled(&self, phase: InterceptPhase) -> bool {
         self.flag(phase).load(Ordering::SeqCst)
@@ -737,6 +759,7 @@ impl InterceptController {
 
     /// Enable or disable one phase. Disabling updates the flag and drains that phase's paused
     /// items atomically under the pending mutex so in-flight connections can never deadlock.
+    /// The phase only holds messages while the master switch ([`Self::set_enabled`]) is on.
     pub fn set_phase_enabled(&self, phase: InterceptPhase, enabled: bool) {
         let drained: Vec<PendingEntry> = {
             let mut map = lock(&self.pending);
@@ -759,12 +782,6 @@ impl InterceptController {
                 Some("intercept_disabled"),
             );
         }
-    }
-
-    /// Turn off both phases and release everything held.
-    pub fn disable_all(&self) {
-        self.set_phase_enabled(InterceptPhase::Request, false);
-        self.set_phase_enabled(InterceptPhase::Response, false);
     }
 
     /// Replace the ordered rule list, then forward every held message the new rules no longer
@@ -928,6 +945,7 @@ impl InterceptController {
             has_params: e.has_params,
             request_intercepted: e.request_intercepted,
             intercept_response: e.intercept_response,
+            http_version: &s.http_version,
         };
         let response = s.status_code.map(|st| (st, s.headers.get("content-type")));
         should_hold(set, s.phase, &ex, response)
@@ -992,8 +1010,8 @@ impl InterceptController {
         history.push_back(decision);
     }
 
-    /// Whether [`Self::maybe_pause`] would hold this message right now: its phase is enabled and
-    /// the rules hold it, or the operator asked for this response.
+    /// Whether [`Self::maybe_pause`] would hold this message right now: intercept is on, and its
+    /// phase is enabled and the rules hold it, or the operator asked for this response.
     #[must_use]
     pub fn will_hold(
         &self,
@@ -1003,7 +1021,8 @@ impl InterceptController {
         headers: &HeaderList,
     ) -> bool {
         let requested = phase == InterceptPhase::Response && exchange.intercept_response;
-        (requested || self.phase_enabled(phase))
+        self.is_enabled()
+            && (requested || self.phase_enabled(phase))
             && should_hold(
                 &lock(&self.rules),
                 phase,
@@ -1012,10 +1031,11 @@ impl InterceptController {
             )
     }
 
-    /// Pause a message if its phase is enabled and the rules hold it (or the operator asked for
-    /// this response). Returns `None` when the message passed without being held, otherwise the
-    /// decision. `status_code` is `Some` for the response phase. Dropping the returned future
-    /// (the client disconnected) removes the message from the queue as `client_gone`.
+    /// Pause a message if intercept is on, its phase is enabled and the rules hold it (or the
+    /// operator asked for this response). Returns `None` when the message passed without being
+    /// held, otherwise the decision. `status_code` is `Some` for the response phase. Dropping the
+    /// returned future (the client disconnected) removes the message from the queue as
+    /// `client_gone`.
     pub async fn maybe_pause(
         &self,
         phase: InterceptPhase,
@@ -1041,6 +1061,7 @@ impl InterceptController {
             headers: headers.clone(),
             body_b64: encode_body_b64(body),
             body_text: std::str::from_utf8(body).ok().map(str::to_string),
+            http_version: exchange.http_version.to_string(),
         };
         let (tx, rx) = oneshot::channel();
         let entry = PendingEntry {
@@ -1056,8 +1077,9 @@ impl InterceptController {
             // `will_hold` and this insert is seen here, so its sweep cannot miss this message.
             let set = lock(&self.rules);
             let mut map = lock(&self.pending);
-            // Re-check the flag INSIDE the pending mutex to eliminate the disable race.
-            if (!requested && !self.phase_enabled(phase)) || !Self::entry_held(&set, &entry) {
+            // Re-check the switches INSIDE the pending mutex to eliminate the disable race.
+            let switched_on = self.is_enabled() && (requested || self.phase_enabled(phase));
+            if !switched_on || !Self::entry_held(&set, &entry) {
                 return None;
             }
             if map.len() >= self.max_pending {
@@ -1123,6 +1145,7 @@ mod tests {
             has_params: false,
             request_intercepted: false,
             intercept_response: false,
+            http_version: "HTTP/1.1",
         }
     }
 
@@ -1149,6 +1172,7 @@ mod tests {
             headers,
             body_b64: String::new(),
             body_text: Some(String::new()),
+            http_version: "HTTP/1.1".to_string(),
         }
     }
 

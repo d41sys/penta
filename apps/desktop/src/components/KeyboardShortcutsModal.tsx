@@ -93,6 +93,12 @@ const COMMAND_DESCRIPTIONS: Readonly<Partial<Record<CommandId, string>>> = {
   "font.bigger": "Make terminal text larger.",
   "font.smaller": "Make terminal text smaller.",
   "font.reset": "Return terminal text to its set size.",
+  "intercept.toggle":
+    "Start or stop holding proxied messages at Intercept; works while the message editor has focus.",
+  "intercept.forward":
+    "Send the selected held message on, with any edits; works while the message editor has focus.",
+  "intercept.drop":
+    "Drop the selected held message; the client gets a 502 page and History marks it dropped.",
 };
 
 const PANE_DESCRIPTIONS: ReadonlyMap<string, string> = new Map(

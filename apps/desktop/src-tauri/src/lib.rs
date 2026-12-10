@@ -2905,7 +2905,12 @@ async fn run_autonomous_agent(
     let stream_run_id = run_id.clone();
     let stream_provider = provider.clone();
     let stream_forwarder = tauri::async_runtime::spawn(async move {
-        while let Ok(ev) = bus_rx.recv().await {
+        loop {
+            let ev = match bus_rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let matches_session = ev
                 .payload
                 .get("session_id")
@@ -5699,8 +5704,16 @@ pub fn run() {
             let handle = app.handle().clone();
             let mut rx = bus.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = handle.emit("penta://event", &ev);
+                // A burst (every proxied exchange now starts and finishes) can outrun the
+                // channel; skipping what was missed beats ending the UI's live updates.
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = handle.emit("penta://event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
             Ok(())

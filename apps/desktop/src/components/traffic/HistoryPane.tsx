@@ -199,8 +199,10 @@ export function HistoryPane({
   const historyPreferredSelection = historyResponseSelection ?? historyRequestSelection;
   const badge = selectedRow ? responseBadge(selectedRow.record.status_code) : null;
 
+  // A pending row finishes in place: re-read its detail when its state changes.
+  const selectedState = selectedRow?.record.state;
   useEffect(() => {
-    if (selectedRowId === null || cachedDetail) return;
+    if (selectedRowId === null || cachedDetail || !selectedState) return;
     let active = true;
     void findTraffic(selectedRowId)
       .then((detail) => {
@@ -213,7 +215,7 @@ export function HistoryPane({
     return () => {
       active = false;
     };
-  }, [selectedRowId, cachedDetail]);
+  }, [selectedRowId, cachedDetail, selectedState]);
 
   const setDraftNow = useCallback((next: AnnotationDraft | null) => {
     draftRef.current = next;
@@ -980,12 +982,36 @@ export function HistoryPane({
                       {badge.label}
                     </RuneBadge>
                   )}
-                  {selectedRow && !badge && (
+                  {selectedRow && selectedRow.record.state !== "complete" && (
+                    <span
+                      className="mono"
+                      title={selectedRow.record.state_reason}
+                      style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                    >
+                      {selectedRow.record.state === "pending"
+                        ? "pending: waiting for the response"
+                        : `${selectedRow.record.state}${
+                            selectedRow.record.state_reason
+                              ? `: ${selectedRow.record.state_reason}`
+                              : ""
+                          }`}
+                    </span>
+                  )}
+                  {selectedRow && selectedRow.record.state === "complete" && !badge && (
                     <span
                       className="mono"
                       style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
                     >
                       no response
+                    </span>
+                  )}
+                  {selectedRow?.record.http_version && (
+                    <span
+                      className="mono"
+                      title="HTTP version"
+                      style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                    >
+                      {selectedRow.record.http_version}
                     </span>
                   )}
                   {historyResponseSelection && (

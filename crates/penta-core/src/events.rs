@@ -37,7 +37,12 @@ pub enum Actor {
 pub enum EventKind {
     TerminalCommandStarted,
     TerminalCommandFinished,
+    /// A live proxy exchange went upstream or is held at Intercept; its History row is pending.
+    TrafficExchangeStarted,
+    /// An exchange finished with a response (or was dropped at Intercept). Fires once per row.
     TrafficExchangeCaptured,
+    /// A pending exchange ended without a response (upstream error, client gone).
+    TrafficExchangeFailed,
     TrafficInterceptPaused,
     TrafficInterceptResolved,
     TrafficRewritten,

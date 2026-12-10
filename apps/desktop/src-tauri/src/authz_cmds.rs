@@ -447,7 +447,12 @@ pub(crate) fn spawn_live_checker(app: AppHandle, state: Arc<DesktopState>) {
     let (tx, mut rx) = mpsc::channel::<i64>(LIVE_QUEUE);
     let mut events = state.bus.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = events.recv().await {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             if event.kind != EventKind::TrafficExchangeCaptured || !LIVE.load(Ordering::Relaxed) {
                 continue;
             }
@@ -516,6 +521,9 @@ mod tests {
             response_headers_json: "{}".into(),
             scheme: TrafficScheme::Https,
             tool,
+            http_version: String::new(),
+            state: penta_core::TrafficState::Complete,
+            state_reason: String::new(),
         }
     }
 

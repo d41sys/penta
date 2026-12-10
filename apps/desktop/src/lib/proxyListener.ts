@@ -19,6 +19,8 @@ export interface ListenerSettings {
   upstream_rules: UpstreamRuleSetting[];
   /** Refuse upstream certificates that fail verification (off: accept and record the error). */
   verify_upstream_tls: boolean;
+  /** Target port for TLS sent straight to the listener (invisible proxying; host from SNI). */
+  invisible_tls_port: number;
 }
 
 export interface ListenerSettingsView {
@@ -48,7 +50,18 @@ export const DEFAULT_LISTENER_SETTINGS: ListenerSettings = {
   tls_passthrough: [],
   upstream_rules: [],
   verify_upstream_tls: false,
+  invisible_tls_port: 443,
 };
+
+/** A TCP port typed by the operator (1-65535), or null when it is not one. */
+export function parsePort(text: string): number | null {
+  const value = text.trim();
+  if (!/^\d+$/.test(value)) {
+    return null;
+  }
+  const port = Number(value);
+  return port >= 1 && port <= 65535 ? port : null;
+}
 
 /** Split pasted text (lines, commas or spaces) into unique, lower-case host patterns. */
 export function parseHostList(text: string): string[] {

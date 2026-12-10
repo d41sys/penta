@@ -77,10 +77,15 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 obj.insert("encoding".to_string(), json!(enc));
             }
 
+            let http_version = if rec.http_version.is_empty() {
+                "HTTP/1.1"
+            } else {
+                rec.http_version.as_str()
+            };
             let mut request_obj = json!({
                 "method": rec.method,
                 "url": url,
-                "httpVersion": "HTTP/1.1",
+                "httpVersion": http_version,
                 "headers": req_headers,
                 "queryString": [],
                 "cookies": [],
@@ -100,7 +105,7 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 "response": {
                     "status": rec.status_code,
                     "statusText": "",
-                    "httpVersion": "HTTP/1.1",
+                    "httpVersion": http_version,
                     "headers": resp_headers,
                     "cookies": [],
                     "content": content,
@@ -335,6 +340,11 @@ pub fn import_traffic_har(
             response_headers_json: resp_headers.to_json(),
             scheme,
             tool: TrafficTool::Import,
+            http_version: har_http_version(
+                resp.get("httpVersion").or_else(|| req.get("httpVersion")),
+            ),
+            state: crate::TrafficState::Complete,
+            state_reason: String::new(),
         };
         let id = store.record_traffic_with_fts(
             &record,
@@ -354,6 +364,25 @@ fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {
         .iter()
         .map(|(name, value)| json!({ "name": name, "value": value }))
         .collect()
+}
+
+/// Normalise a HAR `httpVersion` ("HTTP/1.1", "h2", "HTTP/2.0", ...) to the History form;
+/// "" when absent or unrecognised.
+fn har_http_version(val: Option<&Value>) -> String {
+    let raw = val.and_then(Value::as_str).unwrap_or("").trim();
+    let version = if raw.eq_ignore_ascii_case("h2")
+        || raw.eq_ignore_ascii_case("http/2")
+        || raw.eq_ignore_ascii_case("http/2.0")
+    {
+        "HTTP/2"
+    } else if raw.eq_ignore_ascii_case("http/1.1") {
+        "HTTP/1.1"
+    } else if raw.eq_ignore_ascii_case("http/1.0") {
+        "HTTP/1.0"
+    } else {
+        ""
+    };
+    version.to_string()
 }
 
 fn har_header_list(val: Option<&Value>) -> HeaderList {

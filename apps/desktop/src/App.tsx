@@ -96,6 +96,7 @@ import { playCloseAnimation } from "./lib/closeAnimation";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
 import { defaultHistoryFilter, type TrafficQueryResult, toNativeQuery } from "./lib/historyFilter";
+import { type InterceptState, interceptSummary } from "./lib/interceptRules";
 import {
   findTraffic,
   invokeNative,
@@ -117,6 +118,7 @@ import {
 } from "./lib/keymap";
 import {
   ALL_LIVE_TARGETS,
+  exchangeIdsToLoad,
   type LiveTarget,
   liveTargetsForEvent,
   mergeExchanges,
@@ -881,7 +883,7 @@ export function App() {
     if (rows) setExchanges(rows);
   }, []);
 
-  /** Load only the exchanges captured after the newest cached one. */
+  /** Load the exchanges captured after the newest cached one, and re-read cached pending ones. */
   const syncTraffic = useCallback(async () => {
     let newest = 0;
     for (const e of exchangesRef.current) newest = Math.max(newest, e.id);
@@ -895,8 +897,9 @@ export function App() {
       sort: { column: "id", descending: true },
       page: { offset: 0, limit: TRAFFIC_CACHE_SIZE },
     });
-    if (!res || res.rows.length === 0) return;
-    const details = await Promise.all(res.rows.map((r) => findTraffic(r.record.id)));
+    const ids = exchangeIdsToLoad(exchangesRef.current, res?.rows.map((r) => r.record.id) ?? []);
+    if (ids.length === 0) return;
+    const details = await Promise.all(ids.map((id) => findTraffic(id)));
     const fresh = details.filter((d): d is TrafficExchangeItem => d !== null);
     setExchanges((prev) => mergeExchanges(prev, fresh, TRAFFIC_CACHE_SIZE));
   }, [reloadTraffic]);
@@ -1239,10 +1242,16 @@ export function App() {
   const handleToggleIntercept = useCallback(
     async (enabled: boolean) => {
       try {
-        await invokeNative("set_intercept_enabled", { enabled });
-        setInterceptEnabled(enabled);
+        const on = (await invokeNative<boolean>("set_intercept_enabled", { enabled })) ?? enabled;
+        setInterceptEnabled(on);
         await refreshLiveWorkspace();
-        showToast(enabled ? "Live intercept enabled" : "Live intercept disabled");
+        const state = await invokeNative<InterceptState>("get_intercept_state");
+        showToast(
+          interceptSummary(on, {
+            requests: state?.requests_enabled ?? false,
+            responses: state?.responses_enabled ?? false,
+          }),
+        );
       } catch (err) {
         showToast(String(err), "error");
       }

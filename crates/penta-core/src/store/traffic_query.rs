@@ -33,7 +33,8 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
     t.scheme, t.tool, t.response_length, t.mime_type, t.page_title, t.duration_ms, t.extension,
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
-    COALESCE(a.color, ''), COALESCE(a.note, '')";
+    COALESCE(a.color, ''), COALESCE(a.note, ''),
+    t.http_version, t.state, t.state_reason";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -172,6 +173,7 @@ pub enum TrafficSortColumn {
     Title,
     Tool,
     Tls,
+    Version,
     Time,
     Duration,
     Color,
@@ -193,6 +195,7 @@ impl TrafficSortColumn {
             Self::Title => "t.page_title",
             Self::Tool => "t.tool",
             Self::Tls => "t.scheme",
+            Self::Version => "t.http_version",
             Self::Time => "t.timestamp_ms",
             Self::Duration => "t.duration_ms",
             Self::Color => "COALESCE(a.color, '')",
@@ -848,6 +851,9 @@ mod tests {
                 },
                 scheme: TrafficScheme::Https,
                 tool: seed.tool,
+                http_version: String::new(),
+                state: crate::TrafficState::Complete,
+                state_reason: String::new(),
             },
             "",
             seed.body,

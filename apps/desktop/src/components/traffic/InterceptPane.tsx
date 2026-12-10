@@ -1,7 +1,12 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LoaderStyle } from "../../lib/appearance";
 import { base64ToBytes, bytesToBase64, textToBytes } from "../../lib/bytes";
-import { nextSelectedId, pathExtension, targetChangeError } from "../../lib/interceptRules";
+import {
+  interceptSummary,
+  nextSelectedId,
+  pathExtension,
+  targetChangeError,
+} from "../../lib/interceptRules";
 import { invokeNative } from "../../lib/ipc";
 import type { MessageSelection } from "../../lib/messageActions";
 import {
@@ -200,6 +205,11 @@ function InterceptEditor({
         <span className="mono" style={{ fontWeight: 600, overflowWrap: "anywhere" }}>
           {item.method} {fullTarget(item)}
         </span>
+        {item.http_version ? (
+          <span className="mono pro-row-hint" title="HTTP version">
+            {item.http_version}
+          </span>
+        ) : null}
       </div>
       <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
         <button
@@ -316,7 +326,13 @@ export function InterceptPane({
     setNotice({ text, tone });
   }, []);
 
-  const settings = useInterceptSettings(pendingIntercepts, showNotice);
+  // Reload on every queue change and on the master switch, which App flips.
+  const refreshKey = useMemo(
+    () => [pendingIntercepts, interceptEnabled],
+    [pendingIntercepts, interceptEnabled],
+  );
+  const settings = useInterceptSettings(refreshKey, showNotice);
+  const requestsEnabled = settings.state.requests_enabled;
   const responsesEnabled = settings.state.responses_enabled;
   const inScopeOnly = settings.state.in_scope_only;
   const queueFull = settings.state.queue_full_forwarded;
@@ -440,18 +456,29 @@ export function InterceptPane({
             ariaLabel="Intercept only in-scope messages"
             onToggle={() => void settings.setInScopeOnly(!inScopeOnly)}
           />
+          <span className="pro-row-hint" role="status">
+            {interceptSummary(interceptEnabled, {
+              requests: requestsEnabled,
+              responses: responsesEnabled,
+            })}
+          </span>
+          <RuneSwitch
+            checked={interceptEnabled}
+            ariaLabel="Intercept on / off"
+            onToggle={() => onToggleIntercept(!interceptEnabled)}
+          />
           <span
             style={{
               fontSize: "var(--text-xs)",
-              color: interceptEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
+              color: requestsEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
             }}
           >
             Requests
           </span>
           <RuneSwitch
-            checked={interceptEnabled}
-            ariaLabel="Toggle live request intercept"
-            onToggle={() => onToggleIntercept(!interceptEnabled)}
+            checked={requestsEnabled}
+            ariaLabel="Hold requests while intercept is on"
+            onToggle={() => void settings.setPhaseEnabled("request", !requestsEnabled)}
           />
           <span
             style={{
@@ -463,8 +490,8 @@ export function InterceptPane({
           </span>
           <RuneSwitch
             checked={responsesEnabled}
-            ariaLabel="Toggle live response intercept"
-            onToggle={() => void settings.setResponsesEnabled(!responsesEnabled)}
+            ariaLabel="Hold responses while intercept is on"
+            onToggle={() => void settings.setPhaseEnabled("response", !responsesEnabled)}
           />
         </div>
       </div>
@@ -523,14 +550,12 @@ export function InterceptPane({
           (pendingIntercepts.length === 0 ? (
             <div className="wb-empty">
               <strong>
-                {interceptEnabled || responsesEnabled
-                  ? "Waiting for matching messages"
-                  : "Intercept is off"}
+                {interceptEnabled ? "Waiting for matching messages" : "Intercept is off"}
               </strong>
               <span>
-                {interceptEnabled || responsesEnabled
+                {interceptEnabled
                   ? "Proxied requests and responses that match your intercept rules pause here so you can inspect, edit, forward, or drop them."
-                  : "Turn on Requests or Responses, then browse in the browser opened with Open browser."}
+                  : "Turn Intercept on, then browse in the browser opened with Open browser. Requests and Responses choose what it holds."}
               </span>
             </div>
           ) : (

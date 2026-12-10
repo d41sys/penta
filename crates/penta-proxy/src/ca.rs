@@ -280,7 +280,8 @@ impl WorkspaceCa {
         }
     }
 
-    /// Return a cached or freshly minted `rustls::ServerConfig` for `host` signed by the workspace CA.
+    /// Return a cached or freshly minted `rustls::ServerConfig` for `host` signed by the workspace CA,
+    /// offering ALPN `h2` and `http/1.1`.
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>, CaError> {
         let normalized = normalize_cert_host(host)?;
         {
@@ -302,10 +303,12 @@ impl WorkspaceCa {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_cfg = ServerConfig::builder_with_provider(provider)
+        let mut server_cfg = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(cert_chain, private_key)?;
+        // The MITM side speaks whatever the browser picks; HTTP/1 upgrades (WebSocket) stay on h1.
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let arc_cfg = Arc::new(server_cfg);
 
         let mut cache = self
