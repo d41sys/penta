@@ -480,10 +480,40 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     expect(html).toContain(
       "POST /message HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: theme=dark\nContent-Type: text/plain\n\ndraft message",
     );
+    expect(html).toContain('aria-label="Held messages"');
     expect(html.match(/role="option"/g)).toHaveLength(2);
     expect(html).toContain('aria-label="Raw intercepted request 1"');
     expect(html).not.toContain('aria-label="Raw intercepted response 2"');
     expect(html.match(/Send to Repeater/g)).toHaveLength(1);
+  });
+
+  it("opens a held response with every repeated header line, complete and editable", () => {
+    const html = renderToStaticMarkup(
+      <InterceptPane
+        {...baseProps}
+        pendingIntercepts={[
+          {
+            id: 2,
+            phase: "response",
+            method: "POST",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            status_code: 201,
+            headers: [
+              ["Set-Cookie", "theme=dark"],
+              ["Set-Cookie", "lang=en"],
+            ],
+            body_b64: btoa("message created"),
+            body_text: "message created",
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('aria-label="Raw intercepted response 2"');
+    expect(html).toContain(
+      "HTTP/1.1 201 Created\nSet-Cookie: theme=dark\nSet-Cookie: lang=en\n\nmessage created",
+    );
   });
 
   it("renders HTTP History Color Tag selector and Purge Host alongside Purge All", () => {
