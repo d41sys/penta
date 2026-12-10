@@ -13,6 +13,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::header::{HeaderName, HeaderValue};
+use penta_core::HeaderList;
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -414,7 +415,7 @@ pub struct RelocatableRequest {
     pub method: String,
     pub url: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default)]
     pub body: Vec<u8>,
 }
@@ -623,7 +624,7 @@ fn remove_relocation_source(
             }
         }
         PayloadRelocationTarget::Header(name) => {
-            remove_header_ci(&mut req.headers, name);
+            req.headers.remove(name);
         }
     }
     Ok(())
@@ -1150,17 +1151,17 @@ impl fmt::Debug for AuthMacroStep {
 /// Header values are strictly masked as `"[REDACTED]"` in [`fmt::Debug`] output.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RefreshedAuthMaterial {
-    pub auth_headers: BTreeMap<String, String>,
+    pub auth_headers: HeaderList,
     pub cookies_ingested: usize,
     pub steps_executed: usize,
 }
 
 impl fmt::Debug for RefreshedAuthMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let masked_headers: BTreeMap<&str, &str> = self
+        let masked_headers: Vec<(&str, &str)> = self
             .auth_headers
-            .keys()
-            .map(|k| (k.as_str(), "[REDACTED]"))
+            .iter()
+            .map(|(k, _)| (k, "[REDACTED]"))
             .collect();
         f.debug_struct("RefreshedAuthMaterial")
             .field("auth_headers", &masked_headers)
@@ -1174,7 +1175,7 @@ impl fmt::Debug for RefreshedAuthMaterial {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRefreshedResponse {
     pub status: u16,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
     pub refreshed: bool,
     pub refresh_attempts: usize,
@@ -1234,15 +1235,12 @@ impl AuthMacroRefreshEngine {
             timeout_ms.clamp(MIN_AUTH_MACRO_TIMEOUT_MS, MAX_AUTH_MACRO_TIMEOUT_MS),
         );
 
-        let mut extracted_headers: BTreeMap<String, String> = BTreeMap::new();
+        let mut extracted_headers = HeaderList::new();
         let mut cookies_ingested = 0usize;
         let mut steps_executed = 0usize;
 
         for step in steps {
-            let mut step_headers = BTreeMap::new();
-            for (k, v) in &extracted_headers {
-                step_headers.insert(k.clone(), v.clone());
-            }
+            let mut step_headers = extracted_headers.clone();
             for (k, v) in &step.headers {
                 validate_custom_header_name(k)?;
                 validate_header_value(k, v)?;
@@ -1338,7 +1336,7 @@ impl AuthMacroRefreshEngine {
             refresh_attempts = refresh_attempts.saturating_add(1);
 
             let mut retry_headers = validate_request_headers(&req.headers)?;
-            for (hdr_name, hdr_value) in &material.auth_headers {
+            for (hdr_name, hdr_value) in material.auth_headers.iter() {
                 set_header_ci(&mut retry_headers, hdr_name, hdr_value);
             }
             inject_refreshed_jar_cookies(jar, &req.url, &mut retry_headers);
@@ -1379,7 +1377,7 @@ impl AuthMacroRefreshEngine {
         &self,
         raw_method: &str,
         raw_url: &str,
-        headers: &BTreeMap<String, String>,
+        headers: &HeaderList,
         body: &[u8],
         scope: &ScopePolicy,
         timeout: Duration,
@@ -1458,8 +1456,8 @@ impl AuthMacroRefreshEngine {
             })?;
 
         let mut builder = client.request(method, raw_url);
-        for (k, v) in headers {
-            builder = builder.header(k.as_str(), v.as_str());
+        for (k, v) in headers.iter() {
+            builder = builder.header(k, v);
         }
         if !body.is_empty() {
             builder = builder.body(body.to_vec());
@@ -1487,19 +1485,7 @@ impl AuthMacroRefreshEngine {
         };
 
         let status = resp.status().as_u16();
-        let mut resp_headers = BTreeMap::new();
-        for (name, val) in resp.headers() {
-            if let Ok(val_str) = val.to_str() {
-                let key = name.as_str().to_string();
-                resp_headers
-                    .entry(key)
-                    .and_modify(|existing: &mut String| {
-                        existing.push('\n');
-                        existing.push_str(val_str);
-                    })
-                    .or_insert_with(|| val_str.to_string());
-            }
-        }
+        let resp_headers = crate::capture_headers(resp.headers());
 
         let mut resp_body = Vec::new();
         loop {
@@ -1545,7 +1531,7 @@ impl AuthMacroRefreshEngine {
 
 struct RawHttpResponse {
     status: u16,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body: Vec<u8>,
 }
 
@@ -1553,43 +1539,26 @@ struct RawHttpResponse {
 // Internal Helpers
 // ============================================================================
 
-fn validate_request_headers(
-    headers: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, AuditConfigError> {
-    let mut validated = BTreeMap::new();
-    for (k, v) in headers {
+fn validate_request_headers(headers: &HeaderList) -> Result<HeaderList, AuditConfigError> {
+    for (k, v) in headers.iter() {
         validate_custom_header_name(k)?;
         validate_header_value(k, v)?;
-        set_header_ci(&mut validated, k, v);
     }
-    Ok(validated)
+    Ok(headers.clone())
 }
 
 /// Inject fresh jar cookies on a retry request, giving refreshed jar cookies precedence over
 /// stale cookies of the same name while retaining any unrelated explicit cookies.
-fn inject_refreshed_jar_cookies(
-    jar: &SessionJarStore,
-    target_url: &str,
-    headers: &mut BTreeMap<String, String>,
-) {
+fn inject_refreshed_jar_cookies(jar: &SessionJarStore, target_url: &str, headers: &mut HeaderList) {
     let Some(jar_header) = jar.cookie_header_for_url(target_url) else {
         return;
     };
-    let existing_key = headers
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("cookie"))
-        .cloned();
-    let merged = match existing_key {
-        Some(ref key) => {
-            let existing_val = headers.get(key).cloned().unwrap_or_default();
-            merge_cookies_with_jar_precedence(&jar_header, &existing_val)
+    match headers.get("cookie") {
+        Some(existing) => {
+            let merged = merge_cookies_with_jar_precedence(&jar_header, existing);
+            headers.set("cookie", merged);
         }
-        None => jar_header,
-    };
-    if let Some(key) = existing_key {
-        headers.insert(key, merged);
-    } else {
-        headers.insert("Cookie".to_string(), merged);
+        None => headers.push("Cookie", jar_header),
     }
 }
 
@@ -1651,29 +1620,14 @@ fn normalize_origin_key(origin: &str) -> String {
     origin.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn remove_header_ci(headers: &mut BTreeMap<String, String>, name: &str) {
-    let matching: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case(name))
-        .cloned()
-        .collect();
-    for k in matching {
-        headers.remove(&k);
-    }
+fn set_header_ci(headers: &mut HeaderList, name: &str, value: &str) {
+    headers.remove(name);
+    headers.push(name, value);
 }
 
-fn set_header_ci(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
-    remove_header_ci(headers, name);
-    headers.insert(name.to_string(), value.to_string());
-}
-
-fn sync_content_length_if_present(headers: &mut BTreeMap<String, String>, len: usize) {
-    let existing = headers
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("content-length"))
-        .cloned();
-    if let Some(key) = existing {
-        headers.insert(key, len.to_string());
+fn sync_content_length_if_present(headers: &mut HeaderList, len: usize) {
+    if headers.contains("content-length") {
+        headers.set("content-length", len.to_string());
     }
 }
 

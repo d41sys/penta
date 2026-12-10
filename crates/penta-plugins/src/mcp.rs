@@ -989,11 +989,20 @@ fn scrub_mcp_export_value(value: &Value) -> Value {
 }
 
 fn scrub_serialized_headers_json(raw_json: &str) -> String {
-    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
-        let scrubbed = scrub_mcp_export_value(&parsed);
-        serde_json::to_string(&scrubbed).unwrap_or_else(|_| scrub_sensitive_text(raw_json))
-    } else {
-        scrub_sensitive_text(raw_json)
+    match penta_core::HeaderList::from_json(raw_json) {
+        Ok(headers) => headers
+            .into_iter()
+            .map(|(name, value)| {
+                let value = if is_sensitive_json_key(&name) {
+                    "<redacted>".to_string()
+                } else {
+                    scrub_sensitive_text(&value)
+                };
+                (name, value)
+            })
+            .collect::<penta_core::HeaderList>()
+            .to_json(),
+        Err(_) => scrub_sensitive_text(raw_json),
     }
 }
 

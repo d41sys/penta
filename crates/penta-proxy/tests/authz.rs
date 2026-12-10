@@ -9,7 +9,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::{TrafficTool, WorkspaceStore};
+use penta_core::{HeaderList, TrafficTool, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::authz::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzVerdict, check_authorization,
@@ -91,10 +91,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
     let admin_request = |path: &str| ReplayRequest {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),
-        headers: BTreeMap::from([
-            ("Cookie".into(), "sid=admin".into()),
-            ("Accept".into(), "application/json".into()),
-        ]),
+        headers: HeaderList::from_iter([("Cookie", "sid=admin"), ("Accept", "application/json")]),
         body: Vec::new(),
     };
 

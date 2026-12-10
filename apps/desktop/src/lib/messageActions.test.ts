@@ -19,13 +19,17 @@ const record = {
   scheme: "https",
   tool: "proxy",
   status_code: 201,
-  request_headers_json: JSON.stringify({
-    Host: "example.test:9443",
-    "Content-Type": "text/plain",
-    "X-Request-Id": "fixture-42",
-  }),
-  response_headers_json: JSON.stringify({ "Set-Cookie": "theme=dark\nlang=en" }),
+  request_headers_json: JSON.stringify([
+    ["Host", "example.test:9443"],
+    ["Content-Type", "text/plain"],
+    ["X-Request-Id", "fixture-42"],
+  ]),
+  response_headers_json: JSON.stringify([
+    ["Set-Cookie", "theme=dark"],
+    ["Set-Cookie", "lang=en"],
+  ]),
 };
+const requestBody = "two lines\nwith trailing space \n";
 const historyRow: MessageSelection = { ref: { kind: "traffic", id: 42 }, side: "request" };
 let unregister: (() => void) | undefined;
 
@@ -55,8 +59,10 @@ function mountActions() {
   vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
   vi.mocked(invoke).mockResolvedValue({
     record,
-    request_body: "two lines\nwith trailing space \n",
+    request_body: requestBody,
     response_body: "created\n",
+    request_body_b64: btoa(requestBody),
+    response_body_b64: btoa("created\n"),
   });
   return {
     openRepeater,
@@ -77,12 +83,13 @@ describe("HTTP message actions", () => {
     expect(openIntruder).toHaveBeenCalledWith({
       method: "POST",
       url: "https://example.test:9443/preview?lang=en",
-      headers: {
-        Host: "example.test:9443",
-        "Content-Type": "text/plain",
-        "X-Request-Id": "fixture-42",
-      },
-      body: "two lines\nwith trailing space \n",
+      headers: [
+        ["Host", "example.test:9443"],
+        ["Content-Type", "text/plain"],
+        ["X-Request-Id", "fixture-42"],
+      ],
+      body: requestBody,
+      bodyB64: btoa(requestBody),
     });
   });
 
@@ -165,7 +172,11 @@ describe("HTTP message actions", () => {
     const cmd = buildCurlCommand({
       method: "POST",
       url: "https://example.test/search?q=it's",
-      headers: { Host: "example.test", "X-Name": "O'Reilly", "Content-Length": "3" },
+      headers: [
+        ["Host", "example.test"],
+        ["X-Name", "O'Reilly"],
+        ["Content-Length", "3"],
+      ],
       body: "@fixture.txt \n ",
     });
     expect(cmd).toBe(
@@ -176,5 +187,57 @@ describe("HTTP message actions", () => {
         "  -- 'https://example.test/search?q=it'\\''s'",
       ].join(" \\\n"),
     );
+  });
+
+  it("builds cURL with every repeated header line and the exact body bytes", () => {
+    const cmd = buildCurlCommand({
+      method: "PUT",
+      url: "https://example.test/upload",
+      headers: [
+        ["X-Forwarded-For", "10.0.0.1"],
+        ["Accept", "*/*"],
+        ["X-Forwarded-For", "10.0.0.2"],
+        ["X-Empty", ""],
+      ],
+      body: "",
+      // 00 ff 25 27 5c 41: NUL, invalid UTF-8, then %, ', \ and A
+      bodyB64: btoa(String.fromCharCode(0x00, 0xff, 0x25, 0x27, 0x5c, 0x41)),
+    });
+    expect(cmd).toBe(
+      [
+        "printf '\\000\\377\\045\\047\\134A' | curl --globoff -i -X 'PUT'",
+        "  -H 'X-Forwarded-For: 10.0.0.1'",
+        "  -H 'Accept: */*'",
+        "  -H 'X-Forwarded-For: 10.0.0.2'",
+        "  -H 'X-Empty;'",
+        "  --data-binary @-",
+        "  -- 'https://example.test/upload'",
+      ].join(" \\\n"),
+    );
+  });
+
+  it("sends a held binary intercept to Repeater with its scheme and exact bytes", async () => {
+    const { openRepeater } = mountActions();
+    vi.mocked(invoke).mockResolvedValue([
+      {
+        id: 7,
+        phase: "request",
+        method: "POST",
+        scheme: "https",
+        host: "shop.test:3443",
+        path: "/upload",
+        headers: [["Content-Type", "application/octet-stream"]],
+        body_b64: "AP8=",
+        body_text: null,
+      },
+    ]);
+    await runMessageAction("repeater", { ref: { kind: "intercept", id: 7 }, side: "request" });
+    expect(openRepeater.mock.lastCall?.[0]).toEqual({
+      method: "POST",
+      url: "https://shop.test:3443/upload",
+      headers: [["Content-Type", "application/octet-stream"]],
+      body: "",
+      bodyB64: "AP8=",
+    });
   });
 });

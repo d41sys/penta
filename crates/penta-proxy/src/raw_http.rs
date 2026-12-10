@@ -2,12 +2,11 @@
 //! synchronised races and request-smuggling probes. Every target is scope-checked and DNS-pinned
 //! like a replay, and exchanges are recorded in history.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
 };
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde_json::json;
@@ -117,7 +116,7 @@ pub(crate) fn serialize_request(
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
-    let has = |name: &str| req.headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+    let has = |name: &str| req.headers.contains(name);
     let mut out = format!("{} {path} HTTP/1.1\r\n", req.method).into_bytes();
     if !has("host") {
         out.extend_from_slice(format!("Host: {}\r\n", host_header(target)).as_bytes());
@@ -146,7 +145,7 @@ pub(crate) fn host_header(target: &RawTarget) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawResponse {
     pub status: u16,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
 }
 
@@ -218,24 +217,17 @@ impl RawConn {
             .and_then(|l| l.split(' ').nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or_else(|| RawReadError::Invalid("bad status line".into()))?;
-        let mut headers = BTreeMap::new();
-        for line in lines.filter(|l| !l.is_empty()) {
-            if let Some((k, v)) = line.split_once(':') {
-                headers
-                    .entry(k.trim().to_ascii_lowercase())
-                    .and_modify(|e: &mut String| {
-                        e.push_str(", ");
-                        e.push_str(v.trim());
-                    })
-                    .or_insert_with(|| v.trim().to_string());
-            }
-        }
+        let headers: HeaderList = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .collect();
         self.buf.drain(..head_end);
-        let header = |name: &str| headers.get(name).map(String::as_str);
+        let header = |name: &str| headers.get(name);
         let body = if head_only || status < 200 || status == 204 || status == 304 {
             Vec::new()
-        } else if header("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        } else if headers
+            .get_all("transfer-encoding")
+            .any(|v| v.to_ascii_lowercase().contains("chunked"))
         {
             self.read_chunked(deadline).await?
         } else if let Some(len) =
@@ -337,8 +329,8 @@ pub(crate) fn record_exchange(
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
-    let encoding = resp.headers.get("content-encoding").map(String::as_str);
-    let body_text = crate::encoding::decode_body_for_text(encoding, &resp.body);
+    let encoding = resp.headers.get_joined("content-encoding");
+    let body_text = crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body);
     let put = |bytes: &[u8]| {
         (!bytes.is_empty())
             .then(|| blobs.and_then(|b| b.put(bytes).ok()))
@@ -353,8 +345,8 @@ pub(crate) fn record_exchange(
         status_code: resp.status,
         request_blob_hash: put(&req.body),
         response_blob_hash: put(&resp.body),
-        request_headers_json: serde_json::to_string(&req.headers).unwrap_or_else(|_| "{}".into()),
-        response_headers_json: serde_json::to_string(&resp.headers).unwrap_or_else(|_| "{}".into()),
+        request_headers_json: req.headers.to_json(),
+        response_headers_json: resp.headers.to_json(),
         scheme: TrafficScheme::from_scheme(if target.https { "https" } else { "http" }),
         tool: tool.traffic_tool(),
     };

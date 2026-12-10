@@ -43,7 +43,6 @@ pub mod templates;
 pub mod websocket;
 pub mod ws_workbench;
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -57,7 +56,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, TrafficTool,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool,
     WorkspaceStore,
 };
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
@@ -124,14 +123,15 @@ pub use egress::{
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
-    decode_chunked_body, decode_http_body, is_likely_binary,
+    decode_chunked_body, decode_http_body, is_likely_binary, unpack_body,
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
     DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptDecision, InterceptExchange,
     InterceptOutcome, InterceptPhase, InterceptResolution, InterceptRule, InterceptRuleAction,
     InterceptRuleError, InterceptRuleScope, MAX_INTERCEPT_HISTORY, PendingIntercept,
-    QuickExclusion, path_extension, request_has_params, validate_intercept_rules,
+    QuickExclusion, decode_body_b64, encode_body_b64, path_extension, request_has_params,
+    validate_intercept_rules,
 };
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
@@ -698,11 +698,11 @@ async fn forward_http_request(
     };
     state.pipeline.pace_egress(&host_port).await;
 
-    let mut req_headers_map = headers_to_map(req.headers());
-    let from_crawler = req_headers_map
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case(CRAWLER_TOOL_HEADER) && *v == *CRAWLER_TOKEN);
-    remove_header_ci(&mut req_headers_map, CRAWLER_TOOL_HEADER);
+    let mut req_headers = capture_headers(req.headers());
+    let from_crawler = req_headers
+        .get_all(CRAWLER_TOOL_HEADER)
+        .any(|v| v == CRAWLER_TOKEN.as_str());
+    req_headers.remove(CRAWLER_TOOL_HEADER);
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
@@ -726,17 +726,16 @@ async fn forward_http_request(
         &method_str,
         &host_port,
         &mut path_and_query,
-        &mut req_headers_map,
+        &mut req_headers,
         &mut req_bytes,
     );
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
     // 2. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
     // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
-    let intercept_in_scope = initial_policy.url_in_scope(&format!(
-        "{}://{host_port}{path_and_query}",
-        if upstream_tls { "https" } else { "http" }
-    ));
+    let scheme_str = if upstream_tls { "https" } else { "http" };
+    let intercept_in_scope =
+        initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let request_resolution = if from_crawler {
         InterceptResolution::Forward
     } else {
@@ -748,11 +747,12 @@ async fn forward_http_request(
                     method: &method_str,
                     host: &host_port,
                     path: &path_and_query,
+                    scheme: scheme_str,
                     in_scope: intercept_in_scope,
-                    has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
+                    has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
                 },
                 None,
-                &req_headers_map,
+                &req_headers,
                 &req_bytes,
             )
             .await
@@ -763,7 +763,7 @@ async fn forward_http_request(
             method,
             path,
             headers,
-            body_utf8,
+            body_b64,
             ..
         } => {
             if let Some(m) = method
@@ -776,8 +776,13 @@ async fn forward_http_request(
             {
                 path_and_query = p;
             }
-            req_headers_map = headers;
-            req_bytes = body_utf8.into_bytes();
+            req_headers = headers;
+            if let Some(b64) = body_b64 {
+                match intercept::decode_body_b64(&b64) {
+                    Ok(bytes) => req_bytes = bytes,
+                    Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
+                }
+            }
         }
         InterceptResolution::Drop {
             status_code,
@@ -799,13 +804,12 @@ async fn forward_http_request(
     }
 
     // 2a. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks
-    let scheme_str = if upstream_tls { "https" } else { "http" };
     let mut full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
     let mut hook_req = HookHttpRequest {
         method: method_str.clone(),
         host: host_port.clone(),
         path: path_and_query.clone(),
-        headers: req_headers_map,
+        headers: req_headers,
         body: req_bytes,
     };
     if let Err(err) = state
@@ -819,8 +823,9 @@ async fn forward_http_request(
     }
     method_str = hook_req.method;
     path_and_query = hook_req.path;
-    req_headers_map = hook_req.headers;
+    req_headers = hook_req.headers;
     req_bytes = hook_req.body;
+    frame_request(&mut req_headers, &method_str, req_bytes.len());
     full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
     // Interception may outlast a scope change, and request hooks can change the method.
@@ -852,7 +857,7 @@ async fn forward_http_request(
             "mitm-proxy",
             &method_str,
             &full_target_url,
-            &req_headers_map,
+            &req_headers,
             &req_bytes,
             &policy,
             Some(&state.bus),
@@ -879,21 +884,15 @@ async fn forward_http_request(
                 None => u.path().to_string(),
             },
         );
-    let mut wire_headers_map = vault_injected
+    let mut wire_headers = vault_injected
         .as_ref()
-        .map_or_else(|| req_headers_map.clone(), |inj| inj.headers.clone());
+        .map_or_else(|| req_headers.clone(), |inj| inj.headers.clone());
     let wire_req_bytes = vault_injected
         .as_ref()
         .map_or_else(|| req_bytes.clone(), |inj| inj.body.clone());
 
-    // Recompute Content-Length if body changed during rewrite/intercept/vault injection
-    if !wire_req_bytes.is_empty() {
-        remove_header_ci(&mut wire_headers_map, "content-length");
-        wire_headers_map.insert(
-            "content-length".to_string(),
-            wire_req_bytes.len().to_string(),
-        );
-    }
+    // Vault injection can change the body length.
+    frame_request(&mut wire_headers, &method_str, wire_req_bytes.len());
 
     if let Err(err) = egress::validate_request_target_path(&wire_path) {
         return error_response(StatusCode::BAD_REQUEST, &err);
@@ -981,14 +980,14 @@ async fn forward_http_request(
     let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
     let mut upstream_builder = Request::builder().method(wire_method).uri(&wire_uri);
     let mut has_host = false;
-    for (name, value) in &wire_headers_map {
+    for (name, value) in wire_headers.iter() {
         if name.eq_ignore_ascii_case("proxy-connection") {
             continue;
         }
         if name.eq_ignore_ascii_case("host") {
             has_host = true;
         }
-        upstream_builder = upstream_builder.header(name.as_str(), value.as_str());
+        upstream_builder = upstream_builder.header(name, value);
     }
     if !has_host {
         upstream_builder = upstream_builder.header(hyper::header::HOST, &host_port);
@@ -1070,9 +1069,9 @@ async fn forward_http_request(
     };
 
     let mut status_code = upstream_resp.status().as_u16();
-    let mut resp_headers_map = headers_to_map(upstream_resp.headers());
+    let mut resp_headers = capture_headers(upstream_resp.headers());
     let (_, resp_body) = upstream_resp.into_parts();
-    let mut resp_bytes = if egress::is_sse_response(&resp_headers_map) {
+    let mut resp_bytes = if egress::is_sse_response(&resp_headers) {
         match egress::read_sse_body_bounded(
             resp_body,
             state.pipeline.sse_capture_max_bytes,
@@ -1084,11 +1083,10 @@ async fn forward_http_request(
             Err(_) => Vec::new(),
         }
     } else {
-        if resp_headers_map.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("content-length")
-                && v.trim()
-                    .parse::<u64>()
-                    .is_ok_and(|n| n > MAX_PROXY_RESPONSE_BODY_BYTES as u64)
+        if resp_headers.get_all("content-length").any(|v| {
+            v.trim()
+                .parse::<u64>()
+                .is_ok_and(|n| n > MAX_PROXY_RESPONSE_BODY_BYTES as u64)
         }) {
             return error_response(
                 StatusCode::BAD_GATEWAY,
@@ -1125,11 +1123,43 @@ async fn forward_http_request(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     state.pipeline.record_egress_status(&host_port, status_code);
 
+    // Unpack a compressed body the operator will read (response breakpoint) or a body rule will
+    // edit, so hold, rules, recording and client all see the same plain bytes.
+    let response_exchange = InterceptExchange {
+        method: &method_str,
+        host: &host_port,
+        path: &path_and_query,
+        scheme: scheme_str,
+        in_scope: intercept_in_scope,
+        has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+    };
+    if resp_headers.contains("content-encoding")
+        && ((!from_crawler
+            && state.intercept.will_hold(
+                InterceptPhase::Response,
+                &response_exchange,
+                Some(status_code),
+                &resp_headers,
+            ))
+            || state.rewrite.response_body_rule_applies(
+                &method_str,
+                &host_port,
+                &path_and_query,
+                status_code,
+            ))
+    {
+        encoding::unpack_body(
+            &mut resp_headers,
+            &mut resp_bytes,
+            MAX_PROXY_RESPONSE_BODY_BYTES,
+        );
+    }
+
     // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
     if let Some(ref inj) = vault_injected
         && !inj.injected_handles.is_empty()
     {
-        redact_response_with_vault(&inj.redactor, &mut resp_headers_map, &mut resp_bytes);
+        redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes);
     }
 
     // 2d. Pipeline response controls: response hooks and Set-Cookie ingestion into SessionJar
@@ -1139,7 +1169,7 @@ async fn forward_http_request(
         host: host_port.clone(),
         path: path_and_query.clone(),
         status_code,
-        headers: resp_headers_map,
+        headers: resp_headers,
         body: resp_bytes,
     };
     if let Err(err) = state
@@ -1152,7 +1182,7 @@ async fn forward_http_request(
         );
     }
     status_code = hook_resp.status_code;
-    resp_headers_map = hook_resp.headers;
+    resp_headers = hook_resp.headers;
     resp_bytes = hook_resp.body;
 
     // 3. Response-phase compiled rewrite rules
@@ -1161,7 +1191,7 @@ async fn forward_http_request(
         &host_port,
         &path_and_query,
         &mut status_code,
-        &mut resp_headers_map,
+        &mut resp_headers,
         &mut resp_bytes,
     );
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
@@ -1174,15 +1204,9 @@ async fn forward_http_request(
             .intercept
             .maybe_pause(
                 InterceptPhase::Response,
-                &InterceptExchange {
-                    method: &method_str,
-                    host: &host_port,
-                    path: &path_and_query,
-                    in_scope: intercept_in_scope,
-                    has_params: request_has_params(&path_and_query, &req_headers_map, &req_bytes),
-                },
+                &response_exchange,
                 Some(status_code),
-                &resp_headers_map,
+                &resp_headers,
                 &resp_bytes,
             )
             .await
@@ -1192,14 +1216,19 @@ async fn forward_http_request(
         InterceptResolution::Modify {
             status_code: new_st,
             headers,
-            body_utf8,
+            body_b64,
             ..
         } => {
             if let Some(st) = new_st {
                 status_code = st;
             }
-            resp_headers_map = headers;
-            resp_bytes = body_utf8.into_bytes();
+            resp_headers = headers;
+            if let Some(b64) = body_b64 {
+                match intercept::decode_body_b64(&b64) {
+                    Ok(bytes) => resp_bytes = bytes,
+                    Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
+                }
+            }
         }
         InterceptResolution::Drop {
             status_code: drop_st,
@@ -1210,9 +1239,12 @@ async fn forward_http_request(
         }
     }
 
-    remove_header_ci(&mut resp_headers_map, "transfer-encoding");
-    remove_header_ci(&mut resp_headers_map, "content-length");
-    resp_headers_map.insert("content-length".to_string(), resp_bytes.len().to_string());
+    frame_response(
+        &mut resp_headers,
+        status_code,
+        &method_str,
+        resp_bytes.len(),
+    );
 
     // 5. Persist evidence receipt (metadata -> SQLite + FTS5, raw bodies -> BLAKE3 blobs)
     let req_bytes_obj = Bytes::from(req_bytes);
@@ -1228,10 +1260,8 @@ async fn forward_http_request(
         status_code,
         request_blob_hash: req_hash,
         response_blob_hash: resp_hash,
-        request_headers_json: serde_json::to_string(&req_headers_map)
-            .unwrap_or_else(|_| "{}".to_string()),
-        response_headers_json: serde_json::to_string(&resp_headers_map)
-            .unwrap_or_else(|_| "{}".to_string()),
+        request_headers_json: req_headers.to_json(),
+        response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(scheme_str),
         tool: if from_crawler {
             TrafficTool::Crawler
@@ -1239,20 +1269,15 @@ async fn forward_http_request(
             TrafficTool::Proxy
         },
     };
-    let req_enc = req_headers_map
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.as_str());
-    let resp_enc = resp_headers_map
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.as_str());
-    let req_text = encoding::decode_body_for_text(req_enc, &req_bytes_obj);
-    let resp_text = encoding::decode_body_for_text(resp_enc, &resp_bytes_obj);
-    let req_origin = req_headers_map
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
-        .map(|(_, v)| v.as_str());
+    let req_text = encoding::decode_body_for_text(
+        req_headers.get_joined("content-encoding").as_deref(),
+        &req_bytes_obj,
+    );
+    let resp_text = encoding::decode_body_for_text(
+        resp_headers.get_joined("content-encoding").as_deref(),
+        &resp_bytes_obj,
+    );
+    let req_origin = req_headers.get("origin");
     let passive_ctx = passive::PassiveScanContext {
         status_code: Some(status_code),
         request_origin: req_origin,
@@ -1275,14 +1300,14 @@ async fn forward_http_request(
             traffic_id,
             &host_port,
             &path_and_query,
-            &resp_headers_map,
+            &resp_headers,
             &resp_text,
             &passive_ctx,
         );
         let _ = passive::extract_and_persist_sse_events(
             &state.store,
             traffic_id,
-            &resp_headers_map,
+            &resp_headers,
             &resp_text,
             ts_ms,
         );
@@ -1313,10 +1338,10 @@ async fn forward_http_request(
             port,
             method: method_str.to_ascii_uppercase(),
             path: path_and_query.clone(),
-            request_headers: req_headers_map,
+            request_headers: req_headers,
             request_body: req_bytes_obj.to_vec(),
             status_code: Some(status_code),
-            response_headers: resp_headers_map.clone(),
+            response_headers: resp_headers.clone(),
             response_body: resp_bytes_obj.to_vec(),
             duration_ms,
         };
@@ -1327,17 +1352,8 @@ async fn forward_http_request(
 
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
-    for (name, value) in &resp_headers_map {
-        if name.eq_ignore_ascii_case("set-cookie") {
-            for cookie_line in value.split('\n') {
-                let trimmed = cookie_line.trim();
-                if !trimmed.is_empty() {
-                    client_resp = client_resp.header(name.as_str(), trimmed);
-                }
-            }
-        } else {
-            client_resp = client_resp.header(name.as_str(), value.as_str());
-        }
+    for (name, value) in resp_headers.iter() {
+        client_resp = client_resp.header(name, value);
     }
     client_resp
         .body(Full::new(resp_bytes_obj))
@@ -1373,15 +1389,12 @@ async fn handle_websocket_upgrade(
         }
     };
 
-    let req_headers_map = headers_to_map(req.headers());
+    let req_headers = capture_headers(req.headers());
     let mut raw_handshake = format!("GET {path_and_query} HTTP/1.1\r\n");
-    if !req_headers_map
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("host"))
-    {
+    if !req_headers.contains("host") {
         raw_handshake.push_str(&format!("Host: {host_port}\r\n"));
     }
-    for (k, v) in &req_headers_map {
+    for (k, v) in req_headers.iter() {
         if !k.eq_ignore_ascii_case("proxy-connection") {
             raw_handshake.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -1399,7 +1412,7 @@ async fn handle_websocket_upgrade(
             state,
             (host_port, TrafficScheme::Https),
             path_and_query,
-            req_headers_map,
+            req_headers,
         )
         .await
     } else {
@@ -1410,7 +1423,7 @@ async fn handle_websocket_upgrade(
             state,
             (host_port, TrafficScheme::Http),
             path_and_query,
-            req_headers_map,
+            req_headers,
         )
         .await
     }
@@ -1423,7 +1436,7 @@ async fn complete_ws_tunnel<S>(
     state: Arc<ProxyState>,
     (host_port, scheme): (&str, TrafficScheme),
     path_and_query: &str,
-    req_headers_map: BTreeMap<String, String>,
+    req_headers: HeaderList,
 ) -> Response<Full<Bytes>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1460,15 +1473,14 @@ where
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
 
-    let mut resp_headers = BTreeMap::new();
+    let mut resp_headers = HeaderList::new();
     let mut resp_builder =
         Response::builder().status(StatusCode::from_u16(status_num).unwrap_or(StatusCode::OK));
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            resp_builder = resp_builder.header(key.as_str(), val.as_str());
-            resp_headers.insert(key, val);
+            let (key, val) = (k.trim(), v.trim());
+            resp_builder = resp_builder.header(key, val);
+            resp_headers.push(key, val);
         }
     }
 
@@ -1495,10 +1507,8 @@ where
                     status_code: status_num,
                     request_blob_hash: None,
                     response_blob_hash: None,
-                    request_headers_json: serde_json::to_string(&req_headers_map)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                    response_headers_json: serde_json::to_string(&resp_headers)
-                        .unwrap_or_else(|_| "{}".to_string()),
+                    request_headers_json: req_headers.to_json(),
+                    response_headers_json: resp_headers.to_json(),
                     scheme,
                     tool: TrafficTool::Proxy,
                 },
@@ -1520,8 +1530,7 @@ where
             control: state.ws.clone(),
             traffic_id,
             url: ws_url,
-            request_headers_json: serde_json::to_string(&req_headers_map)
-                .unwrap_or_else(|_| "{}".to_string()),
+            request_headers_json: req_headers.to_json(),
             record: record_this,
         };
         tokio::spawn(async move {
@@ -1754,16 +1763,12 @@ fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTr
 
 pub(crate) fn redact_response_with_vault(
     redactor: &penta_protect::ResponseRedactor,
-    resp_headers: &mut BTreeMap<String, String>,
+    resp_headers: &mut HeaderList,
     resp_bytes: &mut Vec<u8>,
 ) {
     *resp_headers = redactor.redact_headers(resp_headers);
-    let resp_enc = resp_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.clone());
     let candidate = match encoding::decode_http_body(
-        resp_enc.as_deref(),
+        resp_headers.get_joined("content-encoding").as_deref(),
         resp_bytes,
         encoding::DEFAULT_MAX_DECODED_BYTES,
     ) {
@@ -1772,10 +1777,9 @@ pub(crate) fn redact_response_with_vault(
     };
     let (redacted_bytes, modified) = redactor.redact_bytes(&candidate);
     if modified {
-        remove_header_ci(resp_headers, "content-encoding");
-        remove_header_ci(resp_headers, "content-length");
+        resp_headers.remove("content-encoding");
         *resp_bytes = redacted_bytes;
-        resp_headers.insert("content-length".to_string(), resp_bytes.len().to_string());
+        resp_headers.set("content-length", resp_bytes.len().to_string());
     }
 }
 
@@ -1790,17 +1794,6 @@ pub static CRAWLER_TOKEN: LazyLock<String> = LazyLock::new(|| {
     let b = std::collections::hash_map::RandomState::new().hash_one(1_u8);
     format!("crawler-{a:016x}{b:016x}")
 });
-
-pub(crate) fn remove_header_ci(map: &mut BTreeMap<String, String>, key: &str) {
-    let victims: Vec<String> = map
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case(key))
-        .cloned()
-        .collect();
-    for v in victims {
-        map.remove(&v);
-    }
-}
 
 fn extract_target(
     uri: &Uri,
@@ -1853,22 +1846,50 @@ fn maybe_store_blob(state: &ProxyState, data: &Bytes) -> Option<String> {
     state.blobs.put(data).ok()
 }
 
-fn headers_to_map(headers: &hyper::HeaderMap) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in headers {
-        if let Ok(val) = v.to_str() {
-            let key = k.as_str().to_string();
-            if key.eq_ignore_ascii_case("set-cookie")
-                && let Some(existing) = map.get_mut(&key)
-            {
-                existing.push('\n');
-                existing.push_str(val);
-            } else {
-                map.insert(key, val.to_string());
-            }
-        }
+/// Every header line as hyper received it: one pair per entry, in iteration order (insertion
+/// order within a name), values that are not UTF-8 kept lossily rather than dropped.
+pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`
+/// line goes; `Content-Length` is set when there is a body or the method carries one.
+pub(crate) fn frame_request(headers: &mut HeaderList, method: &str, body_len: usize) {
+    headers.remove("transfer-encoding");
+    headers.remove("content-length");
+    if body_len > 0
+        || ["POST", "PUT", "PATCH"]
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method))
+    {
+        headers.push("Content-Length", body_len.to_string());
     }
-    map
+}
+
+/// Response framing: like [`frame_request`], with `Content-Length` set unless the status
+/// (1xx/204/304) or a HEAD request means no body.
+pub(crate) fn frame_response(
+    headers: &mut HeaderList,
+    status: u16,
+    request_method: &str,
+    body_len: usize,
+) {
+    headers.remove("transfer-encoding");
+    headers.remove("content-length");
+    let bodiless = (100..200).contains(&status)
+        || matches!(status, 204 | 304)
+        || request_method.eq_ignore_ascii_case("HEAD");
+    if !bodiless {
+        headers.push("Content-Length", body_len.to_string());
+    }
 }
 
 fn denied_response(reason: &str) -> Response<Full<Bytes>> {
@@ -2161,7 +2182,7 @@ mod tests {
         };
         assert_eq!(pending[0].path, "/original");
         let mut mod_headers = pending[0].headers.clone();
-        mod_headers.insert("X-Intercept-Mod".to_string(), "modified".to_string());
+        mod_headers.push("X-Intercept-Mod", "modified");
         assert!(running.intercept.resolve(
             pending[0].id,
             InterceptResolution::Modify {
@@ -2169,7 +2190,10 @@ mod tests {
                 path: Some("/tampered".to_string()),
                 status_code: None,
                 headers: mod_headers,
-                body_utf8: "edited=1".to_string(),
+                body_b64: Some(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "edited=1"
+                )),
             },
         ));
 
@@ -2209,7 +2233,7 @@ mod tests {
         let req = ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/api/invoices/102"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
 
@@ -2232,7 +2256,7 @@ mod tests {
 
         let replayed = replay_traffic_by_id(
             diff.baseline_traffic_id,
-            &BTreeMap::new(),
+            &HeaderList::new(),
             &policy,
             &store,
             None,

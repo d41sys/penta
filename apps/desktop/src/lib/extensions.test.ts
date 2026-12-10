@@ -23,8 +23,11 @@ describe("wireRequestFromDraft", () => {
     ).toEqual({
       method: "POST",
       url: "https://app.test:8443/login?x=1",
-      headers: { Host: "ignored.test", "Content-Type": "text/plain" },
-      bodyUtf8: "hi",
+      headers: [
+        ["Host", "ignored.test"],
+        ["Content-Type", "text/plain"],
+      ],
+      bodyB64: btoa("hi"),
     });
   });
 
@@ -52,19 +55,22 @@ describe("benchDraftFrom", () => {
     const draft = benchDraftFrom({
       method: "PUT",
       url: "https://a.test/items/1?v=2",
-      headers: { "X-Test": "1" },
+      headers: [["X-Test", "1"]],
       body: "{}",
     });
     expect(draft && wireRequestFromDraft(draft)).toEqual({
       method: "PUT",
       url: "https://a.test/items/1?v=2",
-      headers: { Host: "a.test", "X-Test": "1" },
-      bodyUtf8: "{}",
+      headers: [
+        ["Host", "a.test"],
+        ["X-Test", "1"],
+      ],
+      bodyB64: btoa("{}"),
     });
   });
 
   it("returns null for a non-HTTP URL", () => {
-    expect(benchDraftFrom({ method: "GET", url: "ftp://a.test/", headers: {}, body: "" })).toBe(
+    expect(benchDraftFrom({ method: "GET", url: "ftp://a.test/", headers: [], body: "" })).toBe(
       null,
     );
   });

@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-
-use penta_core::{FindingRecord, PassiveAlertRecord, TrafficRecord};
+use penta_core::{FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord};
 use penta_policy::ScopePolicy;
 use penta_proxy::{
     HttpExchange, InsertionPointConfig, InsertionPointKind, MAX_PARAMS_PER_NODE, MAX_SINK_QUEUE,
@@ -34,10 +32,10 @@ fn make_exchange(
         port,
         method: method.to_string(),
         path: path.to_string(),
-        request_headers: BTreeMap::new(),
+        request_headers: HeaderList::new(),
         request_body: Vec::new(),
         status_code,
-        response_headers: BTreeMap::new(),
+        response_headers: HeaderList::new(),
         response_body: Vec::new(),
         duration_ms: 12,
     }
@@ -57,7 +55,7 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
         "/api/v1/users?role=admin&page=2",
         Some(200),
     );
-    api_get.response_headers.insert(
+    api_get.response_headers.push(
         "Content-Type".to_string(),
         "application/json; charset=utf-8".to_string(),
     );
@@ -73,11 +71,11 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
     );
     api_post
         .request_headers
-        .insert("Content-Type".to_string(), "application/json".to_string());
+        .push("Content-Type".to_string(), "application/json".to_string());
     api_post.request_body = br#"{"email":"alice@target.local","team_id":7}"#.to_vec();
     api_post
         .response_headers
-        .insert("Content-Type".to_string(), "application/json".to_string());
+        .push("Content-Type".to_string(), "application/json".to_string());
 
     let mut js_asset = make_exchange(
         "ex-3",
@@ -88,7 +86,7 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
         "/static/bundle.js",
         Some(200),
     );
-    js_asset.response_headers.insert(
+    js_asset.response_headers.push(
         "Content-Type".to_string(),
         "application/javascript".to_string(),
     );
@@ -104,7 +102,7 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
     );
     ws_upgrade
         .request_headers
-        .insert("Upgrade".to_string(), "websocket".to_string());
+        .push("Upgrade".to_string(), "websocket".to_string());
 
     let mut http_root = make_exchange(
         "ex-5",
@@ -117,7 +115,7 @@ fn sitemap_tree_tracks_tls_scope_hierarchy_params_resources_and_finding_rollups(
     );
     http_root
         .response_headers
-        .insert("Content-Type".to_string(), "text/html".to_string());
+        .push("Content-Type".to_string(), "text/html".to_string());
 
     let out_of_scope = make_exchange(
         "ex-6",
@@ -650,32 +648,32 @@ fn extract_insertion_points_covers_path_query_headers_cookies_and_form() {
     );
     // Hop-by-hop / framing headers that MUST be skipped
     ex.request_headers
-        .insert("Host".to_string(), "api.target.local".to_string());
+        .push("Host".to_string(), "api.target.local".to_string());
     ex.request_headers
-        .insert("Content-Length".to_string(), "31".to_string());
+        .push("Content-Length".to_string(), "31".to_string());
     ex.request_headers
-        .insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        .push("Transfer-Encoding".to_string(), "chunked".to_string());
     ex.request_headers
-        .insert("Connection".to_string(), "keep-alive".to_string());
+        .push("Connection".to_string(), "keep-alive".to_string());
     ex.request_headers
-        .insert("Upgrade".to_string(), "h2c".to_string());
+        .push("Upgrade".to_string(), "h2c".to_string());
     ex.request_headers
-        .insert("Keep-Alive".to_string(), "timeout=5".to_string());
+        .push("Keep-Alive".to_string(), "timeout=5".to_string());
     ex.request_headers
-        .insert("Proxy-Connection".to_string(), "keep-alive".to_string());
+        .push("Proxy-Connection".to_string(), "keep-alive".to_string());
     ex.request_headers
-        .insert("TE".to_string(), "trailers".to_string());
+        .push("TE".to_string(), "trailers".to_string());
     ex.request_headers
-        .insert("Trailer".to_string(), "X-Checksum".to_string());
+        .push("Trailer".to_string(), "X-Checksum".to_string());
     // Cookies handled separately
-    ex.request_headers.insert(
+    ex.request_headers.push(
         "Cookie".to_string(),
         "session=abc123; theme=dark".to_string(),
     );
     // Application headers that MUST be extracted
     ex.request_headers
-        .insert("X-Api-Key".to_string(), "key-live-1".to_string());
-    ex.request_headers.insert(
+        .push("X-Api-Key".to_string(), "key-live-1".to_string());
+    ex.request_headers.push(
         "Content-Type".to_string(),
         "application/x-www-form-urlencoded; charset=utf-8".to_string(),
     );
@@ -795,7 +793,7 @@ fn extract_insertion_points_handles_nested_json_arrays_and_malformed_or_binary_b
         "/v1/batch",
         Some(200),
     );
-    ex.request_headers.insert(
+    ex.request_headers.push(
         "Content-Type".to_string(),
         "application/vnd.api+json".to_string(),
     );
@@ -915,7 +913,7 @@ fn extract_insertion_points_survives_10000_level_nested_json_and_enforces_limits
     );
     ex_obj
         .request_headers
-        .insert("Content-Type".to_string(), "application/json".to_string());
+        .push("Content-Type".to_string(), "application/json".to_string());
     ex_obj.request_body = deep_obj.into_bytes();
 
     let cfg = InsertionPointConfig {

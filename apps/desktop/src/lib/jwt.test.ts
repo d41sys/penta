@@ -15,20 +15,20 @@ const TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln_-x";
 const OTHER = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIyIn0.";
 
 function request(overrides: Partial<RawRequest>): RawRequest {
-  return { method: "GET", url: "https://app.test/api", headers: {}, body: "", ...overrides };
+  return { method: "GET", url: "https://app.test/api", headers: [], body: "", ...overrides };
 }
 
 describe("findJwtInRequest", () => {
   it("finds a Bearer token in the Authorization header, any header case", () => {
-    expect(findJwtInRequest(request({ headers: { AUTHORIZATION: `Bearer ${TOKEN}` } }))).toBe(
+    expect(findJwtInRequest(request({ headers: [["AUTHORIZATION", `Bearer ${TOKEN}`]] }))).toBe(
       TOKEN,
     );
   });
 
   it("finds a token in a cookie", () => {
-    expect(findJwtInRequest(request({ headers: { Cookie: `theme=dark; session=${TOKEN}` } }))).toBe(
-      TOKEN,
-    );
+    expect(
+      findJwtInRequest(request({ headers: [["Cookie", `theme=dark; session=${TOKEN}`]] })),
+    ).toBe(TOKEN);
   });
 
   it("finds a token in the body", () => {
@@ -45,7 +45,10 @@ describe("findJwtInRequest", () => {
     expect(
       findJwtInRequest(
         request({
-          headers: { Cookie: `s=${OTHER}`, Authorization: `Bearer ${TOKEN}` },
+          headers: [
+            ["Cookie", `s=${OTHER}`],
+            ["Authorization", `Bearer ${TOKEN}`],
+          ],
           body: OTHER,
           url: `https://app.test/?t=${OTHER}`,
         }),
@@ -56,7 +59,7 @@ describe("findJwtInRequest", () => {
   it("returns null without a JWT", () => {
     expect(
       findJwtInRequest(
-        request({ headers: { Authorization: "Basic dXNlcjpwYXNz" }, body: "a.b.c" }),
+        request({ headers: [["Authorization", "Basic dXNlcjpwYXNz"]], body: "a.b.c" }),
       ),
     ).toBeNull();
   });
@@ -87,7 +90,7 @@ describe("parseClaimOverrides", () => {
 
 describe("Test JWT attacks message action", () => {
   const selection = {
-    ref: { kind: "raw" as const, request: request({ headers: { Cookie: `s=${TOKEN}` } }) },
+    ref: { kind: "raw" as const, request: request({ headers: [["Cookie", `s=${TOKEN}`]] }) },
     side: "request" as const,
   };
 
@@ -137,7 +140,7 @@ describe("target request editor", () => {
     const original = request({
       method: "POST",
       url: "https://app.test:8443/api/me?x=1",
-      headers: { Authorization: `Bearer ${TOKEN}` },
+      headers: [["Authorization", `Bearer ${TOKEN}`]],
       body: "a=1",
     });
     const { origin, raw } = requestToEditor(original);

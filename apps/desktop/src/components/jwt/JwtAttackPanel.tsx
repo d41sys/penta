@@ -10,9 +10,9 @@ import {
   requestFromEditor,
   requestToEditor,
   takePendingJwtAttack,
-  toWireRequest,
 } from "../../lib/jwt";
 import { trafficMessage } from "../../lib/messageActions";
+import { toWireRequest } from "../../lib/rawHttp";
 import { Check, TextField } from "../intruder/fields";
 import { useMessageActions } from "../MessageContextMenu";
 import { CopyIcon, PlayIcon } from "../PentaIcons";

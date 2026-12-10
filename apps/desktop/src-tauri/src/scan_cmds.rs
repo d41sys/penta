@@ -6,6 +6,7 @@
 //! Tasks live for the app session; the findings they confirm are stored in the workspace and
 //! survive deleting the task.
 
+use penta_core::HeaderList;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -68,7 +69,7 @@ pub struct ApiOptions {
     /// Overrides the servers in the spec when set.
     pub base_url: String,
     /// Added to every spec endpoint request.
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     /// Send POST/PUT/PATCH/DELETE spec endpoints too; off sends only GET/HEAD/OPTIONS.
     pub include_unsafe_methods: bool,
     pub probe_cors: bool,
@@ -318,7 +319,7 @@ fn requests_from_crawl(
     let get = |url: &str| AuditRequest {
         method: "GET".into(),
         url: url.to_string(),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: String::new(),
     };
     for url in seeds.iter().chain(&report.discovered_urls) {
@@ -337,9 +338,9 @@ fn requests_from_crawl(
             push(AuditRequest {
                 method: "POST".into(),
                 url: form.action_url.clone(),
-                headers: BTreeMap::from([(
-                    "Content-Type".to_string(),
-                    "application/x-www-form-urlencoded".to_string(),
+                headers: HeaderList::from_iter([(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
                 )]),
                 body: query,
             });
@@ -360,22 +361,21 @@ fn request_from_traffic(state: &DesktopState, id: i64) -> Option<AuditRequest> {
     let scheme = record.scheme.as_http_str().unwrap_or("http");
     let url = format!("{scheme}://{}{}", record.host, record.path);
     let detail = traffic_detail(state, record);
-    let headers =
-        serde_json::from_str::<BTreeMap<String, String>>(&detail.record.request_headers_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, _)| {
-                ![
-                    "host",
-                    "content-length",
-                    "transfer-encoding",
-                    "connection",
-                    "content-encoding",
-                ]
-                .iter()
-                .any(|skip| k.eq_ignore_ascii_case(skip))
-            })
-            .collect();
+    let headers = HeaderList::from_json(&detail.record.request_headers_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
+            ![
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "content-encoding",
+            ]
+            .iter()
+            .any(|skip| k.eq_ignore_ascii_case(skip))
+        })
+        .collect();
     Some(AuditRequest {
         method: detail.record.method,
         url,
@@ -889,7 +889,7 @@ fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) ->
     let get = |url: &str| AuditRequest {
         method: "GET".into(),
         url: url.to_string(),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: String::new(),
     };
     let pages = report
@@ -908,9 +908,9 @@ fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) ->
             AuditRequest {
                 method: "POST".into(),
                 url: form.action.clone(),
-                headers: BTreeMap::from([(
-                    "Content-Type".to_string(),
-                    "application/x-www-form-urlencoded".to_string(),
+                headers: HeaderList::from_iter([(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
                 )]),
                 body: query,
             }

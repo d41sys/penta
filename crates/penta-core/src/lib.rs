@@ -11,6 +11,7 @@ pub mod export;
 pub mod fingerprint;
 pub mod graph;
 pub mod har;
+pub mod headers;
 pub mod js_deobf;
 pub mod notify;
 pub mod re_llm_packet;
@@ -64,6 +65,7 @@ pub use graph::{
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
+pub use headers::HeaderList;
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
@@ -189,6 +191,7 @@ mod tests {
                 "0013_websocket_connections",
                 "0015_organizer",
                 "0016_session_rules",
+                "0017_header_lists",
             ]
         );
 

@@ -83,7 +83,7 @@ describe("buildAttack", () => {
     const attack = buildAttack(draft);
     expect(attack.method).toBe("POST");
     expect(attack.url_template).toBe("https://shop.test:8443/login?next=§home§");
-    expect(attack.headers).toEqual({ "X-Trace": "§t§" });
+    expect(attack.headers).toEqual([["X-Trace", "§t§"]]);
     expect(attack.body_template).toBe("user=§u§");
     // One set per marked position; blank list lines are not payloads.
     expect(attack.payload_sets.map((s) => s.source)).toEqual([
@@ -106,7 +106,10 @@ describe("buildAttack", () => {
     const seeded = draftFromRequest(defaultDraft("http://127.0.0.1:3000"), {
       method: "POST",
       url: "https://api.test/v1/items?id=7",
-      headers: { "Content-Length": "3", Authorization: "Bearer t" },
+      headers: [
+        ["Content-Length", "3"],
+        ["Authorization", "Bearer t"],
+      ],
       body: "a=1",
     });
     expect(seeded.target).toBe("https://api.test");

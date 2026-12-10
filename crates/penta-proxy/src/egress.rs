@@ -5,7 +5,7 @@
 //! pluggable `RequestResponseHook` seams, bounded streaming SSE capture, and live `SuiteLogger` /
 //! `SiteMapTree` recording into a single runtime coordinator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ use http_body_util::BodyExt;
 use hyper::Method;
 use hyper::body::Body;
 use hyper::header::{HeaderName, HeaderValue};
-use penta_core::SessionCookieRecord;
+use penta_core::{HeaderList, SessionCookieRecord};
 use penta_policy::{
     ActionRisk, AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, EgressPacer,
     PinnedResolver, ScopePolicy, StatefulLeaseRegistry, evaluate_asset_intercept_rules,
@@ -27,7 +27,6 @@ use penta_policy::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::remove_header_ci;
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
 
@@ -51,7 +50,7 @@ pub struct HookHttpRequest {
     pub method: String,
     pub host: String,
     pub path: String,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
 }
 
@@ -62,7 +61,7 @@ pub struct HookHttpResponse {
     pub host: String,
     pub path: String,
     pub status_code: u16,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
 }
 
@@ -165,7 +164,7 @@ impl SessionJarStore {
     pub fn ingest_set_cookie_headers(
         &self,
         origin_host: &str,
-        resp_headers: &BTreeMap<String, String>,
+        resp_headers: &HeaderList,
         now_ms: i64,
     ) -> usize {
         let norm_origin = normalize_host_only(origin_host);
@@ -173,25 +172,20 @@ impl SessionJarStore {
             return 0;
         }
         let mut ingested = 0usize;
-        for (key, value) in resp_headers {
-            if !key.eq_ignore_ascii_case("set-cookie") {
+        for line in resp_headers.get_all("set-cookie") {
+            if has_forbidden_cookie_chars(line) {
                 continue;
             }
-            for line in value.split('\n') {
-                if has_forbidden_cookie_chars(line) {
-                    continue;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(cookie) = parse_set_cookie(&norm_origin, trimmed, now_ms)
-                    && is_valid_cookie_record(&cookie)
-                    && domain_matches_origin(&norm_origin, &cookie.domain)
-                {
-                    self.upsert(cookie);
-                    ingested = ingested.saturating_add(1);
-                }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(cookie) = parse_set_cookie(&norm_origin, trimmed, now_ms)
+                && is_valid_cookie_record(&cookie)
+                && domain_matches_origin(&norm_origin, &cookie.domain)
+            {
+                self.upsert(cookie);
+                ingested = ingested.saturating_add(1);
             }
         }
         ingested
@@ -216,32 +210,17 @@ impl SessionJarStore {
 
     /// Inject scoped cookies matching `target_url` into `req_headers`, preserving any explicit
     /// cookies already supplied on the request without clobbering them.
-    pub fn inject_cookie_header(
-        &self,
-        target_url: &str,
-        req_headers: &mut BTreeMap<String, String>,
-    ) -> bool {
+    pub fn inject_cookie_header(&self, target_url: &str, req_headers: &mut HeaderList) -> bool {
         let Some(jar_header) = self.cookie_header_for_url(target_url) else {
             return false;
         };
-
-        let existing_key = req_headers
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case("cookie"))
-            .cloned();
-
-        let merged = match existing_key {
-            Some(ref key) => {
-                let existing_val = req_headers.get(key).cloned().unwrap_or_default();
-                merge_cookie_headers(&existing_val, &jar_header)
-            }
-            None => jar_header,
-        };
-
-        if let Some(key) = existing_key {
-            req_headers.insert(key, merged);
+        if req_headers.contains("cookie") {
+            // Several Cookie lines carry one cookie list; `set` below keeps a single line.
+            let existing = req_headers.get_all("cookie").collect::<Vec<_>>().join("; ");
+            let merged = merge_cookie_headers(&existing, &jar_header);
+            req_headers.set("cookie", merged);
         } else {
-            req_headers.insert("Cookie".to_string(), merged);
+            req_headers.push("Cookie", jar_header);
         }
         true
     }
@@ -314,28 +293,15 @@ pub fn validate_request_target_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_hook_headers(
-    headers: &BTreeMap<String, String>,
-    allow_multiline_set_cookie: bool,
-) -> Result<(), String> {
-    for (name, value) in headers {
+fn validate_hook_headers(headers: &HeaderList) -> Result<(), String> {
+    for (name, value) in headers.iter() {
         if name.is_empty()
             || name.bytes().any(|b| b <= 0x20 || b == 0x7f)
             || HeaderName::from_bytes(name.as_bytes()).is_err()
         {
             return Err(format!("invalid HTTP header name '{name}'"));
         }
-        if allow_multiline_set_cookie && name.eq_ignore_ascii_case("set-cookie") {
-            for line in value.split('\n') {
-                if line.bytes().any(|b| b == b'\r' || b == 0 || b == 0x7f)
-                    || HeaderValue::from_str(line).is_err()
-                {
-                    return Err(
-                        "invalid Set-Cookie header value (control/CRLF rejected)".to_string()
-                    );
-                }
-            }
-        } else if value
+        if value
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f)
             || HeaderValue::from_str(value).is_err()
@@ -356,11 +322,11 @@ fn validate_hook_request(req: &HookHttpRequest) -> Result<(), String> {
         return Err(format!("invalid HTTP method '{}'", req.method));
     }
     validate_request_target_path(&req.path)?;
-    validate_hook_headers(&req.headers, false)
+    validate_hook_headers(&req.headers)
 }
 
 fn validate_hook_response(resp: &HookHttpResponse) -> Result<(), String> {
-    validate_hook_headers(&resp.headers, true)
+    validate_hook_headers(&resp.headers)
 }
 
 fn merge_cookie_headers(existing: &str, jar: &str) -> String {
@@ -593,14 +559,14 @@ impl UpstreamProxySelector {
 /// `target_origin_or_url` may be either an origin (`http://127.0.0.1:8080`) or a full request URL.
 /// Existing `User-Agent` headers (any casing) are replaced only when an identity rule matches.
 pub fn apply_assessment_identity_ua(
-    headers: &mut BTreeMap<String, String>,
+    headers: &mut HeaderList,
     target_origin_or_url: &str,
     rules: &[AssessmentIdentity],
 ) -> Option<String> {
     for rule in rules {
         if let Some(ua) = rule.user_agent_for(target_origin_or_url) {
-            remove_header_ci(headers, "user-agent");
-            headers.insert("User-Agent".to_string(), ua.clone());
+            headers.remove("user-agent");
+            headers.push("User-Agent", ua.clone());
             return Some(ua);
         }
     }
@@ -631,11 +597,10 @@ pub struct SseCaptureResult {
 
 /// Return `true` if `headers` contains a `Content-Type` header matching `text/event-stream`.
 #[must_use]
-pub fn is_sse_response(headers: &BTreeMap<String, String>) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("content-type")
-            && v.to_ascii_lowercase().contains("text/event-stream")
-    })
+pub fn is_sse_response(headers: &HeaderList) -> bool {
+    headers
+        .get_all("content-type")
+        .any(|v| v.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 /// Read an HTTP `text/event-stream` response body incrementally with strict byte and wall-clock
@@ -1004,6 +969,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jar_cookie_merge_keeps_every_existing_cookie_line() {
+        let jar = SessionJarStore::with_cookies(vec![SessionCookieRecord {
+            id: "app.example.com:/:jar".to_string(),
+            domain: "app.example.com".to_string(),
+            path: "/".to_string(),
+            name: "jar".to_string(),
+            value: "3".to_string(),
+            secure: false,
+            http_only: false,
+            updated_at_ms: 1000,
+        }]);
+        let mut headers: HeaderList = [("Cookie", "a=1"), ("Accept", "*/*"), ("cookie", "b=2")]
+            .into_iter()
+            .collect();
+        assert!(jar.inject_cookie_header("http://app.example.com/x", &mut headers));
+        let cookies: Vec<&str> = headers.get_all("cookie").collect();
+        assert_eq!(cookies.len(), 1, "{cookies:?}");
+        for part in ["a=1", "b=2", "jar=3"] {
+            assert!(cookies[0].contains(part), "{cookies:?}");
+        }
+    }
+
+    #[test]
     fn upstream_proxy_selector_round_robins_and_masks_credentials_in_debug() -> Result<(), String> {
         let p1 = UpstreamProxyEntry::new("p1", "http://alice:supersecret@127.0.0.1:8081", true)?;
         let p2 = UpstreamProxyEntry::new("p2", "socks5://bob:topsecret@127.0.0.1:9050", true)?;
@@ -1039,26 +1027,26 @@ mod tests {
     #[test]
     fn session_jar_merges_without_clobbering_explicit_cookies_and_blocks_foreign_domain() {
         let jar = SessionJarStore::new();
-        let mut resp_hdrs = BTreeMap::new();
-        resp_hdrs.insert(
-            "Set-Cookie".to_string(),
-            "sid=from-jar; Path=/\ntheme=dark; Path=/\nevil=1; Domain=other.local; Path=/"
-                .to_string(),
-        );
+        let resp_hdrs: HeaderList = [
+            ("Set-Cookie", "sid=from-jar; Path=/"),
+            ("Set-Cookie", "theme=dark; Path=/"),
+            ("Set-Cookie", "evil=1; Domain=other.local; Path=/"),
+        ]
+        .into_iter()
+        .collect();
         let ingested = jar.ingest_set_cookie_headers("app.local:8080", &resp_hdrs, 1000);
         assert_eq!(ingested, 2);
 
-        let mut req_hdrs = BTreeMap::new();
-        req_hdrs.insert("Cookie".to_string(), "sid=explicit-override".to_string());
+        let mut req_hdrs: HeaderList = [("Cookie", "sid=explicit-override")].into_iter().collect();
         assert!(jar.inject_cookie_header("http://app.local:8080/dashboard", &mut req_hdrs));
         assert_eq!(
-            req_hdrs.get("Cookie").map(String::as_str),
+            req_hdrs.get("Cookie"),
             Some("sid=explicit-override; theme=dark")
         );
 
-        let mut other_hdrs = BTreeMap::new();
+        let mut other_hdrs = HeaderList::new();
         assert!(!jar.inject_cookie_header("http://other.local:8080/", &mut other_hdrs));
-        assert!(!other_hdrs.contains_key("Cookie"));
+        assert!(!other_hdrs.contains("Cookie"));
     }
 
     #[test]
@@ -1068,27 +1056,21 @@ mod tests {
             engagement_ref: "ENG-117".to_string(),
             allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
         }];
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("user-agent".to_string(), "curl/8.0".to_string());
+        let mut hdrs: HeaderList = [("user-agent", "curl/8.0")].into_iter().collect();
         let applied = apply_assessment_identity_ua(&mut hdrs, "http://127.0.0.1:8080/api", &rules);
         assert_eq!(
             applied.as_deref(),
             Some("Penta-Assessment/1.0 (engagement=ENG-117)")
         );
         assert_eq!(
-            hdrs.get("User-Agent").map(String::as_str),
-            Some("Penta-Assessment/1.0 (engagement=ENG-117)")
+            hdrs.iter().collect::<Vec<_>>(),
+            vec![("User-Agent", "Penta-Assessment/1.0 (engagement=ENG-117)")]
         );
-        assert!(!hdrs.contains_key("user-agent"));
 
-        let mut other = BTreeMap::new();
-        other.insert("User-Agent".to_string(), "curl/8.0".to_string());
+        let mut other: HeaderList = [("User-Agent", "curl/8.0")].into_iter().collect();
         assert!(
             apply_assessment_identity_ua(&mut other, "http://127.0.0.1:9090/api", &rules).is_none()
         );
-        assert_eq!(
-            other.get("User-Agent").map(String::as_str),
-            Some("curl/8.0")
-        );
+        assert_eq!(other.get("User-Agent"), Some("curl/8.0"));
     }
 }

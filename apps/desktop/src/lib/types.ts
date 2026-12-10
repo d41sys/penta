@@ -1,4 +1,4 @@
-import type { RawRequest } from "./rawHttp";
+import type { HeaderLine, RawRequest } from "./rawHttp";
 
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
 export type ThemeMode = "dark" | "light";
@@ -94,9 +94,14 @@ export interface TrafficExchangeItem {
   responseRaw: string;
   scheme?: TrafficScheme;
   tool?: TrafficTool;
-  requestHeaders?: Record<string, string>;
+  requestHeaders?: HeaderLine[];
+  /** Request body text; "" when none or binary. */
   requestBody?: string;
-  headersJson?: string;
+  /** Exact stored request body bytes, base64; "" when none. */
+  requestBodyB64?: string;
+  responseHeaders?: HeaderLine[];
+  /** Exact stored response body bytes, base64; "" when none. */
+  responseBodyB64?: string;
 }
 
 export type TrafficEntry = TrafficExchangeItem;
@@ -168,10 +173,15 @@ export interface AgentToolTrace {
 export type PendingInterceptItem = {
   id: number;
   method: string;
+  scheme: "http" | "https";
+  /** `host:port` */
   host: string;
   path: string;
-  headers: Record<string, string>;
-  body_utf8: string;
+  headers: HeaderLine[];
+  /** Exact held body bytes, base64 (unpacked when the proxy decoded a compressed response). */
+  body_b64: string;
+  /** The body as text; null when it is binary. */
+  body_text: string | null;
 } & ({ phase: "request" } | { phase: "response"; status_code: number });
 
 export type InterceptResolution =
@@ -182,8 +192,9 @@ export type InterceptResolution =
       method?: string;
       path?: string;
       status_code?: number;
-      headers: Record<string, string>;
-      body_utf8: string;
+      headers: HeaderLine[];
+      /** Edited body bytes, base64; null forwards the held bytes unchanged. */
+      body_b64: string | null;
     };
 
 export interface RoleDiffResponseItem {

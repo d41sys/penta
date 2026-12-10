@@ -45,7 +45,7 @@ interface RepeaterSeed {
 
 function endpointMessage({ method, url, body }: RepeaterSeed): MessageSelection {
   return {
-    ref: { kind: "raw", request: { method, url, headers: {}, body: body ?? "" } },
+    ref: { kind: "raw", request: { method, url, headers: [], body: body ?? "" } },
     side: "request",
   };
 }

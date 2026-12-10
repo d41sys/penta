@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseCurl } from "./curlImport";
 import { buildCurlCommand } from "./messageActions";
+import { headerValue, type RawRequest } from "./rawHttp";
 
 describe("parseCurl", () => {
   it("imports Chrome 'Copy as cURL (bash)' for a GET with cookies", () => {
@@ -17,14 +18,14 @@ describe("parseCurl", () => {
     expect(request).toEqual({
       method: "GET",
       url: "https://shop.example.com/rest/basket/6?lang=en",
-      headers: {
-        accept: "application/json, text/plain, */*",
-        "accept-language": "en-US,en;q=0.9",
-        authorization: "Bearer eyJhbGciOiJSUzI1NiJ9.e30.sig",
-        "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
-        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-        Cookie: "language=en; token=eyJhbGciOiJSUzI1NiJ9.e30.sig",
-      },
+      headers: [
+        ["accept", "application/json, text/plain, */*"],
+        ["accept-language", "en-US,en;q=0.9"],
+        ["authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.e30.sig"],
+        ["sec-ch-ua", '"Chromium";v="131", "Not_A Brand";v="24"'],
+        ["user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"],
+        ["Cookie", "language=en; token=eyJhbGciOiJSUzI1NiJ9.e30.sig"],
+      ],
       body: "",
     });
   });
@@ -35,10 +36,10 @@ describe("parseCurl", () => {
   -H 'origin: https://shop.example.com' \\
   --data-raw '{"email":"admin@juice-sh.op","password":"x'"'"'y"}'`);
     expect(request.method).toBe("POST");
-    expect(request.headers).toEqual({
-      "content-type": "application/json",
-      origin: "https://shop.example.com",
-    });
+    expect(request.headers).toEqual([
+      ["content-type", "application/json"],
+      ["origin", "https://shop.example.com"],
+    ]);
     expect(request.body).toBe(`{"email":"admin@juice-sh.op","password":"x'y"}`);
   });
 
@@ -59,7 +60,10 @@ describe("parseCurl", () => {
     const { request, warnings } = parseCurl(command);
     expect(warnings).toEqual([]);
     expect(request.url).toBe("https://a.test/search?q=1&r=%2F");
-    expect(request.headers).toEqual({ accept: "*/*", "content-type": "application/json" });
+    expect(request.headers).toEqual([
+      ["accept", "*/*"],
+      ["content-type", "application/json"],
+    ]);
     expect(request.body).toBe('{"name":"a b","path":"C:\\\\x"}');
     expect(request.method).toBe("POST");
   });
@@ -74,8 +78,8 @@ describe("parseCurl", () => {
       `curl 'https://a.test/login' -X POST -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0' -H 'Accept: */*' -H 'Content-Type: application/x-www-form-urlencoded' -H 'Connection: keep-alive' --data-raw 'user=admin&pass=p%40ss'`,
     );
     expect(request.method).toBe("POST");
-    expect(request.headers["Content-Type"]).toBe("application/x-www-form-urlencoded");
-    expect(request.headers.Connection).toBe("keep-alive");
+    expect(headerValue(request.headers, "Content-Type")).toBe("application/x-www-form-urlencoded");
+    expect(headerValue(request.headers, "Connection")).toBe("keep-alive");
     expect(request.body).toBe("user=admin&pass=p%40ss");
   });
 
@@ -84,7 +88,7 @@ describe("parseCurl", () => {
       'curl.exe "https://a.test/?q=50"%"25" ^\n  -H "X-Note: say ""hi""" ^\n  --compressed',
     );
     expect(request.url).toBe("https://a.test/?q=50%25");
-    expect(request.headers).toEqual({ "X-Note": 'say "hi"' });
+    expect(request.headers).toEqual([["X-Note", 'say "hi"']]);
   });
 
   it("joins repeated -d values with & and adds curl's form content type", () => {
@@ -94,7 +98,7 @@ describe("parseCurl", () => {
     expect(request).toEqual({
       method: "POST",
       url: "http://a.test/f",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      headers: [["Content-Type", "application/x-www-form-urlencoded"]],
       body: "a=1&b=2&c=3&d=4",
     });
   });
@@ -113,7 +117,7 @@ describe("parseCurl", () => {
     expect(request).toEqual({
       method: "GET",
       url: "https://a.test/s?x=1&q=shoes&tag=red%20hot",
-      headers: {},
+      headers: [],
       body: "",
     });
   });
@@ -122,21 +126,21 @@ describe("parseCurl", () => {
     const { request } = parseCurl(
       "curl -u 'admin:s3cr3t' -A 'penta/1.0' -e 'https://ref.test/;auto' -b sid=1 -b 'lang=en' -H 'User-Agent: custom' https://a.test",
     );
-    expect(request.headers).toEqual({
-      "User-Agent": "custom",
-      Authorization: `Basic ${btoa("admin:s3cr3t")}`,
-      Referer: "https://ref.test/",
-      Cookie: "sid=1; lang=en",
-    });
+    expect(request.headers).toEqual([
+      ["User-Agent", "custom"],
+      ["Authorization", `Basic ${btoa("admin:s3cr3t")}`],
+      ["Referer", "https://ref.test/"],
+      ["Cookie", "sid=1; lang=en"],
+    ]);
   });
 
   it("encodes non-ASCII -u credentials as UTF-8 and appends ':' when no password", () => {
-    expect(parseCurl("curl -u bob https://a.test").request.headers.Authorization).toBe(
-      `Basic ${btoa("bob:")}`,
-    );
-    expect(parseCurl("curl -u 'ü:é' https://a.test").request.headers.Authorization).toBe(
-      "Basic w7w6w6k=",
-    );
+    expect(
+      headerValue(parseCurl("curl -u bob https://a.test").request.headers, "Authorization"),
+    ).toBe(`Basic ${btoa("bob:")}`);
+    expect(
+      headerValue(parseCurl("curl -u 'ü:é' https://a.test").request.headers, "Authorization"),
+    ).toBe("Basic w7w6w6k=");
   });
 
   it("builds a JSON request from --json", () => {
@@ -144,12 +148,18 @@ describe("parseCurl", () => {
     expect(request).toEqual({
       method: "POST",
       url: "https://a.test/api",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: [
+        ["Content-Type", "application/json"],
+        ["Accept", "application/json"],
+      ],
       body: '{"a":1}',
     });
     expect(
-      parseCurl(`curl -H 'Content-Type: application/vnd+json' --json '{}' https://a.test`).request
-        .headers["Content-Type"],
+      headerValue(
+        parseCurl(`curl -H 'Content-Type: application/vnd+json' --json '{}' https://a.test`).request
+          .headers,
+        "Content-Type",
+      ),
     ).toBe("application/vnd+json");
   });
 
@@ -167,7 +177,7 @@ describe("parseCurl", () => {
     );
     expect(warnings).toEqual([]);
     expect(request.method).toBe("PUT");
-    expect(request.headers["X-Api-Key"]).toBe("abc");
+    expect(headerValue(request.headers, "X-Api-Key")).toBe("abc");
   });
 
   it("rejects file bodies but accepts a literal @ in --data-raw", () => {
@@ -214,7 +224,7 @@ describe("parseCurl", () => {
     const { request } = parseCurl(
       "curl -H 'X-Empty;' -A ua -H 'User-Agent:' -H 'Accept:' https://a.test",
     );
-    expect(request.headers).toEqual({ "X-Empty": "" });
+    expect(request.headers).toEqual([["X-Empty", ""]]);
   });
 
   it("handles bash double quotes and escaped spaces", () => {
@@ -222,7 +232,7 @@ describe("parseCurl", () => {
       'curl https://a.test/a\\ b -H "X-Q: \\"q\\" \\$HOME \\n" -d hello\\ world',
     );
     expect(request.url).toBe("https://a.test/a b");
-    expect(request.headers["X-Q"]).toBe('"q" $HOME \\n');
+    expect(headerValue(request.headers, "X-Q")).toBe('"q" $HOME \\n');
     expect(request.body).toBe("hello world");
   });
 
@@ -236,15 +246,15 @@ describe("parseCurl", () => {
   });
 
   it("round-trips buildCurlCommand output", () => {
-    const original = {
+    const original: RawRequest = {
       method: "PUT",
       url: "https://api.example.test:8443/v2/items/7?expand=owner&x='y'",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer abc.def",
-        "X-Quote": `it's "quoted" \\ back`,
-        Cookie: "a=1; b=2",
-      },
+      headers: [
+        ["Content-Type", "application/json"],
+        ["Authorization", "Bearer abc.def"],
+        ["X-Quote", `it's "quoted" \\ back`],
+        ["Cookie", "a=1; b=2"],
+      ],
       body: `{"name":"O'Brien","tags":["a&b","c=d"],"note":"line1\nline2"}`,
     };
     expect(parseCurl(buildCurlCommand(original))).toEqual({ request: original, warnings: [] });

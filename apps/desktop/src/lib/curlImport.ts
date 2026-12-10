@@ -1,5 +1,5 @@
 import { bytesToBase64, textToBytes } from "./bytes";
-import type { RawRequest } from "./rawHttp";
+import type { HeaderLine, RawRequest } from "./rawHttp";
 
 export interface CurlImport {
   request: RawRequest;
@@ -274,29 +274,38 @@ function noFile(value: string): string {
   return value;
 }
 
+/** Header lines in command order. Repeats stay separate lines as curl sends them, except Cookie,
+ * which RFC 6265 keeps on one line. */
 class HeaderBag {
-  private readonly entries = new Map<string, [string, string]>();
+  private readonly lines: HeaderLine[] = [];
+
+  private index(name: string): number {
+    const key = name.toLowerCase();
+    return this.lines.findIndex(([n]) => n.toLowerCase() === key);
+  }
 
   add(name: string, value: string): void {
-    const key = name.toLowerCase();
-    const existing = this.entries.get(key);
-    if (existing) {
-      existing[1] += key === "cookie" ? `; ${value}` : `, ${value}`;
+    const cookie = name.toLowerCase() === "cookie" ? this.lines[this.index(name)] : undefined;
+    if (cookie) {
+      cookie[1] += `; ${value}`;
     } else {
-      this.entries.set(key, [name, value]);
+      this.lines.push([name, value]);
     }
   }
 
   setDefault(name: string, value: string): void {
-    if (!this.entries.has(name.toLowerCase())) this.entries.set(name.toLowerCase(), [name, value]);
+    if (this.index(name) === -1) this.lines.push([name, value]);
   }
 
   remove(name: string): void {
-    this.entries.delete(name.toLowerCase());
+    const key = name.toLowerCase();
+    for (let i = this.lines.length - 1; i >= 0; i--) {
+      if (this.lines[i]?.[0].toLowerCase() === key) this.lines.splice(i, 1);
+    }
   }
 
-  toRecord(): Record<string, string> {
-    return Object.fromEntries(this.entries.values());
+  toLines(): HeaderLine[] {
+    return this.lines;
   }
 }
 
@@ -462,7 +471,7 @@ export function parseCurl(command: string): CurlImport {
 
   const defaultMethod = head ? "HEAD" : get || data.length === 0 ? "GET" : "POST";
   return {
-    request: { method: method ?? defaultMethod, url, headers: headers.toRecord(), body },
+    request: { method: method ?? defaultMethod, url, headers: headers.toLines(), body },
     warnings,
   };
 }

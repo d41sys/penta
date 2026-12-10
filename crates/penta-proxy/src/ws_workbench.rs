@@ -16,14 +16,14 @@
 //!   §4.2.2 `Sec-WebSocket-Accept` SHA-1 digests, sends masked client frames, and enforces
 //!   one shared wall-clock deadline across resolution, connect, TLS, handshake, send, and read.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use hyper::header::{HeaderName, HeaderValue};
-use penta_core::{BlobStore, EventBus, NewWsConnection, TrafficTool, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, HeaderList, NewWsConnection, TrafficTool, WorkspaceStore};
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -608,10 +608,10 @@ pub struct WsSecurityFinding {
 pub struct WsHandshakeAudit {
     pub url: String,
     #[serde(default)]
-    pub request_headers: BTreeMap<String, String>,
+    pub request_headers: HeaderList,
     pub response_status: u16,
     #[serde(default)]
-    pub response_headers: BTreeMap<String, String>,
+    pub response_headers: HeaderList,
 }
 
 impl fmt::Debug for WsHandshakeAudit {
@@ -962,7 +962,7 @@ const fn default_ws_max_response_frames() -> usize {
 pub struct WsReplayRequest {
     pub url: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default)]
     pub origin: Option<String>,
     #[serde(default)]
@@ -983,7 +983,7 @@ impl WsReplayRequest {
     pub fn text(url: impl Into<String>, payload: impl Into<String>) -> Self {
         Self {
             url: url.into(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             origin: None,
             payload_text: Some(payload.into()),
             payload_bytes: None,
@@ -998,7 +998,7 @@ impl WsReplayRequest {
     pub fn binary(url: impl Into<String>, payload: Vec<u8>) -> Self {
         Self {
             url: url.into(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             origin: None,
             payload_text: None,
             payload_bytes: Some(payload),
@@ -1051,7 +1051,7 @@ impl fmt::Debug for WsReplayRequest {
 pub struct WsReplayResponse {
     pub url: String,
     pub handshake_status: u16,
-    pub handshake_headers: BTreeMap<String, String>,
+    pub handshake_headers: HeaderList,
     pub sent_frame: WsLoggedFrame,
     pub received_frames: Vec<WsLoggedFrame>,
     pub security_findings: Vec<WsSecurityFinding>,
@@ -1139,15 +1139,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsIo for T {}
 struct WsDialTarget<'a> {
     raw_url: &'a str,
     origin: Option<&'a str>,
-    headers: &'a BTreeMap<String, String>,
+    headers: &'a HeaderList,
 }
 
 struct WsUpgraded {
     stream: Box<dyn WsIo>,
     sanitized_url: String,
-    sent_headers: BTreeMap<String, String>,
+    sent_headers: HeaderList,
     handshake_status: u16,
-    handshake_headers: BTreeMap<String, String>,
+    handshake_headers: HeaderList,
     /// Server bytes that arrived together with the 101 response.
     leftover: Vec<u8>,
 }
@@ -1281,12 +1281,15 @@ async fn dial_ws_upgrade(
     let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
     let expected_accept = compute_ws_accept_key(&ws_key);
 
-    let mut sent_headers = BTreeMap::new();
-    sent_headers.insert("Host".to_string(), host_header.clone());
-    sent_headers.insert("Upgrade".to_string(), "websocket".to_string());
-    sent_headers.insert("Connection".to_string(), "Upgrade".to_string());
-    sent_headers.insert("Sec-WebSocket-Key".to_string(), ws_key.clone());
-    sent_headers.insert("Sec-WebSocket-Version".to_string(), "13".to_string());
+    let mut sent_headers: HeaderList = [
+        ("Host", host_header.as_str()),
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", ws_key.as_str()),
+        ("Sec-WebSocket-Version", "13"),
+    ]
+    .into_iter()
+    .collect();
 
     let mut raw_handshake = format!(
         "GET {path_and_query} HTTP/1.1\r\n\
@@ -1298,14 +1301,14 @@ async fn dial_ws_upgrade(
     );
     if let Some(orig) = target.origin {
         raw_handshake.push_str(&format!("Origin: {orig}\r\n"));
-        sent_headers.insert("Origin".to_string(), orig.to_string());
+        sent_headers.push("Origin", orig);
     }
     for (name, value) in &validated_headers {
         if target.origin.is_some() && name.eq_ignore_ascii_case("origin") {
             continue;
         }
         raw_handshake.push_str(&format!("{name}: {value}\r\n"));
-        sent_headers.insert(name.clone(), value.clone());
+        sent_headers.push(name.as_str(), value.as_str());
     }
     raw_handshake.push_str("\r\n");
 
@@ -1487,7 +1490,7 @@ pub struct WsRepeaterTarget {
     pub url: String,
     /// Extra handshake headers; see [`repeater_headers_from_handshake`].
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default = "default_ws_timeout_ms")]
     pub connect_timeout_ms: u64,
 }
@@ -1516,9 +1519,7 @@ pub struct WsRepeaterRecorder {
 /// authorization, origin, subprotocols and custom headers. Hop-by-hop, per-handshake and
 /// extension (compression) headers are left out because the Repeater negotiates its own.
 #[must_use]
-pub fn repeater_headers_from_handshake(
-    recorded: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+pub fn repeater_headers_from_handshake(recorded: &HeaderList) -> HeaderList {
     recorded
         .iter()
         .filter(|(name, _)| {
@@ -1527,7 +1528,6 @@ pub fn repeater_headers_from_handshake(
                 && lower != "sec-websocket-extensions"
                 && !lower.starts_with("proxy-")
         })
-        .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
 
@@ -1546,7 +1546,7 @@ enum RepeaterCommand {
 pub struct WsRepeaterSession {
     connection_id: i64,
     handshake_status: u16,
-    handshake_headers: BTreeMap<String, String>,
+    handshake_headers: HeaderList,
     commands: mpsc::Sender<RepeaterCommand>,
 }
 
@@ -1575,7 +1575,7 @@ impl WsRepeaterSession {
     }
 
     #[must_use]
-    pub const fn handshake_headers(&self) -> &BTreeMap<String, String> {
+    pub const fn handshake_headers(&self) -> &HeaderList {
         &self.handshake_headers
     }
 
@@ -1650,8 +1650,7 @@ pub async fn open_ws_repeater(
             tool: TrafficTool::Repeater,
             source_connection_id: recorder.source_connection_id,
             opened_ms: now_epoch_ms(),
-            request_headers_json: serde_json::to_string(&upgraded.sent_headers)
-                .unwrap_or_else(|_| "{}".to_string()),
+            request_headers_json: upgraded.sent_headers.to_json(),
         })
         .map_err(|err| WsWorkbenchError::ProtocolError(format!("could not record: {err}")))?;
 
@@ -1893,7 +1892,7 @@ async fn read_and_verify_handshake<S>(
     expected_accept: &str,
     deadline: tokio::time::Instant,
     sanitized_url: &str,
-) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), WsWorkbenchError>
+) -> Result<(u16, HeaderList, Vec<u8>), WsWorkbenchError>
 where
     S: AsyncRead + Unpin,
 {
@@ -1956,7 +1955,7 @@ where
             reason: format!("malformed HTTP status line '{status_line}'"),
         })?;
 
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut headers = HeaderList::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -1967,25 +1966,7 @@ where
                 reason: "malformed header line in WebSocket upgrade response".to_string(),
             });
         };
-        let key = k.trim().to_string();
-        let val = v.trim().to_string();
-        if let Some(existing_key) = headers
-            .keys()
-            .find(|ek| ek.eq_ignore_ascii_case(&key))
-            .cloned()
-        {
-            let sep = if key.eq_ignore_ascii_case("set-cookie") {
-                "\n"
-            } else {
-                ", "
-            };
-            if let Some(existing_val) = headers.get_mut(&existing_key) {
-                existing_val.push_str(sep);
-                existing_val.push_str(&val);
-            }
-        } else {
-            headers.insert(key, val);
-        }
+        headers.push(k.trim(), v.trim());
     }
 
     if status != 101 {
@@ -1995,10 +1976,13 @@ where
         });
     }
 
-    let upgrade_ok = get_header_ci(&headers, "upgrade").is_some_and(|v| {
-        v.split(',')
-            .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
-    });
+    let has_token = |name: &str, token: &str| {
+        headers
+            .get_all(name)
+            .flat_map(|v| v.split(','))
+            .any(|tok| tok.trim().eq_ignore_ascii_case(token))
+    };
+    let upgrade_ok = has_token("upgrade", "websocket");
     if !upgrade_ok {
         return Err(WsWorkbenchError::HandshakeFailed {
             status,
@@ -2006,10 +1990,7 @@ where
         });
     }
 
-    let connection_ok = get_header_ci(&headers, "connection").is_some_and(|v| {
-        v.split(',')
-            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-    });
+    let connection_ok = has_token("connection", "upgrade");
     if !connection_ok {
         return Err(WsWorkbenchError::HandshakeFailed {
             status,
@@ -2205,7 +2186,7 @@ fn build_origin_form_path(parsed: &Url) -> String {
 }
 
 fn validate_ws_custom_headers(
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderList,
 ) -> Result<Vec<(String, String)>, WsWorkbenchError> {
     let mut out = Vec::with_capacity(headers.len());
     for (name, value) in headers {
@@ -2214,15 +2195,15 @@ fn validate_ws_custom_headers(
         }
         let lower = name.trim().to_ascii_lowercase();
         if FORBIDDEN_WS_CUSTOM_HEADERS.contains(&lower.as_str()) {
-            return Err(WsWorkbenchError::ForbiddenHeader(name.clone()));
+            return Err(WsWorkbenchError::ForbiddenHeader(name.to_string()));
         }
         if validate_custom_header_name(name).is_err()
             || HeaderName::from_bytes(name.as_bytes()).is_err()
         {
-            return Err(WsWorkbenchError::InvalidHeaderName(name.clone()));
+            return Err(WsWorkbenchError::InvalidHeaderName(name.to_string()));
         }
         validate_header_value(name, value)?;
-        out.push((name.clone(), value.clone()));
+        out.push((name.to_string(), value.to_string()));
     }
     Ok(out)
 }
@@ -2356,11 +2337,8 @@ fn collect_matching_json_keys_bounded(
     }
 }
 
-fn get_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+fn get_header_ci<'a>(headers: &'a HeaderList, name: &str) -> Option<&'a str> {
+    headers.get(name)
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {
@@ -2388,14 +2366,14 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || lower.contains("key")
 }
 
-fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+fn redact_headers_for_debug(headers: &HeaderList) -> Vec<(&str, &str)> {
     headers
         .iter()
         .map(|(k, v)| {
             if is_sensitive_header_name(k) {
-                (k.as_str(), "[REDACTED]")
+                (k, "[REDACTED]")
             } else {
-                (k.as_str(), v.as_str())
+                (k, v)
             }
         })
         .collect()
@@ -2454,6 +2432,17 @@ fn now_epoch_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handshake_accepts_upgrade_tokens_on_any_header_line() -> Result<(), WsWorkbenchError> {
+        let mut raw: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: acc\r\n\r\n";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (status, headers, _) =
+            read_and_verify_handshake(&mut raw, "acc", deadline, "ws://h/").await?;
+        assert_eq!(status, 101);
+        assert_eq!(headers.get_all("upgrade").count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn sha1_matches_fips_180_4_and_rfc6455_vectors() {

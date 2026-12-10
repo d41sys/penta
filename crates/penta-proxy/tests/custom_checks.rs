@@ -1,7 +1,6 @@
 //! Operator-defined active checks: insertion-point and request scope, the baseline guard, and the
 //! test bench (which stores nothing).
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
@@ -10,7 +9,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::active::{
     ActiveAuditConfig, AuditRequest, CheckId, run_active_audit, test_custom_check,
@@ -64,7 +63,7 @@ fn get(url: String) -> AuditRequest {
     AuditRequest {
         method: "GET".into(),
         url,
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: String::new(),
     }
 }

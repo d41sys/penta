@@ -5,10 +5,9 @@
 //! confirmed differential evidence into findings. Every probe is recorded as Scanner traffic, so
 //! each issue links to the exact request and response that prove it.
 
-use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use penta_core::{FindingRecord, compute_finding_fingerprint};
+use penta_core::{FindingRecord, HeaderList, compute_finding_fingerprint};
 use penta_policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -36,7 +35,7 @@ pub struct AuditRequest {
     pub method: String,
     pub url: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default)]
     pub body: String,
 }
@@ -348,19 +347,14 @@ pub struct AuditReport {
 // Insertion points
 // ---------------------------------------------------------------------------
 
-fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
 fn body_kind(req: &AuditRequest) -> Option<InsertionKind> {
     let body = req.body.trim_start();
     if body.is_empty() {
         return None;
     }
-    let ct = header_value(&req.headers, "content-type")
+    let ct = req
+        .headers
+        .get("content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     if ct.contains("json")
@@ -461,7 +455,7 @@ pub fn insertion_points(
         }
         _ => {}
     }
-    if let Some(cookie) = header_value(&req.headers, "cookie") {
+    if let Some(cookie) = req.headers.get("cookie") {
         for (i, pair) in cookie.split(';').enumerate() {
             if let Some((name, value)) = pair.trim().split_once('=') {
                 points.push(InsertionPoint {
@@ -477,7 +471,7 @@ pub fn insertion_points(
         points.push(InsertionPoint {
             kind: InsertionKind::Header,
             name: name.clone(),
-            base_value: header_value(&req.headers, name).unwrap_or("").to_string(),
+            base_value: req.headers.get(name).unwrap_or("").to_string(),
             position: 0,
         });
     }
@@ -580,7 +574,7 @@ pub fn inject(req: &AuditRequest, point: &InsertionPoint, value: &str) -> Option
             out.body = format!("{}{}{}", &req.body[..start], escaped, &req.body[end..]);
         }
         InsertionKind::Cookie => {
-            let cookie = header_value(&req.headers, "cookie")?;
+            let cookie = req.headers.get("cookie")?;
             let rebuilt: Vec<String> = cookie
                 .split(';')
                 .enumerate()
@@ -594,24 +588,13 @@ pub fn inject(req: &AuditRequest, point: &InsertionPoint, value: &str) -> Option
                     }
                 })
                 .collect();
-            let key = out
-                .headers
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case("cookie"))?
-                .clone();
-            out.headers.insert(key, rebuilt.join("; "));
+            out.headers.set("cookie", rebuilt.join("; "));
         }
         InsertionKind::Header => {
             if value.contains(['\r', '\n', '\0']) {
                 return None;
             }
-            let key = out
-                .headers
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(&point.name))
-                .cloned()
-                .unwrap_or_else(|| point.name.clone());
-            out.headers.insert(key, value.to_string());
+            out.headers.set(&point.name, value);
         }
         InsertionKind::PathSegment => {
             let mut url = Url::parse(&req.url).ok()?;
@@ -710,7 +693,7 @@ static SIGNATURES: LazyLock<Signatures> = LazyLock::new(|| {
 
 pub(crate) struct Probe {
     pub(crate) status: u16,
-    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) headers: HeaderList,
     pub(crate) body: String,
     pub(crate) duration_ms: u64,
     pub(crate) traffic_id: i64,
@@ -718,7 +701,7 @@ pub(crate) struct Probe {
 
 impl Probe {
     fn header(&self, name: &str) -> Option<&str> {
-        header_value(&self.headers, name)
+        self.headers.get(name)
     }
 
     fn is_html(&self) -> bool {
@@ -1399,7 +1382,7 @@ async fn cache_poisoning(
                     host.clone()
                 };
                 poisoned.url = busted(name, None)?;
-                poisoned.headers.insert(name.to_string(), value.clone());
+                poisoned.headers.set(name, value.clone());
                 (value, poisoned.url.clone())
             }
             _ => {
@@ -1408,8 +1391,9 @@ async fn cache_poisoning(
             }
         };
         let probe = scan.send(&poisoned).await?;
-        let reflected =
-            |p: &Probe| p.body.contains(&token) || p.headers.values().any(|v| v.contains(&token));
+        let reflected = |p: &Probe| {
+            p.body.contains(&token) || p.headers.iter().any(|(_, v)| v.contains(&token))
+        };
         if !reflected(&probe) {
             continue;
         }
@@ -1541,10 +1525,9 @@ async fn custom_check(
                     target.set_path(p);
                     target.set_query(q);
                     let mut headers = req.headers.clone();
-                    headers.retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
+                    headers.remove("content-length");
                     for (k, v) in &spec.headers {
-                        headers.retain(|old, _| !old.eq_ignore_ascii_case(k));
-                        headers.insert(k.clone(), v.replace("{{random}}", &random));
+                        headers.set(k, v.replace("{{random}}", &random));
                     }
                     let probe = AuditRequest {
                         method: spec.method.clone().unwrap_or_else(|| req.method.clone()),
@@ -2018,7 +2001,7 @@ mod tests {
         assert_eq!(f.body, "u=alice&p=x+y");
         let c =
             inject(&r, &find(InsertionKind::Cookie, "t"), "v;w").unwrap_or_else(|| unreachable!());
-        assert_eq!(c.headers["Cookie"], "s=1; t=v%3Bw");
+        assert_eq!(c.headers.get("Cookie"), Some("s=1; t=v%3Bw"));
         let s = inject(&r, &find(InsertionKind::PathSegment, "path[1]"), "../etc")
             .unwrap_or_else(|| unreachable!());
         assert_eq!(s.url, "http://t/..%2Fetc/b?x=1&y=2");

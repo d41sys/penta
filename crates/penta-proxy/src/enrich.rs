@@ -2,12 +2,12 @@
 //! inspired by ARTEX (`enrich/enrich.go`). Writes discovered IPs, origins, and security header
 //! posture directly back into the `penta-core` Asset Graph.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use penta_core::{Actor, AssetKind, AssetNode, EventBus, EventKind, WorkspaceStore};
+use penta_core::{Actor, AssetKind, AssetNode, EventBus, EventKind, HeaderList, WorkspaceStore};
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -364,25 +364,21 @@ pub async fn enrich_asset_target(
     let req = ReplayRequest {
         method: "GET".to_string(),
         url: normalized.clone(),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
 
     let (status_code, title, server_header, missing_security_headers) =
         match replay_request(&req, policy, store, None, bus).await {
             Ok(resp) => {
-                let lower_headers: BTreeMap<String, String> = resp
+                let server = resp
                     .headers
-                    .iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                    .collect();
-                let server = lower_headers
                     .get("server")
-                    .or_else(|| lower_headers.get("x-powered-by"))
-                    .cloned();
+                    .or_else(|| resp.headers.get("x-powered-by"))
+                    .map(str::to_string);
                 let missing: Vec<String> = RECOMMENDED_SECURITY_HEADERS
                     .iter()
-                    .filter(|h| !lower_headers.contains_key(**h))
+                    .filter(|h| !resp.headers.contains(h))
                     .map(|h| (*h).to_string())
                     .collect();
                 let page_title = extract_html_title(&resp.body_utf8);

@@ -1,5 +1,5 @@
 import { type MessageSelection, registerMessageAction } from "./messageActions";
-import type { RawRequest } from "./rawHttp";
+import { type HeaderLine, headerValue, type RawRequest } from "./rawHttp";
 
 export type CsrfTechnique = "auto" | "form" | "text_plain_form" | "fetch";
 
@@ -25,7 +25,7 @@ function escapeHtml(text: string): string {
 }
 
 function header(request: RawRequest, name: string): string {
-  return Object.entries(request.headers).find(([k]) => k.toLowerCase() === name)?.[1] ?? "";
+  return headerValue(request.headers, name) ?? "";
 }
 
 function hiddenInput(name: string, value: string): string {
@@ -103,11 +103,8 @@ export function buildCsrfPoc(request: RawRequest, options: CsrfOptions): CsrfPoc
     : [];
 
   if (technique === "fetch") {
-    const headers = Object.fromEntries(
-      Object.entries(request.headers).filter(
-        ([k]) =>
-          !["cookie", "host", "content-length", "origin", "referer"].includes(k.toLowerCase()),
-      ),
+    const headers = request.headers.filter(
+      ([k]) => !["cookie", "host", "content-length", "origin", "referer"].includes(k.toLowerCase()),
     );
     if (!simpleType || !formable) {
       notes.push(
@@ -216,11 +213,13 @@ export type FramingVerdict =
   | { kind: "unprotected"; reason: string };
 
 /** What the response headers say about being framed by another site. */
-export function framingVerdict(headers: Record<string, string>): FramingVerdict {
+export function framingVerdict(headers: readonly HeaderLine[]): FramingVerdict {
+  // Browsers enforce every policy line, so read them all.
   const get = (name: string) =>
-    Object.entries(headers)
-      .find(([k]) => k.toLowerCase() === name)?.[1]
-      ?.trim() ?? "";
+    headers
+      .filter(([k]) => k.toLowerCase() === name)
+      .map(([, v]) => v.trim())
+      .join("; ");
   const csp = get("content-security-policy");
   const ancestors = /frame-ancestors\s+([^;]*)/i.exec(csp)?.[1]?.trim();
   if (ancestors !== undefined) {
@@ -243,7 +242,7 @@ export function framingVerdict(headers: Record<string, string>): FramingVerdict 
 
 export type PocSeed =
   | { kind: "csrf"; request: RawRequest }
-  | { kind: "clickjack"; url: string; responseHeaders?: Record<string, string> };
+  | { kind: "clickjack"; url: string; responseHeaders?: HeaderLine[] };
 
 // Hand-off from a message action to the PoC pane, which may not be mounted yet.
 let pendingSeed: PocSeed | null = null;

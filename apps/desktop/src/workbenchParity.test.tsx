@@ -412,7 +412,10 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
       "httpie",
     ]);
 
-    const headers = { Authorization: "Bearer super-secret", "X-Test": "1" };
+    const headers: [string, string][] = [
+      ["Authorization", "Bearer super-secret"],
+      ["X-Test", "1"],
+    ];
     for (const opt of CODE_SNIPPET_OPTIONS) {
       const code = buildRepeaterSnippetFallback(
         "POST",
@@ -475,20 +478,30 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
             id: 1,
             phase: "request",
             method: "POST",
+            scheme: "http",
             host: "127.0.0.1:3000",
             path: "/message",
-            headers: { Cookie: "theme=dark", "Content-Type": "text/plain" },
-            body_utf8: "draft message",
+            headers: [
+              ["Cookie", "theme=dark"],
+              ["Content-Type", "text/plain"],
+            ],
+            body_b64: btoa("draft message"),
+            body_text: "draft message",
           },
           {
             id: 2,
             phase: "response",
             method: "POST",
+            scheme: "http",
             host: "127.0.0.1:3000",
             path: "/message",
             status_code: 201,
-            headers: { "Set-Cookie": "theme=dark\nlang=en" },
-            body_utf8: "message created",
+            headers: [
+              ["Set-Cookie", "theme=dark"],
+              ["Set-Cookie", "lang=en"],
+            ],
+            body_b64: btoa("message created"),
+            body_text: "message created",
           },
         ]}
       />,

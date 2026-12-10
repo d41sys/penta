@@ -127,21 +127,14 @@ impl WorkspaceStore {
         )?;
         let mut newest_first = Vec::new();
         for row in rows {
-            let Ok(headers) =
-                serde_json::from_str::<std::collections::BTreeMap<String, String>>(&row?)
-            else {
+            let Ok(headers) = crate::HeaderList::from_json(&row?) else {
                 continue;
             };
             let mut values: Vec<String> = headers
-                .into_iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .flat_map(|(_, v)| {
-                    v.split('\n')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
+                .get_all("set-cookie")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .collect();
             // Reversed so the final reversal restores header order within one response.
             values.reverse();

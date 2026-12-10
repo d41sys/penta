@@ -2,16 +2,17 @@
 //! redirect following, cancellation of the in-flight send by a caller-chosen request id, and
 //! last-byte synchronised races.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
-use penta_proxy::ReplayRequest;
+use penta_core::HeaderList;
 use penta_proxy::race::{LastByteRaceReport, run_last_byte_race};
 use penta_proxy::replay::{
     HttpVersion, RedirectChain, RedirectMode, RedirectStop, ReplayOptions,
     replay_following_redirects,
 };
+use penta_proxy::{ReplayRequest, decode_body_b64, encode_body_b64};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -27,7 +28,9 @@ pub(crate) struct RepeaterHopItem {
     url: String,
     traffic_id: i64,
     status_code: u16,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
+    /// Exact response body bytes, base64.
+    body_b64: String,
     body_utf8: String,
     /// Response body size in bytes as received (before text decoding).
     body_len: usize,
@@ -55,6 +58,7 @@ impl From<RedirectChain> for RepeaterSendResult {
                     status_code: hop.response.status_code,
                     headers: hop.response.headers,
                     body_len: hop.response.body.len(),
+                    body_b64: encode_body_b64(&hop.response.body),
                     body_utf8: hop.response.body_utf8,
                     duration_ms: hop.response.duration_ms,
                     http_version: hop.response.http_version,
@@ -88,11 +92,12 @@ pub(crate) async fn repeater_send(
     request_id: String,
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
-    body_utf8: String,
+    headers: HeaderList,
+    body_b64: String,
     redirect_mode: RedirectMode,
     http2: Option<bool>,
 ) -> Result<RepeaterSendResult, String> {
+    let body = decode_body_b64(&body_b64)?;
     let (cancel_tx, cancel_rx) = oneshot::channel();
     IN_FLIGHT
         .lock()
@@ -101,7 +106,7 @@ pub(crate) async fn repeater_send(
     let _guard = InFlightGuard(request_id);
 
     tokio::select! {
-        result = send(&state, method, url, headers, body_utf8, redirect_mode, http2.unwrap_or(false)) => result,
+        result = send(&state, method, url, headers, body, redirect_mode, http2.unwrap_or(false)) => result,
         _ = cancel_rx => Err("Request cancelled".to_string()),
     }
 }
@@ -120,8 +125,8 @@ async fn send(
     state: &DesktopState,
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
-    body_utf8: String,
+    headers: HeaderList,
+    body: Vec<u8>,
     redirect_mode: RedirectMode,
     http2: bool,
 ) -> Result<RepeaterSendResult, String> {
@@ -135,33 +140,33 @@ async fn send(
     // Apply any enabled persisted Luau request tamper hooks before replay
     let mut final_method = method;
     let mut final_headers = headers;
-    let mut final_body = body_utf8;
+    let mut final_body = body;
     if let Ok(hooks) = state.store.list_luau_hooks() {
         for hook in hooks
             .into_iter()
             .filter(|h| h.enabled && h.phase == "request")
         {
+            let body_text = String::from_utf8_lossy(&final_body).into_owned();
             let payload = json!({
                 "method": final_method,
                 "url": url,
                 "headers": final_headers,
-                "body": final_body,
+                "body": body_text,
             });
             if let Ok(mutated) = run_luau_http_hook(&hook.script, "on_request", &payload) {
                 if let Some(m) = mutated["method"].as_str() {
                     final_method = m.to_string();
                 }
-                if let Some(b) = mutated["body"].as_str() {
-                    final_body = b.to_string();
+                // A script sees the body as text; keep the exact bytes unless it changed it.
+                if let Some(b) = mutated["body"].as_str()
+                    && b != body_text
+                {
+                    final_body = b.as_bytes().to_vec();
                 }
-                if let Some(hobj) = mutated["headers"].as_object() {
-                    let mut next_h = BTreeMap::new();
-                    for (k, v) in hobj {
-                        if let Some(vs) = v.as_str() {
-                            next_h.insert(k.clone(), vs.to_string());
-                        }
-                    }
-                    final_headers = next_h;
+                if let Some(h) = mutated.get("headers")
+                    && let Ok(next) = serde_json::from_value::<HeaderList>(h.clone())
+                {
+                    final_headers = next;
                 }
             }
         }
@@ -172,7 +177,7 @@ async fn send(
         method: final_method,
         url,
         headers: final_headers,
-        body: final_body.into_bytes(),
+        body: final_body,
     };
     let chain = replay_following_redirects(
         &req,
@@ -204,7 +209,7 @@ fn pacer_host(url: &str) -> Option<String> {
 }
 
 /// The raw editor may carry stale framing headers; they are recomputed from the body.
-fn strip_framing_headers(headers: &mut BTreeMap<String, String>) {
+fn strip_framing_headers(headers: &mut HeaderList) {
     headers.retain(|name, _| {
         ![
             "content-length",
@@ -223,21 +228,24 @@ fn strip_framing_headers(headers: &mut BTreeMap<String, String>) {
 pub(crate) struct WireRequest {
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
-    body_utf8: String,
+    headers: HeaderList,
+    /// Exact body bytes, base64.
+    body_b64: String,
 }
 
 impl WireRequest {
-    /// The request for engines that set their own framing headers.
-    pub(crate) fn into_audit(self) -> penta_proxy::active::AuditRequest {
+    /// The request for engines that set their own framing headers. Those engines carry the body
+    /// as text, so a non-UTF-8 body is decoded lossily.
+    pub(crate) fn into_audit(self) -> Result<penta_proxy::active::AuditRequest, String> {
+        let body = decode_body_b64(&self.body_b64)?;
         let mut headers = self.headers;
         strip_framing_headers(&mut headers);
-        penta_proxy::active::AuditRequest {
+        Ok(penta_proxy::active::AuditRequest {
             method: self.method,
             url: self.url,
             headers,
-            body: self.body_utf8,
-        }
+            body: String::from_utf8_lossy(&body).into_owned(),
+        })
     }
 }
 
@@ -256,13 +264,14 @@ pub(crate) async fn repeater_race(
         if let Some(host) = pacer_host(&req.url) {
             pacer.acquire(&host).await;
         }
+        let body = decode_body_b64(&req.body_b64)?;
         let mut headers = req.headers;
         strip_framing_headers(&mut headers);
         prepared.push(ReplayRequest {
             method: req.method,
             url: req.url,
             headers,
-            body: req.body_utf8.into_bytes(),
+            body,
         });
     }
     run_last_byte_race(

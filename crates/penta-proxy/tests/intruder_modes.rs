@@ -8,7 +8,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::intruder::{
     IntruderConfig, IntruderMode, MAX_INTRUDER_REQUESTS, auto_mark_url_and_json_markers,
@@ -135,7 +135,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let sniper_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/sniper/§defA§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "b=§defB§".to_string(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["x".to_string(), "y".to_string()]],
@@ -167,7 +167,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let ram_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/ram/§a§"),
-        headers: BTreeMap::from([("x-token".to_string(), "tok-§b§".to_string())]),
+        headers: HeaderList::from_iter([("x-token".to_string(), "tok-§b§".to_string())]),
         body_template: "{\"v\":\"§c§\"}".to_string(),
         mode: IntruderMode::BatteringRam,
         payload_lists: vec![vec!["one".to_string(), "two".to_string()]],
@@ -198,7 +198,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let pitch_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/pitch/§u§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "p=§p§".to_string(),
         mode: IntruderMode::Pitchfork,
         payload_lists: vec![
@@ -229,7 +229,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let cb_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/cb/§u§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "id=§id§".to_string(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![
@@ -272,7 +272,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
     let small_cap_cfg = IntruderConfig {
         method: "GET".to_string(),
         url_template: format!("http://{addr}/cap/§a§/§b§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![
@@ -295,7 +295,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
     let oom_cfg = IntruderConfig {
         method: "GET".to_string(),
         url_template: format!("http://{addr}/§a§/§b§/§c§/§d§/§e§/§f§/§g§/§h§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![huge_list; 8],
@@ -323,7 +323,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
     let cfg = IntruderConfig {
         method: "§GET§".to_string(),
         url_template: format!("http://{addr}/api/§v1§"),
-        headers: BTreeMap::from([("X-Role".to_string(), "role-§guest§".to_string())]),
+        headers: HeaderList::from_iter([("X-Role".to_string(), "role-§guest§".to_string())]),
         body_template: "payload=§init§".to_string(),
         mode: IntruderMode::Pitchfork,
         payload_lists: vec![
@@ -369,7 +369,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
         let crlf_cfg = IntruderConfig {
             method: "GET".to_string(),
             url_template: format!("http://{addr}/api/test"),
-            headers: BTreeMap::from([("X-Test".to_string(), "§safe§".to_string())]),
+            headers: HeaderList::from_iter([("X-Test".to_string(), "§safe§".to_string())]),
             body_template: String::new(),
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec![bad_header_payload.to_string()]],
@@ -388,7 +388,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
     let bad_method_cfg = IntruderConfig {
         method: "§GET§".to_string(),
         url_template: format!("http://{addr}/api/test"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["GET\r\nX-Evil: 1".to_string()]],
@@ -415,7 +415,7 @@ async fn empty_payload_substitutes_empty_string_instead_of_default_marker_text()
     let sniper_empty = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/empty?a=§defaultA§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "b=§defaultB§".to_string(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec![String::new()]],
@@ -490,7 +490,7 @@ async fn auto_mark_url_and_json_markers_handles_valid_and_malformed_inputs_end_t
     let cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: marked_url,
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: marked_body,
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["99".to_string()]],
@@ -559,7 +559,7 @@ async fn attack_generates_sets_sends_baseline_and_greps_responses_concurrently()
         request: IntruderConfig {
             method: "POST".to_string(),
             url_template: format!("http://{addr}/item/§1§"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body_template: "q=§x§".to_string(),
             mode: IntruderMode::ClusterBomb,
             payload_lists: Vec::new(),
@@ -650,7 +650,7 @@ async fn attack_pauses_on_grep_match_and_stops_without_sending_the_rest()
         request: IntruderConfig {
             method: "GET".to_string(),
             url_template: format!("http://{addr}/u/§name§"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body_template: String::new(),
             mode: IntruderMode::Sniper,
             payload_lists: vec![

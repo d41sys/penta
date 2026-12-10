@@ -1,6 +1,6 @@
 import { invokeNative } from "./ipc";
 import { type MessageSelection, registerMessageAction } from "./messageActions";
-import { parseHttpUrl, type RawRequest } from "./rawHttp";
+import { type HeaderLine, parseHttpUrl, type RawRequest } from "./rawHttp";
 
 export type ScanKind =
   | "crawl"
@@ -56,7 +56,7 @@ export const CHECKS: Array<{ id: CheckId; label: string }> = [
 interface AuditRequest {
   method: string;
   url: string;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   body: string;
 }
 
@@ -90,7 +90,7 @@ export interface ScanTaskSpec {
   api: {
     spec: string;
     baseUrl: string;
-    headers: Record<string, string>;
+    headers: HeaderLine[];
     includeUnsafeMethods: boolean;
     probeCors: boolean;
     probeGraphql: boolean;
@@ -253,7 +253,7 @@ export function defaultSpec(kind: ScanKind = "crawl_and_audit"): ScanTaskSpec {
     api: {
       spec: "",
       baseUrl: "",
-      headers: {},
+      headers: [],
       includeUnsafeMethods: false,
       probeCors: true,
       probeGraphql: true,

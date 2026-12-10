@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use penta_core::HeaderList;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -263,7 +264,7 @@ pub fn parse_yaml_template(yaml_text: &str) -> Result<AuditTemplate, String> {
 pub fn evaluate_yaml_template(
     tpl: &AuditTemplate,
     status_code: u16,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body: &str,
 ) -> Result<TemplateEvalResult, String> {
     validate_template(tpl)?;
@@ -294,17 +295,18 @@ pub fn evaluate_yaml_template(
                 (hit, format!("status={status_code}"))
             }
             TemplateMatcher::Header { name, contains } => {
-                if let Some((_, val)) = resp_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                let needle = contains.to_ascii_lowercase();
+                let mut values = resp_headers.get_all(name).peekable();
+                let first = values.peek().copied();
+                match values
+                    .find(|v| v.to_ascii_lowercase().contains(&needle))
+                    .or(first)
                 {
-                    let hit = contains.is_empty()
-                        || val
-                            .to_ascii_lowercase()
-                            .contains(&contains.to_ascii_lowercase());
-                    (hit, format!("header {name}: {val}"))
-                } else {
-                    (false, String::new())
+                    Some(val) => (
+                        val.to_ascii_lowercase().contains(&needle),
+                        format!("header {name}: {val}"),
+                    ),
+                    None => (false, String::new()),
                 }
             }
             TemplateMatcher::Word { part, words } => {
@@ -397,8 +399,8 @@ mod tests {
     #[test]
     fn parses_and_evaluates_yaml_audit_template() -> Result<(), String> {
         let tpl = parse_yaml_template(sample_audit_template_yaml())?;
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("Content-Type".to_string(), "text/html".to_string());
+        let mut hdrs = HeaderList::new();
+        hdrs.push("Content-Type".to_string(), "text/html".to_string());
         let hit = evaluate_yaml_template(&tpl, 500, &hdrs, "Error: Werkzeug Debugger active")?;
         assert!(hit.matched);
         assert!(hit.evidence.contains("Werkzeug Debugger"));
@@ -411,8 +413,8 @@ mod tests {
     #[test]
     fn matches_present_header_with_empty_value_and_part_all() -> Result<(), String> {
         let tpl = parse_yaml_template(sample_audit_template_yaml())?;
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Debug-Token".to_string(), String::new());
+        let mut hdrs = HeaderList::new();
+        hdrs.push("X-Debug-Token".to_string(), String::new());
         let empty_val_hit = evaluate_yaml_template(&tpl, 200, &hdrs, "Clean body")?;
         assert!(
             empty_val_hit.matched,
@@ -421,8 +423,8 @@ mod tests {
 
         let all_yaml = "id: all-part-check\nname: Cross Header/Body\ncondition: and\nmatchers:\n  - type: word\n    part: all\n    words:\n      - \"x-custom-marker\"\n  - type: regex\n    part: all\n    regex:\n      - \"secret_[0-9]{4}\"\n";
         let all_tpl = parse_yaml_template(all_yaml)?;
-        let mut all_hdrs = BTreeMap::new();
-        all_hdrs.insert("X-Custom-Marker".to_string(), "enabled".to_string());
+        let mut all_hdrs = HeaderList::new();
+        all_hdrs.push("X-Custom-Marker".to_string(), "enabled".to_string());
         let hit = evaluate_yaml_template(&all_tpl, 200, &all_hdrs, "payload secret_4242 ok")?;
         assert!(hit.matched);
         assert!(hit.evidence.contains("x-custom-marker"));

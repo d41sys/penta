@@ -173,7 +173,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       expect(formattedRaw.method).toBe("GET");
       expect(formattedRaw.url).toBe("http://127.0.0.1:3000/api/invoices/101");
       expect(formattedRaw.statusCode).toBe(200);
-      expect(formattedRaw.headers["Content-Type"]).toBe("application/json");
+      expect(formattedRaw.headers).toContainEqual(["Content-Type", "application/json"]);
       expect(formattedRaw.bodyPreview).toContain('"owner":"alice"');
       expect(formattedRaw.requestSummary).toBe(
         "GET http://127.0.0.1:3000/api/invoices/101 -> HTTP 200",
@@ -187,15 +187,20 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       path: "v2/debug",
       statusCode: 500,
       requestRaw: "POST /v2/debug\n{}",
-      responseRaw:
-        'HTTP 500\n{"server":"Werkzeug/3.0","x-debug":"true"}\n\nWerkzeug Debugger active',
-      headersJson: '{"server":"Werkzeug/3.0","x-debug":"true"}',
+      responseRaw: "HTTP 500\nserver: Werkzeug/3.0\n\nWerkzeug Debugger active",
+      responseHeaders: [
+        ["server", "Werkzeug/3.0"],
+        ["x-debug", "true"],
+      ],
     };
     const formattedJson = formatTrafficEntryForTemplateTest(jsonHeaderEntry);
     expect(formattedJson.method).toBe("POST");
     expect(formattedJson.url).toBe("https://api.example.test:443/v2/debug");
     expect(formattedJson.statusCode).toBe(500);
-    expect(formattedJson.headers).toEqual({ server: "Werkzeug/3.0", "x-debug": "true" });
+    expect(formattedJson.headers).toEqual([
+      ["server", "Werkzeug/3.0"],
+      ["x-debug", "true"],
+    ]);
     expect(formattedJson.bodyPreview).toBe("Werkzeug Debugger active");
   });
 });

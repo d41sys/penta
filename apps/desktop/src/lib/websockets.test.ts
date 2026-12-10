@@ -28,7 +28,10 @@ describe("websocket payload helpers", () => {
 
   it("parses header lines and reports the malformed one", () => {
     expect(parseHeaderLines("Cookie: a=b; c=d\n\nOrigin: https://x.test")).toEqual({
-      headers: { Cookie: "a=b; c=d", Origin: "https://x.test" },
+      headers: [
+        ["Cookie", "a=b; c=d"],
+        ["Origin", "https://x.test"],
+      ],
       error: null,
     });
     expect(parseHeaderLines("Cookie: a\nbroken").error).toMatch(/Line 2/);

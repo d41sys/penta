@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use hyper::header::{HeaderName, HeaderValue};
-use penta_core::{BlobStore, EventBus, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use penta_policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ pub struct ExpandedIntruderRequest {
     pub payloads: Vec<String>,
     pub method: String,
     pub url: String,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: String,
 }
 
@@ -56,7 +56,7 @@ pub struct IntruderConfig {
     pub method: String,
     pub url_template: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default)]
     pub body_template: String,
     pub mode: IntruderMode,
@@ -357,7 +357,7 @@ impl CompiledTemplates {
         for (k, v) in &cfg.headers {
             let k_markers = find_markers(k, &mut next_idx);
             let v_markers = find_markers(v, &mut next_idx);
-            header_templates.push((k.clone(), k_markers, v.clone(), v_markers));
+            header_templates.push((k.to_string(), k_markers, v.to_string(), v_markers));
         }
         let body_markers = find_markers(&cfg.body_template, &mut next_idx);
         Self {
@@ -380,12 +380,12 @@ impl CompiledTemplates {
     {
         let method = render_field(&cfg.method, &self.method_markers, &mut pick);
         let url = render_field(&cfg.url_template, &self.url_markers, &mut pick);
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         for (k, k_markers, v, v_markers) in &self.header_templates {
             let rendered_k = render_field(k, k_markers, &mut pick);
             let rendered_v = render_field(v, v_markers, &mut pick);
             validate_header_pair(&rendered_k, &rendered_v)?;
-            headers.insert(rendered_k, rendered_v);
+            headers.push(rendered_k, rendered_v);
         }
         let body = render_field(&cfg.body_template, &self.body_markers, &mut pick);
         validate_method_and_url(&method, &url)?;
@@ -1174,7 +1174,7 @@ mod tests {
         let sniper = IntruderConfig {
             method: "GET".to_string(),
             url_template: "http://127.0.0.1:3000/api/invoices/§101§".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body_template: String::new(),
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec!["101".into(), "102".into(), "103".into()]],
@@ -1187,7 +1187,7 @@ mod tests {
         let pitch = IntruderConfig {
             method: "POST".to_string(),
             url_template: "http://127.0.0.1:3000/api/§a§".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body_template: "{\"id\":§b§}".to_string(),
             mode: IntruderMode::Pitchfork,
             payload_lists: vec![
@@ -1222,7 +1222,7 @@ mod tests {
         let cfg = IntruderConfig {
             method: "GET".to_string(),
             url_template: format!("http://{addr}/api/item/§1§"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body_template: String::new(),
             mode: IntruderMode::Sniper,
             payload_lists: vec![(1..=10).map(|n| n.to_string()).collect()],

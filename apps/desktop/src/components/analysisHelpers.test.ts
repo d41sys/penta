@@ -11,7 +11,10 @@ describe("Sequencer capture request", () => {
     expect(request).toEqual({
       method: "POST",
       url: "https://shop.test:8443/login?next=%2F",
-      headers: { Host: "shop.test", Cookie: "a=1" },
+      headers: [
+        ["Host", "shop.test"],
+        ["Cookie", "a=1"],
+      ],
       body: "user=x",
     });
   });

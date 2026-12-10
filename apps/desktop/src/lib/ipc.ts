@@ -56,16 +56,23 @@ interface NativeTrafficDetail {
     request_headers_json: string;
     response_headers_json: string;
   };
+  /** Display text; "" when none or binary. */
   request_body: string;
   response_body: string;
+  /** Exact stored bytes, base64; "" when none. */
+  request_body_b64: string;
+  response_body_b64: string;
 }
 
 function toTrafficExchange({
   record,
   request_body,
   response_body,
+  request_body_b64,
+  response_body_b64,
 }: NativeTrafficDetail): TrafficEntry {
   const requestHeaders = parseHeaderJson(record.request_headers_json);
+  const responseHeaders = parseHeaderJson(record.response_headers_json);
   return {
     id: record.id,
     method: record.method,
@@ -76,6 +83,9 @@ function toTrafficExchange({
     tool: record.tool,
     requestHeaders,
     requestBody: request_body,
+    requestBodyB64: request_body_b64,
+    responseHeaders,
+    responseBodyB64: response_body_b64,
     requestRaw: buildRawRequest({
       method: record.method,
       path: record.path,
@@ -85,10 +95,9 @@ function toTrafficExchange({
     }),
     responseRaw: buildRawResponse({
       statusCode: record.status_code,
-      headers: parseHeaderJson(record.response_headers_json),
+      headers: responseHeaders,
       body: response_body,
     }),
-    headersJson: record.response_headers_json,
   };
 }
 

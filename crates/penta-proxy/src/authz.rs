@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use penta_core::HeaderList;
 use penta_policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -154,16 +155,11 @@ pub fn variant_request(
     req.headers
         .retain(|name, _| !strip.iter().any(|s| s.eq_ignore_ascii_case(name)));
     if let Some(identity) = identity {
-        req.headers.extend(identity.headers.clone());
+        for (name, value) in &identity.headers {
+            req.headers.push(name.as_str(), value.as_str());
+        }
     }
     req
-}
-
-fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
 }
 
 fn compared(body: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -176,12 +172,12 @@ pub fn classify(
     original_status: u16,
     original_body: &[u8],
     status: u16,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderList,
     body: &[u8],
     config: &AuthzConfig,
 ) -> (AuthzVerdict, f64) {
     let similarity = token_jaccard_similarity(&compared(original_body), &compared(body));
-    let location = header(headers, "location").unwrap_or_default();
+    let location = headers.get("location").unwrap_or_default();
     let text = compared(body).to_ascii_lowercase();
     let marker_hit = config.enforced_markers.iter().any(|m| {
         let m = m.trim().to_ascii_lowercase();
@@ -323,15 +319,11 @@ mod tests {
         };
         let v = variant_request(&original, Some(&user), DEFAULT_SESSION_HEADERS);
         assert_eq!(
-            v.headers.get("Cookie").map(String::as_str),
-            Some("sid=user")
+            v.headers.get_all("cookie").collect::<Vec<_>>(),
+            vec!["sid=user"]
         );
-        assert!(!v.headers.contains_key("cookie"));
-        assert!(!v.headers.contains_key("Authorization"));
-        assert_eq!(
-            v.headers.get("X-CSRF-Token").map(String::as_str),
-            Some("t1")
-        );
+        assert!(!v.headers.contains("Authorization"));
+        assert_eq!(v.headers.get("X-CSRF-Token"), Some("t1"));
         assert_eq!(v.body, original.body);
         assert_eq!(v.method, "POST");
 
@@ -345,7 +337,7 @@ mod tests {
             enforced_markers: vec!["please log in".into()],
             ..AuthzConfig::default()
         };
-        let none = BTreeMap::new();
+        let none = HeaderList::new();
         let body = br#"{"id":7,"owner":"alice","total":42}"#;
         assert_eq!(
             classify(200, body, 403, &none, b"no", &cfg).0,
@@ -359,7 +351,7 @@ mod tests {
             classify(200, body, 200, &none, b"<p>Please log in</p>", &cfg).0,
             AuthzVerdict::Enforced
         );
-        let login = BTreeMap::from([("Location".to_string(), "/login".to_string())]);
+        let login = HeaderList::from_iter([("Location", "/login")]);
         assert_eq!(
             classify(200, body, 302, &login, b"", &cfg).0,
             AuthzVerdict::Enforced

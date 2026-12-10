@@ -15,10 +15,11 @@
 //! - Pure linear-time bounded extractors for HTML links/forms/hidden links, `robots.txt`,
 //!   `sitemap.xml`, SPA `#/...` fragment routes, and JavaScript API endpoints.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use penta_core::HeaderList;
 use penta_policy::{
     ActionRisk, AssessmentIdentity, DnsPinError, EgressPacer, PinnedResolver, PolicyDecision,
     ScopePolicy,
@@ -543,7 +544,7 @@ impl<'a> CrawlState<'a> {
             {
                 FetchOutcome::Response(resp) => {
                     if is_redirect_status(resp.status_code)
-                        && let Some(location) = header_ci(&resp.headers, "location")
+                        && let Some(location) = resp.headers.get("location")
                     {
                         if hop >= MAX_CRAWL_REDIRECT_HOPS {
                             return FetchOutcome::RedirectBlocked;
@@ -691,7 +692,7 @@ impl<'a> CrawlState<'a> {
             match self.fetch_single_hop(&current_url, note).await {
                 FetchOutcome::Response(resp) => {
                     if is_redirect_status(resp.status_code)
-                        && let Some(location) = header_ci(&resp.headers, "location")
+                        && let Some(location) = resp.headers.get("location")
                     {
                         if hop >= MAX_CRAWL_REDIRECT_HOPS {
                             return FetchOutcome::RedirectBlocked;
@@ -757,11 +758,9 @@ impl<'a> CrawlState<'a> {
             pacer.acquire(&host_key).await;
         }
 
-        let mut req_headers = BTreeMap::new();
-        req_headers.insert(
-            "User-Agent".to_string(),
-            DEFAULT_CRAWLER_USER_AGENT.to_string(),
-        );
+        let mut req_headers: HeaderList = [("User-Agent", DEFAULT_CRAWLER_USER_AGENT)]
+            .into_iter()
+            .collect();
         apply_assessment_identity_ua(
             &mut req_headers,
             current_url.as_str(),
@@ -781,7 +780,7 @@ impl<'a> CrawlState<'a> {
 
         let mut req_builder = client.get(current_url.as_str());
         for (k, v) in &req_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
+            req_builder = req_builder.header(k, v);
         }
 
         let started = Instant::now();
@@ -802,19 +801,7 @@ impl<'a> CrawlState<'a> {
         };
 
         let status_code = resp.status().as_u16();
-        let mut resp_headers = BTreeMap::new();
-        for (name, val) in resp.headers() {
-            if let Ok(val_str) = val.to_str() {
-                let key = name.as_str().to_string();
-                resp_headers
-                    .entry(key)
-                    .and_modify(|existing: &mut String| {
-                        existing.push('\n');
-                        existing.push_str(val_str);
-                    })
-                    .or_insert_with(|| val_str.to_string());
-            }
-        }
+        let resp_headers = crate::capture_headers(resp.headers());
 
         let mut body = Vec::new();
         let mut body_truncated = false;
@@ -900,7 +887,9 @@ impl<'a> CrawlState<'a> {
     }
 
     fn process_response(&mut self, resp: &FetchedResponse, depth: usize) {
-        let content_type = header_ci(&resp.headers, "content-type")
+        let content_type = resp
+            .headers
+            .get("content-type")
             .unwrap_or("")
             .to_ascii_lowercase();
         let path_lower = resp.final_url.path().to_ascii_lowercase();
@@ -976,7 +965,7 @@ impl<'a> CrawlState<'a> {
 struct FetchedResponse {
     final_url: Url,
     status_code: u16,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body: Vec<u8>,
     body_truncated: bool,
 }
@@ -1045,13 +1034,6 @@ fn url_path_and_query(url: &Url) -> String {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
     }
-}
-
-fn header_ci<'a>(headers: &'a BTreeMap<String, String>, target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_str())
 }
 
 fn looks_like_html(body: &[u8]) -> bool {

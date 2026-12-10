@@ -1,3 +1,4 @@
+use penta_core::HeaderList;
 use std::error::Error;
 use std::time::Duration;
 
@@ -94,7 +95,7 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{http_addr}/repeated"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,

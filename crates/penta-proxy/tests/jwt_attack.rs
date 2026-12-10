@@ -1,7 +1,6 @@
 //! Forged JWT variants replayed against an app that trusts `alg: none` and signs with a weak
 //! secret, and against an endpoint that ignores the token.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use base64::Engine;
@@ -12,7 +11,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::active::AuditRequest;
 use penta_proxy::intruder::{AttackContext, AttackControl};
@@ -131,7 +130,7 @@ async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
     let request = |path: &str| AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),
-        headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]),
+        headers: HeaderList::from_iter([("Authorization".to_string(), format!("Bearer {token}"))]),
         body: String::new(),
     };
 

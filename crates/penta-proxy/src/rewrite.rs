@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -413,7 +413,7 @@ impl RewriteEngine {
         method: &str,
         host: &str,
         path: &mut String,
-        headers: &mut BTreeMap<String, String>,
+        headers: &mut HeaderList,
         body: &mut Vec<u8>,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
@@ -441,6 +441,28 @@ impl RewriteEngine {
         trace
     }
 
+    /// Whether an enabled response rule that reads or writes the body matches this exchange,
+    /// so the proxy must unpack a compressed body before [`Self::apply_response`].
+    #[must_use]
+    pub fn response_body_rule_applies(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: u16,
+    ) -> bool {
+        self.rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|rule| {
+                rule.actions
+                    .iter()
+                    .any(|a| matches!(a, CompiledAction::ReplaceBodyRegex { .. }))
+                    && rule.matches(RewritePhase::Response, method, host, path, Some(status))
+            })
+    }
+
     /// Apply matching response-phase rewrite rules in priority order.
     pub fn apply_response(
         &self,
@@ -448,7 +470,7 @@ impl RewriteEngine {
         host: &str,
         path: &str,
         status: &mut u16,
-        headers: &mut BTreeMap<String, String>,
+        headers: &mut HeaderList,
         body: &mut Vec<u8>,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
@@ -484,7 +506,7 @@ fn apply_action(
     action: &CompiledAction,
     vars: &BTreeMap<String, String>,
     path: &mut String,
-    headers: &mut BTreeMap<String, String>,
+    headers: &mut HeaderList,
     body: &mut Vec<u8>,
     status: Option<&mut u16>,
 ) -> Option<String> {
@@ -494,29 +516,11 @@ fn apply_action(
             if !is_valid_header_name(name) || !is_valid_header_value(value) {
                 return None;
             }
-            // Remove case-insensitive duplicates first
-            let dup_keys: Vec<String> = headers
-                .keys()
-                .filter(|k| k.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            for k in dup_keys {
-                headers.remove(&k);
-            }
-            headers.insert(name.clone(), value.clone());
+            headers.set(name, value.clone());
             Some(format!("set header {name}"))
         }
         CompiledAction::RemoveHeader { name } => {
-            let dup_keys: Vec<String> = headers
-                .keys()
-                .filter(|k| k.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            let removed = !dup_keys.is_empty();
-            for k in dup_keys {
-                headers.remove(&k);
-            }
-            removed.then(|| format!("removed header {name}"))
+            (headers.remove(name) > 0).then(|| format!("removed header {name}"))
         }
         CompiledAction::ReplacePathRegex { regex, replacement } => {
             let replacement = expand(replacement, vars, true);
@@ -587,29 +591,9 @@ fn validate_header_value(rule_id: &str, value: &str) -> Result<(), RewriteError>
     Ok(())
 }
 
-fn update_content_length(headers: &mut BTreeMap<String, String>, new_len: usize) {
-    let te_keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("transfer-encoding"))
-        .cloned()
-        .collect();
-    for k in te_keys {
-        headers.remove(&k);
-    }
-
-    let cl_keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("content-length"))
-        .cloned()
-        .collect();
-    let key = cl_keys
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "content-length".to_string());
-    for k in cl_keys {
-        headers.remove(&k);
-    }
-    headers.insert(key, new_len.to_string());
+fn update_content_length(headers: &mut HeaderList, new_len: usize) {
+    headers.remove("transfer-encoding");
+    headers.set("content-length", new_len.to_string());
 }
 
 #[cfg(test)]
@@ -650,19 +634,16 @@ mod tests {
             ..set_header_rule("b", "X", "y")
         })?;
         let mut path = "/".to_string();
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         let mut body = b"user=bob".to_vec();
         engine.apply_request("POST", "h", &mut path, &mut headers, &mut body);
-        assert_eq!(
-            headers.get("Authorization").map(String::as_str),
-            Some("Bearer abc$1")
-        );
-        let id = headers.get("X-Request-Id").cloned().unwrap_or_default();
+        assert_eq!(headers.get("Authorization"), Some("Bearer abc$1"));
+        let id = headers.get("X-Request-Id").unwrap_or_default().to_string();
         assert_eq!((id.len(), &id[14..15]), (36, "4"), "{id}");
-        let ts = headers.get("X-Ts").cloned().unwrap_or_default();
+        let ts = headers.get("X-Ts").unwrap_or_default().to_string();
         assert!(ts.ends_with(" {{missing}}") && ts.len() > 12, "{ts}");
         assert!(
-            !headers.contains_key("X-Evil"),
+            !headers.contains("X-Evil"),
             "a CR/LF variable must not inject a header"
         );
         assert_eq!(
@@ -734,8 +715,7 @@ mod tests {
 
         // Request phase
         let mut req_path = "/submit".to_string();
-        let mut req_headers = BTreeMap::new();
-        req_headers.insert("Content-Length".to_string(), "2".to_string());
+        let mut req_headers: HeaderList = [("Content-Length", "2")].into_iter().collect();
         let mut req_body = b"hi".to_vec();
         let req_trace = engine.apply_request(
             "POST",
@@ -746,15 +726,11 @@ mod tests {
         );
         assert_eq!(req_trace.len(), 1);
         assert_eq!(req_body, b"hello-expanded-world");
-        assert_eq!(
-            req_headers.get("Content-Length").map(String::as_str),
-            Some("20")
-        );
+        assert_eq!(req_headers.get("Content-Length"), Some("20"));
 
         // Response phase (also strips Transfer-Encoding when setting Content-Length)
         let mut status = 200;
-        let mut resp_headers = BTreeMap::new();
-        resp_headers.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        let mut resp_headers: HeaderList = [("Transfer-Encoding", "chunked")].into_iter().collect();
         let mut resp_body = b"say hi!".to_vec();
         let resp_trace = engine.apply_response(
             "GET",
@@ -766,15 +742,11 @@ mod tests {
         );
         assert_eq!(resp_trace.len(), 1);
         assert_eq!(resp_body, b"say hello-expanded-world!");
-        assert!(!resp_headers.contains_key("Transfer-Encoding"));
-        assert_eq!(
-            resp_headers.get("content-length").map(String::as_str),
-            Some("25")
-        );
+        assert!(!resp_headers.contains("Transfer-Encoding"));
+        assert_eq!(resp_headers.get("content-length"), Some("25"));
 
         // Unmatched body does not alter headers
-        let mut untouched_headers = BTreeMap::new();
-        untouched_headers.insert("Content-Length".to_string(), "4".to_string());
+        let mut untouched_headers: HeaderList = [("Content-Length", "4")].into_iter().collect();
         let mut untouched_body = b"noop".to_vec();
         let no_trace = engine.apply_response(
             "GET",
@@ -785,10 +757,7 @@ mod tests {
             &mut untouched_body,
         );
         assert!(no_trace.is_empty());
-        assert_eq!(
-            untouched_headers.get("Content-Length").map(String::as_str),
-            Some("4")
-        );
+        assert_eq!(untouched_headers.get("Content-Length"), Some("4"));
         Ok(())
     }
 }

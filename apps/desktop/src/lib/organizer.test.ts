@@ -87,7 +87,7 @@ describe("nextSort", () => {
 });
 
 describe("stashInputFor", () => {
-  const request = { method: "POST", url: "https://shop.test/login", headers: {}, body: "a=1" };
+  const request = { method: "POST", url: "https://shop.test/login", headers: [], body: "a=1" };
 
   it("stashes the whole stored exchange even when the response side is selected", () => {
     const input = stashInputFor(
@@ -139,7 +139,7 @@ describe("stashInputFor", () => {
 describe("Send to Organizer", () => {
   it("is offered on stored and edited messages but not on the Organizer's own items", () => {
     const dispose = registerOrganizerMessageAction(() => {});
-    const request = { method: "GET", url: "https://shop.test/", headers: {}, body: "" };
+    const request = { method: "GET", url: "https://shop.test/", headers: [], body: "" };
     const offered = (selection: Parameters<typeof messageActionsFor>[0]) =>
       messageActionsFor(selection).some(({ id }) => id === "organizer");
     try {

@@ -12,7 +12,13 @@ import {
   type PocSeed,
   takePendingPocSeed,
 } from "../lib/poc";
-import { buildRawRequest, guessScheme, parseRawRequest, type RawRequest } from "../lib/rawHttp";
+import {
+  buildRawRequest,
+  guessScheme,
+  headerValue,
+  parseRawRequest,
+  type RawRequest,
+} from "../lib/rawHttp";
 import { Check, NumField, TextField } from "./intruder/fields";
 import { RuneBadge } from "./RunePrimitives";
 
@@ -44,7 +50,7 @@ function rawFromRequest(request: RawRequest): string {
 function requestFromRaw(text: string): RawRequest {
   const parsed = parseRawRequest(text);
   if (parsed.url) return { ...parsed, url: parsed.url };
-  const host = Object.entries(parsed.headers).find(([k]) => k.toLowerCase() === "host")?.[1];
+  const host = headerValue(parsed.headers, "host");
   if (!host) throw new Error("Add a Host header or an absolute URL in the request line.");
   return { ...parsed, url: `${guessScheme(host)}://${host}${parsed.path}` };
 }

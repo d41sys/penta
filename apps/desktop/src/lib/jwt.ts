@@ -2,6 +2,7 @@ import { type MessageSelection, registerMessageAction } from "./messageActions";
 import {
   buildRawRequest,
   guessScheme,
+  headerValue,
   parseHttpUrl,
   parseRawRequest,
   type RawRequest,
@@ -51,11 +52,6 @@ export interface JwtAttackSeed {
 
 const JWT_PATTERN = /eyJ[\w-]*\.eyJ[\w-]*\.[\w-]*/;
 
-function headerValue(headers: Record<string, string>, name: string): string | undefined {
-  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name);
-  return entry?.[1];
-}
-
 /** The first JWT in the Authorization header, cookies, body or URL, in that order. */
 export function findJwtInRequest(request: RawRequest): string | null {
   const sources = [
@@ -86,16 +82,6 @@ export function parseClaimOverrides(text: string): Record<string, unknown> {
     throw new Error('Claim overrides must be a JSON object, like {"role": "admin"}.');
   }
   return value as Record<string, unknown>;
-}
-
-/** The request shape native commands expect (`WireRequest`). */
-export function toWireRequest(request: RawRequest) {
-  return {
-    method: request.method,
-    url: request.url,
-    headers: request.headers,
-    bodyUtf8: request.body,
-  };
 }
 
 /** Split a request into the attack panel's target origin and raw request text. */

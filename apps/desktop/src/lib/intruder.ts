@@ -1,5 +1,5 @@
 import type { CollaboratorInteraction } from "./collaborator";
-import { parseHttpUrl, parseRawRequest, type RawRequest } from "./rawHttp";
+import { type HeaderLine, parseHttpUrl, parseRawRequest, type RawRequest } from "./rawHttp";
 
 export type IntruderAttackMode = "sniper" | "battering_ram" | "pitchfork" | "cluster_bomb";
 
@@ -89,7 +89,7 @@ export interface IntruderDraft {
 export interface IntruderAttackPayload {
   method: string;
   url_template: string;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   body_template: string;
   mode: IntruderAttackMode;
   max_requests: number;
@@ -244,9 +244,7 @@ export function defaultDraft(targetUrl: string): IntruderDraft {
 export function draftFromRequest(base: IntruderDraft, seed: RawRequest): IntruderDraft {
   const url = parseHttpUrl(seed.url);
   if (!url) return base;
-  const headers = Object.entries(seed.headers).filter(
-    ([name]) => !FRAMING_HEADERS[name.toLowerCase()],
-  );
+  const headers = seed.headers.filter(([name]) => !FRAMING_HEADERS[name.toLowerCase()]);
   const lines = [
     `${seed.method} ${url.pathname}${url.search} HTTP/1.1`,
     `Host: ${url.host}`,
@@ -315,9 +313,7 @@ export function buildAttack(draft: IntruderDraft): IntruderAttackPayload {
   const parsed = parseRawRequest(draft.raw);
   if (parsed.url)
     throw new Error("Use an origin-form path (GET /path HTTP/1.1); set the host in Target.");
-  const headers = Object.fromEntries(
-    Object.entries(parsed.headers).filter(([name]) => !FRAMING_HEADERS[name.toLowerCase()]),
-  );
+  const headers = parsed.headers.filter(([name]) => !FRAMING_HEADERS[name.toLowerCase()]);
   const sets = draft.sets.slice(
     0,
     draft.mode === "sniper" || draft.mode === "battering_ram"

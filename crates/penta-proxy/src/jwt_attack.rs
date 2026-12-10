@@ -454,7 +454,7 @@ fn replace_token(req: &AuditRequest, from: &str, to: &str) -> AuditRequest {
         headers: req
             .headers
             .iter()
-            .map(|(k, v)| (k.clone(), v.replace(from, to)))
+            .map(|(k, v)| (k, v.replace(from, to)))
             .collect(),
         body: req.body.replace(from, to),
     }
@@ -490,7 +490,7 @@ pub async fn run_jwt_attack(
     let token = token.trim();
     let in_request = request.url.contains(token)
         || request.body.contains(token)
-        || request.headers.values().any(|v| v.contains(token));
+        || request.headers.iter().any(|(_, v)| v.contains(token));
     if token.is_empty() || !in_request {
         report.error = Some("The token does not occur in the request".into());
         return report;

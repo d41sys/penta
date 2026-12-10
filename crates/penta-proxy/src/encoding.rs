@@ -5,6 +5,7 @@ use std::io::Read;
 
 use brotli_decompressor::Decompressor as BrotliDecoder;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use penta_core::HeaderList;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -108,6 +109,25 @@ pub fn decode_http_body(
         bytes: current,
         was_compressed: true,
     })
+}
+
+/// Unpack a compressed message body in place: decodes per `Content-Encoding`, removes that
+/// header and sets `Content-Length` to the new length. Returns whether it unpacked; when the
+/// encoding is absent, unknown, or fails to decode within `max_decoded_bytes`, bytes and
+/// headers stay as they were.
+pub fn unpack_body(headers: &mut HeaderList, body: &mut Vec<u8>, max_decoded_bytes: usize) -> bool {
+    let encoding = headers.get_joined("content-encoding");
+    let Ok(decoded) = decode_http_body(encoding.as_deref(), body, max_decoded_bytes) else {
+        return false;
+    };
+    if !decoded.was_compressed {
+        return false;
+    }
+    *body = decoded.bytes;
+    headers.remove("content-encoding");
+    headers.remove("transfer-encoding");
+    headers.set("content-length", body.len().to_string());
+    true
 }
 
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body with strict hex-size validation,
@@ -252,6 +272,29 @@ mod tests {
     use flate2::Compression;
     use flate2::write::{GzEncoder, ZlibEncoder};
     use std::io::Write;
+
+    #[test]
+    fn unpack_body_decodes_content_encoding_split_across_lines() -> Result<(), std::io::Error> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"plain text")?;
+        let mut body = enc.finish()?;
+        let mut headers: HeaderList = [
+            ("Content-Encoding", "identity"),
+            ("Content-Encoding", "gzip"),
+            ("Content-Length", "99"),
+        ]
+        .into_iter()
+        .collect();
+        assert!(unpack_body(
+            &mut headers,
+            &mut body,
+            DEFAULT_MAX_DECODED_BYTES
+        ));
+        assert_eq!(body, b"plain text");
+        assert!(!headers.contains("content-encoding"));
+        assert_eq!(headers.get("content-length"), Some("10"));
+        Ok(())
+    }
 
     #[test]
     fn decodes_gzip_deflate_brotli_guards_binary_and_blocks_zip_bombs()

@@ -95,7 +95,9 @@ import { registerAuthzMessageAction } from "./lib/authz";
 import { playCloseAnimation } from "./lib/closeAnimation";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
+import { defaultHistoryFilter, type TrafficQueryResult, toNativeQuery } from "./lib/historyFilter";
 import {
+  findTraffic,
   invokeNative,
   isTauriRuntime,
   listenNative,
@@ -113,6 +115,12 @@ import {
   resolveKeymap,
   toAccelerator,
 } from "./lib/keymap";
+import {
+  ALL_LIVE_TARGETS,
+  type LiveTarget,
+  liveTargetsForEvent,
+  mergeExchanges,
+} from "./lib/liveRefresh";
 import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
 import { onNotify } from "./lib/notify";
 import { registerOrganizerMessageAction } from "./lib/organizer";
@@ -191,6 +199,9 @@ import { toggleWidgetBar, widgetBarShown } from "./lib/widgets";
 import { openWorkspace, requiresApprovalForPlugin } from "./lib/workspace";
 import { PaneErrorBoundary } from "./PaneErrorBoundary";
 import { setTspViewSettings } from "./tsp/settings";
+
+/** Recent exchanges (with bodies) kept in memory for Repeater, Comparer and message lookups. */
+const TRAFFIC_CACHE_SIZE = 250;
 
 interface NativeFinding {
   id: string;
@@ -859,119 +870,155 @@ export function App() {
     [activeTab, tabs, makeLeaf],
   );
 
-  const refreshLiveWorkspace = useCallback(async () => {
-    const [info, rawTraffic, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
-      await Promise.all([
-        invokeNative<WorkspaceInfoPayload>("get_workspace_info"),
-        listTraffic(250),
-        invokeNative<NativeFinding[]>("list_findings"),
-        invokeNative<PendingInterceptItem[]>("list_pending_intercepts"),
-        invokeNative<NativeDualGraphs>("load_dual_graphs"),
-        invokeNative<NativeMentorCard[]>("latest_mentor_cards"),
-        invokeNative<RewriteRuleItem[]>("list_rewrite_rules"),
-        invokeNative<WsFrameItem[]>("list_ws_frames", { limit: 200 }),
-      ]);
+  const exchangesRef = useRef(exchanges);
+  exchangesRef.current = exchanges;
 
-    if (info) {
-      setWorkspaceDir(info.workspace_dir);
-      setWorkspaceName(info.workspace_name);
-      setScopeHosts(info.allow_hosts);
-      setDenyHosts(info.deny_hosts);
-      setAllowLoopbackLab(info.allow_loopback_lab);
-      setProxyAddr(info.proxy_addr);
-      setLabBaseUrl(info.lab_base_url);
-      setInterceptEnabled(info.intercept_enabled);
-      setVaultRoles(info.vault_roles);
-    }
-
-    if (rawTraffic) setExchanges(rawTraffic);
-
-    if (rawFindings) {
-      setFindings(
-        rawFindings.map((f) => ({
-          id: f.id,
-          title: f.title,
-          severity:
-            f.severity === "critical" ||
-            f.severity === "high" ||
-            f.severity === "medium" ||
-            f.severity === "low"
-              ? f.severity
-              : "medium",
-          vulnClass: f.vuln_class,
-          status: f.status === "verified" || f.status === "fixed" ? f.status : "candidate",
-          assetId: f.asset_id ?? "unassigned",
-          summary: f.summary,
-          pocCurl: f.poc_script ?? "",
-        })),
-      );
-    }
-
-    if (rawIntercepts) {
-      setPendingIntercepts(rawIntercepts);
-    }
-
-    if (rawGraphs) {
-      setAssetNodes(
-        rawGraphs.assets.nodes.map((n, idx) => ({
-          id: n.id,
-          label: n.label,
-          kind: n.kind.toUpperCase(),
-          focal: idx === 0 || n.kind.toLowerCase() === "origin",
-          metadata: JSON.stringify(n.metadata, null, 2),
-        })),
-      );
-      setAssetEdges(
-        rawGraphs.assets.edges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          label: e.relation,
-        })),
-      );
-      setExplorationNodes(
-        rawGraphs.exploration.nodes.map((n) => ({
-          id: n.id,
-          label: n.title,
-          kind: n.kind.toUpperCase(),
-          focal: n.kind.toLowerCase() === "goal" || n.kind.toLowerCase() === "finding",
-          metadata: `status: ${n.status}${n.asset_anchor ? `\nanchor: ${n.asset_anchor}` : ""}`,
-        })),
-      );
-      setExplorationEdges(
-        rawGraphs.exploration.edges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          label: e.relation,
-        })),
-      );
-    }
-
-    if (rawMentor) {
-      setMentorCards(
-        rawMentor.map((c) => ({
-          conceptKey: c.concept_key,
-          title: c.title,
-          asvsRef: c.asvs_ref,
-          what: c.what,
-          whyNow: c.why_now,
-          tryInTerminal: c.try_in_terminal ?? undefined,
-        })),
-      );
-    }
-    if (rawRules) {
-      setRewriteRules(rawRules);
-    }
-    if (rawWs) {
-      setWsFrames(rawWs);
-    }
+  /** Replace the exchange cache with the newest exchanges (start-up, and after a purge). */
+  const reloadTraffic = useCallback(async () => {
+    const rows = await listTraffic(TRAFFIC_CACHE_SIZE);
+    if (rows) setExchanges(rows);
   }, []);
+
+  /** Load only the exchanges captured after the newest cached one. */
+  const syncTraffic = useCallback(async () => {
+    let newest = 0;
+    for (const e of exchangesRef.current) newest = Math.max(newest, e.id);
+    if (newest === 0) {
+      await reloadTraffic();
+      return;
+    }
+    const res = await invokeNative<TrafficQueryResult>("query_traffic_cmd", {
+      filter: { ...toNativeQuery(defaultHistoryFilter()).filter, after_id: newest },
+      inScopeOnly: false,
+      sort: { column: "id", descending: true },
+      page: { offset: 0, limit: TRAFFIC_CACHE_SIZE },
+    });
+    if (!res || res.rows.length === 0) return;
+    const details = await Promise.all(res.rows.map((r) => findTraffic(r.record.id)));
+    const fresh = details.filter((d): d is TrafficExchangeItem => d !== null);
+    setExchanges((prev) => mergeExchanges(prev, fresh, TRAFFIC_CACHE_SIZE));
+  }, [reloadTraffic]);
+
+  const loadLive = useCallback(
+    async (targets: ReadonlySet<LiveTarget>) => {
+      const want = (t: LiveTarget) => targets.has(t);
+      const [info, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
+        await Promise.all([
+          want("info") ? invokeNative<WorkspaceInfoPayload>("get_workspace_info") : null,
+          want("findings") ? invokeNative<NativeFinding[]>("list_findings") : null,
+          want("intercepts")
+            ? invokeNative<PendingInterceptItem[]>("list_pending_intercepts")
+            : null,
+          want("graphs") ? invokeNative<NativeDualGraphs>("load_dual_graphs") : null,
+          want("mentor") ? invokeNative<NativeMentorCard[]>("latest_mentor_cards") : null,
+          want("rules") ? invokeNative<RewriteRuleItem[]>("list_rewrite_rules") : null,
+          want("ws") ? invokeNative<WsFrameItem[]>("list_ws_frames", { limit: 200 }) : null,
+          want("traffic") ? syncTraffic() : null,
+        ]);
+
+      if (info) {
+        setWorkspaceDir(info.workspace_dir);
+        setWorkspaceName(info.workspace_name);
+        setScopeHosts(info.allow_hosts);
+        setDenyHosts(info.deny_hosts);
+        setAllowLoopbackLab(info.allow_loopback_lab);
+        setProxyAddr(info.proxy_addr);
+        setLabBaseUrl(info.lab_base_url);
+        setInterceptEnabled(info.intercept_enabled);
+        setVaultRoles(info.vault_roles);
+      }
+
+      if (rawFindings) {
+        setFindings(
+          rawFindings.map((f) => ({
+            id: f.id,
+            title: f.title,
+            severity:
+              f.severity === "critical" ||
+              f.severity === "high" ||
+              f.severity === "medium" ||
+              f.severity === "low"
+                ? f.severity
+                : "medium",
+            vulnClass: f.vuln_class,
+            status: f.status === "verified" || f.status === "fixed" ? f.status : "candidate",
+            assetId: f.asset_id ?? "unassigned",
+            summary: f.summary,
+            pocCurl: f.poc_script ?? "",
+          })),
+        );
+      }
+
+      if (rawIntercepts) {
+        setPendingIntercepts(rawIntercepts);
+      }
+
+      if (rawGraphs) {
+        setAssetNodes(
+          rawGraphs.assets.nodes.map((n, idx) => ({
+            id: n.id,
+            label: n.label,
+            kind: n.kind.toUpperCase(),
+            focal: idx === 0 || n.kind.toLowerCase() === "origin",
+            metadata: JSON.stringify(n.metadata, null, 2),
+          })),
+        );
+        setAssetEdges(
+          rawGraphs.assets.edges.map((e) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            label: e.relation,
+          })),
+        );
+        setExplorationNodes(
+          rawGraphs.exploration.nodes.map((n) => ({
+            id: n.id,
+            label: n.title,
+            kind: n.kind.toUpperCase(),
+            focal: n.kind.toLowerCase() === "goal" || n.kind.toLowerCase() === "finding",
+            metadata: `status: ${n.status}${n.asset_anchor ? `\nanchor: ${n.asset_anchor}` : ""}`,
+          })),
+        );
+        setExplorationEdges(
+          rawGraphs.exploration.edges.map((e) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            label: e.relation,
+          })),
+        );
+      }
+
+      if (rawMentor) {
+        setMentorCards(
+          rawMentor.map((c) => ({
+            conceptKey: c.concept_key,
+            title: c.title,
+            asvsRef: c.asvs_ref,
+            what: c.what,
+            whyNow: c.why_now,
+            tryInTerminal: c.try_in_terminal ?? undefined,
+          })),
+        );
+      }
+      if (rawRules) {
+        setRewriteRules(rawRules);
+      }
+      if (rawWs) {
+        setWsFrames(rawWs);
+      }
+    },
+    [syncTraffic],
+  );
+
+  const refreshLiveWorkspace = useCallback(() => loadLive(ALL_LIVE_TARGETS), [loadLive]);
 
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
     let refreshTimer: number | undefined;
+    let pendingTargets = new Set<LiveTarget>();
 
     void (async () => {
       if (isTauriRuntime()) {
@@ -1024,10 +1071,15 @@ export function App() {
               ].slice(-60),
             );
           }
-          // A proxied browser emits dozens of events per page; coalesce them into one refresh.
+          // A proxied browser emits dozens of events per page: gather what they changed and
+          // refresh only that, once per burst.
+          for (const target of liveTargetsForEvent(ev?.kind)) pendingTargets.add(target);
+          if (pendingTargets.size === 0) return;
           refreshTimer ??= window.setTimeout(() => {
             refreshTimer = undefined;
-            void refreshLiveWorkspace();
+            const targets = pendingTargets;
+            pendingTargets = new Set();
+            void loadLive(targets);
           }, 250);
         },
       );
@@ -1038,7 +1090,7 @@ export function App() {
       window.clearTimeout(refreshTimer);
       unlisten?.();
     };
-  }, [refreshLiveWorkspace]);
+  }, [refreshLiveWorkspace, loadLive]);
 
   const handleToggleProxy = useCallback(async () => {
     try {
@@ -1775,7 +1827,7 @@ export function App() {
           <HistoryPane
             isTabActive={isTabActive}
             exchanges={exchanges}
-            onRefreshTraffic={() => void refreshLiveWorkspace()}
+            onRefreshTraffic={() => void reloadTraffic()}
             workspaceName={workspaceName}
             querySeed={historyQuerySeed}
             onConsumeQuerySeed={() => setHistoryQuerySeed(null)}
@@ -1806,7 +1858,7 @@ export function App() {
             spinnerStyle={appearance.spinnerStyle}
             repeaterSeed={repeaterSeed}
             onConsumeRepeaterSeed={() => setRepeaterSeed(null)}
-            onRefreshTraffic={() => void refreshLiveWorkspace()}
+            onRefreshTraffic={() => void syncTraffic()}
           />
         );
       case "decoder":
@@ -1817,7 +1869,7 @@ export function App() {
             defaultTargetUrl={defaultTargetUrl}
             seed={intruderSeed}
             onConsumeSeed={() => setIntruderSeed(null)}
-            onRefreshTraffic={() => void refreshLiveWorkspace()}
+            onRefreshTraffic={() => void syncTraffic()}
           />
         );
       case "logger":

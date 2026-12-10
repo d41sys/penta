@@ -19,11 +19,15 @@ import type { TrafficExchangeItem } from "../../lib/types";
 import { useFlipIndicator } from "../../lib/useFlipSlide";
 import { useMessageActions } from "../MessageContextMenu";
 import { RuneBadge } from "../RunePrimitives";
+import { type LoadedRows, mergeTail, newestLoadedId, patchRows } from "./historyLive";
 import { methodClass } from "./trafficShared";
 
 const PAGE_SIZE = 200;
-/** Upper bound on rows re-fetched by a live refresh, so a long scroll stays in place. */
-const MAX_LIVE_RELOAD = 2000;
+/** Rows fetched per round when tailing new captures. */
+const TAIL_LIMIT = 500;
+/** Rows per round when a non-id sort re-reads the loaded window (the store caps a page at 10k). */
+const WINDOW_CHUNK = 5000;
+const ID_ASCENDING: TrafficSort = { column: "id", descending: false };
 
 export interface NativeTrafficQuery {
   filter: NativeTrafficQueryFilter;
@@ -33,6 +37,11 @@ export interface NativeTrafficQuery {
 interface QueryRequest {
   query: NativeTrafficQuery;
   sort: TrafficSort;
+}
+
+interface PageRequest {
+  offset: number;
+  limit: number;
 }
 
 /** Grid row for an exchange already loaded in memory (browser preview, initial render). */
@@ -47,8 +56,8 @@ export function exchangeToRow(e: TrafficExchangeItem): TrafficQueryRow {
       status_code: e.statusCode,
       request_blob_hash: null,
       response_blob_hash: null,
-      request_headers_json: "{}",
-      response_headers_json: e.headersJson ?? "{}",
+      request_headers_json: JSON.stringify(e.requestHeaders ?? []),
+      response_headers_json: JSON.stringify(e.responseHeaders ?? []),
       scheme: e.scheme ?? "unknown",
       tool: e.tool ?? "unknown",
     },
@@ -64,70 +73,121 @@ export function exchangeToRow(e: TrafficExchangeItem): TrafficQueryRow {
 }
 
 /**
- * Server-side traffic query with paging. Re-runs when the query or sort changes, refreshes the
- * loaded window on workspace events, and falls back to `fallback` outside the desktop runtime.
+ * Server-side traffic query with paging. Re-runs when the query or sort changes, tails new
+ * captures on `traffic_exchange_captured` events, and falls back to `fallback` outside the
+ * desktop runtime. Every fetch that changes the window runs on one queue, so a tail never merges
+ * into a window a reload replaced.
  */
 export function useTrafficQuery(
   query: NativeTrafficQuery,
   sort: TrafficSort,
   fallback: TrafficQueryRow[],
 ) {
-  const [result, setResult] = useState({
-    rows: fallback,
-    total: fallback.length,
-    native: false,
-  });
+  const [view, setView] = useState<LoadedRows>({ rows: fallback, total: fallback.length });
   const [error, setError] = useState<string | null>(null);
   const key = JSON.stringify({ query, sort } satisfies QueryRequest);
   const requestRef = useRef<QueryRequest>({ query, sort });
   requestRef.current = { query, sort };
+  const windowRef = useRef<LoadedRows>(view);
+  const nativeRef = useRef(false);
   const seqRef = useRef(0);
-  const loadedRef = useRef(0);
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
   const loadingMoreRef = useRef(false);
 
-  const fetchPage = useCallback(
-    (request: QueryRequest, offset: number, limit: number) =>
+  const commit = useCallback((next: LoadedRows) => {
+    nativeRef.current = true;
+    windowRef.current = next;
+    setView(next);
+  }, []);
+
+  const enqueue = useCallback((task: () => Promise<void>) => {
+    const run = queueRef.current.then(task).catch((err: unknown) => setError(String(err)));
+    queueRef.current = run;
+    return run;
+  }, []);
+
+  const fetchQuery = useCallback(
+    (
+      request: QueryRequest,
+      page: PageRequest,
+      patch: Partial<NativeTrafficQueryFilter> & { after_id?: number } = {},
+      sortOverride?: TrafficSort,
+    ) =>
       invokeNative<TrafficQueryResult>("query_traffic_cmd", {
-        filter: request.query.filter,
+        filter: { ...request.query.filter, ...patch },
         inScopeOnly: request.query.inScopeOnly,
-        sort: request.sort,
-        page: { offset, limit },
+        sort: sortOverride ?? request.sort,
+        page,
       }),
     [],
   );
 
   const reload = useCallback(
-    async (request: QueryRequest, keepLoaded: boolean) => {
+    (request: QueryRequest) => {
       const seq = ++seqRef.current;
-      const limit = keepLoaded
-        ? Math.min(Math.max(PAGE_SIZE, loadedRef.current), MAX_LIVE_RELOAD)
-        : PAGE_SIZE;
-      try {
-        const res = await fetchPage(request, 0, limit);
+      return enqueue(async () => {
+        if (seq !== seqRef.current) return;
+        const res = await fetchQuery(request, { offset: 0, limit: PAGE_SIZE });
         if (!res || seq !== seqRef.current) return;
-        loadedRef.current = res.rows.length;
-        setResult({ rows: res.rows, total: res.total, native: true });
+        commit({ rows: res.rows, total: res.total });
         setError(null);
-      } catch (err) {
-        if (seq === seqRef.current) setError(String(err));
-      }
+      });
     },
-    [fetchPage],
+    [commit, enqueue, fetchQuery],
+  );
+
+  const tail = useCallback(
+    () =>
+      enqueue(async () => {
+        if (!nativeRef.current) return;
+        const seq = seqRef.current;
+        const request = requestRef.current;
+        if (request.sort.column !== "id") {
+          // New rows can land anywhere in a non-id order: re-read the loaded window, all of it.
+          const want = Math.max(PAGE_SIZE, windowRef.current.rows.length);
+          let rows: TrafficQueryRow[] = [];
+          let total = 0;
+          while (rows.length < want) {
+            const limit = Math.min(WINDOW_CHUNK, want - rows.length);
+            const res = await fetchQuery(request, { offset: rows.length, limit });
+            if (!res || seq !== seqRef.current) return;
+            rows = appendPage(rows, res.rows);
+            total = res.total;
+            if (res.rows.length < limit) break;
+          }
+          commit({ rows, total });
+          return;
+        }
+        for (;;) {
+          const res = await fetchQuery(
+            request,
+            { offset: 0, limit: TAIL_LIMIT },
+            { after_id: newestLoadedId(windowRef.current.rows) },
+            ID_ASCENDING,
+          );
+          if (!res || seq !== seqRef.current) return;
+          const merged = mergeTail(windowRef.current, res, request.sort.descending);
+          commit({ rows: merged.rows, total: merged.total });
+          if (!merged.more) return;
+        }
+      }),
+    [commit, enqueue, fetchQuery],
   );
 
   useEffect(() => {
-    void reload(JSON.parse(key) as QueryRequest, false);
+    void reload(JSON.parse(key) as QueryRequest);
   }, [key, reload]);
 
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
     let unlisten: (() => void) | undefined;
-    void listenNative("penta://event", () => {
-      // A proxied browser emits bursts of events; coalesce them into one refresh.
+    void listenNative<{ kind?: string }>("penta://event", (ev) => {
+      if (ev?.kind !== "traffic_exchange_captured") return;
+      // A proxied browser captures in bursts; coalesce them into one tail.
       timer ??= window.setTimeout(() => {
         timer = undefined;
-        void reload(requestRef.current, true);
+        void tail();
       }, 300);
     }).then((stop) => {
       if (active) unlisten = stop;
@@ -138,37 +198,61 @@ export function useTrafficQuery(
       window.clearTimeout(timer);
       unlisten?.();
     };
-  }, [reload]);
+  }, [tail]);
 
   useEffect(() => {
-    setResult((prev) =>
-      prev.native ? prev : { rows: fallback, total: fallback.length, native: false },
-    );
+    if (nativeRef.current) return;
+    windowRef.current = { rows: fallback, total: fallback.length };
+    setView(windowRef.current);
   }, [fallback]);
 
-  const loadMore = useCallback(async () => {
+  const loadMore = useCallback(() => {
     if (loadingMoreRef.current) return;
-    const seq = seqRef.current;
     loadingMoreRef.current = true;
-    try {
-      const res = await fetchPage(requestRef.current, loadedRef.current, PAGE_SIZE);
-      if (!res || seq !== seqRef.current) return;
-      setResult((prev) => {
-        const rows = appendPage(prev.rows, res.rows);
-        loadedRef.current = rows.length;
+    void enqueue(async () => {
+      try {
+        const cur = windowRef.current;
+        if (!nativeRef.current || cur.rows.length >= cur.total) return;
+        const seq = seqRef.current;
+        const res = await fetchQuery(requestRef.current, {
+          offset: cur.rows.length,
+          limit: PAGE_SIZE,
+        });
+        if (!res || seq !== seqRef.current) return;
+        const rows = appendPage(windowRef.current.rows, res.rows);
         // An empty page means rows vanished (purge) since the count; stop paging there.
-        return { rows, total: res.rows.length === 0 ? rows.length : res.total, native: true };
-      });
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      loadingMoreRef.current = false;
-    }
-  }, [fetchPage]);
+        commit({ rows, total: res.rows.length === 0 ? rows.length : windowRef.current.total });
+      } finally {
+        loadingMoreRef.current = false;
+      }
+    });
+  }, [commit, enqueue, fetchQuery]);
 
-  const refresh = useCallback(() => reload(requestRef.current, true), [reload]);
+  /** Re-read only these rows (after an annotation change), keeping the rest of the window. */
+  const refreshRows = useCallback(
+    (ids: number[]) =>
+      enqueue(async () => {
+        const loaded = new Set(windowRef.current.rows.map((r) => r.record.id));
+        const wanted = ids.filter((id) => loaded.has(id));
+        if (wanted.length === 0) return;
+        const seq = seqRef.current;
+        const request = requestRef.current;
+        const scoped = request.query.filter.ids;
+        const res = await fetchQuery(
+          request,
+          { offset: 0, limit: wanted.length },
+          { ids: scoped ? wanted.filter((id) => scoped.includes(id)) : wanted },
+        );
+        if (!res || seq !== seqRef.current) return;
+        commit(patchRows(windowRef.current, wanted, res.rows));
+      }),
+    [commit, enqueue, fetchQuery],
+  );
 
-  return { rows: result.rows, total: result.total, error, loadMore, refresh };
+  /** Start over from the first page (after a purge). */
+  const refresh = useCallback(() => reload(requestRef.current), [reload]);
+
+  return { rows: view.rows, total: view.total, error, loadMore, refresh, refreshRows };
 }
 
 function statusClass(code: number): string {

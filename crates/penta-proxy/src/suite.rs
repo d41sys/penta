@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use penta_core::{FindingRecord, PassiveAlertRecord, TrafficRecord, TrafficTool};
+use penta_core::{FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord, TrafficTool};
 use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -91,12 +91,12 @@ pub struct HttpExchange {
     /// Request target path with optional `?query` (e.g. `/api/v1/users?role=admin`).
     pub path: String,
     #[serde(default)]
-    pub request_headers: BTreeMap<String, String>,
+    pub request_headers: HeaderList,
     #[serde(default)]
     pub request_body: Vec<u8>,
     pub status_code: Option<u16>,
     #[serde(default)]
-    pub response_headers: BTreeMap<String, String>,
+    pub response_headers: HeaderList,
     #[serde(default)]
     pub response_body: Vec<u8>,
     #[serde(default)]
@@ -117,11 +117,9 @@ impl HttpExchange {
         let default_port = if is_https { 443 } else { 80 };
         let (host, port) = split_host_and_port(&record.host, default_port);
         let request_headers =
-            serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
-                .unwrap_or_default();
+            HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
         let response_headers =
-            serde_json::from_str::<BTreeMap<String, String>>(&record.response_headers_json)
-                .unwrap_or_default();
+            HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
         Self {
             id: Some(record.id.to_string()),
             timestamp_ms: record.timestamp_ms,
@@ -680,15 +678,19 @@ fn classify_resource_kind(exchange: &HttpExchange, segments: &[String]) -> Resou
     let scheme = normalize_scheme(&exchange.scheme);
     if matches!(scheme.as_str(), "ws" | "wss")
         || exchange.status_code == Some(101)
-        || header_ci(&exchange.request_headers, "upgrade")
+        || exchange
+            .request_headers
+            .get("upgrade")
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || header_ci(&exchange.response_headers, "upgrade")
+        || exchange
+            .response_headers
+            .get("upgrade")
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     {
         return ResourceKind::WebSocket;
     }
 
-    if let Some(ct) = header_ci(&exchange.response_headers, "content-type") {
+    if let Some(ct) = exchange.response_headers.get("content-type") {
         let media = extract_media_type(ct);
         if is_json_media_type(&media) {
             return ResourceKind::ApiJson;
@@ -1341,7 +1343,7 @@ pub fn extract_insertion_points(
 
     // 3. Headers (excluding hop-by-hop / framing headers and Cookie)
     if config.include_headers {
-        for (name, value) in &exchange.request_headers {
+        for (name, value) in exchange.request_headers.iter() {
             let lower = name.trim().to_ascii_lowercase();
             if lower.is_empty() || SKIPPED_HEADERS.contains(&lower.as_str()) {
                 continue;
@@ -1353,7 +1355,7 @@ pub fn extract_insertion_points(
                 InsertionPoint {
                     kind: InsertionPointKind::HeaderValue,
                     location: format!("header.{name}"),
-                    original_value: value.clone(),
+                    original_value: value.to_string(),
                 },
             ) {
                 return ExtractionReport { points, truncated };
@@ -1363,7 +1365,7 @@ pub fn extract_insertion_points(
 
     // 4. Cookie pairs
     if config.include_cookies {
-        for (name, value) in &exchange.request_headers {
+        for (name, value) in exchange.request_headers.iter() {
             if !name.eq_ignore_ascii_case("cookie") {
                 continue;
             }
@@ -2121,13 +2123,6 @@ fn normalize_path_segments(raw_path: &str) -> Vec<String> {
     segments
 }
 
-fn header_ci<'a>(headers: &'a BTreeMap<String, String>, target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_str())
-}
-
 fn extract_media_type(content_type: &str) -> String {
     content_type
         .split(';')
@@ -2137,8 +2132,8 @@ fn extract_media_type(content_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn request_media_type(headers: &BTreeMap<String, String>) -> Option<String> {
-    header_ci(headers, "content-type").map(extract_media_type)
+fn request_media_type(headers: &HeaderList) -> Option<String> {
+    headers.get("content-type").map(extract_media_type)
 }
 
 fn is_json_media_type(media_type: &str) -> bool {

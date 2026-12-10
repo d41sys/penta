@@ -89,7 +89,7 @@ function messageSelection(detail: OrganizerItemDetail, side: MessageSide): Messa
   const { item, request_raw, response_raw } = detail;
   const { headers, body } = parseOr<Pick<RawRequest, "headers" | "body">>(
     () => parseRawRequest(request_raw),
-    { headers: {}, body: "" },
+    { headers: [], body: "" },
   );
   const response: RawResponse | undefined = response_raw
     ? parseOr<RawResponse | undefined>(() => parseRawResponse(response_raw), undefined)

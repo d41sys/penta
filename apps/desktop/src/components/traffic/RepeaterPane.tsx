@@ -12,10 +12,14 @@ import { tr } from "../../lib/i18n";
 import { invokeNative } from "../../lib/ipc";
 import { type MessageSelection, trafficMessage } from "../../lib/messageActions";
 import {
+  bodyTextUnedited,
   buildRawRequest,
   buildRawResponse,
+  type HeaderLine,
   parseHttpUrl,
   parseRawRequest,
+  setHeader,
+  toWireRequest,
 } from "../../lib/rawHttp";
 import {
   canStepHistory,
@@ -92,11 +96,18 @@ interface RepeaterPaneProps {
 
 type RepeaterResMode = InspectorMode | "render" | "diff";
 
+/** Exact bytes of a body seeded from another tool, sent while the editor still shows `text`. */
+interface HeldBody {
+  text: string;
+  b64: string;
+}
+
 interface RepeaterDraft {
   id: string;
   name: string;
   target: string;
   raw: string;
+  heldBody?: HeldBody;
   redirectMode: RedirectMode;
   autoContentLength: boolean;
   http2: boolean;
@@ -118,8 +129,10 @@ interface RepeaterSendResultItem {
     url: string;
     traffic_id: number;
     status_code: number;
-    headers: Record<string, string>;
+    headers: HeaderLine[];
     body_utf8: string;
+    /** Exact response body bytes, base64. */
+    body_b64: string;
     body_len: number;
     duration_ms: number;
     http_version: "HTTP/1.1" | "HTTP/2";
@@ -129,6 +142,18 @@ interface RepeaterSendResultItem {
 }
 
 const REPEATER_STORAGE_KEY = "penta-repeater-tabs-v1";
+/** Held exact bodies above this much base64 are not persisted; local storage holds a few MB. */
+const HELD_BODY_STORAGE_CAP = 256 * 1024;
+
+/** The held body worth persisting: small enough, and still what the editor's body says. */
+function persistedHeldBody(raw: string, held: HeldBody | undefined): HeldBody | undefined {
+  if (!held || held.b64.length > HELD_BODY_STORAGE_CAP) return undefined;
+  try {
+    return bodyTextUnedited(parseRawRequest(raw).body, held.text) ? held : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const REDIRECT_OPTIONS: { value: RedirectMode; label: string }[] = [
   { value: "never", label: "Redirects: never" },
@@ -145,7 +170,7 @@ const STOP_NOTES: Partial<Record<RedirectStop, string>> = {
 const HTTP2_TITLE =
   "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Ignored when an upstream proxy is set.";
 
-function draftFromRequest({ method, url, headers, body }: RepeaterRequest) {
+function draftFromRequest({ method, url, headers, body, bodyB64 }: RepeaterRequest) {
   const parts = /^(https?:\/\/([^/?#]+))([^#]*)/i.exec(url);
   const path = parts?.[3] ?? "";
   return {
@@ -157,7 +182,19 @@ function draftFromRequest({ method, url, headers, body }: RepeaterRequest) {
       headers,
       body,
     }),
+    heldBody: bodyB64 === undefined ? undefined : { text: body, b64: bodyB64 },
   };
+}
+
+function isHeldBody(value: unknown): value is HeldBody {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "text" in value &&
+    "b64" in value &&
+    typeof value.text === "string" &&
+    typeof value.b64 === "string"
+  );
 }
 
 function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem {
@@ -165,7 +202,7 @@ function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem
   return {
     id: `rep-${n}`,
     name: `Request ${n}`,
-    ...draftFromRequest({ method: "GET", url: target, headers: {}, body: "" }),
+    ...draftFromRequest({ method: "GET", url: target, headers: [], body: "" }),
     redirectMode: "never",
     http2: false,
     autoContentLength: true,
@@ -197,14 +234,15 @@ function loadRepeaterTabs(): RepeaterTabItem[] {
       ) {
         return [];
       }
-      let draft: Pick<RepeaterDraft, "target" | "raw">;
+      let draft: Pick<RepeaterDraft, "target" | "raw" | "heldBody">;
       if (
         "target" in row &&
         "raw" in row &&
         typeof row.target === "string" &&
         typeof row.raw === "string"
       ) {
-        draft = { target: row.target, raw: row.raw };
+        const heldBody = "heldBody" in row && isHeldBody(row.heldBody) ? row.heldBody : undefined;
+        draft = { target: row.target, raw: row.raw, heldBody };
       } else if (
         "url" in row &&
         "method" in row &&
@@ -216,7 +254,7 @@ function loadRepeaterTabs(): RepeaterTabItem[] {
         draft = draftFromRequest({
           method: row.method,
           url: row.url,
-          headers: auth ? { Authorization: auth } : {},
+          headers: auth ? [["Authorization", auth]] : [],
           body: "body" in row && typeof row.body === "string" ? row.body : "",
         });
       } else {
@@ -337,8 +375,10 @@ export function RepeaterPane({
   const readRepeaterRequest = (): RepeaterRequest | null => {
     try {
       const { method, path, url, headers, body } = parseRawRequest(repRaw);
+      const held = activeRep?.heldBody;
+      const bodyB64 = held && bodyTextUnedited(body, held.text) ? held.b64 : undefined;
       if (url) {
-        return { method, url, headers, body };
+        return { method, url, headers, body, bodyB64 };
       }
       const origin = /^https?:\/\/[^/?#\\]+(?=\/?$)/i.exec(repTarget.trim())?.[0];
       const target = origin ? parseHttpUrl(origin) : null;
@@ -348,7 +388,7 @@ export function RepeaterPane({
       if (!path.startsWith("/")) {
         throw new Error("Start the request path with /, or include a complete HTTP or HTTPS URL.");
       }
-      return { method, url: `${target.origin}${path}`, headers, body };
+      return { method, url: `${target.origin}${path}`, headers, body, bodyB64 };
     } catch (err) {
       showNotice(err instanceof Error ? err.message : String(err), "danger");
       return null;
@@ -427,6 +467,7 @@ export function RepeaterPane({
       name: `${source.name} copy`,
       target: source.target,
       raw: source.raw,
+      heldBody: source.heldBody,
       redirectMode: source.redirectMode,
       http2: source.http2,
       autoContentLength: source.autoContentLength,
@@ -549,11 +590,21 @@ export function RepeaterPane({
   useEffect(() => {
     try {
       const drafts = repTabs.map(
-        ({ id, name, target, raw, redirectMode, http2, autoContentLength }): RepeaterDraft => ({
+        ({
           id,
           name,
           target,
           raw,
+          heldBody,
+          redirectMode,
+          http2,
+          autoContentLength,
+        }): RepeaterDraft => ({
+          id,
+          name,
+          target,
+          raw,
+          heldBody: persistedHeldBody(raw, heldBody),
           redirectMode,
           http2,
           autoContentLength,
@@ -625,7 +676,7 @@ export function RepeaterPane({
     if (!request) {
       return;
     }
-    const { method, url, headers, body } = request;
+    const wire = toWireRequest(request);
     const targetTabId = activeRep.id;
     const requestId = `${targetTabId}:${Date.now()}`;
     const sent = { sentAt: Date.now(), target: activeRep.target, raw: activeRep.raw };
@@ -643,10 +694,7 @@ export function RepeaterPane({
     try {
       const res = await invokeNative<RepeaterSendResultItem>("repeater_send", {
         requestId,
-        method,
-        url,
-        headers,
-        bodyUtf8: body,
+        ...wire,
         redirectMode: activeRep.redirectMode,
         http2: activeRep.http2,
       });
@@ -660,6 +708,7 @@ export function RepeaterPane({
             statusCode: h.status_code,
             headers: h.headers,
             body: h.body_utf8,
+            bodyB64: h.body_b64,
             bodyLen: h.body_len,
             durationMs: h.duration_ms,
             httpVersion: h.http_version,
@@ -701,12 +750,7 @@ export function RepeaterPane({
       return;
     }
     const targetTabId = activeRep.id;
-    const copy = {
-      method: request.method,
-      url: request.url,
-      headers: request.headers,
-      bodyUtf8: request.body,
-    };
+    const copy = toWireRequest(request);
     const count = clampRaceCount(raceCount);
     setRaceCount(count);
     setRepAction("race");
@@ -1407,18 +1451,14 @@ export function RepeaterPane({
                             showNotice("Auth macros run inside Penta.app.");
                             return;
                           }
-                          const header =
-                            Object.keys(request.headers).find(
-                              (name) => name.toLowerCase() === m.inject_header.toLowerCase(),
-                            ) ?? m.inject_header;
                           const raw = buildRawRequest({
                             ...request,
                             path: request.url ?? request.path,
                             hostPort: parseHttpUrl(request.url ?? repTarget)?.host ?? "",
-                            headers: { ...request.headers, [header]: out.inject_value },
+                            headers: setHeader(request.headers, m.inject_header, out.inject_value),
                           });
                           updateActiveRep({ raw });
-                          showNotice(`Macro refreshed ${header} header.`);
+                          showNotice(`Macro refreshed ${m.inject_header} header.`);
                         } catch (err) {
                           showNotice(`Auth macro failed: ${String(err)}`, "danger");
                         }
@@ -1605,6 +1645,7 @@ export function RepeaterPane({
             <HttpMessageView
               selection={repeaterResponseSelection}
               raw={repResponse || null}
+              bodyB64={hop?.bodyB64}
               mode={shownResMode === "diff" || shownResMode === "render" ? "pretty" : shownResMode}
               emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
               locale={locale}

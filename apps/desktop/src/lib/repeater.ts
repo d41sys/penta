@@ -1,3 +1,5 @@
+import { type HeaderLine, headerValue } from "./rawHttp";
+
 /** Redirect handling for one Repeater tab; matches the native `RedirectMode`. */
 export type RedirectMode = "never" | "same_host" | "always";
 
@@ -16,8 +18,11 @@ interface RepeaterHop {
   url: string;
   trafficId: number;
   statusCode: number;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
+  /** Body as text; "" when binary. */
   body: string;
+  /** Exact body bytes, base64. */
+  bodyB64: string;
   bodyLen: number;
   durationMs: number;
   /** Protocol the server answered with; missing on sends recorded before HTTP/2 support. */
@@ -136,9 +141,10 @@ export function contentLengthMismatch(raw: string): { declared: number; actual: 
 }
 
 /** True when the response headers declare an HTML body. */
-export function isHtmlResponse(headers: Record<string, string>): boolean {
-  const type = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1];
-  return /\b(text\/html|application\/xhtml\+xml)\b/i.test(type ?? "");
+export function isHtmlResponse(headers: readonly HeaderLine[]): boolean {
+  return /\b(text\/html|application\/xhtml\+xml)\b/i.test(
+    headerValue(headers, "content-type") ?? "",
+  );
 }
 
 /** Wrap a response body for a sandboxed iframe that may not run scripts or fetch anything. */

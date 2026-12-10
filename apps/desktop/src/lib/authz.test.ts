@@ -137,7 +137,7 @@ describe("verdicts", () => {
 });
 
 describe("Check authorization", () => {
-  const request = { method: "GET", url: "https://shop.test/", headers: {}, body: "" };
+  const request = { method: "GET", url: "https://shop.test/", headers: [], body: "" };
   const offered = (selection: MessageSelection) =>
     messageActionsFor(selection).some(({ id }) => id === "authz");
 

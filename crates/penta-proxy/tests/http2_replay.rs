@@ -1,6 +1,5 @@
 //! Replay over HTTP/2 (cleartext prior knowledge) and HTTP/1.1 against one server.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
@@ -9,7 +8,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::ScopePolicy;
 use penta_proxy::replay::{HttpVersion, ReplayOptions, ReplayRequest, replay_with_options};
 use tokio::net::TcpListener;
@@ -59,7 +58,7 @@ async fn http2_is_used_when_asked_and_forbidden_headers_are_dropped() -> TestRes
     let req = ReplayRequest {
         method: "POST".into(),
         url: format!("http://{addr}/echo"),
-        headers: BTreeMap::from([
+        headers: HeaderList::from_iter([
             ("Connection".to_string(), "keep-alive".to_string()),
             ("Transfer-Encoding".to_string(), "chunked".to_string()),
             ("X-Test".to_string(), "1".to_string()),
@@ -81,7 +80,7 @@ async fn http2_is_used_when_asked_and_forbidden_headers_are_dropped() -> TestRes
     assert_eq!(h2.body_utf8, format!("HTTP/2.0 {addr} ping"));
 
     let plain = ReplayRequest {
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         ..req
     };
     let h1 = replay_with_options(&plain, &policy, &store, ReplayOptions::default()).await?;

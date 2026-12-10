@@ -11,6 +11,7 @@ import {
   subscribeAgentAttachments,
 } from "./agentTasks";
 import { type MessageSelection, messageActionsFor, runMessageAction } from "./messageActions";
+import type { RawRequest } from "./rawHttp";
 
 const SKILLS = ["sqli", "idor"];
 
@@ -154,7 +155,7 @@ describe("Send to agent message action", () => {
       messageActionsFor(selection).some((action) => action.id === "agent");
     const raw = {
       kind: "raw" as const,
-      request: { method: "GET", url: "http://a/", headers: {}, body: "" },
+      request: { method: "GET", url: "http://a/", headers: [], body: "" },
     };
     expect(has({ ref: { kind: "traffic", id: 1 }, side: "request" })).toBe(true);
     expect(has({ ref: raw, side: "request" })).toBe(true);
@@ -173,10 +174,10 @@ describe("Send to agent message action", () => {
     });
     const got: AgentAttachment[] = [];
     const unsubscribe = subscribeAgentAttachments((att) => got.push(att));
-    const request = {
+    const request: RawRequest = {
       method: "POST",
       url: "https://shop.test/api/cart?x=1",
-      headers: { "Content-Type": "application/json" },
+      headers: [["Content-Type", "application/json"]],
       body: '{"id":1}',
     };
     await runMessageAction("agent", { ref: { kind: "raw", request }, side: "request" });

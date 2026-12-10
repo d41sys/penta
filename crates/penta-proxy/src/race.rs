@@ -460,6 +460,7 @@ pub async fn run_last_byte_race(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use penta_core::HeaderList;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -501,7 +502,7 @@ mod tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: format!("http://{addr}/api/coupon/redeem"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: b"{\"code\":\"SAVE50\"}".to_vec(),
         };
 
@@ -525,7 +526,7 @@ mod tests {
                     request: ReplayRequest {
                         method: "POST".to_string(),
                         url: format!("http://{addr}/api/order/finalize"),
-                        headers: BTreeMap::new(),
+                        headers: HeaderList::new(),
                         body: Vec::new(),
                     },
                     expected_baseline_status: 200,
@@ -546,7 +547,7 @@ mod tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: "http://127.0.0.1:9/api/redeem".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
 
@@ -597,7 +598,7 @@ mod tests {
             let req = ReplayRequest {
                 method: method.to_string(),
                 url: format!("http://{addr}/api/balance"),
-                headers: BTreeMap::new(),
+                headers: HeaderList::new(),
                 body: Vec::new(),
             };
             let res = run_race_burst(&req, 4, &locked_policy, &store, None, None).await;
@@ -627,7 +628,7 @@ mod tests {
         let oos_req = ReplayRequest {
             method: "POST".to_string(),
             url: "http://evil.example.com/api/transfer".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
         assert!(matches!(
@@ -640,7 +641,7 @@ mod tests {
         let ssrf_req = ReplayRequest {
             method: "GET".to_string(),
             url: "http://169.254.169.254/latest/meta-data/".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
         assert!(matches!(
@@ -653,7 +654,7 @@ mod tests {
         let lb_req = ReplayRequest {
             method: "POST".to_string(),
             url: "http://127.0.0.1:8080/admin".to_string(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
         assert!(matches!(
@@ -685,7 +686,7 @@ mod tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: format!("http://{addr}/api/slow"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: b"{}".to_vec(),
         };
 
@@ -755,7 +756,7 @@ mod tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: format!("http://{addr}/api/flaky"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
 
@@ -805,7 +806,7 @@ mod tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: format!("http://{addr}/api/transfer"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: b"{\"amount\":100}".to_vec(),
         };
 

@@ -16,6 +16,7 @@ use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
 };
+use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
 
@@ -595,6 +596,12 @@ ALTER TABLE traffic_exchanges ADD COLUMN tool TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_traffic_tool ON traffic_exchanges(tool, id);
 "#;
 
+/// Header columns move from one-value-per-name objects to ordered `[name, value]` arrays. The
+/// rows themselves are rewritten in Rust by [`convert_legacy_header_rows`] (`Set-Cookie`
+/// values joined by `\n` split back into separate lines).
+const MIGRATION_0017_NAME: &str = "0017_header_lists";
+const MIGRATION_0017_SQL: &str = "-- rows rewritten by convert_legacy_header_rows\n";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -620,6 +627,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         organizer::MIGRATION_0015_SQL,
     ),
     (issues::MIGRATION_0016_NAME, issues::MIGRATION_0016_SQL),
+    (MIGRATION_0017_NAME, MIGRATION_0017_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -995,8 +1003,14 @@ impl WorkspaceStore {
 
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
         for &(name, sql) in MIGRATIONS {
-            if apply_migration(&mut conn, name, sql)? && name == traffic_query::MIGRATION_0012_NAME
-            {
+            // 0017 rewrites rows in the transaction that records it, so a crash can never
+            // leave it marked applied with rows still in the legacy form.
+            let applied = if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?
+            } else {
+                apply_migration(&mut conn, name, sql)?
+            };
+            if applied && name == traffic_query::MIGRATION_0012_NAME {
                 traffic_query::backfill_traffic_metadata(&mut conn)?;
             }
         }
@@ -1212,10 +1226,12 @@ impl WorkspaceStore {
         resp_body_text: &str,
         duration_ms: Option<u64>,
     ) -> Result<i64, StoreError> {
+        let request_headers = normalized_headers_json(&record.request_headers_json);
+        let response_headers = normalized_headers_json(&record.response_headers_json);
         let derived = traffic_query::derive_traffic_metadata(
             &record.path,
             record.status_code,
-            &record.response_headers_json,
+            &response_headers,
             Some(resp_body_text),
         );
         let mut conn = self
@@ -1237,8 +1253,8 @@ impl WorkspaceStore {
                 i64::from(record.status_code),
                 record.request_blob_hash,
                 record.response_blob_hash,
-                record.request_headers_json,
-                record.response_headers_json,
+                request_headers,
+                response_headers,
                 record.scheme.as_http_str().unwrap_or_default(),
                 record.tool.as_db_str(),
                 derived.response_length,
@@ -1259,8 +1275,8 @@ impl WorkspaceStore {
                 record.method,
                 record.host,
                 record.path,
-                record.request_headers_json,
-                record.response_headers_json,
+                request_headers,
+                response_headers,
                 req_excerpt,
                 resp_excerpt,
             ],
@@ -4815,6 +4831,17 @@ fn clamp_query_limit(limit: usize) -> i64 {
 
 /// Apply `sql` once under `name`; returns whether it ran now (false when already recorded).
 fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<bool, StoreError> {
+    apply_migration_with(conn, name, sql, |_| Ok(()))
+}
+
+/// [`apply_migration`] that also runs `data_step` inside the migration's transaction, before
+/// the ledger row is written.
+fn apply_migration_with(
+    conn: &mut Connection,
+    name: &str,
+    sql: &str,
+    data_step: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<bool, StoreError> {
     let checksum = blake3::hash(sql.as_bytes()).to_hex().to_string();
     let tx = conn.transaction()?;
     let existing: Option<String> = tx
@@ -4835,6 +4862,7 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<bool,
     }
 
     tx.execute_batch(sql)?;
+    data_step(&tx)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -4845,6 +4873,39 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<bool,
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+/// The stored header form: a [`HeaderList`] array. Legacy objects are converted; text that is
+/// not header JSON at all stores as an empty list.
+pub(crate) fn normalized_headers_json(raw: &str) -> String {
+    HeaderList::from_json(raw).unwrap_or_default().to_json()
+}
+
+/// Migration 0017: rewrite every legacy object header column to the array form. Rows that do
+/// not parse as headers are left as they are.
+fn convert_legacy_header_rows(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    for (table, column) in [
+        ("traffic_exchanges", "request_headers_json"),
+        ("traffic_exchanges", "response_headers_json"),
+        ("ws_connections", "request_headers_json"),
+    ] {
+        let rows = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, {column} FROM {table} WHERE substr(ltrim({column}), 1, 1) = '{{'"
+            ))?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut update = tx.prepare(&format!("UPDATE {table} SET {column} = ?2 WHERE id = ?1"))?;
+        for (id, raw) in rows {
+            if let Ok(headers) = HeaderList::from_json(&raw) {
+                update.execute(params![id, headers.to_json()])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
@@ -5052,6 +5113,69 @@ mod hardening_unit_tests {
         assert_eq!(row.path, "/old");
         assert_eq!(row.scheme, TrafficScheme::Unknown);
         assert_eq!(row.tool, TrafficTool::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn header_list_migration_converts_legacy_object_rows() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0017_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        let legacy_response = r#"{"content-type":"text/html","set-cookie":"a=1\nb=2"}"#;
+        conn.execute(
+            "INSERT INTO traffic_exchanges
+             (timestamp_ms, method, host, path, status_code, request_headers_json, response_headers_json)
+             VALUES (1000, 'GET', 'legacy.example', '/old', 200, ?1, ?2)",
+            rusqlite::params![r#"{"host":"legacy.example"}"#, legacy_response],
+        )?;
+        let traffic_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ws_connections (url, tool, opened_ms, request_headers_json)
+             VALUES ('ws://legacy.example/', 'proxy', 1000, ?1)",
+            [r#"{"cookie":"sid=1"}"#],
+        )?;
+        let ws_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO traffic_exchanges
+             (timestamp_ms, method, host, path, status_code, request_headers_json, response_headers_json)
+             VALUES (1001, 'GET', 'legacy.example', '/bad', 200, '{not json', '{\"n\":1}')",
+            [],
+        )?;
+        let bad_id = conn.last_insert_rowid();
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(bad) = store.get_traffic_by_id(bad_id)? else {
+            panic!("unparseable legacy row must survive the migration");
+        };
+        assert_eq!(bad.request_headers_json, "{not json");
+        assert_eq!(bad.response_headers_json, r#"{"n":1}"#);
+        let Some(row) = store.get_traffic_by_id(traffic_id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert!(row.response_headers_json.starts_with('['));
+        let response = HeaderList::from_json(&row.response_headers_json)?;
+        assert_eq!(response.get("content-type"), Some("text/html"));
+        assert_eq!(
+            response.get_all("set-cookie").collect::<Vec<_>>(),
+            ["a=1", "b=2"]
+        );
+        assert_eq!(
+            HeaderList::from_json(&row.request_headers_json)?.get("host"),
+            Some("legacy.example")
+        );
+        let Some(ws) = store.get_ws_connection(ws_id)? else {
+            panic!("legacy ws connection must survive the migration");
+        };
+        assert!(ws.request_headers_json.starts_with('['));
+        assert_eq!(
+            HeaderList::from_json(&ws.request_headers_json)?.get("cookie"),
+            Some("sid=1")
+        );
         Ok(())
     }
 

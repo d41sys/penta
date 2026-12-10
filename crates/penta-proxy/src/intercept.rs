@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use penta_core::{Actor, EventBus, EventKind};
+use base64::Engine as _;
+use penta_core::{Actor, EventBus, EventKind, HeaderList};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -118,6 +119,8 @@ pub struct InterceptExchange<'a> {
     pub host: &'a str,
     /// Origin-form path with query.
     pub path: &'a str,
+    /// `http` or `https`, from the upstream TLS choice.
+    pub scheme: &'a str,
     pub in_scope: bool,
     pub has_params: bool,
 }
@@ -128,11 +131,17 @@ pub struct PendingIntercept {
     pub id: u64,
     pub phase: InterceptPhase,
     pub method: String,
+    /// `http` or `https`.
+    pub scheme: String,
+    /// `host:port`
     pub host: String,
     pub path: String,
     pub status_code: Option<u16>,
-    pub headers: BTreeMap<String, String>,
-    pub body_utf8: String,
+    pub headers: HeaderList,
+    /// Exact held bytes (after unpacking a compressed response), standard base64.
+    pub body_b64: String,
+    /// The body as text when it is UTF-8; `None` for binary bodies.
+    pub body_text: Option<String>,
 }
 
 /// Operator resolution for a paused HTTP message.
@@ -148,8 +157,10 @@ pub enum InterceptResolution {
         path: Option<String>,
         #[serde(default)]
         status_code: Option<u16>,
-        headers: BTreeMap<String, String>,
-        body_utf8: String,
+        headers: HeaderList,
+        /// Standard base64 of the replacement body; `None` sends the held bytes unchanged.
+        #[serde(default)]
+        body_b64: Option<String>,
     },
     Drop {
         #[serde(default = "default_drop_status")]
@@ -214,17 +225,30 @@ pub enum QuickExclusion {
 
 /// Whether a request carries parameters: a non-empty query string or a form/JSON body.
 #[must_use]
-pub fn request_has_params(path: &str, headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
+pub fn request_has_params(path: &str, headers: &HeaderList, body: &[u8]) -> bool {
     if path.split_once('?').is_some_and(|(_, q)| !q.is_empty()) {
         return true;
     }
     !body.is_empty()
-        && header_ci(headers, "content-type").is_some_and(|ct| {
+        && headers.get("content-type").is_some_and(|ct| {
             let ct = ct.to_ascii_lowercase();
             ct.contains("x-www-form-urlencoded")
                 || ct.contains("multipart/form-data")
                 || ct.contains("json")
         })
+}
+
+/// Exact body bytes as standard base64, the form bodies cross IPC in.
+#[must_use]
+pub fn encode_body_b64(body: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(body)
+}
+
+/// Decodes a standard-base64 body sent over IPC (Intercept edits, Repeater sends).
+pub fn decode_body_b64(body_b64: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(body_b64)
+        .map_err(|err| format!("body is not valid base64: {err}"))
 }
 
 /// Lowercase extension of the last path segment, without the dot.
@@ -239,13 +263,6 @@ pub fn path_extension(path: &str) -> Option<String> {
 /// Reject rule lists that contain invalid regexes or status patterns.
 pub fn validate_intercept_rules(rules: &[InterceptRule]) -> Result<(), InterceptRuleError> {
     compile_rules(rules).map(drop)
-}
-
-fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
 }
 
 fn now_ms() -> u64 {
@@ -659,12 +676,11 @@ impl InterceptController {
             method: &s.method,
             host: &s.host,
             path: &s.path,
+            scheme: &s.scheme,
             in_scope: e.in_scope,
             has_params: e.has_params,
         };
-        let response = s
-            .status_code
-            .map(|st| (st, header_ci(&s.headers, "content-type")));
+        let response = s.status_code.map(|st| (st, s.headers.get("content-type")));
         should_hold(rules, s.phase, &ex, response)
     }
 
@@ -715,6 +731,25 @@ impl InterceptController {
         history.push_back(decision);
     }
 
+    /// Whether [`Self::maybe_pause`] would hold this message right now: its phase is enabled and
+    /// the rules hold it.
+    #[must_use]
+    pub fn will_hold(
+        &self,
+        phase: InterceptPhase,
+        exchange: &InterceptExchange<'_>,
+        status_code: Option<u16>,
+        headers: &HeaderList,
+    ) -> bool {
+        self.phase_enabled(phase)
+            && should_hold(
+                &lock(&self.rules).compiled,
+                phase,
+                exchange,
+                status_code.map(|st| (st, headers.get("content-type"))),
+            )
+    }
+
     /// Pause a message if its phase is enabled and the rules hold it; otherwise return `Forward`.
     /// `status_code` is `Some` for the response phase.
     pub async fn maybe_pause(
@@ -722,14 +757,10 @@ impl InterceptController {
         phase: InterceptPhase,
         exchange: &InterceptExchange<'_>,
         status_code: Option<u16>,
-        headers: &BTreeMap<String, String>,
+        headers: &HeaderList,
         body: &[u8],
     ) -> InterceptResolution {
-        if !self.phase_enabled(phase) {
-            return InterceptResolution::Forward;
-        }
-        let response = status_code.map(|st| (st, header_ci(headers, "content-type")));
-        if !should_hold(&lock(&self.rules).compiled, phase, exchange, response) {
+        if !self.will_hold(phase, exchange, status_code, headers) {
             return InterceptResolution::Forward;
         }
 
@@ -738,11 +769,13 @@ impl InterceptController {
             id,
             phase,
             method: exchange.method.to_string(),
+            scheme: exchange.scheme.to_string(),
             host: exchange.host.to_string(),
             path: exchange.path.to_string(),
             status_code,
             headers: headers.clone(),
-            body_utf8: String::from_utf8_lossy(body).into_owned(),
+            body_b64: encode_body_b64(body),
+            body_text: std::str::from_utf8(body).ok().map(str::to_string),
         };
         let (tx, rx) = oneshot::channel();
         let entry = PendingEntry {
@@ -807,6 +840,7 @@ mod tests {
             method: "GET",
             host: "lab.local:80",
             path,
+            scheme: "http",
             in_scope: true,
             has_params: false,
         }
@@ -913,14 +947,11 @@ mod tests {
 
     #[test]
     fn has_params_and_extension_helpers() {
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         assert!(request_has_params("/a?x=1", &headers, b""));
         assert!(!request_has_params("/a?", &headers, b""));
         assert!(!request_has_params("/a", &headers, b"raw"));
-        headers.insert(
-            "Content-Type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        );
+        headers.push("Content-Type", "application/x-www-form-urlencoded");
         assert!(request_has_params("/a", &headers, b"x=1"));
         assert_eq!(path_extension("/a/b.min.JS?x=1"), Some("js".to_string()));
         assert_eq!(path_extension("/a.b/c"), None);
@@ -942,7 +973,7 @@ mod tests {
                     InterceptPhase::Request,
                     &exchange(path),
                     None,
-                    &BTreeMap::new(),
+                    &HeaderList::new(),
                     b"",
                 )
                 .await
@@ -962,7 +993,7 @@ mod tests {
                 InterceptPhase::Request,
                 &exchange("/3"),
                 None,
-                &BTreeMap::new(),
+                &HeaderList::new(),
                 b"",
             ),
         )
@@ -1000,7 +1031,7 @@ mod tests {
                         InterceptPhase::Request,
                         &exchange(&path),
                         None,
-                        &BTreeMap::new(),
+                        &HeaderList::new(),
                         b"",
                     )
                     .await

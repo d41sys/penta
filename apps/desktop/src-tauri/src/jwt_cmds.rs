@@ -40,7 +40,7 @@ pub(crate) async fn jwt_attack(
         bus: Some(&state.bus),
     };
     let report = run_jwt_attack(
-        &request.into_audit(),
+        &request.into_audit()?,
         &token,
         &variants,
         ctx,

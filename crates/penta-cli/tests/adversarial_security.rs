@@ -8,7 +8,7 @@ use penta_agent::{
     AuthRole, CredentialVault, VaultError, evaluate_acp_permission, redact_acp_payload,
     run_two_phase_assessment,
 };
-use penta_core::{EventBus, WorkspaceStore};
+use penta_core::{EventBus, HeaderList, WorkspaceStore};
 use penta_lab::start_practice_lab;
 use penta_plugins::{LuauError, RegistryError, run_sandboxed_parser, sha256_hex, verify_sha256};
 use penta_policy::{
@@ -237,7 +237,6 @@ fn adversarial_zip_slip_and_ed25519_tamper_are_blocked() -> Result<(), Box<dyn s
 async fn adversarial_replay_ssrf_and_fts5_punctuation_injection_blocked()
 -> Result<(), Box<dyn std::error::Error>> {
     use penta_proxy::{ReplayError, ReplayRequest, replay_request};
-    use std::collections::BTreeMap;
 
     let store = WorkspaceStore::open_in_memory()?;
     let policy = ScopePolicy::new(vec!["*.target.example".to_string()], vec![], false);
@@ -246,7 +245,7 @@ async fn adversarial_replay_ssrf_and_fts5_punctuation_injection_blocked()
     let ssrf_req = ReplayRequest {
         method: "GET".to_string(),
         url: "http://169.254.169.254/latest/meta-data/".to_string(),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     assert!(matches!(

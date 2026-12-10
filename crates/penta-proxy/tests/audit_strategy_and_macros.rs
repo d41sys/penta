@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use penta_core::HeaderList;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -179,7 +179,7 @@ fn payload_relocation_handles_query_form_json_header_and_blocks_crlf_and_hop_by_
     let mut req = RelocatableRequest {
         method: "POST".to_string(),
         url: "https://target.example.test/search?keep=1&q=baseline".to_string(),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
 
@@ -199,7 +199,7 @@ fn payload_relocation_handles_query_form_json_header_and_blocks_crlf_and_hop_by_
     apply_payload_relocation(&mut req, &form_rule, "a=1&b=2")?;
     assert_eq!(req.url, "https://target.example.test/search?keep=1");
     assert_eq!(
-        req.headers.get("Content-Type").map(String::as_str),
+        req.headers.get("Content-Type"),
         Some("application/x-www-form-urlencoded")
     );
     assert_eq!(std::str::from_utf8(&req.body)?, "q=a%3D1%26b%3D2");
@@ -211,10 +211,7 @@ fn payload_relocation_handles_query_form_json_header_and_blocks_crlf_and_hop_by_
         PayloadRelocationTarget::JsonField("q".to_string()),
     );
     apply_payload_relocation(&mut req, &json_rule, "<script>alert(1)</script>")?;
-    assert_eq!(
-        req.headers.get("Content-Type").map(String::as_str),
-        Some("application/json")
-    );
+    assert_eq!(req.headers.get("Content-Type"), Some("application/json"));
     let parsed: serde_json::Value = serde_json::from_slice(&req.body)?;
     assert_eq!(parsed["q"], "<script>alert(1)</script>");
     assert_eq!(parsed["page"], "2");
@@ -227,16 +224,12 @@ fn payload_relocation_handles_query_form_json_header_and_blocks_crlf_and_hop_by_
     assert_eq!(parsed_nested["filter"]["term"], "nested-val");
 
     // 4. Custom header relocation (case-insensitive replacement).
-    req.headers
-        .insert("x-audit-probe".to_string(), "stale".to_string());
+    req.headers.push("x-audit-probe", "stale");
     let header_rule =
         PayloadRelocationRule::to(PayloadRelocationTarget::Header("X-Audit-Probe".to_string()));
     apply_payload_relocation(&mut req, &header_rule, "probe-123")?;
-    assert_eq!(
-        req.headers.get("X-Audit-Probe").map(String::as_str),
-        Some("probe-123")
-    );
-    assert!(!req.headers.contains_key("x-audit-probe"));
+    assert_eq!(req.headers.get("X-Audit-Probe"), Some("probe-123"));
+    assert_eq!(req.headers.get_all("x-audit-probe").count(), 1);
 
     // 5. Reject CR/LF/NUL payloads across all surfaces.
     for bad_payload in [
@@ -430,12 +423,12 @@ async fn auth_macro_refreshes_on_401_injects_cookie_and_bearer_and_masks_debug()
 
     // Reset login counter before testing full 401 -> macro -> retry flow.
     login_hits.store(0, Ordering::SeqCst);
-    let mut stale_headers = BTreeMap::new();
-    stale_headers.insert(
+    let mut stale_headers = HeaderList::new();
+    stale_headers.push(
         "Authorization".to_string(),
         "Bearer expired-tok".to_string(),
     );
-    stale_headers.insert("Cookie".to_string(), "sid=expired".to_string());
+    stale_headers.push("Cookie".to_string(), "sid=expired".to_string());
 
     let target_req = RelocatableRequest {
         method: "GET".to_string(),
@@ -540,7 +533,7 @@ async fn auth_macro_prefix_suffix_and_multistep_cookie_flow_works() -> TestResul
     let req = RelocatableRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/protected"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     let resp = engine
@@ -619,7 +612,7 @@ async fn auth_macro_always_401_server_stops_after_single_refresh_attempt() -> Te
     let req = RelocatableRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/api/secret"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
 
@@ -672,7 +665,7 @@ async fn auth_macro_passive_only_lock_blocks_post_login_before_dialing() -> Test
     let req = RelocatableRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/api/secret"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
 
@@ -758,7 +751,7 @@ async fn auth_macro_caps_256kib_body_does_not_follow_redirects_and_rejects_crlf_
     let big_req = RelocatableRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/big"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     let big_resp = engine
@@ -774,7 +767,7 @@ async fn auth_macro_caps_256kib_body_does_not_follow_redirects_and_rejects_crlf_
     let redir_req = RelocatableRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/redirect"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     let redir_resp = engine

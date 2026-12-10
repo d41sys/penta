@@ -135,6 +135,8 @@ pub struct TrafficQueryFilter {
     pub hosts: Option<Vec<String>>,
     /// Restrict to these exchange ids (`Some(vec![])` matches nothing).
     pub ids: Option<Vec<i64>>,
+    /// Only exchanges with an id greater than this (History live tail).
+    pub after_id: Option<i64>,
     pub hide_without_response: bool,
     pub only_with_params: bool,
     /// Status classes by hundreds digit: 1 = 1xx ... 5 = 5xx.
@@ -569,6 +571,10 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     if filter.has_note {
         clauses.push("COALESCE(a.note, '') <> ''".to_string());
     }
+    if let Some(after_id) = filter.after_id {
+        clauses.push("t.id > ?".to_string());
+        args.push(Value::Integer(after_id));
+    }
 
     if clauses.is_empty() {
         (String::new(), args)
@@ -642,14 +648,8 @@ pub(super) fn derive_traffic_metadata(
             extension,
         };
     }
-    let headers: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(response_headers_json).unwrap_or_default();
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .and_then(|(_, v)| v.as_str())
-    };
+    let headers = crate::HeaderList::from_json(response_headers_json).unwrap_or_default();
+    let header = |name: &str| headers.get(name);
     let response_length = header("content-length")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .or_else(|| body.and_then(|b| i64::try_from(b.len()).ok()));
@@ -934,6 +934,21 @@ mod tests {
         };
         assert_eq!(no_response.mime_type, None);
         assert_eq!(no_response.response_length, None);
+        Ok(())
+    }
+
+    #[test]
+    fn after_id_keeps_newer_rows_and_counts_them() -> Result<(), StoreError> {
+        let store = seeded()?;
+        let tail = query(
+            &store,
+            TrafficQueryFilter {
+                after_id: Some(4),
+                ..TrafficQueryFilter::default()
+            },
+        )?;
+        assert_eq!(ids(&tail), vec![6, 5]);
+        assert_eq!(tail.total, 2);
         Ok(())
     }
 

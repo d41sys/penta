@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use hyper::header::HeaderValue;
-use penta_core::{SessionCookieRecord, WorkspaceStore};
+use penta_core::{HeaderList, SessionCookieRecord, WorkspaceStore};
 use penta_policy::ScopePolicy;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -261,18 +261,14 @@ pub fn rules_for(
     Ok(out)
 }
 
-fn set_header_ci(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
-    headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
-    headers.insert(name.to_string(), value.to_string());
+fn set_header_ci(headers: &mut HeaderList, name: &str, value: &str) {
+    headers.remove(name);
+    headers.push(name, value);
 }
 
 /// Set cookie `name` in the request's `Cookie` header, replacing a cookie of the same name.
-fn set_request_cookie(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
-    let existing = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
+fn set_request_cookie(headers: &mut HeaderList, name: &str, value: &str) {
+    let existing = headers.get("cookie").unwrap_or_default().to_string();
     let mut pairs: Vec<String> = existing
         .split(';')
         .map(str::trim)
@@ -376,7 +372,7 @@ fn session_lost(check: &SessionCheck, resp: &ReplayResponse) -> Result<bool, Rep
 /// responses set.
 #[derive(Default)]
 struct LoginMaterial {
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     cookies: BTreeMap<String, SessionCookieRecord>,
 }
 
@@ -413,12 +409,11 @@ async fn run_login_macro(
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
         {
-            let set_cookies = resp
-                .headers
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .flat_map(|(_, v)| v.split('\n'));
-            fold_set_cookies(&host, set_cookies, &mut material.cookies);
+            fold_set_cookies(
+                &host,
+                resp.headers.get_all("set-cookie"),
+                &mut material.cookies,
+            );
         }
         if let Some((name, value)) = step.extractor.extract(&resp.body).map_err(macro_error)? {
             set_header_ci(&mut material.headers, &name, &value);
@@ -530,7 +525,7 @@ mod tests {
         let req = ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{addr}{path}"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
         let options = ReplayOptions {
@@ -550,8 +545,12 @@ mod tests {
             host: host.to_string(),
             path: "/".to_string(),
             status_code: 200,
-            request_headers_json: "{}".to_string(),
-            response_headers_json: serde_json::json!({ "set-cookie": set_cookie }).to_string(),
+            request_headers_json: HeaderList::new().to_json(),
+            response_headers_json: set_cookie
+                .lines()
+                .map(|line| ("set-cookie", line))
+                .collect::<HeaderList>()
+                .to_json(),
             ..TrafficRecord::default()
         })?;
         Ok(())
@@ -629,15 +628,12 @@ mod tests {
             .iter()
             .find(|r| r.path == "/api" && r.status_code == 200)
             .ok_or("no successful retry recorded")?;
-        let headers: BTreeMap<String, String> = serde_json::from_str(&retry.request_headers_json)?;
+        let headers = HeaderList::from_json(&retry.request_headers_json)?;
         assert_eq!(
-            headers.get("Authorization").map(String::as_str),
+            headers.get("Authorization"),
             Some(format!("Bearer {TOKEN}").as_str())
         );
-        assert_eq!(
-            headers.get("Cookie").map(String::as_str),
-            Some("sid=after-login")
-        );
+        assert_eq!(headers.get("Cookie"), Some("sid=after-login"));
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 import { findTraffic, invokeNative } from "./ipc";
 import {
+  bodyBytes,
   buildRawRequest,
   buildRawResponse,
   buildTrafficUrl,
@@ -92,7 +93,13 @@ export function trafficMessage(id: number, side: MessageSide = "request"): Messa
 export function requestFromExchange(item: TrafficExchangeItem): RawRequest {
   const url = buildTrafficUrl(item);
   if (item.requestHeaders !== undefined && item.requestBody !== undefined) {
-    return { method: item.method, url, headers: item.requestHeaders, body: item.requestBody };
+    return {
+      method: item.method,
+      url,
+      headers: item.requestHeaders,
+      body: item.requestBody,
+      bodyB64: item.requestBodyB64,
+    };
   }
   const request = parseRawRequest(item.requestRaw);
   return {
@@ -117,7 +124,7 @@ export async function resolveMessage(
       const request = requestFromExchange(exchange);
       const response =
         exchange.statusCode >= 100 && exchange.responseRaw
-          ? parseRawResponse(exchange.responseRaw)
+          ? { ...parseRawResponse(exchange.responseRaw), bodyB64: exchange.responseBodyB64 }
           : undefined;
       return {
         url: request.url,
@@ -135,7 +142,7 @@ export async function resolveMessage(
         );
       if (!item) throw new Error(`Intercept #${ref.id} is no longer pending.`);
       const url = buildTrafficUrl(item);
-      const content = { headers: item.headers, body: item.body_utf8 };
+      const content = { headers: item.headers, body: item.body_text ?? "", bodyB64: item.body_b64 };
       return item.phase === "request"
         ? { url, request: { ...content, method: item.method, url } }
         : { url, response: { ...content, statusCode: item.status_code } };
@@ -183,17 +190,49 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** The bytes as text when they are UTF-8 a shell argument can carry (no NUL), else null. */
+function argumentText(bytes: Uint8Array): string | null {
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/** A `printf` format that writes exactly `bytes`: printable ASCII as is, the rest as octal. */
+function printfBytes(bytes: Uint8Array): string {
+  let format = "";
+  for (const byte of bytes) {
+    const safe = byte >= 0x20 && byte <= 0x7e && byte !== 0x27 && byte !== 0x5c && byte !== 0x25;
+    format += safe ? String.fromCharCode(byte) : `\\${byte.toString(8).padStart(3, "0")}`;
+  }
+  return format;
+}
+
+/** A cURL command sending every header line in order and the exact body bytes. */
 export function buildCurlCommand(request: RawRequest): string {
   const method = request.method.trim().toUpperCase();
   const parts = [
     `curl --globoff -i -X ${shellQuote(/^[A-Z][A-Z0-9-]{0,15}$/.test(method) ? method : "GET")}`,
   ];
-  for (const [name, value] of Object.entries(request.headers)) {
+  for (const [name, value] of request.headers) {
     const key = name.replace(/[\r\n]+/g, "").trim();
     if (!key || /^(host|content-length)$/i.test(key) || key.startsWith(":")) continue;
-    parts.push(`  -H ${shellQuote(`${key}: ${value.replace(/[\r\n]+/g, " ")}`)}`);
+    const clean = value.replace(/[\r\n]+/g, " ");
+    // curl drops a header given as `Name:`; `Name;` sends it empty.
+    parts.push(`  -H ${shellQuote(clean === "" ? `${key};` : `${key}: ${clean}`)}`);
   }
-  if (request.body !== "") parts.push(`  --data-raw ${shellQuote(request.body)}`);
+  const bytes = bodyBytes(request);
+  if (bytes.length > 0) {
+    const text = argumentText(bytes);
+    if (text === null) {
+      parts[0] = `printf '${printfBytes(bytes)}' | ${parts[0]}`;
+      parts.push("  --data-binary @-");
+    } else {
+      parts.push(`  --data-raw ${shellQuote(text)}`);
+    }
+  }
   parts.push(`  -- ${shellQuote(request.url.replace(/[\r\n]+/g, "").trim())}`);
   return parts.join(" \\\n");
 }

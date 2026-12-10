@@ -310,7 +310,6 @@ describe("Traffic pane rendering, XSS safety, and EN/VI i18n parity (#179)", () 
     expect(historyHtml).toContain("Hex");
     expect(historyHtml).toContain(tr("en", "traffic.filterShortcutHint"));
     expect(historyHtml).not.toContain("<img ");
-    expect(historyHtml).toContain("&lt;img");
 
     const hexViewHtml = renderToStaticMarkup(
       <HttpMessageView

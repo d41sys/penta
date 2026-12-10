@@ -287,11 +287,7 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Option<Reply> {
         .await
         .ok()?;
     ctx.pacer.record_status(&host, resp.status_code);
-    let location = resp
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.clone());
+    let location = resp.headers.get("location").map(str::to_string);
     Some(Reply {
         status: resp.status_code,
         body: resp.body_utf8,

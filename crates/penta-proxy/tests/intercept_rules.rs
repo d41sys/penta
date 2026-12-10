@@ -1,10 +1,10 @@
 //! Intercept rules decide which messages pause; response interception edits reach the client.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, WorkspaceStore};
+use base64::Engine as _;
+use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use penta_policy::ScopePolicy;
 use penta_proxy::{
     InterceptController, InterceptExchange, InterceptOutcome, InterceptPhase, InterceptResolution,
@@ -39,10 +39,11 @@ fn pause(ctrl: &InterceptController, host: &str, path: &str) -> JoinHandle<Inter
             method: "GET",
             host: &host,
             path: &path,
+            scheme: "http",
             in_scope: true,
             has_params: false,
         };
-        ctrl.maybe_pause(InterceptPhase::Request, &ex, None, &BTreeMap::new(), b"")
+        ctrl.maybe_pause(InterceptPhase::Request, &ex, None, &HeaderList::new(), b"")
             .await
     })
 }
@@ -174,10 +175,10 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
     .await?;
     assert_eq!(held.phase, InterceptPhase::Response);
     assert_eq!(held.status_code, Some(200));
-    assert_eq!(held.body_utf8, "{\"admin\":false}");
+    assert_eq!(held.body_text.as_deref(), Some("{\"admin\":false}"));
 
     let mut headers = held.headers.clone();
-    headers.insert("X-Edited".to_string(), "yes".to_string());
+    headers.push("X-Edited", "yes");
     assert!(running.intercept.resolve(
         held.id,
         InterceptResolution::Modify {
@@ -185,7 +186,7 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
             path: None,
             status_code: Some(201),
             headers,
-            body_utf8: "{\"admin\":true}".to_string(),
+            body_b64: Some(base64::engine::general_purpose::STANDARD.encode("{\"admin\":true}")),
         },
     ));
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../../lib/ipc";
 import { trafficMessage } from "../../lib/messageActions";
 import {
@@ -29,6 +29,7 @@ import {
 import { useMessageActions } from "../MessageContextMenu";
 import { RuneBadge, RuneCallout, RuneSwitch } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
+import { appendNewerById } from "./historyLive";
 
 type WsTab = "history" | "intercept" | "rules" | "repeater";
 
@@ -248,6 +249,11 @@ function FrameDetail({ frameId }: { frameId: number | null }) {
   );
 }
 
+/** Frames fetched per request; the list pages further as the operator scrolls. */
+const FRAME_PAGE = 500;
+/** Distance from the bottom (px) at which the next page loads. */
+const FRAME_PAGE_MARGIN = 200;
+
 function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number) => void }) {
   const { bind } = useMessageActions();
   const [connections, setConnections] = useState<WsConnectionItem[]>([]);
@@ -255,32 +261,101 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
   const [frames, setFrames] = useState<WsFrameRecordItem[]>([]);
   const [selectedFrame, setSelectedFrame] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const connRef = useRef<number | null>(null);
+  const framesRef = useRef<WsFrameRecordItem[]>([]);
+  /** True once a fetch returned fewer frames than asked: new frames then arrive by tailing. */
+  const exhaustedRef = useRef(false);
+  /** Connection whose frames are being fetched; a switch to another connection is never blocked. */
+  const busyRef = useRef<number | null>(null);
+  const tailPendingRef = useRef(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickRef = useRef(true);
 
-  const reload = useCallback(async () => {
+  const loadConnections = useCallback(async () => {
     try {
       const res = await invokeNative<WsConnectionItem[]>("list_ws_connections", { limit: 500 });
       if (res) setConnections(res);
-      if (selectedConn !== null) {
-        const fr = await invokeNative<WsFrameRecordItem[]>("list_ws_connection_frames", {
-          connectionId: selectedConn,
-          afterId: null,
-          limit: 2000,
-        });
-        if (fr) setFrames(fr);
-      }
     } catch (err) {
       setError(String(err));
     }
-  }, [selectedConn]);
+  }, []);
+
+  /** `page` fetches one page after the last loaded frame; `tail` drains every newer frame. */
+  const loadFrames = useCallback(async (mode: "page" | "tail") => {
+    const conn = connRef.current;
+    if (conn === null) return;
+    if (mode === "tail" && !exhaustedRef.current) return; // paging reaches them
+    if (busyRef.current === conn) {
+      if (mode === "tail") tailPendingRef.current = true;
+      return;
+    }
+    busyRef.current = conn;
+    try {
+      for (;;) {
+        const prev = framesRef.current;
+        const batch = await invokeNative<WsFrameRecordItem[]>("list_ws_connection_frames", {
+          connectionId: conn,
+          afterId: prev.at(-1)?.id ?? null,
+          limit: FRAME_PAGE,
+        });
+        if (!batch || connRef.current !== conn) return;
+        exhaustedRef.current = batch.length < FRAME_PAGE;
+        const next = appendNewerById(prev, batch);
+        framesRef.current = next;
+        setFrames(next);
+        if (mode === "page" || exhaustedRef.current) break;
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      if (busyRef.current === conn) busyRef.current = null;
+    }
+    if (tailPendingRef.current && connRef.current === conn) {
+      tailPendingRef.current = false;
+      void loadFrames("tail");
+    }
+  }, []);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
-  useWsActivity(() => void reload());
+    void loadConnections();
+  }, [loadConnections]);
+
+  useEffect(() => {
+    connRef.current = selectedConn;
+    framesRef.current = [];
+    exhaustedRef.current = false;
+    tailPendingRef.current = false;
+    stickRef.current = true;
+    setFrames([]);
+    void loadFrames("page");
+  }, [selectedConn, loadFrames]);
+
+  useWsActivity(() => {
+    void loadConnections();
+    void loadFrames("tail");
+  });
+
+  // Keep the newest frame in view while tailing, and fetch the next page when the end shows.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || frames.length === 0) return;
+    if (exhaustedRef.current) {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    } else if (el.scrollHeight - el.scrollTop - el.clientHeight < FRAME_PAGE_MARGIN) {
+      void loadFrames("page");
+    }
+  }, [frames, loadFrames]);
+
+  const onFramesScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < FRAME_PAGE_MARGIN;
+    stickRef.current = nearEnd;
+    if (nearEnd && !exhaustedRef.current) void loadFrames("page");
+  };
 
   const selectConnection = (id: number) => {
     setSelectedConn(id);
-    setFrames([]);
     setSelectedFrame(null);
   };
 
@@ -376,7 +451,7 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
               <span>Select a connection to list its frames.</span>
             </div>
           ) : (
-            <div className="wb-scroll">
+            <div className="wb-scroll" ref={scrollRef} onScroll={onFramesScroll}>
               <FramesTable frames={frames} selectedId={selectedFrame} onSelect={setSelectedFrame} />
             </div>
           )}

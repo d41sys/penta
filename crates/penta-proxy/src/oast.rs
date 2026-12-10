@@ -15,7 +15,6 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use penta_core::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
 use penta_protect::{HoneytokenRegistry, ProtectionAuditLog};
-use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
@@ -158,13 +157,8 @@ pub async fn start_oast_catcher(
                                     .and_then(|rest| rest.split(['/', '?']).next())
                                     .unwrap_or("root")
                                     .to_string();
-                                let mut hdrs = serde_json::Map::new();
-                                for (k, v) in req.headers() {
-                                    if let Ok(vs) = v.to_str() {
-                                        hdrs.insert(k.to_string(), json!(vs));
-                                    }
-                                }
-                                let headers_json = serde_json::Value::Object(hdrs).to_string();
+                                let headers_json =
+                                    crate::capture_headers(req.headers()).to_json();
                                 let (parts, body) = req.into_parts();
                                 let body_bytes = match crate::read_incoming_body_bounded(
                                     &parts.headers,

@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use penta_core::HeaderList;
+
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -745,25 +747,18 @@ impl CompiledTokenLocation {
         Ok(Self { location, regex })
     }
 
-    /// Pull the token from one response. Multiple `Set-Cookie` values arrive newline-joined.
+    /// Pull the token from one response.
     #[must_use]
-    pub fn extract(&self, headers: &BTreeMap<String, String>, body: &str) -> Option<String> {
-        let header = |wanted: &str| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
-                .map(|(_, v)| v.as_str())
-        };
+    pub fn extract(&self, headers: &HeaderList, body: &str) -> Option<String> {
         let token = match (&self.location, &self.regex) {
-            (TokenLocation::Cookie { name }, _) => header("set-cookie")?.lines().find_map(|line| {
+            (TokenLocation::Cookie { name }, _) => headers.get_all("set-cookie").find_map(|line| {
                 let pair = line.split(';').next()?;
                 let (k, v) = pair.split_once('=')?;
                 (k.trim() == name.trim()).then(|| v.trim().trim_matches('"').to_string())
             }),
-            (TokenLocation::Header { name }, _) => header(name.trim())?
-                .lines()
-                .next()
-                .map(|v| v.trim().to_string()),
+            (TokenLocation::Header { name }, _) => {
+                headers.get(name.trim()).map(|v| v.trim().to_string())
+            }
             (TokenLocation::BodyRegex { .. }, Some(re)) => {
                 re.captures(body)?.get(1).map(|m| m.as_str().to_string())
             }
@@ -918,13 +913,13 @@ mod tests {
 
     #[test]
     fn extracts_tokens_from_cookie_header_and_body() -> Result<(), String> {
-        let headers = BTreeMap::from([
-            (
-                "set-cookie".to_string(),
-                "theme=dark; Path=/\nSESSIONID=abc123; HttpOnly".to_string(),
-            ),
-            ("X-Request-Token".to_string(), "tok-9".to_string()),
-        ]);
+        let headers: HeaderList = [
+            ("set-cookie", "theme=dark; Path=/"),
+            ("set-cookie", "SESSIONID=abc123; HttpOnly"),
+            ("X-Request-Token", "tok-9"),
+        ]
+        .into_iter()
+        .collect();
         let body = r#"<input name="csrf" value="zz81">"#;
         let cookie = CompiledTokenLocation::new(TokenLocation::Cookie {
             name: "SESSIONID".into(),

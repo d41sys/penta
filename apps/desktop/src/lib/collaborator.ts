@@ -1,5 +1,6 @@
 import { invokeNative } from "./ipc";
 import { type MessageSelection, registerMessageAction } from "./messageActions";
+import { type HeaderLine, headerLinesOf } from "./rawHttp";
 
 /** Listener settings as stored by the `collaborator_*` commands. */
 export interface CollaboratorSettings {
@@ -132,11 +133,15 @@ export function normalizePublicBase(
   return { ok: true, value };
 }
 
-/** Header name/value pairs from a stored callback's `headers_json`. */
-export function callbackHeaders(headersJson: string): Array<[string, string]> {
+/**
+ * Header lines from a stored callback's `headers_json`: the `[name, value]` array form, or the
+ * one-value-per-name object older callbacks were stored with (callbacks are never migrated).
+ */
+export function callbackHeaders(headersJson: string): HeaderLine[] {
   try {
     const parsed: unknown = JSON.parse(headersJson);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    if (Array.isArray(parsed)) return headerLinesOf(parsed);
+    if (!parsed || typeof parsed !== "object") return [];
     return Object.entries(parsed as Record<string, unknown>).map(([k, v]) => [k, String(v)]);
   } catch {
     return [];

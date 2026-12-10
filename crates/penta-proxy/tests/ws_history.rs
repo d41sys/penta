@@ -1,10 +1,9 @@
 //! WebSocket history, rewrite rules, frame interception and Repeater against a local echo server.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, TrafficTool, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, HeaderList, TrafficTool, WorkspaceStore};
 use penta_policy::{PinnedResolver, ScopePolicy};
 use penta_proxy::{
     ProxyConfig, WsDirection, WsFrameDecoder, WsMatchKind, WsOpcode, WsRepeaterRecorder,
@@ -248,16 +247,9 @@ async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResu
     assert_eq!(blob, vec![0xbe, 0xef, 0x01]);
 
     // The Repeater reuses the recorded handshake, sends a frame and records the echo.
-    let recorded: BTreeMap<String, String> =
-        serde_json::from_str(&connection.request_headers_json)?;
+    let recorded = HeaderList::from_json(&connection.request_headers_json)?;
     let headers = repeater_headers_from_handshake(&recorded);
-    assert_eq!(
-        headers
-            .get("cookie")
-            .or_else(|| headers.get("Cookie"))
-            .map(String::as_str),
-        Some("session=abc")
-    );
+    assert_eq!(headers.get("cookie"), Some("session=abc"));
     let session = open_ws_repeater(
         &WsRepeaterTarget {
             url: connection.url.clone(),

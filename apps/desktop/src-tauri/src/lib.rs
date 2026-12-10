@@ -4,6 +4,7 @@
 //! Streams live PTY bytes (`pty://output`) and EventBus notifications (`penta://event`) over
 //! private native IPC.
 
+use penta_core::HeaderList;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -794,7 +795,7 @@ async fn execute_custom_tool_in_workspace(
         let req = ReplayRequest {
             method: validated.template.method,
             url: validated.dry_run.rendered_target,
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: validated.dry_run.rendered_body.into_bytes(),
         };
         let resp = replay_request(&req, ctx.scope, ctx.store, Some(ctx.blobs), Some(ctx.bus))
@@ -1784,8 +1785,21 @@ pub struct DualGraphPayload {
 #[derive(Debug, Serialize)]
 pub struct TrafficDetailPayload {
     pub record: TrafficRecord,
+    /// Display text of the request body; empty when the body is binary.
     pub request_body: String,
     pub response_body: String,
+    /// Exact stored body bytes, sent as standard base64.
+    #[serde(rename = "request_body_b64", serialize_with = "serialize_b64")]
+    pub request_body_raw: Vec<u8>,
+    #[serde(rename = "response_body_b64", serialize_with = "serialize_b64")]
+    pub response_body_raw: Vec<u8>,
+    /// The body has bytes but no display text.
+    pub request_body_binary: bool,
+    pub response_body_binary: bool,
+}
+
+fn serialize_b64<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&penta_proxy::encode_body_b64(bytes))
 }
 
 #[derive(Debug, Serialize)]
@@ -2093,21 +2107,21 @@ fn load_finding_original_request(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     finding_id: &str,
-) -> (BTreeMap<String, String>, Vec<u8>) {
+) -> (HeaderList, Vec<u8>) {
     let Ok(findings) = store.list_findings() else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
     let Some(traffic_id) = findings
         .into_iter()
         .find(|f| f.id == finding_id)
         .and_then(|f| f.traffic_id)
     else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
     let Ok(Some(traffic)) = store.get_traffic_by_id(traffic_id) else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
-    let headers = serde_json::from_str::<BTreeMap<String, String>>(&traffic.request_headers_json)
+    let headers = HeaderList::from_json(&traffic.request_headers_json)
         .unwrap_or_default()
         .into_iter()
         .filter(|(k, _)| {
@@ -2196,7 +2210,7 @@ fn select_retest_vault_role(
 }
 
 fn inject_retest_vault_role_header(
-    headers: &mut BTreeMap<String, String>,
+    headers: &mut HeaderList,
     vault: &CredentialVault,
     scope: &ScopePolicy,
     url: &str,
@@ -2221,16 +2235,14 @@ fn inject_retest_vault_role_header(
             continue;
         }
         if let Ok((hdr_name, hdr_val)) = vault.header_for_role(role) {
-            let already_present = headers
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(&hdr_name));
+            let already_present = headers.contains(&hdr_name);
             if already_present && !force_override {
                 return None;
             }
             if force_override {
-                headers.retain(|k, _| !k.eq_ignore_ascii_case(&hdr_name));
+                headers.remove(&hdr_name);
             }
-            headers.insert(hdr_name, hdr_val);
+            headers.push(hdr_name, hdr_val);
             return Some(role);
         }
     }
@@ -3096,7 +3108,7 @@ async fn diff_auth_roles_request(
     state: tauri::State<'_, Arc<DesktopState>>,
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body: String,
     baseline_role: String,
     test_role: String,
@@ -3532,32 +3544,29 @@ fn traffic_detail(state: &DesktopState, record: TrafficRecord) -> TrafficDetailP
 
 /// A stored exchange with its bodies loaded from `blobs` and decoded to text.
 fn traffic_detail_from(blobs: &BlobStore, record: TrafficRecord) -> TrafficDetailPayload {
-    let content_encoding = |headers_json: &str| {
-        serde_json::from_str::<BTreeMap<String, String>>(headers_json)
-            .ok()
-            .and_then(|m| {
-                m.into_iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                    .map(|(_, v)| v)
-            })
+    let body = |hash: Option<&str>, headers_json: &str| {
+        let raw = hash.and_then(|h| blobs.get(h).ok()).unwrap_or_default();
+        let headers = HeaderList::from_json(headers_json).unwrap_or_default();
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw);
+        let binary = text.is_empty() && !raw.is_empty();
+        (text, raw, binary)
     };
-    let body = |hash: Option<&str>, encoding: Option<String>| {
-        hash.and_then(|h| blobs.get(h).ok())
-            .map(|b| decode_body_for_text(encoding.as_deref(), &b))
-            .unwrap_or_default()
-    };
-    let request_body = body(
+    let (request_body, request_body_raw, request_body_binary) = body(
         record.request_blob_hash.as_deref(),
-        content_encoding(&record.request_headers_json),
+        &record.request_headers_json,
     );
-    let response_body = body(
+    let (response_body, response_body_raw, response_body_binary) = body(
         record.response_blob_hash.as_deref(),
-        content_encoding(&record.response_headers_json),
+        &record.response_headers_json,
     );
     TrafficDetailPayload {
         record,
         request_body,
         response_body,
+        request_body_raw,
+        response_body_raw,
+        request_body_binary,
+        response_body_binary,
     }
 }
 
@@ -5147,7 +5156,7 @@ fn analyze_token_entropy_cmd(samples: Vec<String>) -> EntropyReport {
 fn generate_request_snippet_cmd(
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body_utf8: String,
     lang: SnippetLang,
     redact_auth: bool,
@@ -5213,7 +5222,7 @@ fn delete_audit_template_cmd(
 fn test_audit_template_cmd(
     yaml_text: String,
     status_code: u16,
-    resp_headers: BTreeMap<String, String>,
+    resp_headers: HeaderList,
     resp_body: String,
 ) -> Result<TemplateEvalResult, String> {
     let parsed = parse_yaml_template(&yaml_text)?;
@@ -6071,7 +6080,7 @@ mod tests {
         validate_outbound_endpoint_against_scope, validate_pty_session_capacity,
         validate_pty_write_size, validate_workspace_file_size, validate_workspace_user_rel_path,
     };
-    use std::collections::BTreeMap;
+    use penta_core::HeaderList;
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -6267,15 +6276,12 @@ mod tests {
 
         let (headers, body) = load_finding_original_request(&store, &blobs, "F-RETEST-1");
         assert_eq!(
-            headers.get("Authorization").map(String::as_str),
+            headers.get("Authorization"),
             Some("Bearer demo-token-alice")
         );
-        assert_eq!(
-            headers.get("Content-Type").map(String::as_str),
-            Some("application/json")
-        );
-        assert!(!headers.contains_key("Host"));
-        assert!(!headers.contains_key("Content-Length"));
+        assert_eq!(headers.get("Content-Type"), Some("application/json"));
+        assert!(!headers.contains("Host"));
+        assert!(!headers.contains("Content-Length"));
         assert_eq!(body, req_body);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -6986,8 +6992,7 @@ mod tests {
     fn retest_evidence_blob_and_vault_role_header_injection() {
         let blob_dir = unique_test_dir("retest-blob");
         let blobs = BlobStore::open(&blob_dir).expect("open blob store");
-        let mut resp_headers = BTreeMap::new();
-        resp_headers.insert("content-type".to_string(), "application/json".to_string());
+        let resp_headers = HeaderList::from_iter([("content-type", "application/json")]);
         let resp = ReplayResponse {
             traffic_id: 42,
             status_code: 200,
@@ -7004,7 +7009,11 @@ mod tests {
         let stored_text =
             String::from_utf8(blobs.get(&hash).expect("read evidence blob")).expect("utf8");
         assert!(stored_text.contains("\"status_code\": 200"));
-        assert!(stored_text.contains("\"content-type\": \"application/json\""));
+        let evidence: serde_json::Value = serde_json::from_str(&stored_text).expect("json");
+        assert_eq!(
+            evidence["headers"],
+            serde_json::json!([["content-type", "application/json"]])
+        );
         assert!(!stored_text.contains("ghp_1234567890abcdef1234567890abcdef1234"));
 
         let mut vault = CredentialVault::generate_ephemeral();
@@ -7040,7 +7049,7 @@ mod tests {
         };
 
         // Injects matching role header for in-scope matching target
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         let injected = inject_retest_vault_role_header(
             &mut headers,
             &vault,
@@ -7050,7 +7059,7 @@ mod tests {
             None,
         );
         assert!(injected.is_some());
-        assert!(headers.contains_key("Authorization"));
+        assert!(headers.contains("Authorization"));
 
         // Explicit role override replaces existing Authorization header
         let overridden = inject_retest_vault_role_header(
@@ -7062,13 +7071,10 @@ mod tests {
             Some("user_b"),
         );
         assert_eq!(overridden, Some(AuthRole::UserB));
-        assert_eq!(
-            headers.get("Authorization").map(String::as_str),
-            Some("Bearer bob-secret")
-        );
+        assert_eq!(headers.get("Authorization"), Some("Bearer bob-secret"));
 
         // Out-of-scope target receives NO vault credential injection
-        let mut oos_headers = BTreeMap::new();
+        let mut oos_headers = HeaderList::new();
         assert_eq!(
             inject_retest_vault_role_header(
                 &mut oos_headers,
@@ -7088,7 +7094,7 @@ mod tests {
             vec![],
             true,
         );
-        let mut mismatch_headers = BTreeMap::new();
+        let mut mismatch_headers = HeaderList::new();
         assert_eq!(
             inject_retest_vault_role_header(
                 &mut mismatch_headers,

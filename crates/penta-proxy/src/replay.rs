@@ -3,7 +3,6 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -11,7 +10,7 @@ use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, TrafficRecord, TrafficScheme, WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
 };
 use penta_policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
@@ -47,7 +46,7 @@ pub struct ReplayRequest {
     pub method: String,
     pub url: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     #[serde(default)]
     pub body: Vec<u8>,
 }
@@ -56,7 +55,7 @@ pub struct ReplayRequest {
 pub struct ReplayResponse {
     pub traffic_id: i64,
     pub status_code: u16,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
     pub body_utf8: String,
     pub duration_ms: u64,
@@ -454,25 +453,22 @@ pub(crate) async fn replay_once(
     };
 
     let build_request = |h2: bool| {
-        let host_header = wire_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.clone());
+        let host_header = wire_headers.get("host");
         let uri = if h2 {
-            let authority = host_header.as_deref().unwrap_or(&host_port);
+            let authority = host_header.unwrap_or(&host_port);
             format!("{scheme}://{authority}{path_and_query}")
         } else {
             wire_uri.clone()
         };
         let mut builder = Request::builder().method(working_method.as_str()).uri(&uri);
-        for (k, v) in wire_headers {
+        for (k, v) in wire_headers.iter() {
             let forbidden = h2
                 && (H2_FORBIDDEN_HEADERS
                     .iter()
                     .any(|h| k.eq_ignore_ascii_case(h))
                     || (k.eq_ignore_ascii_case("te") && !v.eq_ignore_ascii_case("trailers")));
             if !forbidden {
-                builder = builder.header(k.as_str(), v.as_str());
+                builder = builder.header(k, v);
             }
         }
         if !h2 && host_header.is_none() {
@@ -516,20 +512,7 @@ pub(crate) async fn replay_once(
     };
 
     let mut status_code = upstream_resp.status().as_u16();
-    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in upstream_resp.headers() {
-        if let Ok(val) = v.to_str() {
-            let key = k.as_str().to_string();
-            if key.eq_ignore_ascii_case("set-cookie")
-                && let Some(existing) = resp_headers.get_mut(&key)
-            {
-                existing.push('\n');
-                existing.push_str(val);
-            } else {
-                resp_headers.insert(key, val.to_string());
-            }
-        }
-    }
+    let mut resp_headers = crate::capture_headers(upstream_resp.headers());
     let (sse_max_bytes, sse_duration) = options
         .pipeline
         .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
@@ -603,11 +586,10 @@ pub(crate) async fn replay_once(
         resp_bytes = hook_resp.body;
     }
 
-    let resp_enc = resp_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.as_str());
-    let mut body_utf8 = crate::encoding::decode_body_for_text(resp_enc, &resp_bytes);
+    let mut body_utf8 = crate::encoding::decode_body_for_text(
+        resp_headers.get_joined("content-encoding").as_deref(),
+        &resp_bytes,
+    );
     if let Some(ref inj) = injected
         && !inj.injected_handles.is_empty()
     {
@@ -635,10 +617,8 @@ pub(crate) async fn replay_once(
         status_code,
         request_blob_hash: req_hash,
         response_blob_hash: resp_hash,
-        request_headers_json: serde_json::to_string(&working_headers)
-            .unwrap_or_else(|_| "{}".to_string()),
-        response_headers_json: serde_json::to_string(&resp_headers)
-            .unwrap_or_else(|_| "{}".to_string()),
+        request_headers_json: working_headers.to_json(),
+        response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(&scheme),
         tool: options.tool_source.traffic_tool(),
     };
@@ -651,10 +631,7 @@ pub(crate) async fn replay_once(
         )
         .map_err(|e| ReplayError::Store(e.to_string()))?;
 
-    let req_origin = working_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
-        .map(|(_, v)| v.as_str());
+    let req_origin = working_headers.get("origin");
     let passive_ctx = crate::passive::PassiveScanContext {
         status_code: Some(status_code),
         request_origin: req_origin,
@@ -889,9 +866,8 @@ fn redirect_location(response: &ReplayResponse) -> Option<&str> {
     }
     response
         .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.trim())
+        .get("location")
+        .map(str::trim)
         .filter(|v| !v.is_empty())
 }
 
@@ -952,7 +928,7 @@ fn next_redirect_request(
 /// Replay a previously captured exchange from `WorkspaceStore` with optional header overrides.
 pub async fn replay_traffic_by_id(
     traffic_id: i64,
-    override_headers: &BTreeMap<String, String>,
+    override_headers: &HeaderList,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
@@ -968,18 +944,9 @@ pub async fn replay_traffic_by_id(
     } else {
         "http"
     };
-    let mut headers: BTreeMap<String, String> =
-        serde_json::from_str(&rec.request_headers_json).unwrap_or_default();
-    for (k, v) in override_headers {
-        let dup_keys: Vec<String> = headers
-            .keys()
-            .filter(|existing| existing.eq_ignore_ascii_case(k))
-            .cloned()
-            .collect();
-        for dk in dup_keys {
-            headers.remove(&dk);
-        }
-        headers.insert(k.clone(), v.clone());
+    let mut headers = HeaderList::from_json(&rec.request_headers_json).unwrap_or_default();
+    for (k, v) in override_headers.iter() {
+        headers.set(k, v);
     }
     let body = rec
         .request_blob_hash
@@ -1011,12 +978,12 @@ pub async fn diff_role_replay(
     let mut req_a = base_req.clone();
     strip_auth_headers(&mut req_a.headers);
     if let Some((k, v)) = baseline_header {
-        req_a.headers.insert(k.to_string(), v.to_string());
+        req_a.headers.push(k, v);
     }
     let mut req_b = base_req.clone();
     strip_auth_headers(&mut req_b.headers);
     if let Some((k, v)) = test_header {
-        req_b.headers.insert(k.to_string(), v.to_string());
+        req_b.headers.push(k, v);
     }
 
     let resp_a = replay_with_options(&req_a, policy, store, options.clone()).await?;
@@ -1044,15 +1011,9 @@ pub async fn diff_role_replay(
     })
 }
 
-fn strip_auth_headers(headers: &mut BTreeMap<String, String>) {
-    let keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
-        .cloned()
-        .collect();
-    for k in keys {
-        headers.remove(&k);
-    }
+fn strip_auth_headers(headers: &mut HeaderList) {
+    headers.remove("authorization");
+    headers.remove("cookie");
 }
 
 pub(crate) fn token_jaccard_similarity(a: &str, b: &str) -> f64 {
@@ -1139,7 +1100,7 @@ mod redirect_tests {
         let req = ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{addr}{path}"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         };
         let chain = replay_following_redirects(
@@ -1215,11 +1176,13 @@ mod redirect_tests {
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: "http://a.test/login".to_string(),
-            headers: BTreeMap::from([
-                ("Host".to_string(), "a.test".to_string()),
-                ("Content-Type".to_string(), "text/plain".to_string()),
-                ("Cookie".to_string(), "s=1".to_string()),
-            ]),
+            headers: [
+                ("Host", "a.test"),
+                ("Content-Type", "text/plain"),
+                ("Cookie", "s=1"),
+            ]
+            .into_iter()
+            .collect(),
             body: b"x=1".to_vec(),
         };
         let (next, same_host) = next_redirect_request(&req, 302, "http://b.test/home#top")

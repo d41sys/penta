@@ -209,7 +209,7 @@ impl WorkspaceStore {
                 new.tool.as_db_str(),
                 new.source_connection_id,
                 new.opened_ms,
-                new.request_headers_json,
+                super::normalized_headers_json(&new.request_headers_json),
             ],
         )?;
         Ok(conn.last_insert_rowid())

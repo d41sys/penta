@@ -1,9 +1,11 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { LoaderStyle } from "../../lib/appearance";
+import { base64ToBytes, bytesToBase64, textToBytes } from "../../lib/bytes";
 import { pathExtension } from "../../lib/interceptRules";
 import { invokeNative } from "../../lib/ipc";
 import type { MessageSelection } from "../../lib/messageActions";
 import {
+  bodyTextUnedited,
   buildRawRequest,
   buildRawResponse,
   buildTrafficUrl,
@@ -22,6 +24,7 @@ import { ArrowRightUpIcon, CloseCircleIcon, CopyIcon, PlayIcon } from "../PentaI
 import { PentaSpinner } from "../PentaSpinner";
 import { RuneCallout, RuneSwitch } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
+import { HttpMessageView } from "./HttpMessageView";
 import { InterceptHistoryTab, InterceptRulesTab, useInterceptSettings } from "./InterceptRulesTab";
 import { LuauHooksTab, useLuauHooks } from "./LuauHooksTab";
 import { RewriteRulesTab, useRewriteRuleForm } from "./RewriteRulesTab";
@@ -54,8 +57,9 @@ function InterceptQueueItem({
 }) {
   const { bind, run } = useMessageActions();
   const extension = pathExtension(item.path);
+  const binary = item.body_text === null;
   const original = useMemo(() => {
-    const content = { headers: item.headers, body: item.body_utf8 };
+    const content = { headers: item.headers, body: item.body_text ?? "" };
     return item.phase === "request"
       ? buildRawRequest({ ...content, method: item.method, path: item.path, hostPort: item.host })
       : buildRawResponse({ ...content, statusCode: item.status_code });
@@ -64,6 +68,19 @@ function InterceptQueueItem({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const raw = draft ?? original;
+
+  /** Edited body bytes (base64), or null to forward the held bytes unchanged. */
+  const editedBody = (body: string): string | null => {
+    if (binary) {
+      if (body !== "") {
+        throw new Error("This body is binary; edit only the start line and headers.");
+      }
+      return null;
+    }
+    return item.body_text !== null && bodyTextUnedited(body, item.body_text)
+      ? null
+      : bytesToBase64(textToBytes(body));
+  };
 
   const resolve = async (action: "forward" | "drop") => {
     setError("");
@@ -76,10 +93,15 @@ function InterceptQueueItem({
         resolution = { action };
       } else if (item.phase === "request") {
         const { method, path, headers, body } = parseRawRequest(raw);
-        resolution = { action: "modify", method, path, headers, body_utf8: body };
+        resolution = { action: "modify", method, path, headers, body_b64: editedBody(body) };
       } else {
         const { statusCode, headers, body } = parseRawResponse(raw);
-        resolution = { action: "modify", status_code: statusCode, headers, body_utf8: body };
+        resolution = {
+          action: "modify",
+          status_code: statusCode,
+          headers,
+          body_b64: editedBody(body),
+        };
       }
       await onResolve(item.id, resolution);
     } catch (err) {
@@ -92,14 +114,16 @@ function InterceptQueueItem({
   const selection = (): MessageSelection => {
     if (item.phase === "request" && draft !== null) {
       const { method, path, url, headers, body } = parseRawRequest(raw);
+      const edited = editedBody(body);
       return {
         ref: {
           kind: "raw",
           request: {
             method,
-            url: url ?? buildTrafficUrl({ host: item.host, path }),
+            url: url ?? buildTrafficUrl({ host: item.host, path, scheme: item.scheme }),
             headers,
             body,
+            bodyB64: edited ?? item.body_b64,
           },
         },
         side: "request",
@@ -126,7 +150,8 @@ function InterceptQueueItem({
         style={{ justifyContent: "space-between", flexWrap: "wrap" }}
       >
         <span className="mono" style={{ fontWeight: 600 }}>
-          #{item.id} [{item.phase}] {item.method} {item.host}
+          #{item.id} [{item.phase}] {item.method} {item.scheme}://{item.host}
+          {item.path}
         </span>
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
           <button
@@ -191,6 +216,15 @@ function InterceptQueueItem({
           setError("");
         }}
       />
+      {binary && (
+        <>
+          <span className="wb-muted" role="status">
+            Binary body, {base64ToBytes(item.body_b64).length} bytes. Edit only the start line and
+            headers; the bytes are forwarded unchanged.
+          </span>
+          <HttpMessageView raw={raw} bodyB64={item.body_b64} mode="hex" emptyText="" />
+        </>
+      )}
       {error && <RuneCallout tone="danger" description={error} />}
     </div>
   );

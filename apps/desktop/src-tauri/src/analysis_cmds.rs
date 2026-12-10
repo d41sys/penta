@@ -1,7 +1,8 @@
 //! Decoder, Comparer and Sequencer commands: byte-preserving decode chains, smart decode,
 //! word and byte diffs, and Sequencer live token capture over the scoped, paced replay path.
 
-use std::collections::{BTreeMap, HashMap};
+use penta_core::HeaderList;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
@@ -57,7 +58,7 @@ pub(crate) struct SequencerCaptureRequest {
     method: String,
     url: String,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     #[serde(default)]
     body: String,
 }

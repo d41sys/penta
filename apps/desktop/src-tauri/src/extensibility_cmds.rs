@@ -1,6 +1,7 @@
 //! Extensions pane: a workspace Luau script library run against one message, and custom YAML
 //! checks run offline over saved history.
 
+use penta_core::HeaderList;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -337,8 +338,8 @@ fn evaluate_history(
                 });
             }
             let detail = traffic_detail_from(blobs, row.record);
-            let headers: BTreeMap<String, String> =
-                serde_json::from_str(&detail.record.response_headers_json).unwrap_or_default();
+            let headers =
+                HeaderList::from_json(&detail.record.response_headers_json).unwrap_or_default();
             for tpl in templates {
                 let result = evaluate_yaml_template(
                     tpl,
@@ -704,7 +705,7 @@ pub(crate) async fn test_active_check(
     };
     let report = test_custom_check(
         &tpl,
-        &request.into_audit(),
+        &request.into_audit()?,
         &test_headers.unwrap_or_default(),
         ctx,
         &AttackControl::default(),

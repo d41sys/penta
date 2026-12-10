@@ -1,3 +1,4 @@
+import type { HeaderLine } from "./rawHttp";
 import type { TrafficTool } from "./types";
 
 export type WsDirection = "client_to_server" | "server_to_client";
@@ -72,13 +73,13 @@ export interface WsRewriteRuleItem {
 
 export interface WsRepeaterTemplateItem {
   url: string;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
 }
 
 export interface WsRepeaterOpenedItem {
   connection_id: number;
   handshake_status: number;
-  handshake_headers: Record<string, string>;
+  handshake_headers: HeaderLine[];
 }
 
 export type WsPayloadMode = "text" | "hex";
@@ -150,12 +151,12 @@ export function hexToText(hex: string): string | null {
   }
 }
 
-/** `Name: value` lines to a header map; blank lines are skipped, malformed lines reported. */
+/** `Name: value` lines to header lines in order; blank lines are skipped, malformed lines reported. */
 export function parseHeaderLines(text: string): {
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   error: string | null;
 } {
-  const headers: Record<string, string> = {};
+  const headers: HeaderLine[] = [];
   for (const [index, line] of text.split(/\r?\n/).entries()) {
     if (!line.trim()) continue;
     const colon = line.indexOf(":");
@@ -163,15 +164,13 @@ export function parseHeaderLines(text: string): {
     if (!name) {
       return { headers, error: `Line ${index + 1} needs the form "Name: value".` };
     }
-    headers[name] = line.slice(colon + 1).trim();
+    headers.push([name, line.slice(colon + 1).trim()]);
   }
   return { headers, error: null };
 }
 
-export function formatHeaderLines(headers: Record<string, string>): string {
-  return Object.entries(headers)
-    .map(([name, value]) => `${name}: ${value}`)
-    .join("\n");
+export function formatHeaderLines(headers: readonly HeaderLine[]): string {
+  return headers.map(([name, value]) => `${name}: ${value}`).join("\n");
 }
 
 export function formatBytes(length: number | null): string {

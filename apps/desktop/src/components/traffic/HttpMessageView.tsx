@@ -1,4 +1,5 @@
 import type { UiLocale } from "../../lib/appearance";
+import { base64ToBytes, textToBytes } from "../../lib/bytes";
 import { tr } from "../../lib/i18n";
 import type { MessageSelection } from "../../lib/messageActions";
 import { CodeViewer, parseRawHttp } from "../CodeViewer";
@@ -21,8 +22,11 @@ export interface HexDumpResult {
   truncated: boolean;
 }
 
-export function formatHexDump(input: string, maxBytes: number = MAX_HEX_DUMP_BYTES): HexDumpResult {
-  const bytes = new TextEncoder().encode(input);
+export function formatHexDump(
+  input: string | Uint8Array,
+  maxBytes: number = MAX_HEX_DUMP_BYTES,
+): HexDumpResult {
+  const bytes = typeof input === "string" ? textToBytes(input) : input;
   const clampedMax = Number.isFinite(maxBytes)
     ? Math.min(MAX_HEX_DUMP_BYTES, Math.max(1, Math.floor(maxBytes)))
     : MAX_HEX_DUMP_BYTES;
@@ -64,6 +68,29 @@ export function formatHexDump(input: string, maxBytes: number = MAX_HEX_DUMP_BYT
   return { lines, totalBytes, displayedBytes, truncated };
 }
 
+/**
+ * The message as bytes: the head of `raw` (start line, headers, blank line) followed by the exact
+ * body bytes. Without `bodyB64` the body is the UTF-8 of the text in `raw`.
+ */
+function messageBytes(raw: string, bodyB64?: string): Uint8Array {
+  if (bodyB64 === undefined) return textToBytes(raw);
+  const separator = /\r?\n\r?\n/.exec(raw);
+  const head = textToBytes(separator ? raw.slice(0, separator.index + separator[0].length) : raw);
+  const body = base64ToBytes(bodyB64);
+  const bytes = new Uint8Array(head.length + body.length);
+  bytes.set(head);
+  bytes.set(body, head.length);
+  return bytes;
+}
+
+/** Byte count of a body the text view cannot show (binary), else null. */
+function hiddenBodyBytes(raw: string, bodyB64: string | undefined): number | null {
+  if (!bodyB64) return null;
+  const separator = /\r?\n\r?\n/.exec(raw);
+  if (separator && raw.length > separator.index + separator[0].length) return null;
+  return base64ToBytes(bodyB64).length;
+}
+
 export function HttpMessageView({
   selection,
   ...props
@@ -86,11 +113,14 @@ export function HttpMessageView({
 
 function HttpMessageContent({
   raw,
+  bodyB64,
   mode,
   emptyText,
   locale = "en",
 }: {
   raw: string | null | undefined;
+  /** Exact body bytes (base64) of `raw`'s message; the hex view dumps these instead of the text. */
+  bodyB64?: string;
   mode: InspectorMode;
   emptyText: string;
   locale?: UiLocale;
@@ -103,7 +133,7 @@ function HttpMessageContent({
     );
   }
   if (mode === "hex") {
-    const dump = formatHexDump(raw, MAX_HEX_DUMP_BYTES);
+    const dump = formatHexDump(messageBytes(raw, bodyB64), MAX_HEX_DUMP_BYTES);
     return (
       <section
         aria-label={tr(locale, "traffic.hexAriaLabel")}
@@ -188,5 +218,19 @@ function HttpMessageContent({
       </div>
     );
   }
-  return <CodeViewer code={raw} language={mode === "pretty" ? "http" : "plain"} flush />;
+  const hidden = hiddenBodyBytes(raw, bodyB64);
+  return (
+    <>
+      {hidden !== null && (
+        <div
+          role="status"
+          className="wb-muted"
+          style={{ padding: "6px 10px", fontSize: "var(--text-xs)" }}
+        >
+          Binary body, {hidden} bytes. Switch to Hex to see it.
+        </div>
+      )}
+      <CodeViewer code={raw} language={mode === "pretty" ? "http" : "plain"} flush />
+    </>
+  );
 }

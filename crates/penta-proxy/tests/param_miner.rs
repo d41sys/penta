@@ -10,7 +10,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::active::AuditRequest;
 use penta_proxy::intruder::{AttackContext, AttackControl};
@@ -106,19 +106,19 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
         AuditRequest {
             method: "GET".into(),
             url: format!("http://{addr}/search?q=shoes"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: String::new(),
         },
         AuditRequest {
             method: "POST".into(),
             url: format!("http://{addr}/api"),
-            headers: [("Content-Type".to_string(), "application/json".to_string())].into(),
+            headers: HeaderList::from_iter([("Content-Type", "application/json")]),
             body: r#"{"item":5}"#.into(),
         },
         AuditRequest {
             method: "GET".into(),
             url: format!("http://{addr}/echo?a=1"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: String::new(),
         },
     ];

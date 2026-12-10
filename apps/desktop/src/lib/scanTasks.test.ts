@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type MessageSelection, messageActionsFor } from "./messageActions";
+import type { RawRequest } from "./rawHttp";
 import {
   apiSpecFileProblem,
   appendEndpointFinding,
@@ -92,7 +93,7 @@ describe("API scan drafts", () => {
     expect(defaultSpec("api").api).toEqual({
       spec: "",
       baseUrl: "",
-      headers: {},
+      headers: [],
       includeUnsafeMethods: false,
       probeCors: true,
       probeGraphql: true,
@@ -177,7 +178,7 @@ describe("parameter discovery drafts", () => {
     expect(scanDraftProblem(empty, 3)).toBe("Select requests to scan first.");
     const selected = {
       ...empty,
-      requests: [{ method: "GET", url: "https://a.test/", headers: {}, body: "" }],
+      requests: [{ method: "GET", url: "https://a.test/", headers: [], body: "" }],
     };
     expect(scanDraftProblem(selected, 0)).toBeNull();
     const withParams = (patch: Partial<ScanTaskSpec["params"]>) =>
@@ -263,10 +264,10 @@ describe("API scan message action", () => {
 
   it("sends a raw request to an open Scans pane, but not a raw response", async () => {
     unregister = registerApiScanMessageAction(() => {});
-    const request = {
+    const request: RawRequest = {
       method: "POST",
       url: "https://api.test/graphql",
-      headers: { "Content-Type": "application/json" },
+      headers: [["Content-Type", "application/json"]],
       body: '{"query":"{ me { id } }"}',
     };
     const selection: MessageSelection = { ref: { kind: "raw", request }, side: "request" };

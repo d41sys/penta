@@ -1,7 +1,6 @@
 //! API scan against a local API whose CORS policy reflects any origin and whose GraphQL endpoint
 //! answers introspection.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
@@ -10,7 +9,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::{TrafficTool, WorkspaceStore};
+use penta_core::{HeaderList, TrafficTool, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::api_scan::{ApiScanEvent, ApiScanOptions, requests_from_spec, run_api_scan};
 use penta_proxy::intruder::{AttackContext, AttackControl};
@@ -72,7 +71,7 @@ async fn spec_endpoints_are_sent_recorded_and_probed() -> TestResult {
           "/users/{id}":{"get":{"parameters":[{"name":"id","in":"path","schema":{"type":"integer"}}]}},
           "/graphql":{"post":{"requestBody":{"content":{"application/json":{"example":{"query":"{ me { id } }"}}}}}}
         }}"#;
-    let headers = BTreeMap::from([("Authorization".to_string(), "Bearer t".to_string())]);
+    let headers = HeaderList::from_iter([("Authorization", "Bearer t")]);
     let requests = requests_from_spec(spec, &format!("http://{addr}"), &headers)?;
     assert_eq!(requests.len(), 2, "{requests:?}");
 
@@ -136,7 +135,7 @@ async fn out_of_scope_endpoints_are_not_sent() -> TestResult {
     let addr = start_api().await?;
     let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
         "paths":{"/users/1":{"get":{}}}}"#;
-    let requests = requests_from_spec(spec, &format!("http://{addr}"), &BTreeMap::new())?;
+    let requests = requests_from_spec(spec, &format!("http://{addr}"), &HeaderList::new())?;
     let policy = ScopePolicy::new(vec!["elsewhere.test".into()], vec![], true);
     let pacer = EgressPacer::new(PaceConfig::default());
     let store = WorkspaceStore::open_in_memory()?;

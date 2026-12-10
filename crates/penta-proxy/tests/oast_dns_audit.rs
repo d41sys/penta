@@ -1,7 +1,6 @@
 //! Out-of-band audit probes through the DNS callback catcher: an app that resolves a URL it is
 //! given (blind SSRF) and one that runs `nslookup` on input (blind command injection).
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -11,7 +10,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::{EventBus, WorkspaceStore};
+use penta_core::{EventBus, HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::active::{ActiveAuditConfig, AuditRequest, CheckId, run_active_audit};
 use penta_proxy::intruder::{AttackContext, AttackControl};
@@ -91,7 +90,7 @@ fn get(url: String) -> AuditRequest {
     AuditRequest {
         method: "GET".into(),
         url,
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: String::new(),
     }
 }

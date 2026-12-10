@@ -12,7 +12,7 @@
 //! Timing probes count only when the baseline answers well within the timeout, and every
 //! positive is repeated once before it is reported.
 
-use std::collections::BTreeMap;
+use penta_core::HeaderList;
 use std::time::{Duration, Instant};
 
 use penta_policy::ActionRisk;
@@ -406,7 +406,7 @@ impl Prober<'_, '_> {
         let req = ReplayRequest {
             method: method.into(),
             url: format!("{scheme}://{}{path}", target.host_port),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: body.as_bytes().to_vec(),
         };
         if let Ok(id) = record_exchange(

@@ -24,7 +24,7 @@ import {
   triageLabel,
 } from "../lib/issues";
 import { trafficMessage } from "../lib/messageActions";
-import { buildTrafficUrl, parseHttpUrl } from "../lib/rawHttp";
+import { buildTrafficUrl, type HeaderLine, parseHttpUrl } from "../lib/rawHttp";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -63,34 +63,12 @@ export interface FormattedTrafficTemplateTest {
   method: string;
   url: string;
   statusCode: number;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   bodyPreview: string;
   requestSummary: string;
 }
 
 const MAX_TEMPLATE_BODY_PREVIEW_CHARS = 8_192;
-
-function parseHeadersRecord(rawJson: string): Record<string, string> | null {
-  const trimmed = rawJson.trim();
-  if (!trimmed.startsWith("{")) {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
-    }
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (k.trim()) {
-        headers[k.trim()] = typeof v === "string" ? v : String(v);
-      }
-    }
-    return headers;
-  } catch {
-    return null;
-  }
-}
 
 export function formatTrafficEntryForTemplateTest(
   entry: TrafficEntry,
@@ -123,33 +101,15 @@ export function formatTrafficEntryForTemplateTest(
         ? ""
         : normalizedResp;
 
-  let headers: Record<string, string> = {};
-  const fromJsonProp = entry.headersJson ? parseHeadersRecord(entry.headersJson) : null;
-  if (fromJsonProp) {
-    headers = fromJsonProp;
-  } else {
-    const headLines = headSection.split("\n");
-    const headerLines =
-      headLines.length > 0 && /^HTTP\b/i.test(headLines[0]?.trim() ?? "")
-        ? headLines.slice(1)
-        : headLines;
-    const joined = headerLines.join("\n").trim();
-    const fromInlineJson = parseHeadersRecord(joined);
-    if (fromInlineJson) {
-      headers = fromInlineJson;
-    } else {
-      for (const line of headerLines) {
-        const colon = line.indexOf(":");
-        if (colon > 0) {
-          const name = line.slice(0, colon).trim();
-          const value = line.slice(colon + 1).trim();
-          if (name) {
-            headers[name] = value;
-          }
-        }
-      }
-    }
-  }
+  const headLines = headSection.split("\n");
+  const headerLines = /^HTTP\b/i.test(headLines[0]?.trim() ?? "") ? headLines.slice(1) : headLines;
+  const headers: HeaderLine[] =
+    entry.responseHeaders ??
+    headerLines.flatMap((line): HeaderLine[] => {
+      const colon = line.indexOf(":");
+      const name = colon > 0 ? line.slice(0, colon).trim() : "";
+      return name ? [[name, line.slice(colon + 1).trim()]] : [];
+    });
 
   const bodyPreview =
     rawBody.length > MAX_TEMPLATE_BODY_PREVIEW_CHARS
@@ -238,7 +198,7 @@ export function FindingsPane({
   const [tplYaml, setTplYaml] = useState(DEFAULT_TEMPLATE_YAML);
   const [tplSampleBody, setTplSampleBody] = useState("HTTP 500: Werkzeug Debugger active");
   const [tplStatusCode, setTplStatusCode] = useState<number>(500);
-  const [tplHeaders, setTplHeaders] = useState<Record<string, string>>({});
+  const [tplHeaders, setTplHeaders] = useState<HeaderLine[]>([]);
   const [tplRequestSummary, setTplRequestSummary] = useState<string>("");
   const [selectedTrafficId, setSelectedTrafficId] = useState<string>("");
   const [fetchedTraffic, setFetchedTraffic] = useState<TrafficEntry[]>([]);
@@ -417,7 +377,7 @@ export function FindingsPane({
         : benchDraftFrom({
             method: entry.method,
             url: buildTrafficUrl(entry),
-            headers: entry.requestHeaders ?? {},
+            headers: entry.requestHeaders ?? [],
             body: entry.requestBody ?? "",
           }),
     );
@@ -995,7 +955,7 @@ export function FindingsPane({
                     className="mono"
                     style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
                   >
-                    {tplRequestSummary} · {Object.keys(tplHeaders).length} header(s)
+                    {tplRequestSummary} · {tplHeaders.length} header(s)
                   </div>
                 )}
                 {tplActive ? (

@@ -1,6 +1,5 @@
 //! Active audit engine against an in-process app with deliberately flawed endpoints.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
@@ -9,7 +8,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::active::{
     ActiveAuditConfig, AuditEvent, AuditRequest, CheckId, InsertionKind, run_active_audit,
@@ -142,7 +141,7 @@ fn get(url: String) -> AuditRequest {
     AuditRequest {
         method: "GET".into(),
         url,
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: String::new(),
     }
 }

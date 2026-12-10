@@ -1,7 +1,5 @@
 //! W3C HAR 1.2 export and import for captured HTTP traffic exchanges.
 
-use std::collections::BTreeMap;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -9,6 +7,7 @@ use thiserror::Error;
 
 use crate::blobs::BlobStore;
 use crate::export::ExportRedactor;
+use crate::headers::HeaderList;
 use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
 
 #[derive(Debug, Error)]
@@ -283,8 +282,8 @@ pub fn import_traffic_har(
             .and_then(|s| u16::try_from(s).ok())
             .unwrap_or(0);
 
-        let req_headers_map = har_headers_to_map(req.get("headers"));
-        let resp_headers_map = har_headers_to_map(resp.get("headers"));
+        let req_headers = har_header_list(req.get("headers"));
+        let resp_headers = har_header_list(resp.get("headers"));
 
         let req_body_text = req
             .get("postData")
@@ -332,8 +331,8 @@ pub fn import_traffic_har(
             status_code,
             request_blob_hash,
             response_blob_hash,
-            request_headers_json: serde_json::to_string(&req_headers_map)?,
-            response_headers_json: serde_json::to_string(&resp_headers_map)?,
+            request_headers_json: req_headers.to_json(),
+            response_headers_json: resp_headers.to_json(),
             scheme,
             tool: TrafficTool::Import,
         };
@@ -350,32 +349,31 @@ pub fn import_traffic_har(
 }
 
 fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {
-    let map: BTreeMap<String, String> = serde_json::from_str(headers_json).unwrap_or_default();
-    map.into_iter()
+    HeaderList::from_json(headers_json)
+        .unwrap_or_default()
+        .iter()
         .map(|(name, value)| json!({ "name": name, "value": value }))
         .collect()
 }
 
-fn har_headers_to_map(val: Option<&Value>) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    if let Some(arr) = val.and_then(Value::as_array) {
-        for item in arr {
-            if let (Some(k), Some(v)) = (
-                item.get("name").and_then(Value::as_str),
-                item.get("value").and_then(Value::as_str),
-            ) {
-                map.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    map
+fn har_header_list(val: Option<&Value>) -> HeaderList {
+    val.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some((
+                item.get("name").and_then(Value::as_str)?,
+                item.get("value").and_then(Value::as_str)?,
+            ))
+        })
+        .collect()
 }
 
 fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
-    let map: BTreeMap<String, String> = serde_json::from_str(headers_json).ok()?;
-    map.into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
-        .map(|(_, v)| v)
+    HeaderList::from_json(headers_json)
+        .ok()?
+        .get(wanted)
+        .map(str::to_string)
 }
 
 fn split_traffic_url(raw: &str) -> (TrafficScheme, String, String) {

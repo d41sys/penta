@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { UiLocale } from "../../lib/appearance";
 import {
   columnsStorageKey,
@@ -41,6 +41,14 @@ import { RuneBadge } from "../RunePrimitives";
 import { SlidingSeg } from "../SlidingSeg";
 import { FilterExpressionBar } from "./FilterExpressionBar";
 import { HttpMessageView, type InspectorMode } from "./HttpMessageView";
+import {
+  type AnnotationDraft,
+  annotationChanges,
+  draftFromAnnotation,
+  parseTags,
+  responseBadge,
+  selectedRowFor,
+} from "./historyLive";
 import { exchangeToRow, TrafficGrid, useTrafficQuery } from "./TrafficGrid";
 import {
   buildRepeaterSnippetFallback,
@@ -104,6 +112,13 @@ const STATIC_EXTENSIONS = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
 const WRITE_METHODS = ["POST", "PUT", "PATCH", "DELETE"];
 const SEARCH_DEBOUNCE_MS = 200;
 const FIELDSET_RESET = { border: 0, margin: 0, padding: 0, minWidth: 0 } as const;
+/** Window event History panes use to tell each other an annotation was saved. */
+const ANNOTATION_SAVED_EVENT = "penta:traffic-annotation-saved";
+
+interface AnnotationSavedDetail {
+  source: string;
+  record: TrafficAnnotationItem;
+}
 
 function readStorage(): Storage | null {
   return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
@@ -130,9 +145,10 @@ export function HistoryPane({
   const [presetName, setPresetName] = useState("");
   const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
   const [annotations, setAnnotations] = useState<Record<number, TrafficAnnotationItem>>({});
-  const [annColor, setAnnColor] = useState<AnnotationColor>("accent");
-  const [annTagsText, setAnnTagsText] = useState("");
-  const [annNoteText, setAnnNoteText] = useState("");
+  const annotationsRef = useRef(annotations);
+  const [draft, setDraft] = useState<AnnotationDraft | null>(null);
+  const draftRef = useRef<AnnotationDraft | null>(null);
+  const paneId = useId();
   const [purgeHost, setPurgeHost] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [fetchedDetail, setFetchedDetail] = useState<TrafficExchangeItem | null>(null);
@@ -157,7 +173,7 @@ export function HistoryPane({
 
   const nativeQuery = useMemo(() => toNativeQuery(debouncedFilter), [debouncedFilter]);
   const fallbackRows = useMemo(() => exchanges.map(exchangeToRow), [exchanges]);
-  const { rows, total, error, loadMore, refresh } = useTrafficQuery(
+  const { rows, total, error, loadMore, refresh, refreshRows } = useTrafficQuery(
     nativeQuery,
     sort,
     fallbackRows,
@@ -170,7 +186,7 @@ export function HistoryPane({
     }
   }, [error]);
 
-  const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
+  const selectedRow = selectedRowFor(rows, selectedId);
   const selectedRowId = selectedRow?.record.id ?? null;
   const cachedDetail = exchanges.find((e) => e.id === selectedRowId) ?? null;
   const selected =
@@ -181,6 +197,7 @@ export function HistoryPane({
       ? trafficMessage(selectedRowId, "response")
       : null;
   const historyPreferredSelection = historyResponseSelection ?? historyRequestSelection;
+  const badge = selectedRow ? responseBadge(selectedRow.record.status_code) : null;
 
   useEffect(() => {
     if (selectedRowId === null || cachedDetail) return;
@@ -198,33 +215,114 @@ export function HistoryPane({
     };
   }, [selectedRowId, cachedDetail]);
 
-  useEffect(() => {
-    if (selectedRowId === null) {
-      setAnnColor("accent");
-      setAnnTagsText("");
-      setAnnNoteText("");
-      return;
+  const setDraftNow = useCallback((next: AnnotationDraft | null) => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
+
+  /** Store annotation records; a draft with no typed changes follows the stored value. */
+  const applyAnnotations = useCallback(
+    (records: TrafficAnnotationItem[], replaceAll: boolean) => {
+      const prev = annotationsRef.current;
+      const next = replaceAll ? {} : { ...prev };
+      for (const r of records) next[r.traffic_id] = r;
+      annotationsRef.current = next;
+      setAnnotations(next);
+      const d = draftRef.current;
+      if (
+        d &&
+        !annotationChanges(d, prev[d.trafficId]) &&
+        next[d.trafficId] !== prev[d.trafficId]
+      ) {
+        setDraftNow(draftFromAnnotation(d.trafficId, next[d.trafficId]));
+      }
+    },
+    [setDraftNow],
+  );
+
+  const persistAnnotation = useCallback(
+    async (
+      trafficId: number,
+      fields: { color: string; tags: string[]; note: string },
+      bookmarked: boolean,
+    ) => {
+      const saved = (await invokeNative<TrafficAnnotationItem>("upsert_traffic_annotation_cmd", {
+        trafficId,
+        color: fields.color,
+        bookmarked,
+        tags: fields.tags,
+        note: fields.note,
+      })) ?? { traffic_id: trafficId, ...fields, bookmarked, updated_at_ms: Date.now() };
+      applyAnnotations([saved], false);
+      void refreshRows([trafficId]);
+      window.dispatchEvent(
+        new CustomEvent<AnnotationSavedDetail>(ANNOTATION_SAVED_EVENT, {
+          detail: { source: paneId, record: saved },
+        }),
+      );
+      return saved;
+    },
+    [applyAnnotations, refreshRows, paneId],
+  );
+
+  /** Save what the operator typed for the draft's exchange, if it differs from the stored value. */
+  const commitDraft = useCallback(async () => {
+    const d = draftRef.current;
+    if (!d) return;
+    const existing = annotationsRef.current[d.trafficId];
+    const fields = annotationChanges(d, existing);
+    if (!fields) return;
+    try {
+      await persistAnnotation(d.trafficId, fields, existing?.bookmarked ?? false);
+    } catch (err) {
+      setNotice({
+        text: `Failed to save annotation on #${d.trafficId}: ${String(err)}`,
+        tone: "danger",
+      });
     }
-    const existing = annotations[selectedRowId];
-    setAnnColor(normalizeAnnotationColor(existing?.color));
-    setAnnTagsText(existing ? existing.tags.join(", ") : "");
-    setAnnNoteText(existing?.note ?? "");
-  }, [selectedRowId, annotations]);
+  }, [persistAnnotation]);
+
+  // Switching rows saves the previous row's typed note and tags, then loads the new row's.
+  useEffect(() => {
+    void commitDraft();
+    setDraftNow(
+      selectedRowId === null
+        ? null
+        : draftFromAnnotation(selectedRowId, annotationsRef.current[selectedRowId]),
+    );
+  }, [selectedRowId, commitDraft, setDraftNow]);
+
+  useEffect(
+    () => () => {
+      void commitDraft();
+    },
+    [commitDraft],
+  );
 
   useEffect(
     () =>
       runPaneLoad(async (isActive) => {
         const list = await invokeNative<TrafficAnnotationItem[]>("list_traffic_annotations_cmd");
-        if (isActive() && list) {
-          const map: Record<number, TrafficAnnotationItem> = {};
-          for (const r of list) {
-            map[r.traffic_id] = r;
-          }
-          setAnnotations(map);
-        }
+        if (isActive() && list) applyAnnotations(list, true);
       }, setNotice),
-    [],
+    [applyAnnotations],
   );
+
+  useEffect(() => {
+    const onSaved = (event: Event) => {
+      const detail = (event as CustomEvent<AnnotationSavedDetail>).detail;
+      if (!detail || detail.source === paneId) return;
+      applyAnnotations([detail.record], false);
+      void refreshRows([detail.record.traffic_id]);
+    };
+    window.addEventListener(ANNOTATION_SAVED_EVENT, onSaved);
+    return () => window.removeEventListener(ANNOTATION_SAVED_EVENT, onSaved);
+  }, [applyAnnotations, refreshRows, paneId]);
+
+  const editDraft = (patch: Partial<AnnotationDraft>) => {
+    const cur = draftRef.current;
+    if (cur) setDraftNow({ ...cur, ...patch });
+  };
 
   useEffect(() => {
     if (querySeed === null) return;
@@ -309,45 +407,22 @@ export function HistoryPane({
     }
   };
 
-  const handleSaveAnnotation = async (overrides?: {
-    bookmarked?: boolean;
-    color?: AnnotationColor;
-  }) => {
-    if (selectedRowId === null) {
-      return;
-    }
-    const cur = annotations[selectedRowId];
-    const next: TrafficAnnotationItem = {
-      traffic_id: selectedRowId,
-      color: overrides?.color ?? annColor,
-      bookmarked: overrides?.bookmarked ?? cur?.bookmarked ?? false,
-      tags: annTagsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      note: annNoteText.trim(),
-      updated_at_ms: Date.now(),
-    };
+  const handleToggleBookmark = async () => {
+    const d = draftRef.current;
+    if (!d) return;
+    const bookmarked = !annotationsRef.current[d.trafficId]?.bookmarked;
     try {
-      const saved = await invokeNative<TrafficAnnotationItem>("upsert_traffic_annotation_cmd", {
-        trafficId: next.traffic_id,
-        color: next.color,
-        bookmarked: next.bookmarked,
-        tags: next.tags,
-        note: next.note,
-      });
-      setAnnotations((prev) => ({ ...prev, [selectedRowId]: saved ?? next }));
-      void refresh();
-      if (overrides?.bookmarked !== undefined) {
-        showNotice(
-          next.bookmarked
-            ? `Bookmarked exchange #${selectedRowId} (${next.color}).`
-            : `Removed bookmark on #${selectedRowId}.`,
-          "info",
-        );
-      } else {
-        showNotice(`Saved ${next.color} annotation on exchange #${selectedRowId}.`, "info");
-      }
+      await persistAnnotation(
+        d.trafficId,
+        { color: d.color, tags: parseTags(d.tagsText), note: d.noteText.trim() },
+        bookmarked,
+      );
+      showNotice(
+        bookmarked
+          ? `Bookmarked exchange #${d.trafficId} (${d.color}).`
+          : `Removed bookmark on #${d.trafficId}.`,
+        "info",
+      );
     } catch (err) {
       showNotice(`Failed to save annotation: ${String(err)}`, "danger");
     }
@@ -687,12 +762,7 @@ export function HistoryPane({
             type="button"
             className="wb-btn"
             disabled={selectedRowId === null}
-            onClick={() => {
-              if (selectedRowId === null) {
-                return;
-              }
-              void handleSaveAnnotation({ bookmarked: !annotations[selectedRowId]?.bookmarked });
-            }}
+            onClick={() => void handleToggleBookmark()}
           >
             {selectedRowId !== null && annotations[selectedRowId]?.bookmarked
               ? tr(locale, "traffic.bookmarked")
@@ -807,53 +877,62 @@ export function HistoryPane({
 
           <div className="wb-split-h">
             <div className="wb-pane wb-pane-right-border">
-              {selectedRowId !== null && (
-                <div
-                  className="wb-toolbar-group"
-                  style={{
-                    padding: "4px var(--space-sm)",
-                    borderBottom: "1px solid var(--border-subtle)",
-                    flexWrap: "wrap",
-                    gap: "var(--space-xs)",
+              <fieldset
+                aria-label="Exchange annotation"
+                disabled={draft === null}
+                className="wb-toolbar-group"
+                style={{
+                  ...FIELDSET_RESET,
+                  padding: "4px var(--space-sm)",
+                  borderBottom: "1px solid var(--border-subtle)",
+                  flexWrap: "wrap",
+                  gap: "var(--space-xs)",
+                }}
+              >
+                <ProSelect
+                  ariaLabel={tr(locale, "traffic.colorTag")}
+                  value={normalizeAnnotationColor(draft?.color)}
+                  options={ANNOTATION_COLORS.map((c) => ({
+                    value: c.value,
+                    label: tr(locale, c.labelKey),
+                  }))}
+                  onChange={(nextColor) => {
+                    editDraft({ color: nextColor });
+                    void commitDraft();
                   }}
+                />
+                <input
+                  aria-label="Exchange tags"
+                  className="wb-input mono"
+                  style={{ width: 150 }}
+                  value={draft?.tagsText ?? ""}
+                  onChange={(e) => editDraft({ tagsText: e.target.value })}
+                  onBlur={() => void commitDraft()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitDraft();
+                  }}
+                  placeholder="tags: authz, idor"
+                />
+                <input
+                  aria-label="Exchange annotation note"
+                  className="wb-input"
+                  style={{ flex: 1, minWidth: 140 }}
+                  value={draft?.noteText ?? ""}
+                  onChange={(e) => editDraft({ noteText: e.target.value })}
+                  onBlur={() => void commitDraft()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitDraft();
+                  }}
+                  placeholder="Operator note (saved on Enter or when you leave the field)"
+                />
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  onClick={() => void commitDraft()}
                 >
-                  <ProSelect
-                    ariaLabel={tr(locale, "traffic.colorTag")}
-                    value={annColor}
-                    options={ANNOTATION_COLORS.map((c) => ({
-                      value: c.value,
-                      label: tr(locale, c.labelKey),
-                    }))}
-                    onChange={(nextColor) => {
-                      setAnnColor(nextColor);
-                      void handleSaveAnnotation({ color: nextColor });
-                    }}
-                  />
-                  <input
-                    aria-label="Exchange tags"
-                    className="wb-input mono"
-                    style={{ width: 150 }}
-                    value={annTagsText}
-                    onChange={(e) => setAnnTagsText(e.target.value)}
-                    placeholder="tags: authz, idor"
-                  />
-                  <input
-                    aria-label="Exchange annotation note"
-                    className="wb-input"
-                    style={{ flex: 1, minWidth: 140 }}
-                    value={annNoteText}
-                    onChange={(e) => setAnnNoteText(e.target.value)}
-                    placeholder="Operator note on this exchange..."
-                  />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs"
-                    onClick={() => void handleSaveAnnotation()}
-                  >
-                    {tr(locale, "traffic.saveAnnotation")}
-                  </button>
-                </div>
-              )}
+                  {tr(locale, "traffic.saveAnnotation")}
+                </button>
+              </fieldset>
               <div className="wb-pane-header wb-message-header">
                 <div className="wb-toolbar-group">
                   <span>{tr(locale, "traffic.request")}</span>
@@ -885,6 +964,7 @@ export function HistoryPane({
               <HttpMessageView
                 selection={historyRequestSelection ?? undefined}
                 raw={selected?.requestRaw}
+                bodyB64={selected?.requestBodyB64}
                 mode={reqMode}
                 emptyText="Select an exchange to inspect its request."
                 locale={locale}
@@ -895,21 +975,18 @@ export function HistoryPane({
               <div className="wb-pane-header wb-message-header">
                 <div className="wb-toolbar-group">
                   <span>{tr(locale, "traffic.response")}</span>
-                  {selectedRow && (
-                    <RuneBadge
-                      variant={
-                        selectedRow.record.status_code >= 500
-                          ? "danger"
-                          : selectedRow.record.status_code >= 400
-                            ? "warn"
-                            : selectedRow.record.status_code >= 300
-                              ? "info"
-                              : "ok"
-                      }
-                      mono
-                    >
-                      HTTP {selectedRow.record.status_code}
+                  {badge && (
+                    <RuneBadge variant={badge.variant} mono>
+                      {badge.label}
                     </RuneBadge>
+                  )}
+                  {selectedRow && !badge && (
+                    <span
+                      className="mono"
+                      style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}
+                    >
+                      no response
+                    </span>
                   )}
                   {historyResponseSelection && (
                     <MessageMenuButton selection={historyResponseSelection} />
@@ -931,6 +1008,7 @@ export function HistoryPane({
               <HttpMessageView
                 selection={historyResponseSelection ?? undefined}
                 raw={selected?.responseRaw}
+                bodyB64={selected?.responseBodyB64}
                 mode={resMode}
                 emptyText="Select an exchange to inspect its response."
                 locale={locale}

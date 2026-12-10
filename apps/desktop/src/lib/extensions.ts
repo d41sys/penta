@@ -1,6 +1,15 @@
 import { invokeNative } from "./ipc";
 import { type ResolvedMessage, registerMessageAction } from "./messageActions";
-import { buildRawRequest, guessScheme, parseHttpUrl, parseRawRequest } from "./rawHttp";
+import {
+  buildRawRequest,
+  guessScheme,
+  type HeaderLine,
+  headerValue,
+  parseHttpUrl,
+  parseRawRequest,
+  toWireRequest,
+  type WireRequest,
+} from "./rawHttp";
 import type { AuditIssue } from "./scanTasks";
 
 export interface ScriptRecord {
@@ -15,9 +24,10 @@ export interface ScriptMessage {
   label: string;
   url: string;
   method: string;
-  headers: Record<string, string>;
+  /** `[name, value]` pairs in wire order, repeats kept. */
+  headers: HeaderLine[];
   body: string;
-  response: { status: number; headers: Record<string, string>; body: string } | null;
+  response: { status: number; headers: HeaderLine[]; body: string } | null;
 }
 
 export interface ScriptRunOutput {
@@ -55,6 +65,10 @@ export const CUSTOM_CHECK_EVENT = "penta://custom-checks";
 
 export const SAMPLE_SCRIPT = `-- run(msg) gets the selected message and returns anything printable.
 -- msg: url, method, headers, body, response (status, headers, body) or nil.
+-- headers: ordered list of { name = ..., value = ... } (wire order, repeats kept);
+--   iterate with ipairs (h.name, h.value). headers["Host"] reads the first value (any case);
+--   headers["X-A"] = "v" replaces the first line and drops repeats (appends if absent);
+--   headers["X-A"] = nil removes every line.
 -- Helpers: penta.base64_encode/decode, hex_encode/decode, sha256, hmac_sha256,
 -- url_encode/decode, json_encode/decode.
 function run(msg)
@@ -100,7 +114,7 @@ function scriptMessageFrom(message: ResolvedMessage, label: string): ScriptMessa
     label,
     url: message.url,
     method: request?.method ?? "",
-    headers: request?.headers ?? {},
+    headers: request?.headers ?? [],
     body: request?.body ?? "",
     response: response
       ? { status: response.statusCode, headers: response.headers, body: response.body }
@@ -171,14 +185,6 @@ export async function clearCheckResults(runId: number | null): Promise<number> {
   return (await invokeNative<number>("clear_custom_check_results", { runId })) ?? 0;
 }
 
-/** Request shape the backend sends as-is (same as `repeater_race`). */
-interface WireRequest {
-  method: string;
-  url: string;
-  headers: Record<string, string>;
-  bodyUtf8: string;
-}
-
 /** One probe an active check sent from the test bench. */
 interface ActiveCheckStep {
   insertionPoint: string | null;
@@ -228,7 +234,7 @@ export interface BenchRequestDraft {
 export function benchDraftFrom(request: {
   method: string;
   url: string;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   body: string;
 }): BenchRequestDraft | null {
   const url = parseHttpUrl(request.url);
@@ -251,8 +257,8 @@ export function benchDraftFrom(request: {
  */
 export function wireRequestFromDraft({ raw, target }: BenchRequestDraft): WireRequest {
   const { method, path, url, headers, body } = parseRawRequest(raw);
-  if (url) return { method, url, headers, bodyUtf8: body };
-  const host = Object.entries(headers).find(([name]) => name.toLowerCase() === "host")?.[1];
+  if (url) return toWireRequest({ method, url, headers, body });
+  const host = headerValue(headers, "host");
   const fallback = !target.trim() && host ? `${guessScheme(host)}://${host}` : target;
   const origin = /^https?:\/\/[^/?#\\]+(?=\/?$)/i.exec(fallback.trim())?.[0];
   const base = origin ? parseHttpUrl(origin) : null;
@@ -262,5 +268,5 @@ export function wireRequestFromDraft({ raw, target }: BenchRequestDraft): WireRe
   if (!path.startsWith("/")) {
     throw new Error("Start the request path with /, or include a complete HTTP or HTTPS URL.");
   }
-  return { method, url: `${base.origin}${path}`, headers, bodyUtf8: body };
+  return toWireRequest({ method, url: `${base.origin}${path}`, headers, body });
 }

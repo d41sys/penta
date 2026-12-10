@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use penta_core::{FindingRecord, compute_finding_fingerprint};
+use penta_core::{FindingRecord, HeaderList, compute_finding_fingerprint};
 use penta_policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,14 +89,16 @@ pub struct ApiScanReport {
 pub fn requests_from_spec(
     spec: &str,
     base_url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderList,
 ) -> Result<Vec<AuditRequest>, String> {
     let base = Some(base_url.trim()).filter(|b| !b.is_empty());
     Ok(build_repeater_seeds_from_spec(spec, base)?
         .into_iter()
         .map(|seed| {
-            let mut all: BTreeMap<String, String> = seed.headers.into_iter().collect();
-            all.extend(headers.clone());
+            let mut all: HeaderList = seed.headers.into_iter().collect();
+            for (k, v) in headers.iter() {
+                all.set(k, v);
+            }
             AuditRequest {
                 method: seed.method,
                 url: seed.url,
@@ -337,12 +339,8 @@ where
                 break;
             }
             let mut probe = req.clone();
-            probe
-                .headers
-                .retain(|k, _| !k.eq_ignore_ascii_case("origin"));
-            probe
-                .headers
-                .insert("Origin".into(), UNTRUSTED_CORS_PROBE_ORIGIN.into());
+            probe.headers.remove("origin");
+            probe.headers.push("Origin", UNTRUSTED_CORS_PROBE_ORIGIN);
             if let Some(resp) = sender.send(&probe).await {
                 emit(
                     ctx,
@@ -356,7 +354,7 @@ where
         }
     }
     if options.probe_graphql {
-        let auth: BTreeMap<String, String> = requests
+        let auth: HeaderList = requests
             .iter()
             .find(|r| is_graphql(r))
             .map(|r| {
@@ -365,7 +363,6 @@ where
                     .filter(|(k, _)| {
                         k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")
                     })
-                    .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -374,8 +371,8 @@ where
                 break;
             }
             let mut headers = auth.clone();
-            headers.insert("Content-Type".into(), "application/json".into());
-            headers.insert("Accept".into(), "application/json".into());
+            headers.push("Content-Type", "application/json");
+            headers.push("Accept", "application/json");
             let probe = AuditRequest {
                 method: "POST".into(),
                 url,
@@ -410,7 +407,7 @@ mod tests {
         AuditRequest {
             method: method.into(),
             url: url.into(),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: body.into(),
         }
     }
@@ -440,7 +437,7 @@ mod tests {
         let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
             "servers":[{"url":"https://prod.example"}],
             "paths":{"/users/{id}":{"get":{"summary":"user"},"delete":{}}}}"#;
-        let headers = BTreeMap::from([("Authorization".to_string(), "Bearer t".to_string())]);
+        let headers: HeaderList = [("Authorization", "Bearer t")].into_iter().collect();
         let reqs = requests_from_spec(spec, "http://127.0.0.1:9", &headers)?;
         assert_eq!(reqs.len(), 2);
         assert!(
@@ -449,7 +446,7 @@ mod tests {
         );
         assert!(
             reqs.iter()
-                .all(|r| r.headers.get("Authorization").map(String::as_str) == Some("Bearer t"))
+                .all(|r| r.headers.get("Authorization") == Some("Bearer t"))
         );
         Ok(())
     }

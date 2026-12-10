@@ -475,7 +475,7 @@ fn with_params(
         }
         ParamLocation::Header => {
             for name in names {
-                out.headers.insert((*name).to_string(), value_of(name));
+                out.headers.set(name, value_of(name));
             }
         }
         ParamLocation::Form => {
@@ -505,10 +505,7 @@ fn with_params(
 }
 
 fn header_value<'a>(req: &'a AuditRequest, name: &str) -> Option<&'a str> {
-    req.headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+    req.headers.get(name)
 }
 
 /// Locations that apply to `req`, with the names it already carries there.
@@ -527,7 +524,10 @@ fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, 
     if cfg.headers {
         out.push((
             ParamLocation::Header,
-            req.headers.keys().map(|k| k.to_ascii_lowercase()).collect(),
+            req.headers
+                .iter()
+                .map(|(k, _)| k.to_ascii_lowercase())
+                .collect(),
         ));
     }
     if cfg.body {
@@ -692,7 +692,7 @@ async fn mine_location(
                 .zip(&values)
                 .filter(|(_, v)| {
                     probe.body.contains(v.as_str())
-                        || probe.headers.values().any(|h| h.contains(v.as_str()))
+                        || probe.headers.iter().any(|(_, h)| h.contains(v.as_str()))
                 })
                 .map(|(n, _)| *n)
                 .collect()
@@ -775,7 +775,7 @@ mod tests {
         let req = AuditRequest {
             method: "POST".into(),
             url: "http://h/p?a=1".into(),
-            headers: [("Content-Type".to_string(), "application/json".to_string())].into(),
+            headers: [("Content-Type", "application/json")].into_iter().collect(),
             body: r#"{"a":1}"#.into(),
         };
         let v = |n: &str| format!("v{n}");
@@ -785,7 +785,8 @@ mod tests {
         assert_eq!(j.as_deref(), Some(r#"{"a":1,"debug":"vdebug"}"#));
         let h = with_params(&req, ParamLocation::Header, &["X-Debug"], &v);
         assert_eq!(
-            h.and_then(|r| r.headers.get("X-Debug").cloned()).as_deref(),
+            h.and_then(|r| r.headers.get("X-Debug").map(str::to_string))
+                .as_deref(),
             Some("vX-Debug")
         );
         let locs: Vec<ParamLocation> = locations(&req, &ParamMinerConfig::default())

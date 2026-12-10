@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use penta_core::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, FindingTriageRecord,
-    HypothesisRecord, LlmTurnRecord, PocReplayRecord, WorkspaceStore,
+    HeaderList, HypothesisRecord, LlmTurnRecord, PocReplayRecord, WorkspaceStore,
 };
 use penta_plugins::mcp_http::RemoteMcpServerConfig;
 use penta_policy::{
@@ -1309,19 +1309,16 @@ async fn execute_agent_tool(
             if let Some(host) = &parsed_host {
                 pacer.acquire(host).await;
             }
-            let mut headers = BTreeMap::new();
-            if let Some(obj) = call.arguments.get("headers").and_then(Value::as_object) {
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        headers.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
+            let mut headers = call
+                .arguments
+                .get("headers")
+                .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
+                .unwrap_or_default();
             if let Some(role_str) = call.arguments["role"].as_str()
                 && let Some(role) = parse_role(role_str)
                 && let Ok((hk, hv)) = vault.header_for_role(role)
             {
-                headers.insert(hk, hv);
+                headers.set(&hk, hv);
             }
             let body = call.arguments["body"]
                 .as_str()
@@ -1382,7 +1379,7 @@ async fn execute_agent_tool(
             let req = ReplayRequest {
                 method,
                 url: url.to_string(),
-                headers: BTreeMap::new(),
+                headers: HeaderList::new(),
                 body: Vec::new(),
             };
             match diff_role_replay(

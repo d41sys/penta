@@ -1,4 +1,5 @@
 import { buildCurlCommand } from "../../lib/messageActions";
+import type { HeaderLine } from "../../lib/rawHttp";
 import type { SnippetLang } from "../../lib/types";
 import { RuneCallout } from "../RunePrimitives";
 
@@ -72,25 +73,25 @@ function shellSingleQuote(value: string): string {
 export function buildRepeaterSnippetFallback(
   method: string,
   url: string,
-  headers: Record<string, string>,
+  headers: readonly HeaderLine[],
   body: string,
   lang: SnippetLang,
 ): string {
   const rawMethod = method.trim().toUpperCase();
   const safeMethod = HTTP_METHOD_RE.test(rawMethod) ? rawMethod : "GET";
   const cleanUrl = url.replace(/[\r\n]+/g, "").trim();
-  const safeHeaders = Object.entries(headers)
+  const safeHeaders = headers
     .filter(([k]) => {
       const lower = k.toLowerCase();
       return lower !== "host" && lower !== "content-length" && !lower.startsWith(":");
     })
-    .map(([k, v]) => {
+    .map(([k, v]): HeaderLine => {
       const lower = k.toLowerCase();
       const redacted =
         lower === "authorization" || lower === "cookie" || lower === "x-api-key"
           ? "<REDACTED>"
           : v.replace(/[\r\n]+/g, " ");
-      return [k.replace(/[\r\n]+/g, "").trim(), redacted] as const;
+      return [k.replace(/[\r\n]+/g, "").trim(), redacted];
     })
     .filter(([k]) => k.length > 0);
 
@@ -99,7 +100,7 @@ export function buildRepeaterSnippetFallback(
       return buildCurlCommand({
         method: safeMethod,
         url: cleanUrl,
-        headers: Object.fromEntries(safeHeaders),
+        headers: safeHeaders,
         body,
       });
     case "python_requests": {
@@ -126,7 +127,7 @@ export function buildRepeaterSnippetFallback(
     case "go_net_http": {
       const bodyExpr = body.trim() ? `strings.NewReader(${JSON.stringify(body)})` : "nil";
       const headerLines = safeHeaders
-        .map(([k, v]) => `req.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
+        .map(([k, v]) => `req.Header.Add(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
         .join("\n");
       return [
         `req, _ := http.NewRequest(${JSON.stringify(safeMethod)}, ${JSON.stringify(cleanUrl)}, ${bodyExpr})`,

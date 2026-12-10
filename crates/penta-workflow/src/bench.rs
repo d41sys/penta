@@ -399,11 +399,9 @@ fn bench_agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
             vec![],
             true,
         );
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert(
-            "Authorization".to_string(),
-            "Bearer {{vault:bench/api/tok}}".to_string(),
-        );
+        let hdrs: penta_core::HeaderList = [("Authorization", "Bearer {{vault:bench/api/tok}}")]
+            .into_iter()
+            .collect();
         let blocked_exfil = broker
             .inject_http_request(
                 "agent",

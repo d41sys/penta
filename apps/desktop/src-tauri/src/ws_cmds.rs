@@ -1,6 +1,7 @@
 //! WebSocket history, frame interception, rewrite rules and Repeater sessions.
 
-use std::collections::{BTreeMap, HashMap};
+use penta_core::HeaderList;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
@@ -249,7 +250,7 @@ pub(crate) async fn set_ws_rewrite_rules(
 #[derive(Debug, Serialize)]
 pub(crate) struct WsRepeaterTemplate {
     url: String,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
 }
 
 /// URL and reusable handshake headers of a recorded connection, for a new Repeater session.
@@ -263,8 +264,7 @@ pub(crate) fn ws_repeater_template(
         .get_ws_connection(connection_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("WebSocket connection #{connection_id} is no longer stored."))?;
-    let recorded: BTreeMap<String, String> =
-        serde_json::from_str(&connection.request_headers_json).unwrap_or_default();
+    let recorded = HeaderList::from_json(&connection.request_headers_json).unwrap_or_default();
     Ok(WsRepeaterTemplate {
         url: connection.url,
         headers: repeater_headers_from_handshake(&recorded),
@@ -275,14 +275,14 @@ pub(crate) fn ws_repeater_template(
 pub(crate) struct WsRepeaterOpened {
     connection_id: i64,
     handshake_status: u16,
-    handshake_headers: BTreeMap<String, String>,
+    handshake_headers: HeaderList,
 }
 
 #[tauri::command]
 pub(crate) async fn open_ws_repeater_session(
     state: State<'_>,
     url: String,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     source_connection_id: Option<i64>,
 ) -> Result<WsRepeaterOpened, String> {
     let scope = state.scope.lock().await.for_operator();

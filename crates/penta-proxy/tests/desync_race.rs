@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::desync::{DesyncEvent, DesyncOptions, run_desync_scan};
 use penta_proxy::intruder::{AttackContext, AttackControl};
@@ -163,7 +163,7 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> ReplayRequ
     ReplayRequest {
         method: method.into(),
         url: format!("http://{addr}{path}"),
-        headers: BTreeMap::from([("Cookie".to_string(), "session=abc".to_string())]),
+        headers: HeaderList::from_iter([("Cookie".to_string(), "session=abc".to_string())]),
         body: body.as_bytes().to_vec(),
     }
 }

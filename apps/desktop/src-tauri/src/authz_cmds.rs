@@ -1,6 +1,7 @@
 //! Authorization pane: replay captured requests as other identities and without a session,
 //! either over saved history on demand or live for each new in-scope proxied request.
 
+use penta_core::HeaderList;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -168,21 +169,20 @@ fn original(state: &DesktopState, record: TrafficRecord) -> (ReplayRequest, u16,
     let scheme = record.scheme.as_http_str().unwrap_or("http");
     let url = format!("{scheme}://{}{}", record.host, record.path);
     let detail = traffic_detail(state, record);
-    let headers =
-        serde_json::from_str::<BTreeMap<String, String>>(&detail.record.request_headers_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, _)| {
-                !SKIPPED_REQUEST_HEADERS
-                    .iter()
-                    .any(|skip| k.eq_ignore_ascii_case(skip))
-            })
-            .collect();
+    let headers = HeaderList::from_json(&detail.record.request_headers_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
+            !SKIPPED_REQUEST_HEADERS
+                .iter()
+                .any(|skip| k.eq_ignore_ascii_case(skip))
+        })
+        .collect();
     let request = ReplayRequest {
         method: detail.record.method,
         url,
         headers,
-        body: detail.request_body.into_bytes(),
+        body: detail.request_body_raw,
     };
     (
         request,
