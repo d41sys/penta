@@ -14,7 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::replay::{ReplayError, ReplayRequest};
+use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
+use crate::routing::{ListenerRouting, UpstreamProxy};
 use crate::suite::ToolSource;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,6 +32,8 @@ pub(crate) struct RawTarget {
     pub host: String,
     pub host_port: String,
     pub addr: SocketAddr,
+    /// Upstream proxy the connection tunnels through (CONNECT or SOCKS5), if any.
+    pub via: Option<UpstreamProxy>,
 }
 
 impl RawTarget {
@@ -78,28 +81,45 @@ impl RawTarget {
             host,
             host_port,
             addr,
+            via: None,
         })
     }
 
+    /// Tunnel through the upstream proxy `routing` picks for this origin, as the listener does.
+    pub(crate) fn routed(mut self, routing: Option<&ListenerRouting>) -> Self {
+        self.via = routing
+            .and_then(|r| r.upstream_for(&self.host, self.addr.port()))
+            .cloned();
+        self
+    }
+
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
-            .await
-            .map_err(|_| ReplayError::Transport("connect timed out".into()))?
-            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
+        let tcp = match &self.via {
+            Some(proxy) => proxy
+                .dial(&self.host, self.addr.port(), true)
+                .await
+                .map_err(|e| {
+                    ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
+                })?,
+            None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+                .await
+                .map_err(|_| ReplayError::Transport("connect timed out".into()))?
+                .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?,
+        };
         tcp.set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
-        let io: Box<dyn RawIo> = if self.https {
-            Box::new(
-                crate::connect_upstream_tls_alpn(tcp, &self.host, &[b"http/1.1"])
-                    .await
-                    .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?,
-            )
+        let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
+            let tls = crate::connect_upstream_tls_alpn(tcp, &self.host, &[b"http/1.1"])
+                .await
+                .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+            (Box::new(tls.stream), tls.cert_error)
         } else {
-            Box::new(tcp)
+            (Box::new(tcp), None)
         };
         Ok(RawConn {
             io,
             buf: Vec::new(),
+            cert_error,
         })
     }
 }
@@ -147,6 +167,8 @@ pub(crate) struct RawResponse {
     pub status: u16,
     pub headers: HeaderList,
     pub body: Vec<u8>,
+    /// Why the upstream certificate was not trusted, when the connection was TLS.
+    pub cert_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +184,7 @@ pub(crate) struct RawConn {
     io: Box<dyn RawIo>,
     /// Bytes read past the end of the previous response.
     buf: Vec<u8>,
+    cert_error: Option<String>,
 }
 
 impl RawConn {
@@ -258,6 +281,7 @@ impl RawConn {
             status,
             headers,
             body,
+            cert_error: self.cert_error.clone(),
         })
     }
 
@@ -358,6 +382,9 @@ pub(crate) fn record_exchange(
             Some(duration_ms),
         )
         .map_err(|e| ReplayError::Store(e.to_string()))?;
+    if let Some(err) = &resp.cert_error {
+        crate::note_unverified_tls(store, id, err);
+    }
     if let Some(bus) = bus {
         bus.publish_with_payload(
             Actor::Operator,
@@ -380,6 +407,120 @@ pub(crate) fn record_exchange(
     Ok(id)
 }
 
+/// How long a verbatim send waits for the complete response.
+const VERBATIM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The request `raw` describes, for scope, history and redirects: method and target from the
+/// request line, header lines as typed, the bytes after the first blank line as the body. An
+/// origin-form target is resolved against `url`'s origin.
+pub(crate) fn parse_verbatim(url: &str, raw: &[u8]) -> Result<ReplayRequest, ReplayError> {
+    let invalid = |why: String| ReplayError::InvalidUrl(url.to_string(), why);
+    let base = Url::parse(url).map_err(|e| invalid(e.to_string()))?;
+    let (head, body) = match find(raw, b"\r\n\r\n") {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => (raw, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines
+        .next()
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|part| !part.is_empty());
+    let method = request_line
+        .next()
+        .ok_or_else(|| invalid("the request line has no method".to_string()))?
+        .to_string();
+    let target = request_line.next().unwrap_or("/");
+    let url = if target.starts_with('/') {
+        format!("{}{target}", base.origin().ascii_serialization())
+    } else {
+        Url::parse(target)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or(base)
+            .to_string()
+    };
+    let headers: HeaderList = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name, value.trim()))
+        .collect();
+    Ok(ReplayRequest {
+        method,
+        url,
+        headers,
+        body: body.to_vec(),
+    })
+}
+
+/// Write `raw` unchanged to `url`'s origin (through the upstream proxy `options.routing`
+/// picks) and read one response. Scope, DNS pinning and asset-intercept rules apply; the
+/// exchange is recorded as `options.tool_source`. Returns the request as parsed from `raw`.
+pub(crate) async fn send_verbatim(
+    url: &str,
+    raw: &[u8],
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: &ReplayOptions<'_>,
+) -> Result<(ReplayRequest, ReplayResponse), ReplayError> {
+    let req = parse_verbatim(url, raw)?;
+    let risk = match req.method.to_ascii_uppercase().as_str() {
+        "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
+        _ => ActionRisk::Active,
+    };
+    let target = RawTarget::resolve(url, policy, risk)
+        .await?
+        .routed(options.routing);
+    if let Some(pipeline) = options.pipeline {
+        pipeline
+            .check_asset_intercept(&target.host_port, Some(target.addr.ip()))
+            .map_err(ReplayError::PolicyDenied)?;
+    }
+    let started = Instant::now();
+    let mut conn = target.connect().await?;
+    conn.write(raw).await?;
+    let head_only = req.method.eq_ignore_ascii_case("HEAD");
+    let resp = conn
+        .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
+        .await
+        .map_err(|e| {
+            ReplayError::Transport(match e {
+                RawReadError::Timeout => "upstream response timed out".to_string(),
+                RawReadError::Closed => {
+                    "the server closed the connection before a complete response".to_string()
+                }
+                RawReadError::Invalid(why) => format!("invalid response: {why}"),
+            })
+        })?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let traffic_id = record_exchange(
+        store,
+        options.blobs,
+        options.bus,
+        options.tool_source.clone(),
+        &target,
+        &req,
+        &resp,
+        duration_ms,
+    )?;
+    let body_utf8 = crate::encoding::decode_body_for_text(
+        resp.headers.get_joined("content-encoding").as_deref(),
+        &resp.body,
+    );
+    Ok((
+        req,
+        ReplayResponse {
+            traffic_id,
+            status_code: resp.status,
+            headers: resp.headers,
+            body: resp.body,
+            body_utf8,
+            duration_ms,
+            http_version: HttpVersion::Http11,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +534,7 @@ mod tests {
         RawConn {
             io: Box::new(client),
             buf: Vec::new(),
+            cert_error: None,
         }
     }
 
@@ -419,6 +561,7 @@ mod tests {
         let mut c = RawConn {
             io: Box::new(client),
             buf: Vec::new(),
+            cert_error: None,
         };
         assert_eq!(
             c.read_response(Duration::from_millis(50), false).await,

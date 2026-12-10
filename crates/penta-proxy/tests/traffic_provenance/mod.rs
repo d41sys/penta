@@ -2,8 +2,6 @@ use penta_core::HeaderList;
 use std::error::Error;
 use std::time::Duration;
 
-use rustls::pki_types::{CertificateDer, pem::PemObject};
-
 use super::*;
 
 async fn serve_origin(stream: impl AsyncRead + AsyncWrite + Unpin) -> std::io::Result<()> {
@@ -28,10 +26,6 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
     let https_addr = https.local_addr()?;
     let origin_ca = WorkspaceCa::generate("traffic-provenance-origin")?;
     let acceptor = TlsAcceptor::from(origin_ca.server_config_for_host("127.0.0.1")?);
-    let mut origin_roots = rustls::RootCertStore::empty();
-    origin_roots.add(CertificateDer::from_pem_slice(
-        origin_ca.ca_cert_pem().as_bytes(),
-    )?)?;
     let http_server = tokio::spawn(async move {
         for _ in 0..2 {
             let (stream, _) = http.accept().await?;
@@ -66,10 +60,7 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
         BlobStore::open(dir.join("blobs"))?,
         EventBus::new(),
         "traffic-provenance-proxy",
-        ProxyStartOptions {
-            test_upstream_roots: Some(origin_roots),
-            ..ProxyStartOptions::default()
-        },
+        ProxyStartOptions::default(),
     )
     .await?;
     let client = reqwest::Client::builder()

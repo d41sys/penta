@@ -208,6 +208,14 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
     }
   };
 
+  const revealCa = async () => {
+    try {
+      await invokeNative("reveal_proxy_ca");
+    } catch (err) {
+      onStatus(`Could not show the CA certificate: ${String(err)}`, "danger");
+    }
+  };
+
   const regenerateCa = async () => {
     setConfirmRegenerate(false);
     setRegenerating(true);
@@ -309,6 +317,23 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
           value={passthroughText}
           onChange={(e) => setPassthroughText(e.target.value)}
           placeholder={"*.bank.example\nupdates.vendor.example:443"}
+        />
+      </div>
+
+      <div className="pro-row">
+        <div className="pro-row-meta">
+          <span className="pro-row-label">Verify upstream certificates</span>
+          <span className="pro-row-hint">
+            Off (default): self-signed, internal-CA, expired or wrong-name HTTPS targets are reached
+            anyway, and the History item is tagged tls-unverified with the reason. On: such
+            connections fail. Applies to the proxy, Repeater and the other tools once saved.
+          </span>
+        </div>
+        <input
+          type="checkbox"
+          aria-label="Verify upstream certificates"
+          checked={draft.verify_upstream_tls}
+          onChange={(e) => setDraft((prev) => ({ ...prev, verify_upstream_tls: e.target.checked }))}
         />
       </div>
 
@@ -445,7 +470,9 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
           <span className="pro-row-label">Proxy CA certificate</span>
           <span className="pro-row-hint">
             Browsers and devices must trust this certificate before Penta can intercept HTTPS. The
-            same CA is used by every workspace.
+            same CA is used by every workspace. Through the proxy, open{" "}
+            <code className="penta-inline-code">{ca?.download_url ?? "http://penta/"}</code> to
+            download it on any device.
           </span>
         </div>
         {ca && (
@@ -492,6 +519,9 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
           >
             <DownloadMinimalisticIcon size={13} />
             Export
+          </button>
+          <button type="button" className="wb-btn" onClick={() => void revealCa()}>
+            Reveal certificate
           </button>
           <button
             type="button"

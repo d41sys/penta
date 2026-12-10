@@ -124,6 +124,30 @@ describe("defaults", () => {
     expect(KEY_COMMANDS.filter((c) => isCommandChanged({}, c.id, true))).toEqual([]);
   });
 
+  it("forwards, drops and toggles intercept with ⌘⇧ chords that leave find and split alone", () => {
+    const press = (letter: string, mac: boolean) =>
+      eventChord(
+        key({
+          key: letter.toUpperCase(),
+          code: `Key${letter.toUpperCase()}`,
+          metaKey: mac,
+          ctrlKey: !mac,
+          shiftKey: true,
+        }),
+        mac,
+      ) ?? "";
+    for (const mac of [true, false]) {
+      const map = resolveKeymap({}, mac);
+      expect(map.commandFor(press("f", mac))).toBe("intercept.forward");
+      expect(map.commandFor(press("x", mac))).toBe("intercept.drop");
+      expect(map.commandFor(press("i", mac))).toBe("intercept.toggle");
+      expect(map.commandFor(normalizeChord("mod+d", mac) ?? "")).toBe("split.right");
+      expect(map.commandFor(normalizeChord("mod+f", mac) ?? "")).toBeUndefined();
+    }
+    expect(keymap.label("intercept.forward")).toBe("⌘⇧F");
+    expect(resolveKeymap({}, false).label("intercept.drop")).toBe("Ctrl+Shift+X");
+  });
+
   it("shows macOS glyphs on macOS and names elsewhere", () => {
     expect(keymap.label("split.down")).toBe("⌘⇧D");
     expect(resolveKeymap({}, false).label("split.down")).toBe("Ctrl+Shift+D");

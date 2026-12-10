@@ -17,6 +17,8 @@ export interface ListenerSettings {
   port: number;
   tls_passthrough: string[];
   upstream_rules: UpstreamRuleSetting[];
+  /** Refuse upstream certificates that fail verification (off: accept and record the error). */
+  verify_upstream_tls: boolean;
 }
 
 export interface ListenerSettingsView {
@@ -31,6 +33,8 @@ export interface ProxyCaInfo {
   pem: string;
   path: string;
   fingerprint_sha256: string;
+  /** Page the proxy serves itself to download the certificate (`http://penta/`). */
+  download_url: string;
 }
 
 export interface RegeneratedCa {
@@ -43,6 +47,7 @@ export const DEFAULT_LISTENER_SETTINGS: ListenerSettings = {
   port: 8788,
   tls_passthrough: [],
   upstream_rules: [],
+  verify_upstream_tls: false,
 };
 
 /** Split pasted text (lines, commas or spaces) into unique, lower-case host patterns. */

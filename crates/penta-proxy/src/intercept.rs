@@ -4,6 +4,8 @@
 //! by an ordered rule list: the first enabled rule that applies to the phase and matches decides
 //! (include = hold, exclude = pass). When no rule matches, the message is held unless the phase
 //! has at least one enabled include rule, in which case include rules act as an allowlist.
+//! The "in scope only" switch passes out-of-scope messages before any rule runs. A response the
+//! operator asked for ("intercept the response to this request") is held regardless of both.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +22,13 @@ use tokio::sync::oneshot;
 pub const DEFAULT_MAX_PENDING_INTERCEPTS: usize = 128;
 /// Recent decisions kept for the Intercept history list; older ones are dropped.
 pub const MAX_INTERCEPT_HISTORY: usize = 200;
+/// Extensions the default "static files" exclude rule passes without holding.
+pub const STATIC_FILE_EXTENSIONS: &[&str] = &[
+    "gif", "jpg", "jpeg", "png", "svg", "ico", "webp", "css", "js", "mjs", "map", "woff", "woff2",
+    "ttf", "otf", "eot", "mp4", "webm",
+];
+/// Id of the default static-files exclude rule.
+pub const STATIC_FILES_RULE_ID: &str = "default-static-files";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +105,42 @@ pub struct InterceptRule {
     /// Only match hosts inside the workspace scope.
     #[serde(default)]
     pub only_in_scope: bool,
+    /// Response only: whether the operator held the request of this exchange.
+    #[serde(default)]
+    pub request_intercepted: Option<bool>,
+}
+
+impl InterceptRule {
+    /// A rule with no conditions; set the ones you need.
+    #[must_use]
+    pub fn new(id: impl Into<String>, action: InterceptRuleAction) -> Self {
+        Self {
+            id: id.into(),
+            enabled: true,
+            action,
+            applies_to: InterceptRuleScope::Both,
+            host_regex: None,
+            methods: Vec::new(),
+            path_regex: None,
+            extensions: Vec::new(),
+            has_params: None,
+            content_type_regex: None,
+            status_codes: None,
+            only_in_scope: false,
+            request_intercepted: None,
+        }
+    }
+}
+
+/// Rules a workspace starts with: static files pass without holding.
+#[must_use]
+pub fn default_intercept_rules() -> Vec<InterceptRule> {
+    let mut static_files = InterceptRule::new(STATIC_FILES_RULE_ID, InterceptRuleAction::Exclude);
+    static_files.extensions = STATIC_FILE_EXTENSIONS
+        .iter()
+        .map(|e| (*e).to_string())
+        .collect();
+    vec![static_files]
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +156,21 @@ pub enum InterceptRuleError {
     Status { position: usize, pattern: String },
 }
 
+/// Why an operator resolution was refused; the message stays held.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InterceptResolveError {
+    #[error("Intercept #{0} is no longer pending.")]
+    NotPending(u64),
+    #[error(
+        "Intercept #{id} is held for {held}; the edit points it at {edited}. Intercept forwards to the held target only: send it to Repeater to aim at another host."
+    )]
+    TargetChanged {
+        id: u64,
+        held: String,
+        edited: String,
+    },
+}
+
 /// Facts about the exchange that rules can test, independent of the phase being paused.
 #[derive(Debug, Clone, Copy)]
 pub struct InterceptExchange<'a> {
@@ -123,6 +183,10 @@ pub struct InterceptExchange<'a> {
     pub scheme: &'a str,
     pub in_scope: bool,
     pub has_params: bool,
+    /// Response phase: the request of this exchange was held by the operator.
+    pub request_intercepted: bool,
+    /// Response phase: the operator asked to hold this response whatever the switches and rules say.
+    pub intercept_response: bool,
 }
 
 /// Snapshot of a live HTTP message paused waiting for operator decision.
@@ -148,11 +212,16 @@ pub struct PendingIntercept {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum InterceptResolution {
-    Forward,
+    Forward {
+        /// Request phase only: hold the response to this request even if responses are off.
+        #[serde(default)]
+        intercept_response: bool,
+    },
     Modify {
         /// Request phase only: replacement HTTP method.
         #[serde(default)]
         method: Option<String>,
+        /// Request phase only: origin-form path, or an absolute URL naming the held target.
         #[serde(default)]
         path: Option<String>,
         #[serde(default)]
@@ -161,17 +230,36 @@ pub enum InterceptResolution {
         /// Standard base64 of the replacement body; `None` sends the held bytes unchanged.
         #[serde(default)]
         body_b64: Option<String>,
+        /// Request phase only: hold the response to this request even if responses are off.
+        #[serde(default)]
+        intercept_response: bool,
     },
+    /// The client gets a 502 page naming Penta Intercept; the exchange is recorded as dropped.
     Drop {
-        #[serde(default = "default_drop_status")]
-        status_code: u16,
         #[serde(default)]
         reason: String,
     },
 }
 
-const fn default_drop_status() -> u16 {
-    499
+impl InterceptResolution {
+    /// Forward unchanged without holding the response.
+    pub const FORWARD: Self = Self::Forward {
+        intercept_response: false,
+    };
+
+    /// Whether the operator asked to hold the response to this request.
+    #[must_use]
+    pub const fn intercepts_response(&self) -> bool {
+        matches!(
+            self,
+            Self::Forward {
+                intercept_response: true
+            } | Self::Modify {
+                intercept_response: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,12 +268,14 @@ pub enum InterceptOutcome {
     Forwarded,
     Edited,
     Dropped,
+    /// The client disconnected while the message was held; nothing was sent.
+    ClientGone,
 }
 
 impl InterceptOutcome {
     const fn of(resolution: &InterceptResolution) -> Self {
         match resolution {
-            InterceptResolution::Forward => Self::Forwarded,
+            InterceptResolution::Forward { .. } => Self::Forwarded,
             InterceptResolution::Modify { .. } => Self::Edited,
             InterceptResolution::Drop { .. } => Self::Dropped,
         }
@@ -196,6 +286,7 @@ impl InterceptOutcome {
             Self::Forwarded => "forward",
             Self::Edited => "modify",
             Self::Dropped => "drop",
+            Self::ClientGone => "client_gone",
         }
     }
 }
@@ -211,7 +302,8 @@ pub struct InterceptDecision {
     pub path: String,
     pub status_code: Option<u16>,
     pub outcome: InterceptOutcome,
-    /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_disabled`.
+    /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_disabled`,
+    /// `rules_changed`, `client_gone`.
     pub automatic_reason: Option<String>,
 }
 
@@ -313,6 +405,7 @@ struct CompiledRule {
     content_type: Option<Regex>,
     status: Vec<StatusMatcher>,
     only_in_scope: bool,
+    request_intercepted: Option<bool>,
 }
 
 impl CompiledRule {
@@ -362,6 +455,7 @@ impl CompiledRule {
             content_type: regex("content type", rule.content_type_regex.as_deref(), true)?,
             status,
             only_in_scope: rule.only_in_scope,
+            request_intercepted: rule.request_intercepted,
         })
     }
 
@@ -385,7 +479,10 @@ impl CompiledRule {
         if self.has_params.is_some_and(|want| want != ex.has_params) {
             return false;
         }
-        if self.content_type.is_none() && self.status.is_empty() {
+        if self.content_type.is_none()
+            && self.status.is_empty()
+            && self.request_intercepted.is_none()
+        {
             return true;
         }
         // Response conditions never match a request.
@@ -397,6 +494,9 @@ impl CompiledRule {
                 .content_type
                 .as_ref()
                 .is_none_or(|re| re.is_match(content_type.unwrap_or_default()))
+            && self
+                .request_intercepted
+                .is_none_or(|want| want == ex.request_intercepted)
     }
 }
 
@@ -410,18 +510,24 @@ fn compile_rules(rules: &[InterceptRule]) -> Result<Vec<CompiledRule>, Intercept
 }
 
 fn should_hold(
-    rules: &[CompiledRule],
+    set: &RuleSet,
     phase: InterceptPhase,
     ex: &InterceptExchange<'_>,
     response: Option<(u16, Option<&str>)>,
 ) -> bool {
+    if phase == InterceptPhase::Response && ex.intercept_response {
+        return true;
+    }
+    if set.in_scope_only && !ex.in_scope {
+        return false;
+    }
     let method = ex.method.to_ascii_uppercase();
     let ex = InterceptExchange {
         method: &method,
         ..*ex
     };
     let mut has_include = false;
-    for rule in rules.iter().filter(|r| r.applies_to.covers(phase)) {
+    for rule in set.compiled.iter().filter(|r| r.applies_to.covers(phase)) {
         if rule.matches(&ex, response) {
             return rule.action == InterceptRuleAction::Include;
         }
@@ -434,13 +540,118 @@ fn should_hold(
 struct RuleSet {
     rules: Vec<InterceptRule>,
     compiled: Vec<CompiledRule>,
+    in_scope_only: bool,
 }
 
 struct PendingEntry {
     snapshot: PendingIntercept,
     in_scope: bool,
     has_params: bool,
+    request_intercepted: bool,
+    intercept_response: bool,
     tx: oneshot::Sender<InterceptResolution>,
+}
+
+/// Removes a held message whose waiting future was dropped (the client went away) and records
+/// the decision as `client_gone`. A resolved message is already gone from the queue.
+struct HeldGuard {
+    ctrl: InterceptController,
+    id: u64,
+}
+
+impl Drop for HeldGuard {
+    fn drop(&mut self) {
+        let removed = lock(&self.ctrl.pending).remove(&self.id);
+        if let Some(entry) = removed {
+            self.ctrl.log_decision(
+                entry.snapshot,
+                InterceptOutcome::ClientGone,
+                Some("client_gone"),
+            );
+        }
+    }
+}
+
+/// `scheme://host:port` of an absolute URL, with the scheme's default port filled in.
+fn url_origin(url: &url::Url) -> Option<(String, String)> {
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), format!("{host}:{port}")))
+}
+
+/// `host:port` of a `Host` header value, with the scheme's default port filled in.
+fn host_header_authority(value: &str, scheme: &str) -> String {
+    let value = value.trim();
+    let has_port = value.rsplit_once(':').is_some_and(|(h, p)| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && !h.ends_with(':')
+    });
+    if has_port {
+        value.to_string()
+    } else {
+        let port = if scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        format!("{value}:{port}")
+    }
+}
+
+/// A request edit may not aim the held message at another target. An absolute-form path naming
+/// the held target becomes origin-form; any other target, more than one `Host` line, or a `Host`
+/// header changed to another authority, is refused.
+fn check_request_target(
+    snap: &PendingIntercept,
+    resolution: &mut InterceptResolution,
+) -> Result<(), InterceptResolveError> {
+    let InterceptResolution::Modify { path, headers, .. } = resolution else {
+        return Ok(());
+    };
+    let held = format!("{}://{}", snap.scheme, snap.host);
+    let changed = |edited: String| InterceptResolveError::TargetChanged {
+        id: snap.id,
+        held: held.clone(),
+        edited,
+    };
+    if let Some(p) = path.as_deref().map(str::trim)
+        && !p.starts_with('/')
+        && p.contains("://")
+    {
+        let url = url::Url::parse(p).map_err(|_| changed(p.to_string()))?;
+        let same = url_origin(&url).is_some_and(|(scheme, authority)| {
+            scheme == snap.scheme && authority.eq_ignore_ascii_case(&snap.host)
+        });
+        if !same {
+            return Err(changed(p.to_string()));
+        }
+        let origin_form = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        *path = Some(origin_form);
+    }
+    let hosts: Vec<&str> = headers.get_all("host").map(str::trim).collect();
+    if hosts.len() > 1 {
+        return Err(changed(
+            hosts
+                .iter()
+                .map(|h| format!("Host: {h}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if let Some(&edited) = hosts.first() {
+        let unchanged = snap
+            .headers
+            .get("host")
+            .is_some_and(|orig| orig.trim().eq_ignore_ascii_case(edited));
+        if !unchanged
+            && !host_header_authority(edited, &snap.scheme).eq_ignore_ascii_case(&snap.host)
+        {
+            return Err(changed(format!("Host: {edited}")));
+        }
+    }
+    Ok(())
 }
 
 /// Thread-safe live breakpoint controller attached to `RunningProxy`.
@@ -454,6 +665,7 @@ pub struct InterceptController {
     history: Arc<Mutex<VecDeque<InterceptDecision>>>,
     max_pending: usize,
     pause_timeout: Arc<Mutex<Option<Duration>>>,
+    queue_full_forwarded: Arc<AtomicU64>,
     bus: EventBus,
 }
 
@@ -479,6 +691,7 @@ impl InterceptController {
             history: Arc::new(Mutex::new(VecDeque::new())),
             max_pending: DEFAULT_MAX_PENDING_INTERCEPTS,
             pause_timeout: Arc::new(Mutex::new(None)),
+            queue_full_forwarded: Arc::new(AtomicU64::new(0)),
             bus,
         }
     }
@@ -542,7 +755,7 @@ impl InterceptController {
         for entry in drained {
             self.finish(
                 entry,
-                InterceptResolution::Forward,
+                InterceptResolution::FORWARD,
                 Some("intercept_disabled"),
             );
         }
@@ -554,16 +767,52 @@ impl InterceptController {
         self.set_phase_enabled(InterceptPhase::Response, false);
     }
 
-    /// Replace the ordered rule list. Invalid rules are rejected and the current list is kept.
+    /// Replace the ordered rule list, then forward every held message the new rules no longer
+    /// pause. Invalid rules are rejected and the current list is kept.
     pub fn set_rules(&self, rules: Vec<InterceptRule>) -> Result<(), InterceptRuleError> {
         let compiled = compile_rules(&rules)?;
-        *lock(&self.rules) = RuleSet { rules, compiled };
+        self.apply_rules(
+            |set| {
+                set.rules = rules;
+                set.compiled = compiled;
+            },
+            Some("rules_changed"),
+        );
         Ok(())
     }
 
     #[must_use]
     pub fn rules(&self) -> Vec<InterceptRule> {
         lock(&self.rules).rules.clone()
+    }
+
+    /// Pass out-of-scope messages without holding them, before any rule runs. Switching it on
+    /// forwards held out-of-scope messages.
+    pub fn set_in_scope_only(&self, enabled: bool) {
+        self.apply_rules(|set| set.in_scope_only = enabled, Some("rules_changed"));
+    }
+
+    #[must_use]
+    pub fn in_scope_only(&self) -> bool {
+        lock(&self.rules).in_scope_only
+    }
+
+    /// Change the rule set and release held messages it no longer pauses.
+    fn apply_rules(&self, change: impl FnOnce(&mut RuleSet), reason: Option<&str>) {
+        let released: Vec<PendingEntry> = {
+            let mut set = lock(&self.rules);
+            change(&mut set);
+            let mut map = lock(&self.pending);
+            let ids: Vec<u64> = map
+                .values()
+                .filter(|e| !Self::entry_held(&set, e))
+                .map(|e| e.snapshot.id)
+                .collect();
+            ids.iter().filter_map(|i| map.remove(i)).collect()
+        };
+        for entry in released {
+            self.finish(entry, InterceptResolution::FORWARD, reason);
+        }
     }
 
     /// Recent decisions, newest first.
@@ -576,6 +825,12 @@ impl InterceptController {
         lock(&self.history).clear();
     }
 
+    /// Messages forwarded without holding because the queue was full, since the proxy started.
+    #[must_use]
+    pub fn queue_full_forwarded(&self) -> u64 {
+        self.queue_full_forwarded.load(Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn list_pending(&self) -> Vec<PendingIntercept> {
         lock(&self.pending)
@@ -584,25 +839,35 @@ impl InterceptController {
             .collect()
     }
 
-    /// Resolve a paused intercept by ID. Returns `true` if the ID existed and was resolved.
-    pub fn resolve(&self, id: u64, resolution: InterceptResolution) -> bool {
-        let entry = lock(&self.pending).remove(&id);
-        entry.is_some_and(|entry| {
-            self.finish(entry, resolution, None);
-            true
-        })
+    /// Resolve a paused intercept by ID. A request edit that aims the message at another target
+    /// is refused and the message stays held.
+    pub fn resolve(
+        &self,
+        id: u64,
+        mut resolution: InterceptResolution,
+    ) -> Result<(), InterceptResolveError> {
+        let entry = {
+            let mut map = lock(&self.pending);
+            let entry = map.get(&id).ok_or(InterceptResolveError::NotPending(id))?;
+            if entry.snapshot.phase == InterceptPhase::Request {
+                check_request_target(&entry.snapshot, &mut resolution)?;
+            }
+            map.remove(&id)
+                .ok_or(InterceptResolveError::NotPending(id))?
+        };
+        self.finish(entry, resolution, None);
+        Ok(())
     }
 
     /// Forward every held message unchanged. Returns how many were released.
     pub fn forward_all(&self) -> usize {
-        self.resolve_all(&InterceptResolution::Forward)
+        self.resolve_all(&InterceptResolution::FORWARD)
     }
 
     /// Drop every held message. Returns how many were dropped.
     pub fn drop_all(&self) -> usize {
         self.resolve_all(&InterceptResolution::Drop {
-            status_code: default_drop_status(),
-            reason: "Dropped by Penta Intercept".to_string(),
+            reason: String::new(),
         })
     }
 
@@ -624,21 +889,10 @@ impl InterceptController {
             let snap = &map.get(&id)?.snapshot;
             (snap.host.clone(), snap.path.clone())
         };
-        let stamp = now_ms();
-        let mut rule = InterceptRule {
-            id: format!("quick-{stamp}-{id}"),
-            enabled: true,
-            action: InterceptRuleAction::Exclude,
-            applies_to: InterceptRuleScope::Both,
-            host_regex: None,
-            methods: Vec::new(),
-            path_regex: None,
-            extensions: Vec::new(),
-            has_params: None,
-            content_type_regex: None,
-            status_codes: None,
-            only_in_scope: false,
-        };
+        let mut rule = InterceptRule::new(
+            format!("quick-{}-{id}", now_ms()),
+            InterceptRuleAction::Exclude,
+        );
         match kind {
             QuickExclusion::Host => {
                 let bare = host
@@ -649,28 +903,21 @@ impl InterceptController {
             }
             QuickExclusion::Extension => rule.extensions = vec![path_extension(&path)?],
         }
-        let released: Vec<PendingEntry> = {
-            let mut set = lock(&self.rules);
-            let mut rules = set.rules.clone();
-            rules.insert(0, rule.clone());
-            // Generated patterns are escaped, and existing rules already compiled.
-            let compiled = compile_rules(&rules).ok()?;
-            *set = RuleSet { rules, compiled };
-            let mut map = lock(&self.pending);
-            let ids: Vec<u64> = map
-                .values()
-                .filter(|e| !Self::entry_held(&set.compiled, e))
-                .map(|e| e.snapshot.id)
-                .collect();
-            ids.iter().filter_map(|i| map.remove(i)).collect()
-        };
-        for entry in released {
-            self.finish(entry, InterceptResolution::Forward, None);
-        }
+        let mut rules = self.rules();
+        rules.insert(0, rule.clone());
+        // Generated patterns are escaped, and existing rules already compiled.
+        let compiled = compile_rules(&rules).ok()?;
+        self.apply_rules(
+            |set| {
+                set.rules = rules;
+                set.compiled = compiled;
+            },
+            None,
+        );
         Some(rule)
     }
 
-    fn entry_held(rules: &[CompiledRule], e: &PendingEntry) -> bool {
+    fn entry_held(set: &RuleSet, e: &PendingEntry) -> bool {
         let s = &e.snapshot;
         let ex = InterceptExchange {
             method: &s.method,
@@ -679,9 +926,11 @@ impl InterceptController {
             scheme: &s.scheme,
             in_scope: e.in_scope,
             has_params: e.has_params,
+            request_intercepted: e.request_intercepted,
+            intercept_response: e.intercept_response,
         };
         let response = s.status_code.map(|st| (st, s.headers.get("content-type")));
-        should_hold(rules, s.phase, &ex, response)
+        should_hold(set, s.phase, &ex, response)
     }
 
     fn finish(
@@ -692,14 +941,26 @@ impl InterceptController {
     ) {
         let outcome = InterceptOutcome::of(&resolution);
         let _ = entry.tx.send(resolution);
-        let s = entry.snapshot;
+        self.log_decision(entry.snapshot, outcome, automatic);
+    }
+
+    fn log_decision(
+        &self,
+        s: PendingIntercept,
+        outcome: InterceptOutcome,
+        automatic: Option<&str>,
+    ) {
         let id = s.id;
-        let (actor, message) = match automatic {
-            Some(reason) => (
+        let (actor, message) = match (automatic, outcome) {
+            (Some(_), InterceptOutcome::ClientGone) => (
+                Actor::System,
+                format!("Intercept #{id} released: the client disconnected"),
+            ),
+            (Some(reason), _) => (
                 Actor::System,
                 format!("Auto-forwarded intercept #{id} ({reason})"),
             ),
-            None => (
+            (None, _) => (
                 Actor::Operator,
                 format!("Resolved intercept #{id} ({})", outcome.label()),
             ),
@@ -732,7 +993,7 @@ impl InterceptController {
     }
 
     /// Whether [`Self::maybe_pause`] would hold this message right now: its phase is enabled and
-    /// the rules hold it.
+    /// the rules hold it, or the operator asked for this response.
     #[must_use]
     pub fn will_hold(
         &self,
@@ -741,17 +1002,20 @@ impl InterceptController {
         status_code: Option<u16>,
         headers: &HeaderList,
     ) -> bool {
-        self.phase_enabled(phase)
+        let requested = phase == InterceptPhase::Response && exchange.intercept_response;
+        (requested || self.phase_enabled(phase))
             && should_hold(
-                &lock(&self.rules).compiled,
+                &lock(&self.rules),
                 phase,
                 exchange,
                 status_code.map(|st| (st, headers.get("content-type"))),
             )
     }
 
-    /// Pause a message if its phase is enabled and the rules hold it; otherwise return `Forward`.
-    /// `status_code` is `Some` for the response phase.
+    /// Pause a message if its phase is enabled and the rules hold it (or the operator asked for
+    /// this response). Returns `None` when the message passed without being held, otherwise the
+    /// decision. `status_code` is `Some` for the response phase. Dropping the returned future
+    /// (the client disconnected) removes the message from the queue as `client_gone`.
     pub async fn maybe_pause(
         &self,
         phase: InterceptPhase,
@@ -759,10 +1023,11 @@ impl InterceptController {
         status_code: Option<u16>,
         headers: &HeaderList,
         body: &[u8],
-    ) -> InterceptResolution {
+    ) -> Option<InterceptResolution> {
         if !self.will_hold(phase, exchange, status_code, headers) {
-            return InterceptResolution::Forward;
+            return None;
         }
+        let requested = phase == InterceptPhase::Response && exchange.intercept_response;
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let snapshot = PendingIntercept {
@@ -782,21 +1047,32 @@ impl InterceptController {
             snapshot,
             in_scope: exchange.in_scope,
             has_params: exchange.has_params,
+            request_intercepted: exchange.request_intercepted,
+            intercept_response: requested,
             tx,
         };
         {
+            // Rules before pending, as `apply_rules` takes them: a rule change that lands between
+            // `will_hold` and this insert is seen here, so its sweep cannot miss this message.
+            let set = lock(&self.rules);
             let mut map = lock(&self.pending);
             // Re-check the flag INSIDE the pending mutex to eliminate the disable race.
-            if !self.phase_enabled(phase) {
-                return InterceptResolution::Forward;
+            if (!requested && !self.phase_enabled(phase)) || !Self::entry_held(&set, &entry) {
+                return None;
             }
             if map.len() >= self.max_pending {
                 drop(map);
-                self.finish(entry, InterceptResolution::Forward, Some("queue_full"));
-                return InterceptResolution::Forward;
+                drop(set);
+                self.queue_full_forwarded.fetch_add(1, Ordering::Relaxed);
+                self.finish(entry, InterceptResolution::FORWARD, Some("queue_full"));
+                return None;
             }
             map.insert(id, entry);
         }
+        let guard = HeldGuard {
+            ctrl: self.clone(),
+            id,
+        };
 
         let InterceptExchange {
             method, host, path, ..
@@ -815,19 +1091,21 @@ impl InterceptController {
         );
 
         let pause_timeout = *lock(&self.pause_timeout);
-        match pause_timeout {
+        let resolution = match pause_timeout {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
-                Ok(res) => res.unwrap_or(InterceptResolution::Forward),
+                Ok(res) => res.unwrap_or(InterceptResolution::FORWARD),
                 Err(_) => {
                     let removed = lock(&self.pending).remove(&id);
                     if let Some(entry) = removed {
-                        self.finish(entry, InterceptResolution::Forward, Some("timeout"));
+                        self.finish(entry, InterceptResolution::FORWARD, Some("timeout"));
                     }
-                    InterceptResolution::Forward
+                    InterceptResolution::FORWARD
                 }
             },
-            None => rx.await.unwrap_or(InterceptResolution::Forward),
-        }
+            None => rx.await.unwrap_or(InterceptResolution::FORWARD),
+        };
+        drop(guard);
+        Some(resolution)
     }
 }
 
@@ -843,24 +1121,219 @@ mod tests {
             scheme: "http",
             in_scope: true,
             has_params: false,
+            request_intercepted: false,
+            intercept_response: false,
         }
     }
 
     fn rule(action: InterceptRuleAction) -> InterceptRule {
-        InterceptRule {
-            id: "r".to_string(),
-            enabled: true,
-            action,
-            applies_to: InterceptRuleScope::Both,
-            host_regex: None,
-            methods: Vec::new(),
-            path_regex: None,
-            extensions: Vec::new(),
-            has_params: None,
-            content_type_regex: None,
-            status_codes: None,
-            only_in_scope: false,
+        InterceptRule::new("r", action)
+    }
+
+    fn rule_set(rules: &[InterceptRule]) -> Result<RuleSet, InterceptRuleError> {
+        Ok(RuleSet {
+            compiled: compile_rules(rules)?,
+            ..RuleSet::default()
+        })
+    }
+
+    fn held_request(headers: HeaderList) -> PendingIntercept {
+        PendingIntercept {
+            id: 7,
+            phase: InterceptPhase::Request,
+            method: "GET".to_string(),
+            scheme: "https".to_string(),
+            host: "app.lab.test:443".to_string(),
+            path: "/a".to_string(),
+            status_code: None,
+            headers,
+            body_b64: String::new(),
+            body_text: Some(String::new()),
         }
+    }
+
+    fn modify(path: &str, headers: HeaderList) -> InterceptResolution {
+        InterceptResolution::Modify {
+            method: None,
+            path: Some(path.to_string()),
+            status_code: None,
+            headers,
+            body_b64: None,
+            intercept_response: false,
+        }
+    }
+
+    #[test]
+    fn request_edits_keep_the_held_target() {
+        let mut orig = HeaderList::new();
+        orig.push("Host", "app.lab.test");
+        let snap = held_request(orig.clone());
+
+        // Absolute form naming the held target becomes origin form.
+        let mut same = modify("HTTPS://app.lab.test/b?x=1", orig.clone());
+        assert_eq!(check_request_target(&snap, &mut same), Ok(()));
+        assert!(
+            matches!(&same, InterceptResolution::Modify { path: Some(p), .. } if p == "/b?x=1")
+        );
+
+        // Another host, port or scheme is refused.
+        for target in [
+            "https://evil.test/b",
+            "https://app.lab.test:8443/b",
+            "http://app.lab.test/b",
+        ] {
+            let mut other = modify(target, orig.clone());
+            assert!(
+                matches!(
+                    check_request_target(&snap, &mut other),
+                    Err(InterceptResolveError::TargetChanged { .. })
+                ),
+                "{target}"
+            );
+        }
+
+        // A Host header naming the same authority (explicit default port) passes; another fails.
+        let mut explicit = HeaderList::new();
+        explicit.push("Host", "APP.lab.test:443");
+        assert_eq!(
+            check_request_target(&snap, &mut modify("/b", explicit)),
+            Ok(())
+        );
+        let mut moved = HeaderList::new();
+        moved.push("Host", "evil.test");
+        assert!(check_request_target(&snap, &mut modify("/b", moved)).is_err());
+
+        // Keeping the held Host line but adding another one is refused, whatever it names.
+        for extra in ["evil.test", "app.lab.test"] {
+            let mut doubled = orig.clone();
+            doubled.push("Host", extra);
+            let err = check_request_target(&snap, &mut modify("/b", doubled));
+            assert!(
+                matches!(&err, Err(InterceptResolveError::TargetChanged { edited, .. })
+                    if edited.contains("Host: app.lab.test") && edited.contains(&format!("Host: {extra}"))),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A rule change between `will_hold` and the queue insert must not leave a message held that
+    /// the new rules pass: `maybe_pause` re-checks under the rules lock before inserting.
+    #[test]
+    fn a_rule_change_during_pause_is_never_missed() -> Result<(), Box<dyn std::error::Error>> {
+        let ctrl = InterceptController::new(EventBus::new());
+        ctrl.set_enabled(true);
+        let pending_lock = lock(&ctrl.pending);
+
+        // The pause passes `will_hold` with no rules, then waits for the queue.
+        let pauser = {
+            let ctrl = ctrl.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?;
+                Ok::<_, std::io::Error>(rt.block_on(async {
+                    ctrl.maybe_pause(
+                        InterceptPhase::Request,
+                        &exchange("/a"),
+                        None,
+                        &HeaderList::new(),
+                        b"",
+                    )
+                    .await
+                }))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        // Meanwhile the operator adds a rule that passes everything.
+        let setter = {
+            let ctrl = ctrl.clone();
+            std::thread::spawn(move || {
+                ctrl.set_rules(vec![rule(InterceptRuleAction::Exclude)])
+                    .map_err(|e| e.to_string())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        drop(pending_lock);
+
+        setter.join().map_err(|_| "setter panicked")??;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !ctrl.list_pending().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stuck = ctrl.list_pending().len();
+        ctrl.forward_all();
+        let outcome = pauser.join().map_err(|_| "pauser panicked")??;
+        assert_eq!(
+            stuck, 0,
+            "the new rules pass the message; it must not stay held"
+        );
+        // Either the re-check passed it, or the rule sweep forwarded it.
+        assert!(matches!(
+            outcome,
+            None | Some(InterceptResolution::Forward { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn request_was_intercepted_condition_matches_responses_only() -> Result<(), InterceptRuleError>
+    {
+        let mut r = rule(InterceptRuleAction::Include);
+        r.applies_to = InterceptRuleScope::Response;
+        r.request_intercepted = Some(true);
+        let set = rule_set(&[r])?;
+        let mut ex = exchange("/a");
+        assert!(!should_hold(
+            &set,
+            InterceptPhase::Response,
+            &ex,
+            Some((200, None))
+        ));
+        ex.request_intercepted = true;
+        assert!(should_hold(
+            &set,
+            InterceptPhase::Response,
+            &ex,
+            Some((200, None))
+        ));
+        assert!(should_hold(&set, InterceptPhase::Request, &ex, None));
+        Ok(())
+    }
+
+    #[test]
+    fn in_scope_only_passes_out_of_scope_before_rules_and_requested_responses_always_hold()
+    -> Result<(), InterceptRuleError> {
+        let mut set = rule_set(&[rule(InterceptRuleAction::Include)])?;
+        set.in_scope_only = true;
+        let mut ex = exchange("/a");
+        ex.in_scope = false;
+        assert!(!should_hold(&set, InterceptPhase::Request, &ex, None));
+        ex.intercept_response = true;
+        assert!(should_hold(
+            &set,
+            InterceptPhase::Response,
+            &ex,
+            Some((200, None))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn default_rules_pass_static_files() -> Result<(), InterceptRuleError> {
+        let set = rule_set(&default_intercept_rules())?;
+        for path in ["/main.js", "/a/b.WOFF2?v=1", "/logo.png", "/app.css.map"] {
+            assert!(
+                !should_hold(&set, InterceptPhase::Request, &exchange(path), None),
+                "{path}"
+            );
+        }
+        assert!(should_hold(
+            &set,
+            InterceptPhase::Request,
+            &exchange("/api/login"),
+            None
+        ));
+        Ok(())
     }
 
     #[test]
@@ -887,7 +1360,7 @@ mod tests {
         let mut r = rule(InterceptRuleAction::Include);
         r.status_codes = Some("302, 5xx, 400-403".to_string());
         r.content_type_regex = Some("json".to_string());
-        let rules = compile_rules(&[r])?;
+        let rules = rule_set(&[r])?;
         let ex = exchange("/a");
         let json = Some("Application/JSON");
         assert!(should_hold(
@@ -926,7 +1399,7 @@ mod tests {
         let mut params_only = rule(InterceptRuleAction::Include);
         params_only.has_params = Some(true);
         params_only.only_in_scope = true;
-        let rules = compile_rules(&[assets, params_only])?;
+        let rules = rule_set(&[assets, params_only])?;
 
         let mut ex = exchange("/img/logo.png?v=2");
         ex.has_params = true;
@@ -998,12 +1471,13 @@ mod tests {
             ),
         )
         .await?;
-        assert_eq!(third, InterceptResolution::Forward);
+        assert_eq!(third, None);
+        assert_eq!(ctrl.queue_full_forwarded(), 1);
         assert_eq!(ctrl.list_pending().len(), 2);
 
         // Both paused requests auto-forward cleanly when pause_timeout elapses
-        assert_eq!(t1.await?, InterceptResolution::Forward);
-        assert_eq!(t2.await?, InterceptResolution::Forward);
+        assert_eq!(t1.await?, Some(InterceptResolution::FORWARD));
+        assert_eq!(t2.await?, Some(InterceptResolution::FORWARD));
         assert!(ctrl.list_pending().is_empty());
         let reasons: Vec<_> = ctrl
             .history()
@@ -1042,7 +1516,7 @@ mod tests {
 
             for h in handles {
                 let res = tokio::time::timeout(Duration::from_millis(250), h).await??;
-                assert_eq!(res, InterceptResolution::Forward);
+                assert!(res.is_none_or(|r| r == InterceptResolution::FORWARD));
             }
             assert!(ctrl.list_pending().is_empty());
         }

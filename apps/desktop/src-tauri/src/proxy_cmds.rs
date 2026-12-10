@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use penta_core::{Actor, EventKind};
 use penta_proxy::{
-    CA_CERT_FILE, CaCertFormat, HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy,
-    UpstreamProxyKind, UpstreamRule, WorkspaceCa,
+    CA_CERT_FILE, CA_DOWNLOAD_URL, CaCertFormat, HostPattern, ListenerRouting, UpstreamHop,
+    UpstreamProxy, UpstreamProxyKind, UpstreamRule, WorkspaceCa,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,9 @@ pub(crate) struct ListenerSettings {
     port: u16,
     tls_passthrough: Vec<String>,
     upstream_rules: Vec<UpstreamRuleSetting>,
+    /// Refuse upstream certificates that fail verification. Off by default: such targets are
+    /// reached anyway and the History item records why the certificate was not trusted.
+    verify_upstream_tls: bool,
 }
 
 impl Default for ListenerSettings {
@@ -62,6 +65,7 @@ impl Default for ListenerSettings {
             port: DEFAULT_PORT,
             tls_passthrough: Vec::new(),
             upstream_rules: Vec::new(),
+            verify_upstream_tls: false,
         }
     }
 }
@@ -222,6 +226,18 @@ pub(crate) fn listener_routing(
     build_routing(settings, &load_passwords(workspace_dir)?)
 }
 
+/// The routing the listener uses (or would use) now: saved rules and passwords. Repeater sends
+/// go through it whether or not the proxy is running.
+pub(crate) fn current_routing(state: &DesktopState) -> Result<ListenerRouting, String> {
+    listener_routing(&state.workspace_dir, &load_listener_settings(state)?)
+}
+
+/// Make every tool use the saved upstream certificate policy; called once at startup.
+pub(crate) fn apply_upstream_tls_setting(state: &DesktopState) {
+    let strict = load_listener_settings(state).is_ok_and(|s| s.verify_upstream_tls);
+    penta_proxy::set_verify_upstream_tls(strict);
+}
+
 /// Trim, drop blank entries and check the bind address. Binding beyond loopback lets other
 /// machines use the proxy, so it needs `confirm_all_interfaces`.
 fn normalize_settings(
@@ -326,6 +342,7 @@ pub(crate) async fn save_proxy_listener_settings(
     if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
         proxy.update_routing(routing);
     }
+    penta_proxy::set_verify_upstream_tls(settings.verify_upstream_tls);
     state.bus.publish(
         Actor::Operator,
         EventKind::AssetUpdated,
@@ -353,6 +370,8 @@ pub(crate) struct ProxyCaPayload {
     path: String,
     /// SHA-256 of the DER certificate, colon-separated hex.
     fingerprint_sha256: String,
+    /// Page served by the proxy itself that downloads the certificate.
+    download_url: &'static str,
 }
 
 fn ca_payload(dir: &Path, ca: &WorkspaceCa) -> ProxyCaPayload {
@@ -360,6 +379,7 @@ fn ca_payload(dir: &Path, ca: &WorkspaceCa) -> ProxyCaPayload {
         pem: ca.ca_cert_pem().to_string(),
         path: dir.join(CA_CERT_FILE).display().to_string(),
         fingerprint_sha256: ca.fingerprint_sha256(),
+        download_url: CA_DOWNLOAD_URL,
     }
 }
 
@@ -405,6 +425,34 @@ pub(crate) fn export_proxy_ca(
     ca.export_certificate(&target, format)
         .map_err(|e| e.to_string())?;
     Ok(target.display().to_string())
+}
+
+/// Show the CA certificate file in Finder (Explorer, or the file manager on Linux).
+#[tauri::command]
+pub(crate) fn reveal_proxy_ca(state: tauri::State<'_, Arc<DesktopState>>) -> Result<(), String> {
+    let dir = proxy_ca_dir(&state.workspace_dir);
+    WorkspaceCa::load_or_generate(&dir, CA_NAME).map_err(|e| e.to_string())?;
+    let file = dir.join(CA_CERT_FILE);
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(&file);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(format!("/select,{}", file.display()));
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&dir);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("could not show {}: {e}", file.display()))
 }
 
 #[derive(Debug, Serialize)]

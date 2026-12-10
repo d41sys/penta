@@ -99,11 +99,9 @@ async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
 
         running.update_scope(revoked);
         let pending = running.intercept.list_pending();
-        assert!(
-            running
-                .intercept
-                .resolve(pending[0].id, InterceptResolution::Forward)
-        );
+        running
+            .intercept
+            .resolve(pending[0].id, InterceptResolution::FORWARD)?;
         assert!(pending_request.await??.starts_with("HTTP/1.1 403"));
 
         running.intercept.set_enabled(false);

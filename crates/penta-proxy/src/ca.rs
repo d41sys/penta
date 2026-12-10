@@ -27,6 +27,23 @@ const LEAF_CERT_VALIDITY_SECS: u64 = 390 * 86_400;
 /// CA certificate file written by [`WorkspaceCa::load_or_generate`]; import it to trust the proxy.
 pub const CA_CERT_FILE: &str = "penta-proxy-ca.pem";
 const CA_KEY_FILE: &str = "penta-proxy-ca.key.pem";
+/// Host the proxy answers itself, without contacting any upstream or recording traffic:
+/// `http://penta/` links to the CA certificate, `http://penta/cert` downloads it.
+pub const CA_DOWNLOAD_HOST: &str = "penta";
+/// Address of the CA download page for clients using the proxy.
+pub const CA_DOWNLOAD_URL: &str = "http://penta/";
+const CA_DOWNLOAD_FILENAME: &str = "penta-ca.der";
+const CA_DOWNLOAD_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Penta CA certificate</title></head><body><h1>Penta proxy</h1><p><a href=\"/cert\">Download the CA certificate</a> (penta-ca.der) and trust it to inspect HTTPS through this proxy.</p></body></html>";
+
+/// Response for a request to [`CA_DOWNLOAD_HOST`]; see [`WorkspaceCa::download`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaDownload {
+    pub status: u16,
+    pub content_type: &'static str,
+    /// `Content-Disposition` value when the body is a file download.
+    pub disposition: Option<String>,
+    pub body: Vec<u8>,
+}
 
 /// Encoding for [`WorkspaceCa::export_certificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +249,35 @@ impl WorkspaceCa {
             CaCertFormat::Der => fs::write(path, self.ca_der.as_ref())?,
         }
         Ok(())
+    }
+
+    /// The download page (`/`) or the DER certificate (`/cert`) for a request to
+    /// [`CA_DOWNLOAD_HOST`]; any other path is 404. The query string is ignored.
+    #[must_use]
+    pub fn download(&self, path_and_query: &str) -> CaDownload {
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(p, _)| p);
+        match path {
+            "" | "/" => CaDownload {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                disposition: None,
+                body: CA_DOWNLOAD_PAGE.as_bytes().to_vec(),
+            },
+            "/cert" => CaDownload {
+                status: 200,
+                content_type: "application/x-x509-ca-cert",
+                disposition: Some(format!("attachment; filename=\"{CA_DOWNLOAD_FILENAME}\"")),
+                body: self.ca_der.to_vec(),
+            },
+            _ => CaDownload {
+                status: 404,
+                content_type: "text/plain; charset=utf-8",
+                disposition: None,
+                body: b"Not found. The Penta CA certificate is at http://penta/cert".to_vec(),
+            },
+        }
     }
 
     /// Return a cached or freshly minted `rustls::ServerConfig` for `host` signed by the workspace CA.

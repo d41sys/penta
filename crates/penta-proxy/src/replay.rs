@@ -25,6 +25,7 @@ use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
+use crate::routing::{ListenerRouting, UpstreamProxy};
 use crate::suite::{HttpExchange, ToolSource};
 
 #[derive(Debug, Error)]
@@ -109,8 +110,12 @@ pub struct ReplayOptions<'a> {
     pub pipeline: Option<&'a ProxyPipelineControls>,
     pub tool_source: ToolSource,
     /// Offer HTTP/2 (ALPN `h2` over TLS, prior knowledge over cleartext); HTTPS servers
-    /// without HTTP/2 are answered over HTTP/1.1. Ignored through an upstream proxy.
+    /// without HTTP/2 are answered over HTTP/1.1. Not offered when plain HTTP is forwarded in
+    /// absolute form through an HTTP upstream proxy.
     pub http2: bool,
+    /// The listener's upstream proxy rules; a matching destination is dialed through its proxy
+    /// (HTTP CONNECT or SOCKS5) instead of directly.
+    pub routing: Option<&'a ListenerRouting>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -123,6 +128,7 @@ impl Default for ReplayOptions<'_> {
             pipeline: None,
             tool_source: ToolSource::Repeater,
             http2: false,
+            routing: None,
         }
     }
 }
@@ -161,6 +167,7 @@ pub async fn replay_with_pipeline(
             pipeline: Some(pipeline),
             tool_source: ToolSource::Repeater,
             http2: false,
+            routing: None,
         },
     )
     .await
@@ -194,6 +201,7 @@ pub async fn replay_request_with_vault(
             pipeline: None,
             tool_source: ToolSource::Repeater,
             http2: false,
+            routing: None,
         },
     )
     .await
@@ -380,12 +388,17 @@ pub(crate) async fn replay_once(
         pipeline.pace_egress(&host_port).await;
     }
 
-    let upstream_proxy = if let Some(pipeline) = options.pipeline {
-        pipeline
+    // The listener's rules come first, as in the proxy; the legacy pool applies otherwise.
+    let routed = options
+        .routing
+        .and_then(|routing| routing.upstream_for(&host, port))
+        .cloned();
+    let pooled = match options.pipeline {
+        Some(pipeline) if routed.is_none() => pipeline
             .select_upstream_proxy()
             .map_err(ReplayError::Transport)?
-    } else {
-        None
+            .map(|entry| (pipeline, entry)),
+        _ => None,
     };
 
     egress::validate_request_target_path(&path_and_query)
@@ -393,63 +406,63 @@ pub(crate) async fn replay_once(
 
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+    let https = scheme == "https";
     let started = Instant::now();
-    let (tcp, wire_uri, proxy_auth_hdr) = if let Some(ref proxy_entry) = upstream_proxy {
-        if proxy_entry.scheme() != "http" || scheme == "https" {
-            return Err(ReplayError::Transport(format!(
-                "upstream proxy '{}' scheme '{}' is unsupported for this HTTP/1 flow",
-                proxy_entry.masked_display(),
-                proxy_entry.scheme()
-            )));
-        }
-        let Some(pipeline) = options.pipeline else {
-            return Err(ReplayError::Transport(
-                "missing pipeline controls for upstream proxy pinning".to_string(),
-            ));
-        };
+    let (tcp, via) = if let Some(proxy) = routed {
+        let tcp = proxy
+            .dial(&host, port, https)
+            .await
+            .map_err(|e| ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}")))?;
+        (tcp, Some(proxy))
+    } else if let Some((pipeline, entry)) = &pooled {
+        let proxy = UpstreamProxy::from_url(entry.url()).map_err(|e| {
+            ReplayError::Transport(format!("upstream proxy '{}': {e}", entry.masked_display()))
+        })?;
         let pinned_proxy_addr = pipeline
-            .resolve_and_pin_upstream_proxy(&resolver, policy, proxy_entry)
+            .resolve_and_pin_upstream_proxy(&resolver, policy, entry)
             .await
             .map_err(ReplayError::PolicyDenied)?;
-        let tcp = match tokio::time::timeout(
+        let connected = match tokio::time::timeout(
             REPLAY_CONNECT_TIMEOUT,
             TcpStream::connect(pinned_proxy_addr),
         )
         .await
         {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                if let Some(pipeline) = options.pipeline
-                    && let Some(ref sel) = pipeline.upstream_proxies
-                {
-                    sel.mark_healthy(proxy_entry.id(), false);
-                }
-                return Err(ReplayError::Transport(format!(
-                    "upstream proxy connect failed: {e}"
-                )));
-            }
-            Err(_) => {
-                if let Some(pipeline) = options.pipeline
-                    && let Some(ref sel) = pipeline.upstream_proxies
-                {
-                    sel.mark_healthy(proxy_entry.id(), false);
-                }
-                return Err(ReplayError::Transport(
-                    "upstream proxy connect timed out".to_string(),
-                ));
-            }
+            Ok(Ok(tcp)) => proxy.dial_on(tcp, &host, port, https).await,
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )),
         };
-        (
-            tcp,
-            format!("http://{host_port}{path_and_query}"),
-            proxy_entry.proxy_authorization_header(),
-        )
+        let tcp = connected.map_err(|e| {
+            if let Some(sel) = &pipeline.upstream_proxies {
+                sel.mark_healthy(entry.id(), false);
+            }
+            ReplayError::Transport(format!(
+                "upstream proxy '{}' failed: {e}",
+                entry.masked_display()
+            ))
+        })?;
+        (tcp, Some(proxy))
     } else {
         let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
             .await
             .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
-        (tcp, path_and_query.clone(), None)
+        (tcp, None)
+    };
+    // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
+    // everything else runs over a tunnel to the destination.
+    let absolute_form = via
+        .as_ref()
+        .is_some_and(|proxy| proxy.forwards_absolute_form(https));
+    let (wire_uri, proxy_auth_hdr) = match &via {
+        Some(proxy) if absolute_form => (
+            format!("http://{host_port}{path_and_query}"),
+            proxy.proxy_authorization(),
+        ),
+        _ => (path_and_query.clone(), None),
     };
 
     let build_request = |h2: bool| {
@@ -481,13 +494,25 @@ pub(crate) async fn replay_once(
             .body(Full::new(Bytes::from(wire_body.to_vec())))
             .map_err(|e| ReplayError::Transport(e.to_string()))
     };
-    let offer_h2 = options.http2 && upstream_proxy.is_none();
+    let offer_h2 = options.http2 && !absolute_form;
 
+    let mut upstream_cert_error = None;
     let (upstream_resp, http_version) = if scheme == "https" {
         let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
-        let tls = connect_upstream_tls_alpn(tcp, &host, alpn)
+        let connected = connect_upstream_tls_alpn(tcp, &host, alpn)
             .await
             .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+        upstream_cert_error = connected.cert_error;
+        crate::upstream_tls::guard_secrets_on_unverified_tls(
+            upstream_cert_error.as_deref(),
+            injected
+                .as_ref()
+                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
+            &host_port,
+            options.bus,
+        )
+        .map_err(ReplayError::PolicyDenied)?;
+        let tls = connected.stream;
         if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
             (
                 send_h2(tls, build_request(true)?).await?,
@@ -630,6 +655,9 @@ pub(crate) async fn replay_once(
             Some(duration_ms),
         )
         .map_err(|e| ReplayError::Store(e.to_string()))?;
+    if let Some(err) = upstream_cert_error.as_deref() {
+        crate::note_unverified_tls(store, traffic_id, err);
+    }
 
     let req_origin = working_headers.get("origin");
     let passive_ctx = crate::passive::PassiveScanContext {
@@ -801,14 +829,28 @@ pub struct RedirectChain {
     pub error: Option<String>,
 }
 
-/// Replay `req`, then follow redirects according to `mode`, following at most `max_hops`
-/// redirects (clamped to [`MAX_REDIRECT_HOPS`]). Each hop goes through [`replay_with_options`],
-/// so scope policy, DNS pinning and traffic recording apply to every hop.
+/// What the first request of [`replay_following_redirects`] puts on the wire.
+#[derive(Debug, Clone, Copy)]
+pub enum ReplayInput<'a> {
+    /// Sent through [`replay_with_options`]: framing headers are computed from the body, and
+    /// session rules and pipeline hooks apply.
+    Framed(&'a ReplayRequest),
+    /// `raw` is written unchanged to the origin of `url` over HTTP/1.x: request line (version
+    /// included), header lines as typed (names, case, order, repeats, `Content-Length` and
+    /// `Transfer-Encoding`) and body. Scope and DNS pinning still apply; session rules and
+    /// pipeline hooks do not.
+    Verbatim { url: &'a str, raw: &'a [u8] },
+}
+
+/// Send `input`, then follow redirects according to `mode`, following at most `max_hops`
+/// redirects (clamped to [`MAX_REDIRECT_HOPS`]). Each redirect goes through
+/// [`replay_with_options`], so scope policy, DNS pinning and traffic recording apply to every
+/// hop. Cookies a response sets are sent on to the next hop when it stays on the same host.
 ///
 /// A failure on the first request is returned as an error; a failure on a later hop ends the
 /// chain with [`RedirectStop::Failed`] so the hops already sent stay visible.
 pub async fn replay_following_redirects(
-    req: &ReplayRequest,
+    input: ReplayInput<'_>,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
@@ -816,20 +858,17 @@ pub async fn replay_following_redirects(
     max_hops: usize,
 ) -> Result<RedirectChain, ReplayError> {
     let max_hops = max_hops.min(MAX_REDIRECT_HOPS);
-    let mut current = req.clone();
+    let (mut current, mut response) = match input {
+        ReplayInput::Framed(req) => (
+            req.clone(),
+            replay_with_options(req, policy, store, options.clone()).await?,
+        ),
+        ReplayInput::Verbatim { url, raw } => {
+            crate::raw_http::send_verbatim(url, raw, policy, store, &options).await?
+        }
+    };
     let mut hops: Vec<RedirectHop> = Vec::new();
     loop {
-        let response = match replay_with_options(&current, policy, store, options.clone()).await {
-            Ok(response) => response,
-            Err(err) if hops.is_empty() => return Err(err),
-            Err(err) => {
-                return Ok(RedirectChain {
-                    hops,
-                    stop: RedirectStop::Failed,
-                    error: Some(err.to_string()),
-                });
-            }
-        };
         let location = redirect_location(&response).map(str::to_string);
         let status = response.status_code;
         hops.push(RedirectHop {
@@ -846,9 +885,24 @@ pub async fn replay_following_redirects(
                     RedirectStop::CrossHost
                 }
                 Some(_) if hops.len() > max_hops => RedirectStop::HopLimit,
-                Some((next, _)) => {
+                Some((mut next, same_host)) => {
+                    if same_host && let Some(last) = hops.last() {
+                        carry_set_cookies(&mut next.headers, &last.response.headers);
+                    }
                     current = next;
-                    continue;
+                    match replay_with_options(&current, policy, store, options.clone()).await {
+                        Ok(next_response) => {
+                            response = next_response;
+                            continue;
+                        }
+                        Err(err) => {
+                            return Ok(RedirectChain {
+                                hops,
+                                stop: RedirectStop::Failed,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
                 }
             },
         };
@@ -858,6 +912,38 @@ pub async fn replay_following_redirects(
             error: None,
         });
     }
+}
+
+/// Merge the `name=value` of every `Set-Cookie` in `response` into one `Cookie` header of
+/// `headers`; a cookie set again replaces the earlier value, new names are appended.
+fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList) {
+    let set: Vec<(&str, &str)> = response
+        .get_all("set-cookie")
+        .filter_map(|line| line.split(';').next()?.split_once('='))
+        .map(|(name, value)| (name.trim(), value.trim()))
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    if set.is_empty() {
+        return;
+    }
+    let mut jar: Vec<(String, String)> = headers
+        .get_all("cookie")
+        .flat_map(|line| line.split(';'))
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    for (name, value) in set {
+        match jar.iter_mut().find(|(known, _)| known == name) {
+            Some(slot) => value.clone_into(&mut slot.1),
+            None => jar.push((name.to_string(), value.to_string())),
+        }
+    }
+    let cookie = jar
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    headers.set("Cookie", cookie);
 }
 
 fn redirect_location(response: &ReplayResponse) -> Option<&str> {
@@ -873,7 +959,9 @@ fn redirect_location(response: &ReplayResponse) -> Option<&str> {
 
 /// Build the request for the next hop and report whether it keeps the hostname.
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
-/// `Host` is dropped so it follows the new URL; credentials are dropped when the host changes.
+/// `Host` is dropped so it follows the new URL; credentials are dropped when the host changes;
+/// `Content-Length` and `Transfer-Encoding` are recomputed (a verbatim first send may carry
+/// them as typed).
 fn next_redirect_request(
     current: &ReplayRequest,
     status: u16,
@@ -894,15 +982,15 @@ fn next_redirect_request(
     let mut headers = current.headers.clone();
     headers.retain(|name, _| {
         let name = name.to_ascii_lowercase();
-        let framing = matches!(
-            name.as_str(),
-            "content-length" | "content-type" | "transfer-encoding"
-        );
+        let framing = matches!(name.as_str(), "content-length" | "transfer-encoding");
         let credential = matches!(
             name.as_str(),
             "authorization" | "cookie" | "proxy-authorization"
         );
-        name != "host" && !(to_get && framing) && !(credential && !same_host)
+        name != "host"
+            && !framing
+            && !(to_get && name == "content-type")
+            && !(credential && !same_host)
     });
     let mut next_url = next;
     next_url.set_fragment(None);
@@ -1104,7 +1192,7 @@ mod redirect_tests {
             body: Vec::new(),
         };
         let chain = replay_following_redirects(
-            &req,
+            ReplayInput::Framed(&req),
             &policy,
             &store,
             ReplayOptions::default(),

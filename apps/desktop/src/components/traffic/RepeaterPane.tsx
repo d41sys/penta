@@ -8,8 +8,9 @@ import {
   useState,
 } from "react";
 import type { LoaderStyle, UiLocale } from "../../lib/appearance";
+import { bytesToBase64 } from "../../lib/bytes";
 import { tr } from "../../lib/i18n";
-import { invokeNative } from "../../lib/ipc";
+import { findTraffic, invokeNative, isTauriRuntime } from "../../lib/ipc";
 import { type MessageSelection, trafficMessage } from "../../lib/messageActions";
 import {
   bodyTextUnedited,
@@ -20,21 +21,32 @@ import {
   parseRawRequest,
   setHeader,
   toWireRequest,
+  type WireRequest,
 } from "../../lib/rawHttp";
 import {
   canStepHistory,
   contentLengthMismatch,
   currentSnapshot,
+  deserializeRepeaterTabs,
+  draftFromRequest,
   EMPTY_HISTORY,
   isHtmlResponse,
   jumpHistory,
+  legacyRepeaterTabs,
   pushHistory,
   type RedirectMode,
   type RedirectStop,
+  type RepeaterDraft,
   type RepeaterHistory,
   type RepeaterSnapshot,
+  restoreHop,
+  type SavedRepeaterTabs,
   sandboxedHtmlDocument,
+  serializeRepeaterTabs,
   syncContentLength,
+  targetOrigin,
+  verbatimRequestBytes,
+  verbatimUrl,
 } from "../../lib/repeater";
 import {
   clampRaceCount,
@@ -93,25 +105,7 @@ interface RepeaterPaneProps {
   onRefreshTraffic: () => void;
   locale?: UiLocale;
 }
-
 type RepeaterResMode = InspectorMode | "render" | "diff";
-
-/** Exact bytes of a body seeded from another tool, sent while the editor still shows `text`. */
-interface HeldBody {
-  text: string;
-  b64: string;
-}
-
-interface RepeaterDraft {
-  id: string;
-  name: string;
-  target: string;
-  raw: string;
-  heldBody?: HeldBody;
-  redirectMode: RedirectMode;
-  autoContentLength: boolean;
-  http2: boolean;
-}
 
 interface RepeaterTabItem extends RepeaterDraft {
   history: RepeaterHistory;
@@ -141,19 +135,10 @@ interface RepeaterSendResultItem {
   error: string | null;
 }
 
-const REPEATER_STORAGE_KEY = "penta-repeater-tabs-v1";
-/** Held exact bodies above this much base64 are not persisted; local storage holds a few MB. */
-const HELD_BODY_STORAGE_CAP = 256 * 1024;
-
-/** The held body worth persisting: small enough, and still what the editor's body says. */
-function persistedHeldBody(raw: string, held: HeldBody | undefined): HeldBody | undefined {
-  if (!held || held.b64.length > HELD_BODY_STORAGE_CAP) return undefined;
-  try {
-    return bodyTextUnedited(parseRawRequest(raw).body, held.text) ? held : undefined;
-  } catch {
-    return undefined;
-  }
-}
+/** Browser-wide key the tabs lived under before they moved into the workspace. */
+const LEGACY_REPEATER_STORAGE_KEY = "penta-repeater-tabs-v1";
+/** Quiet time before an edit is saved to the workspace. */
+const SAVE_DELAY_MS = 400;
 
 const REDIRECT_OPTIONS: { value: RedirectMode; label: string }[] = [
   { value: "never", label: "Redirects: never" },
@@ -168,34 +153,10 @@ const STOP_NOTES: Partial<Record<RedirectStop, string>> = {
 };
 
 const HTTP2_TITLE =
-  "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Ignored when an upstream proxy is set.";
+  "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Not used for plain http through an HTTP upstream proxy, or with Auto Content-Length off (exact bytes go over HTTP/1).";
 
-function draftFromRequest({ method, url, headers, body, bodyB64 }: RepeaterRequest) {
-  const parts = /^(https?:\/\/([^/?#]+))([^#]*)/i.exec(url);
-  const path = parts?.[3] ?? "";
-  return {
-    target: parts?.[1] ?? url,
-    raw: buildRawRequest({
-      method,
-      path: path.startsWith("/") ? path : `/${path}`,
-      hostPort: parts?.[2] ?? "",
-      headers,
-      body,
-    }),
-    heldBody: bodyB64 === undefined ? undefined : { text: body, b64: bodyB64 },
-  };
-}
-
-function isHeldBody(value: unknown): value is HeldBody {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "text" in value &&
-    "b64" in value &&
-    typeof value.text === "string" &&
-    typeof value.b64 === "string"
-  );
-}
+const AUTO_LENGTH_TITLE =
+  "On: Content-Length follows the body as you edit, and framing headers are recomputed on send. Off: the request is sent byte for byte as typed (request line, header case and order, duplicate or conflicting Content-Length and Transfer-Encoding), with CRLF line breaks.";
 
 function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem {
   const target = /^(https?:\/\/[^/?#]+)/i.exec(defaultTargetUrl)?.[1] ?? defaultTargetUrl;
@@ -213,76 +174,43 @@ function createRepeaterTab(n: number, defaultTargetUrl: string): RepeaterTabItem
   };
 }
 
-function loadRepeaterTabs(): RepeaterTabItem[] {
-  if (typeof window === "undefined") {
-    return [];
+/**
+ * This workspace's saved tabs; null when it has none. The first time a workspace has none,
+ * the tabs of the old browser-wide key move into it and the key is deleted.
+ */
+async function loadWorkspaceTabs(): Promise<SavedRepeaterTabs | null> {
+  if (!isTauriRuntime()) {
+    return null;
   }
-  try {
-    const stored = window.localStorage.getItem(REPEATER_STORAGE_KEY);
-    const rows: unknown = stored ? JSON.parse(stored) : null;
-    if (!Array.isArray(rows)) {
-      return [];
-    }
-    return rows.flatMap((row: unknown) => {
-      if (
-        !row ||
-        typeof row !== "object" ||
-        !("id" in row) ||
-        !("name" in row) ||
-        typeof row.id !== "string" ||
-        typeof row.name !== "string"
-      ) {
-        return [];
-      }
-      let draft: Pick<RepeaterDraft, "target" | "raw" | "heldBody">;
-      if (
-        "target" in row &&
-        "raw" in row &&
-        typeof row.target === "string" &&
-        typeof row.raw === "string"
-      ) {
-        const heldBody = "heldBody" in row && isHeldBody(row.heldBody) ? row.heldBody : undefined;
-        draft = { target: row.target, raw: row.raw, heldBody };
-      } else if (
-        "url" in row &&
-        "method" in row &&
-        typeof row.url === "string" &&
-        typeof row.method === "string"
-      ) {
-        const auth =
-          "authHeader" in row && typeof row.authHeader === "string" ? row.authHeader.trim() : "";
-        draft = draftFromRequest({
-          method: row.method,
-          url: row.url,
-          headers: auth ? [["Authorization", auth]] : [],
-          body: "body" in row && typeof row.body === "string" ? row.body : "",
-        });
-      } else {
-        return [];
-      }
-      const redirectMode =
-        REDIRECT_OPTIONS.find((o) => "redirectMode" in row && o.value === row.redirectMode)
-          ?.value ?? "never";
-      const http2 = "http2" in row && row.http2 === true;
-      const autoContentLength = !("autoContentLength" in row) || row.autoContentLength !== false;
-      return [
-        {
-          id: row.id,
-          name: row.name,
-          ...draft,
-          redirectMode,
-          http2,
-          autoContentLength,
-          history: EMPTY_HISTORY,
-          hopIndex: null,
-          roleDiffResult: null,
-          raceReport: null,
-        },
-      ];
-    });
-  } catch {
-    return [];
+  const saved = await invokeNative<string | null>("load_repeater_tabs");
+  if (saved) {
+    return deserializeRepeaterTabs(saved);
   }
+  const legacy = window.localStorage.getItem(LEGACY_REPEATER_STORAGE_KEY);
+  if (legacy === null) {
+    return null;
+  }
+  const migrated = { tabs: legacyRepeaterTabs(legacy), activeTabId: null };
+  await invokeNative("save_repeater_tabs", { tabsJson: serializeRepeaterTabs(migrated) });
+  window.localStorage.removeItem(LEGACY_REPEATER_STORAGE_KEY);
+  return migrated;
+}
+
+/** Save `json` as this workspace's tabs and track it as the saved state. */
+function saveWorkspaceTabs(
+  json: string,
+  saved: { current: string | null },
+  unsaved: { current: string | null },
+  setNotice: (notice: TrafficNotice) => void,
+) {
+  saved.current = json;
+  if (unsaved.current === json) {
+    unsaved.current = null;
+  }
+  invokeNative("save_repeater_tabs", { tabsJson: json }).catch((err: unknown) => {
+    saved.current = null;
+    setNotice({ text: `Could not save the Repeater tabs: ${String(err)}`, tone: "warn" });
+  });
 }
 
 function hopPath(url: string): string {
@@ -315,15 +243,14 @@ export function RepeaterPane({
     setNotice({ text, tone });
   };
 
-  const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => {
-    const saved = loadRepeaterTabs();
-    return saved.length > 0 ? saved : [createRepeaterTab(1, defaultTargetUrl)];
-  });
-  const nextRepTabRef = useRef(0);
-  if (nextRepTabRef.current === 0) {
-    nextRepTabRef.current =
-      repTabs.reduce((max, tab) => Math.max(max, Number(tab.id.replace(/^rep-/, "")) || 0), 0) + 1;
-  }
+  const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => [
+    createRepeaterTab(1, defaultTargetUrl),
+  ]);
+  /** Saved tabs are seeded into and saved only once this workspace's tabs are in. */
+  const [loadState, setLoadState] = useState<"loading" | "loaded" | "failed">("loading");
+  const nextRepTabRef = useRef(2);
+  const savedTabsJsonRef = useRef<string | null>(null);
+  const unsavedTabsJsonRef = useRef<string | null>(null);
   const [selectedRepTabId, setActiveRepTabId] = useState<string>();
   const [repEditTab, setRepEditTab] = useState<"raw" | "session">("raw");
   const [repResMode, setRepResMode] = useState<RepeaterResMode>("pretty");
@@ -349,18 +276,24 @@ export function RepeaterPane({
   const shownHopIndex = Math.min(activeRep?.hopIndex ?? hops.length - 1, hops.length - 1);
   const hop = hops[shownHopIndex];
   const roleDiffResult = activeRep?.roleDiffResult ?? null;
-  const repResponse = hop
-    ? buildRawResponse({
-        statusCode: hop.statusCode,
-        headers: hop.headers,
-        body: hop.body,
-        httpVersion: hop.httpVersion,
-      })
-    : snapshot?.error
+  const repResponse = !hop
+    ? snapshot?.error
       ? `Request failed: ${snapshot.error}`
-      : "";
+      : ""
+    : hop.restored === "pending"
+      ? ""
+      : hop.restored === "missing"
+        ? `HTTP ${hop.statusCode}: this response is no longer in History (item #${hop.trafficId}).`
+        : buildRawResponse({
+            statusCode: hop.statusCode,
+            headers: hop.headers,
+            body: hop.body,
+            httpVersion: hop.httpVersion,
+          });
   const htmlResponse = hop ? isHtmlResponse(hop.headers) : false;
-  const lengthMismatch = activeRep?.autoContentLength ? null : contentLengthMismatch(repRaw);
+  const lengthMismatch = activeRep?.autoContentLength
+    ? null
+    : contentLengthMismatch(repRaw, activeRep?.heldBody);
   const chainNote = snapshot
     ? snapshot.stop === "failed" && hops.length > 0
       ? `Next redirect failed: ${snapshot.error ?? "unknown error"}`
@@ -380,15 +313,14 @@ export function RepeaterPane({
       if (url) {
         return { method, url, headers, body, bodyB64 };
       }
-      const origin = /^https?:\/\/[^/?#\\]+(?=\/?$)/i.exec(repTarget.trim())?.[0];
-      const target = origin ? parseHttpUrl(origin) : null;
-      if (!target || target.username || target.password) {
+      const origin = targetOrigin(repTarget);
+      if (!origin) {
         throw new Error("Enter a target origin like https://example.com:8443.");
       }
       if (!path.startsWith("/")) {
         throw new Error("Start the request path with /, or include a complete HTTP or HTTPS URL.");
       }
-      return { method, url: `${target.origin}${path}`, headers, body, bodyB64 };
+      return { method, url: `${origin}${path}`, headers, body, bodyB64 };
     } catch (err) {
       showNotice(err instanceof Error ? err.message : String(err), "danger");
       return null;
@@ -563,7 +495,48 @@ export function RepeaterPane({
   };
 
   useEffect(() => {
-    if (!repeaterSeed || consumedSeedRef.current === repeaterSeed) {
+    let active = true;
+    loadWorkspaceTabs()
+      .then((saved) => {
+        if (!active) {
+          return;
+        }
+        if (saved && saved.tabs.length > 0) {
+          setRepTabs(
+            saved.tabs.map((tab) => ({
+              ...tab,
+              hopIndex: null,
+              roleDiffResult: null,
+              raceReport: null,
+            })),
+          );
+          setActiveRepTabId(saved.activeTabId ?? undefined);
+          nextRepTabRef.current =
+            saved.tabs.reduce(
+              (max, tab) => Math.max(max, Number(tab.id.replace(/^rep-/, "")) || 0),
+              0,
+            ) + 1;
+          savedTabsJsonRef.current = serializeRepeaterTabs(saved);
+        }
+        setLoadState("loaded");
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          // Saving now would overwrite the tabs that failed to load.
+          setNotice({
+            text: `Could not load this workspace's Repeater tabs; edits here are not saved: ${String(err)}`,
+            tone: "warn",
+          });
+          setLoadState("failed");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loadState === "loading" || !repeaterSeed || consumedSeedRef.current === repeaterSeed) {
       return;
     }
     consumedSeedRef.current = repeaterSeed;
@@ -588,33 +561,72 @@ export function RepeaterPane({
   });
 
   useEffect(() => {
-    try {
-      const drafts = repTabs.map(
-        ({
-          id,
-          name,
-          target,
-          raw,
-          heldBody,
-          redirectMode,
-          http2,
-          autoContentLength,
-        }): RepeaterDraft => ({
-          id,
-          name,
-          target,
-          raw,
-          heldBody: persistedHeldBody(raw, heldBody),
-          redirectMode,
-          http2,
-          autoContentLength,
-        }),
-      );
-      window.localStorage.setItem(REPEATER_STORAGE_KEY, JSON.stringify(drafts));
-    } catch {
-      // Keep requests usable when local storage is unavailable or full.
+    if (loadState !== "loaded") {
+      return;
     }
-  }, [repTabs]);
+    const json = serializeRepeaterTabs({ tabs: repTabs, activeTabId: activeRepTabId || null });
+    if (json === savedTabsJsonRef.current) {
+      unsavedTabsJsonRef.current = null;
+      return;
+    }
+    unsavedTabsJsonRef.current = json;
+    const timer = window.setTimeout(() => {
+      saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, setNotice);
+    }, SAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [repTabs, activeRepTabId, loadState]);
+
+  // Leaving the pane saves an edit still waiting for its delay.
+  useEffect(
+    () => () => {
+      const json = unsavedTabsJsonRef.current;
+      if (json !== null) {
+        saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, setNotice);
+      }
+    },
+    [],
+  );
+
+  // Sends restored from the workspace keep only traffic ids; read the shown one back.
+  useEffect(() => {
+    if (!snapshot?.hops.some((h) => h.restored === "pending")) {
+      return;
+    }
+    const tabId = activeRepTabId;
+    const entry = snapshot;
+    let active = true;
+    void Promise.all(
+      entry.hops.map((h) =>
+        h.restored === "pending"
+          ? findTraffic(h.trafficId)
+              .catch(() => null)
+              .then((item) => restoreHop(h, item))
+          : h,
+      ),
+    ).then((restored) => {
+      if (!active) {
+        return;
+      }
+      setRepTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                history: {
+                  ...t.history,
+                  entries: t.history.entries.map((e) =>
+                    e === entry ? { ...e, hops: restored } : e,
+                  ),
+                },
+              }
+            : t,
+        ),
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [snapshot, activeRepTabId]);
 
   const repTabsRef = useRef<HTMLDivElement | null>(null);
   const repTabPillRef = useRef<HTMLSpanElement | null>(null);
@@ -672,11 +684,26 @@ export function RepeaterPane({
     if (repBusy || !activeRep) {
       return;
     }
-    const request = readRepeaterRequest();
-    if (!request) {
-      return;
+    let wire: WireRequest & { rawB64: string | null };
+    if (activeRep.autoContentLength) {
+      const request = readRepeaterRequest();
+      if (!request) {
+        return;
+      }
+      wire = { ...toWireRequest(request), rawB64: null };
+    } else {
+      // Byte for byte as typed; the native side reads method, headers and body from the bytes.
+      const url = verbatimUrl(repRaw, repTarget);
+      if (!url) {
+        showNotice(
+          "Enter a target origin like https://example.com:8443, or an absolute URL in the request line.",
+          "danger",
+        );
+        return;
+      }
+      const raw = verbatimRequestBytes(repRaw, activeRep.heldBody);
+      wire = { method: "", url, headers: [], bodyB64: "", rawB64: bytesToBase64(raw) };
     }
-    const wire = toWireRequest(request);
     const targetTabId = activeRep.id;
     const requestId = `${targetTabId}:${Date.now()}`;
     const sent = { sentAt: Date.now(), target: activeRep.target, raw: activeRep.raw };
@@ -1126,7 +1153,7 @@ export function RepeaterPane({
             type="button"
             className={`wb-btn ${activeRep?.autoContentLength ? "active" : ""}`}
             aria-pressed={activeRep?.autoContentLength ?? false}
-            title="Rewrite the Content-Length header as the body is edited"
+            title={AUTO_LENGTH_TITLE}
             onClick={() =>
               updateActiveRep(
                 activeRep?.autoContentLength
@@ -1647,7 +1674,11 @@ export function RepeaterPane({
               raw={repResponse || null}
               bodyB64={hop?.bodyB64}
               mode={shownResMode === "diff" || shownResMode === "render" ? "pretty" : shownResMode}
-              emptyText="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+              emptyText={
+                hop?.restored === "pending"
+                  ? "Reading this response back from History…"
+                  : "Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+              }
               locale={locale}
             />
           )}

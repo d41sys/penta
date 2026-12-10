@@ -10,6 +10,8 @@ import {
   moveRule,
   type QuickExclusion,
   ruleFromDraft,
+  STATIC_FILES_RULE_ID,
+  withStaticFilesRule,
 } from "../../lib/interceptRules";
 import { invokeNative } from "../../lib/ipc";
 import { buildTrafficUrl } from "../../lib/rawHttp";
@@ -29,8 +31,10 @@ const EMPTY_STATE: InterceptState = {
   proxy_running: false,
   requests_enabled: false,
   responses_enabled: false,
+  in_scope_only: true,
   rules: [],
   history: [],
+  queue_full_forwarded: 0,
 };
 
 /**
@@ -41,6 +45,7 @@ const EMPTY_STATE: InterceptState = {
 export interface InterceptSettings {
   state: InterceptState;
   setResponsesEnabled: (enabled: boolean) => Promise<void>;
+  setInScopeOnly: (enabled: boolean) => Promise<void>;
   saveRules: (rules: InterceptRule[]) => Promise<void>;
   quickExclude: (id: number, kind: QuickExclusion) => Promise<void>;
   resolveAll: (drop: boolean) => Promise<void>;
@@ -80,6 +85,8 @@ export function useInterceptSettings(
     state,
     setResponsesEnabled: (enabled: boolean) =>
       run(() => invokeNative("set_intercept_phase_enabled", { phase: "response", enabled })),
+    setInScopeOnly: (enabled: boolean) =>
+      run(() => invokeNative("set_intercept_in_scope_only", { enabled })),
     saveRules: (rules: InterceptRule[]) =>
       run(() => invokeNative("set_intercept_rules", { rules })),
     quickExclude: (id: number, kind: QuickExclusion) =>
@@ -191,6 +198,16 @@ function RuleForm({
             onChange={(e) => set("statusCodes", e.target.value)}
             placeholder="Status: 302, 4xx, 500-599"
           />
+          <ProSelect
+            ariaLabel="Request was intercepted"
+            value={draft.requestIntercepted}
+            options={[
+              { value: "any", label: "Request held: any" },
+              { value: "yes", label: "Request was intercepted" },
+              { value: "no", label: "Request was not intercepted" },
+            ]}
+            onChange={(v) => set("requestIntercepted", v)}
+          />
         </>
       )}
       <label className="wb-row-wrap" style={{ fontSize: "var(--text-xs)" }}>
@@ -251,6 +268,17 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
             >
               <CloseIcon size={13} />
               Cancel
+            </button>
+          )}
+          {!rules.some((r) => r.id === STATIC_FILES_RULE_ID) && (
+            <button
+              type="button"
+              className="wb-btn"
+              title="Put the default rule that passes images, fonts, scripts, styles and media back on top"
+              onClick={() => void settings.saveRules(withStaticFilesRule(rules))}
+            >
+              <AddIcon size={13} />
+              Restore static-files rule
             </button>
           )}
         </div>
@@ -352,12 +380,15 @@ const OUTCOME_LABEL: Record<InterceptDecision["outcome"], string> = {
   forwarded: "Forwarded",
   edited: "Edited",
   dropped: "Dropped",
+  client_gone: "Client gone",
 };
 
 const REASON_LABEL: Record<string, string> = {
   queue_full: "queue full",
   timeout: "timed out",
   intercept_disabled: "intercept switched off",
+  rules_changed: "rules changed",
+  client_gone: "client disconnected",
 };
 
 export function InterceptHistoryTab({ settings }: { settings: InterceptSettings }) {

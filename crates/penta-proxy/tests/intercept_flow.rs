@@ -1,0 +1,540 @@
+//! Intercept workflows against a real local upstream: rule edits release held messages, a client
+//! that goes away leaves the queue, "intercept the response to this request", dropped messages in
+//! History, the held target cannot be changed, request controls run before the breakpoint, and
+//! History's scope filter reads the full URL.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use penta_policy::{ScopePolicy, ScopeRule, ScopeRuleSpec};
+use penta_proxy::{
+    HookHttpRequest, HookHttpResponse, INTERCEPT_DROPPED_TAG, InterceptOutcome, InterceptPhase,
+    InterceptResolution, InterceptResolveError, InterceptRule, InterceptRuleAction,
+    InterceptRuleScope, PendingIntercept, ProxyConfig, ProxyPipelineControls, RequestResponseHook,
+    RunningProxy, SessionJarStore, start_proxy_with_pipeline,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const STEP: Duration = Duration::from_secs(5);
+
+/// One request as the upstream received it.
+struct Seen {
+    start_line: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    fn values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// The head of a request in `buf` and where its body starts, once the head is complete.
+fn split_head(buf: &[u8]) -> Option<(usize, Seen)> {
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let start_line = lines.next().unwrap_or_default().to_string();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Some((
+        end + 4,
+        Seen {
+            start_line,
+            headers,
+        },
+    ))
+}
+
+/// Answers every request with `200 ok` (JSON) and reports what it received.
+async fn upstream() -> std::io::Result<(SocketAddr, mpsc::UnboundedReceiver<Seen>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (body_start, seen) = loop {
+                    if let Some(parsed) = split_head(&buf) {
+                        break parsed;
+                    }
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let len = seen
+                    .values("content-length")
+                    .first()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < body_start + len {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = tx.send(seen);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    Ok((addr, rx))
+}
+
+async fn proxy_with(
+    upstream: SocketAddr,
+    store: &WorkspaceStore,
+    pipeline: ProxyPipelineControls,
+) -> Result<RunningProxy, Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!(
+        "penta-intercept-flow-{}-{}",
+        upstream.port(),
+        std::process::id()
+    ));
+    Ok(start_proxy_with_pipeline(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            record_bodies: true,
+            max_body_bytes: 1024 * 1024,
+        },
+        ScopePolicy::new(vec![upstream.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "intercept-flow",
+        pipeline,
+    )
+    .await?)
+}
+
+fn get(upstream: SocketAddr, path: &str) -> String {
+    format!("GET http://{upstream}{path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+}
+
+async fn send(proxy: SocketAddr, raw: String) -> std::io::Result<String> {
+    let mut client = TcpStream::connect(proxy).await?;
+    client.write_all(raw.as_bytes()).await?;
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn held(proxy: &RunningProxy, phase: InterceptPhase) -> Result<PendingIntercept, String> {
+    tokio::time::timeout(STEP, async {
+        loop {
+            if let Some(p) = proxy
+                .intercept
+                .list_pending()
+                .into_iter()
+                .find(|p| p.phase == phase)
+            {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("no {phase:?} was held"))
+}
+
+#[tokio::test]
+async fn rule_edits_forward_held_messages_they_no_longer_hold() -> TestResult {
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    proxy.intercept.set_enabled(true);
+
+    let api = tokio::spawn(send(proxy.addr, get(up, "/api/a")));
+    let first = held(&proxy, InterceptPhase::Request).await?;
+    let page = tokio::spawn(send(proxy.addr, get(up, "/page")));
+    tokio::time::timeout(STEP, async {
+        while proxy.intercept.list_pending().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    let mut exclude_api = InterceptRule::new("no-api", InterceptRuleAction::Exclude);
+    exclude_api.path_regex = Some("^/api".to_string());
+    proxy.intercept.set_rules(vec![exclude_api])?;
+
+    let resp = tokio::time::timeout(STEP, api).await???;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let sent = tokio::time::timeout(STEP, seen.recv())
+        .await?
+        .ok_or("upstream saw nothing")?;
+    assert!(
+        sent.start_line.starts_with("GET /api/a "),
+        "{}",
+        sent.start_line
+    );
+    let still = proxy.intercept.list_pending();
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].path, "/page");
+    let decision = &proxy.intercept.history()[0];
+    assert_eq!(decision.intercept_id, first.id);
+    assert_eq!(decision.automatic_reason.as_deref(), Some("rules_changed"));
+
+    proxy.intercept.forward_all();
+    tokio::time::timeout(STEP, page).await???;
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_while_held_leaves_the_queue() -> TestResult {
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    proxy.intercept.set_enabled(true);
+
+    let mut client = TcpStream::connect(proxy.addr).await?;
+    client.write_all(get(up, "/gone").as_bytes()).await?;
+    let pending = held(&proxy, InterceptPhase::Request).await?;
+    drop(client);
+
+    tokio::time::timeout(STEP, async {
+        while !proxy.intercept.list_pending().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let decision = &proxy.intercept.history()[0];
+    assert_eq!(decision.intercept_id, pending.id);
+    assert_eq!(decision.outcome, InterceptOutcome::ClientGone);
+    assert_eq!(decision.automatic_reason.as_deref(), Some("client_gone"));
+    assert!(matches!(
+        proxy
+            .intercept
+            .resolve(pending.id, InterceptResolution::FORWARD),
+        Err(InterceptResolveError::NotPending(_))
+    ));
+    assert!(seen.try_recv().is_err(), "nothing reaches the upstream");
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn intercept_the_response_to_this_request_holds_it_with_responses_off() -> TestResult {
+    let (up, _seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    proxy.intercept.set_enabled(true);
+    assert!(!proxy.intercept.phase_enabled(InterceptPhase::Response));
+
+    // Plain forward: the response passes.
+    let plain = tokio::spawn(send(proxy.addr, get(up, "/plain")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    proxy
+        .intercept
+        .resolve(req.id, InterceptResolution::FORWARD)?;
+    let resp = tokio::time::timeout(STEP, plain).await???;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    // Forward asking for the response: it is held, then reaches the client.
+    let asked = tokio::spawn(send(proxy.addr, get(up, "/asked")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    proxy.intercept.resolve(
+        req.id,
+        InterceptResolution::Forward {
+            intercept_response: true,
+        },
+    )?;
+    let response = held(&proxy, InterceptPhase::Response).await?;
+    assert_eq!(response.path, "/asked");
+    assert_eq!(response.status_code, Some(200));
+    proxy
+        .intercept
+        .resolve(response.id, InterceptResolution::FORWARD)?;
+    let resp = tokio::time::timeout(STEP, asked).await???;
+    assert!(resp.ends_with("{\"ok\":true}"), "{resp}");
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_rule_request_was_intercepted() -> TestResult {
+    let (up, _seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    let mut quiet = InterceptRule::new("quiet", InterceptRuleAction::Exclude);
+    quiet.applies_to = InterceptRuleScope::Request;
+    quiet.path_regex = Some("^/quiet".to_string());
+    let mut was_held = InterceptRule::new("was-held", InterceptRuleAction::Include);
+    was_held.applies_to = InterceptRuleScope::Response;
+    was_held.request_intercepted = Some(true);
+    proxy.intercept.set_rules(vec![quiet, was_held])?;
+    proxy.intercept.set_enabled(true);
+    proxy
+        .intercept
+        .set_phase_enabled(InterceptPhase::Response, true);
+
+    // Request not held: its response passes.
+    let resp = tokio::time::timeout(STEP, send(proxy.addr, get(up, "/quiet"))).await??;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    // Request held: its response is held too.
+    let loud = tokio::spawn(send(proxy.addr, get(up, "/loud")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    proxy
+        .intercept
+        .resolve(req.id, InterceptResolution::FORWARD)?;
+    let response = held(&proxy, InterceptPhase::Response).await?;
+    assert_eq!(response.path, "/loud");
+    proxy
+        .intercept
+        .resolve(response.id, InterceptResolution::FORWARD)?;
+    tokio::time::timeout(STEP, loud).await???;
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_messages_are_recorded_and_the_client_gets_a_502_page() -> TestResult {
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    proxy.intercept.set_enabled(true);
+
+    // Request phase: nothing goes upstream; History has the request with no response.
+    let client = tokio::spawn(send(proxy.addr, get(up, "/drop-req")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    proxy.intercept.resolve(
+        req.id,
+        InterceptResolution::Drop {
+            reason: "test <drop>".to_string(),
+        },
+    )?;
+    let resp = tokio::time::timeout(STEP, client).await???;
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert!(
+        resp.to_ascii_lowercase()
+            .contains("content-type: text/html"),
+        "{resp}"
+    );
+    assert!(resp.contains("Penta Intercept"), "{resp}");
+    assert!(resp.contains("test &lt;drop&gt;"), "{resp}");
+    assert!(
+        seen.try_recv().is_err(),
+        "a dropped request never reaches the upstream"
+    );
+
+    // Response phase: History keeps the real upstream response.
+    proxy.intercept.set_enabled(false);
+    proxy
+        .intercept
+        .set_phase_enabled(InterceptPhase::Response, true);
+    let client = tokio::spawn(send(proxy.addr, get(up, "/drop-resp")));
+    let response = held(&proxy, InterceptPhase::Response).await?;
+    proxy.intercept.resolve(
+        response.id,
+        InterceptResolution::Drop {
+            reason: String::new(),
+        },
+    )?;
+    let resp = tokio::time::timeout(STEP, client).await???;
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert!(!resp.contains("{\"ok\":true}"), "{resp}");
+
+    let rows = store.list_traffic(10)?;
+    let annotations = store.list_traffic_annotations()?;
+    let row = |path: &str| {
+        rows.iter()
+            .find(|r| r.path == path)
+            .ok_or_else(|| format!("{path} not recorded"))
+    };
+    let dropped_req = row("/drop-req")?;
+    assert_eq!(dropped_req.status_code, 0);
+    assert!(dropped_req.response_blob_hash.is_none());
+    let dropped_resp = row("/drop-resp")?;
+    assert_eq!(dropped_resp.status_code, 200);
+    assert!(dropped_resp.response_blob_hash.is_some());
+    for r in [dropped_req, dropped_resp] {
+        let ann = annotations.get(&r.id).ok_or("no dropped marker")?;
+        assert!(
+            ann.tags.iter().any(|t| t == INTERCEPT_DROPPED_TAG),
+            "{ann:?}"
+        );
+    }
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn edits_that_change_the_target_are_refused_and_stay_held() -> TestResult {
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    proxy.intercept.set_enabled(true);
+
+    let client = tokio::spawn(send(proxy.addr, get(up, "/a")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    let modify = |path: &str, headers: HeaderList| InterceptResolution::Modify {
+        method: None,
+        path: Some(path.to_string()),
+        status_code: None,
+        headers,
+        body_b64: None,
+        intercept_response: false,
+    };
+
+    let other = proxy
+        .intercept
+        .resolve(req.id, modify("http://evil.test/a", req.headers.clone()));
+    assert!(
+        matches!(other, Err(InterceptResolveError::TargetChanged { .. })),
+        "{other:?}"
+    );
+    let mut moved = req.headers.clone();
+    moved.set("Host", "evil.test");
+    let other = proxy.intercept.resolve(req.id, modify("/a", moved));
+    let message = other.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(message.contains("evil.test"), "{message}");
+    // Keeping the held Host line and adding a second one is refused too.
+    let mut doubled = req.headers.clone();
+    doubled.push("Host", "evil.test");
+    let other = proxy.intercept.resolve(req.id, modify("/a", doubled));
+    assert!(
+        matches!(other, Err(InterceptResolveError::TargetChanged { .. })),
+        "{other:?}"
+    );
+    assert_eq!(proxy.intercept.list_pending().len(), 1);
+
+    // The held target in absolute form is accepted and sent in origin form.
+    proxy.intercept.resolve(
+        req.id,
+        modify(&format!("http://{up}/b?x=1"), req.headers.clone()),
+    )?;
+    let sent = tokio::time::timeout(STEP, seen.recv())
+        .await?
+        .ok_or("upstream saw nothing")?;
+    assert!(
+        sent.start_line.starts_with("GET /b?x=1 "),
+        "{}",
+        sent.start_line
+    );
+    tokio::time::timeout(STEP, client).await???;
+    proxy.shutdown();
+    Ok(())
+}
+
+#[derive(Debug)]
+struct StampHook;
+
+impl RequestResponseHook for StampHook {
+    fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
+        req.headers.set("X-Hook", "hook");
+        Ok(())
+    }
+
+    fn on_response(&self, _resp: &mut HookHttpResponse) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_the_operator_forwards_is_what_is_sent() -> TestResult {
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let jar = Arc::new(SessionJarStore::new());
+    let mut set_cookie = HeaderList::new();
+    set_cookie.push("Set-Cookie", "sid=from-jar; Path=/");
+    assert_eq!(
+        jar.ingest_set_cookie_headers("127.0.0.1", &set_cookie, 0),
+        1
+    );
+    let pipeline = ProxyPipelineControls::default()
+        .with_session_jar(Arc::clone(&jar))
+        .with_hooks(Arc::new(StampHook));
+    let proxy = proxy_with(up, &store, pipeline).await?;
+    proxy.intercept.set_enabled(true);
+
+    let client = tokio::spawn(send(proxy.addr, get(up, "/me")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    // The controls already ran: the operator sees the jar cookie and the hook's header.
+    assert_eq!(req.headers.get("x-hook"), Some("hook"));
+    assert!(
+        req.headers
+            .get("cookie")
+            .is_some_and(|c| c.contains("sid=from-jar")),
+        "{:?}",
+        req.headers
+    );
+
+    let mut headers = req.headers.clone();
+    headers.set("Cookie", "sid=operator");
+    headers.set("X-Hook", "operator");
+    proxy.intercept.resolve(
+        req.id,
+        InterceptResolution::Modify {
+            method: None,
+            path: None,
+            status_code: None,
+            headers,
+            body_b64: None,
+            intercept_response: false,
+        },
+    )?;
+    let sent = tokio::time::timeout(STEP, seen.recv())
+        .await?
+        .ok_or("upstream saw nothing")?;
+    assert_eq!(sent.values("cookie"), ["sid=operator"]);
+    assert_eq!(sent.values("x-hook"), ["operator"]);
+    tokio::time::timeout(STEP, client).await???;
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_scope_filter_reads_the_full_url() -> TestResult {
+    let (up, _seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    for path in ["/api/users", "/static/app.js"] {
+        let resp = tokio::time::timeout(STEP, send(proxy.addr, get(up, path))).await??;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    }
+    proxy.shutdown();
+
+    let spec: ScopeRuleSpec = serde_json::from_value(serde_json::json!({
+        "kind": "exclude",
+        "host": up.ip().to_string(),
+        "path": "/static",
+    }))?;
+    let scope = ScopePolicy::new(vec![up.to_string()], vec![], true)
+        .with_rules(vec![ScopeRule::try_from(spec)?]);
+    // Host-level scope keeps both; the full URL drops the excluded path.
+    assert!(scope.in_scope(&up.to_string()));
+    let keep = |url: &str| scope.url_in_scope(url);
+    let result = store.query_traffic_where(
+        &TrafficQueryFilter::default(),
+        TrafficSort::default(),
+        TrafficPage::default(),
+        Some(&keep),
+    )?;
+    let paths: Vec<&str> = result.rows.iter().map(|r| r.record.path.as_str()).collect();
+    assert_eq!(paths, ["/api/users"]);
+    Ok(())
+}

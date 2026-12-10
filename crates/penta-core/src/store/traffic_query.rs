@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::traffic_filter::{ExchangeView, FilterExpr};
 use super::{
-    MAX_QUERY_LIMIT, StoreError, TrafficRecord, TrafficTool, WorkspaceStore, clamp_query_limit,
-    map_traffic_row, truncate_fts_body,
+    MAX_QUERY_LIMIT, StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore,
+    clamp_query_limit, map_traffic_row, truncate_fts_body,
 };
 
 pub(super) const MIGRATION_0012_NAME: &str = "0012_traffic_history_columns";
@@ -276,6 +276,21 @@ impl WorkspaceStore {
         sort: TrafficSort,
         page: TrafficPage,
     ) -> Result<TrafficQueryResult, StoreError> {
+        self.query_traffic_where(filter, sort, page, None)
+    }
+
+    /// [`Self::query_traffic`] that also keeps only rows whose full URL
+    /// (`scheme://host:port/path?query`) passes `keep_url`, such as a workspace scope check.
+    ///
+    /// # Errors
+    /// `StoreError::InvalidInput` for a search regex that does not compile.
+    pub fn query_traffic_where(
+        &self,
+        filter: &TrafficQueryFilter,
+        sort: TrafficSort,
+        page: TrafficPage,
+        keep_url: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<TrafficQueryResult, StoreError> {
         let search = match &filter.search {
             Some(search) if !search.term.is_empty() => {
                 Some((compile_search(search)?, search.negate))
@@ -298,7 +313,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if search.is_none() && expression.is_none() {
+        if search.is_none() && expression.is_none() && keep_url.is_none() {
             let total: i64 = conn.query_row(
                 &format!("SELECT COUNT(*) {QUERY_FROM} {where_sql}"),
                 rusqlite::params_from_iter(args.iter()),
@@ -384,6 +399,7 @@ impl WorkspaceStore {
         }
         let kept: Vec<i64> = ordered
             .iter()
+            .filter(|r| keep_url.is_none_or(|keep| keep(&row_url(r))))
             .filter(|r| {
                 search
                     .as_ref()
@@ -446,6 +462,18 @@ impl WorkspaceStore {
 }
 
 const EMPTY_TEXTS: [&str; 4] = ["", "", "", ""];
+
+/// Full URL of a row; rows recorded without a known scheme count as https on port 443, else http.
+fn row_url(r: &RowFields) -> String {
+    let scheme = TrafficScheme::from_scheme(&r.scheme)
+        .as_http_str()
+        .unwrap_or(if r.host.ends_with(":443") {
+            "https"
+        } else {
+            "http"
+        });
+    format!("{scheme}://{}{}", r.host, r.path)
+}
 
 /// Exchange columns a filter expression can read.
 struct RowFields {
@@ -1125,6 +1153,35 @@ mod tests {
             search("(unclosed", true, false, false),
             Err(StoreError::InvalidInput(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn url_predicate_filters_by_full_url_and_still_pages() -> Result<(), StoreError> {
+        let store = seeded()?;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let keep = |url: &str| {
+            seen.borrow_mut().push(url.to_string());
+            url.contains("://shop.test") && url.contains("/api/")
+        };
+        let result = store.query_traffic_where(
+            &TrafficQueryFilter::default(),
+            TrafficSort::default(),
+            TrafficPage {
+                offset: 0,
+                limit: 1,
+            },
+            Some(&keep),
+        )?;
+        assert_eq!(result.total, 2);
+        assert_eq!(result.rows.len(), 1);
+        assert!(
+            seen.borrow()
+                .iter()
+                .any(|u| u.ends_with("://shop.test/api/users?id=7")),
+            "{:?}",
+            seen.borrow()
+        );
         Ok(())
     }
 

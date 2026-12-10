@@ -40,6 +40,7 @@ pub mod session_rules;
 pub mod socks5;
 pub mod suite;
 pub mod templates;
+mod upstream_tls;
 pub mod websocket;
 pub mod ws_workbench;
 
@@ -56,18 +57,17 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use penta_core::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool,
-    WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficAnnotationRecord, TrafficRecord,
+    TrafficScheme, TrafficTool, WorkspaceStore,
 };
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use penta_protect::AgentVaultBroker;
-use rustls::pki_types::ServerName;
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+use tokio_rustls::TlsAcceptor;
 
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_audit::{
@@ -93,7 +93,9 @@ pub use audit_config::{
     action_risk_for_method, apply_payload_relocation, is_forbidden_hop_by_hop_header,
     validate_custom_header_name,
 };
-pub use ca::{CA_CERT_FILE, CaCertFormat, CaError, WorkspaceCa};
+pub use ca::{
+    CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError, WorkspaceCa,
+};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
     ByteDiffRange, ByteDiffResult, DiffLine, DiffOp, DiffResult, DiffSpan, WordDiffResult,
@@ -128,9 +130,10 @@ pub use encoding::{
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
     DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptDecision, InterceptExchange,
-    InterceptOutcome, InterceptPhase, InterceptResolution, InterceptRule, InterceptRuleAction,
-    InterceptRuleError, InterceptRuleScope, MAX_INTERCEPT_HISTORY, PendingIntercept,
-    QuickExclusion, decode_body_b64, encode_body_b64, path_extension, request_has_params,
+    InterceptOutcome, InterceptPhase, InterceptResolution, InterceptResolveError, InterceptRule,
+    InterceptRuleAction, InterceptRuleError, InterceptRuleScope, MAX_INTERCEPT_HISTORY,
+    PendingIntercept, QuickExclusion, STATIC_FILE_EXTENSIONS, STATIC_FILES_RULE_ID,
+    decode_body_b64, default_intercept_rules, encode_body_b64, path_extension, request_has_params,
     validate_intercept_rules,
 };
 pub use intruder::{
@@ -160,7 +163,7 @@ pub use replay::{
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
-    RewriteTraceEntry, load_rewrite_variables, save_rewrite_variables,
+    RewriteTraceEntry, load_rewrite_variables, save_rewrite_variables, validate_rewrite_rule,
 };
 pub use routing::{
     HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule,
@@ -192,10 +195,10 @@ pub use templates::{
 };
 pub use websocket::{
     DEFAULT_MAX_HELD_WS_FRAMES, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES,
-    HeldWsFrame, ParsedWsFrame, WireWsFrame, WsDecodeError, WsFrameDecoder, WsFrameOwner,
-    WsHoldDecision, WsInterceptController, WsMatchKind, WsRelayContext, WsRewriteRule,
-    WsRuleDirection, WsRuleError, encode_ws_frame, load_ws_rewrite_rules, parse_wire_frame,
-    record_ws_frame, relay_ws_connection, save_ws_rewrite_rules,
+    HeldWsFrame, ParsedWsFrame, WS_NOTICE_OPCODE, WireWsFrame, WsDecodeError, WsFrameDecoder,
+    WsFrameOwner, WsHoldDecision, WsInterceptController, WsMatchKind, WsRelayContext,
+    WsRewriteRule, WsRuleDirection, WsRuleError, encode_ws_frame, load_ws_rewrite_rules,
+    parse_wire_frame, record_ws_frame, relay_ws_connection, save_ws_rewrite_rules,
 };
 pub use ws_workbench::{
     DEFAULT_WS_TIMEOUT_MS, MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, MAX_WS_JSON_DEPTH,
@@ -246,54 +249,10 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
-/// Establish a rustls TLS client stream using Mozilla root CAs (`webpki-roots`).
-pub async fn connect_upstream_tls(
-    tcp: TcpStream,
-    host: &str,
-) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    connect_upstream_tls_alpn(tcp, host, &[]).await
-}
-
-/// [`connect_upstream_tls`] offering `alpn` protocols (e.g. `h2`, `http/1.1`).
-pub async fn connect_upstream_tls_alpn(
-    tcp: TcpStream,
-    host: &str,
-    alpn: &[&[u8]],
-) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    connect_tls_with_roots_alpn(tcp, host, root_store, alpn).await
-}
-
-#[cfg(test)]
-async fn connect_tls_with_roots(
-    tcp: TcpStream,
-    host: &str,
-    root_store: rustls::RootCertStore,
-) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    connect_tls_with_roots_alpn(tcp, host, root_store, &[]).await
-}
-
-async fn connect_tls_with_roots_alpn(
-    tcp: TcpStream,
-    host: &str,
-    root_store: rustls::RootCertStore,
-    alpn: &[&[u8]],
-) -> Result<TlsStream<TcpStream>, std::io::Error> {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::other(e.to_string()))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    let mut config = config;
-    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    connector.connect(server_name, tcp).await
-}
+pub use upstream_tls::{
+    TLS_UNVERIFIED_TAG, UpstreamTls, connect_upstream_tls, connect_upstream_tls_alpn,
+    note_unverified_tls, set_verify_upstream_tls, verify_upstream_tls,
+};
 
 /// Optional runtime controls and vault broker attached when launching a local proxy server.
 #[derive(Debug, Default)]
@@ -308,8 +267,6 @@ pub struct ProxyStartOptions {
     pub passthrough_out_of_scope: bool,
     /// TLS pass-through hosts and ordered upstream proxy rules; see [`ListenerRouting`].
     pub routing: ListenerRouting,
-    #[cfg(test)]
-    test_upstream_roots: Option<rustls::RootCertStore>,
 }
 
 impl ProxyStartOptions {
@@ -360,8 +317,6 @@ struct ProxyState {
     pipeline: ProxyPipelineControls,
     passthrough_out_of_scope: bool,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
-    #[cfg(test)]
-    test_upstream_roots: Option<rustls::RootCertStore>,
 }
 
 impl ProxyState {
@@ -526,12 +481,8 @@ pub async fn start_proxy_with_options(
 
     let rewrite = RewriteEngine::new();
     rewrite.set_variables(load_rewrite_variables(&store));
-    if let Ok(persisted) = store.list_rewrite_rules() {
-        for entry in persisted {
-            if let Ok(rule) = serde_json::from_str::<RewriteRule>(&entry.rule_json) {
-                let _ = rewrite.upsert_rule(rule);
-            }
-        }
+    for failure in rewrite.load_from_store(&store) {
+        bus.publish(Actor::System, EventKind::AssetUpdated, failure);
     }
     let intercept = InterceptController::new(bus.clone());
     let ws = WsInterceptController::new(bus.clone());
@@ -555,8 +506,6 @@ pub async fn start_proxy_with_options(
         pipeline: pipeline.clone(),
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         routing: Arc::clone(&routing),
-        #[cfg(test)]
-        test_upstream_roots: options.test_upstream_roots,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -624,6 +573,9 @@ async fn forward_http_request(
                 return error_response(StatusCode::BAD_REQUEST, &msg);
             }
         };
+    if mitm_host.is_none() && host.eq_ignore_ascii_case(ca::CA_DOWNLOAD_HOST) {
+        return ca_download_response(&state.ca, &path_and_query);
+    }
 
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
@@ -723,7 +675,7 @@ async fn forward_http_request(
 
     // 1. Request-phase compiled rewrite rules
     let req_trace = state.rewrite.apply_request(
-        &method_str,
+        &mut method_str,
         &host_port,
         &mut path_and_query,
         &mut req_headers,
@@ -731,13 +683,41 @@ async fn forward_http_request(
     );
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
-    // 2. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
-    // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
+    // Validate the origin-form path after rewrite, before the request controls run.
+    if let Err(err) = egress::validate_request_target_path(&path_and_query) {
+        return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+
+    // 2. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks.
+    // They run before the breakpoint, so the operator sees and forwards exactly what goes upstream.
     let scheme_str = if upstream_tls { "https" } else { "http" };
+    let mut hook_req = HookHttpRequest {
+        method: method_str.clone(),
+        host: host_port.clone(),
+        path: path_and_query.clone(),
+        headers: req_headers,
+        body: req_bytes,
+    };
+    if let Err(err) = state.pipeline.prepare_outgoing_request(
+        &format!("{scheme_str}://{host_port}{path_and_query}"),
+        &mut hook_req,
+    ) {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("request hook error: {err}"),
+        );
+    }
+    method_str = hook_req.method;
+    path_and_query = hook_req.path;
+    req_headers = hook_req.headers;
+    req_bytes = hook_req.body;
+
+    // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
+    // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
     let intercept_in_scope =
         initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
     let request_resolution = if from_crawler {
-        InterceptResolution::Forward
+        None
     } else {
         state
             .intercept
@@ -750,6 +730,8 @@ async fn forward_http_request(
                     scheme: scheme_str,
                     in_scope: intercept_in_scope,
                     has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+                    request_intercepted: false,
+                    intercept_response: false,
                 },
                 None,
                 &req_headers,
@@ -757,15 +739,19 @@ async fn forward_http_request(
             )
             .await
     };
+    let request_intercepted = request_resolution.is_some();
+    let intercept_response = request_resolution
+        .as_ref()
+        .is_some_and(InterceptResolution::intercepts_response);
     match request_resolution {
-        InterceptResolution::Forward => {}
-        InterceptResolution::Modify {
+        None | Some(InterceptResolution::Forward { .. }) => {}
+        Some(InterceptResolution::Modify {
             method,
             path,
             headers,
             body_b64,
             ..
-        } => {
+        }) => {
             if let Some(m) = method
                 && !m.trim().is_empty()
             {
@@ -783,50 +769,25 @@ async fn forward_http_request(
                     Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
                 }
             }
+            if let Err(err) = egress::validate_request_target_path(&path_and_query) {
+                return error_response(StatusCode::BAD_REQUEST, &err);
+            }
         }
-        InterceptResolution::Drop {
-            status_code,
-            reason,
-        } => {
-            let st = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-            let msg = if reason.is_empty() {
-                "Dropped by Penta Intercept".to_string()
-            } else {
-                reason
-            };
-            return error_response(st, &msg);
+        Some(InterceptResolution::Drop { reason }) => {
+            record_dropped_request(
+                &state,
+                scheme_str,
+                &host_port,
+                &method_str,
+                &path_and_query,
+                &req_headers,
+                req_bytes,
+            );
+            return intercept_dropped_response(&reason);
         }
     }
-
-    // Validate origin-form path after rewrite & interactive intercept before running pipeline controls
-    if let Err(err) = egress::validate_request_target_path(&path_and_query) {
-        return error_response(StatusCode::BAD_REQUEST, &err);
-    }
-
-    // 2a. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks
-    let mut full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
-    let mut hook_req = HookHttpRequest {
-        method: method_str.clone(),
-        host: host_port.clone(),
-        path: path_and_query.clone(),
-        headers: req_headers,
-        body: req_bytes,
-    };
-    if let Err(err) = state
-        .pipeline
-        .prepare_outgoing_request(&full_target_url, &mut hook_req)
-    {
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("request hook error: {err}"),
-        );
-    }
-    method_str = hook_req.method;
-    path_and_query = hook_req.path;
-    req_headers = hook_req.headers;
-    req_bytes = hook_req.body;
     frame_request(&mut req_headers, &method_str, req_bytes.len());
-    full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
+    let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
     // Interception may outlast a scope change, and request hooks can change the method.
     let policy = state.scope_snapshot();
@@ -1003,17 +964,13 @@ async fn forward_http_request(
         );
     };
 
+    let mut upstream_cert_error = None;
     let upstream_resp = if upstream_tls {
-        #[cfg(test)]
-        let tls = if let Some(roots) = &state.test_upstream_roots {
-            connect_tls_with_roots(stream, &host, roots.clone()).await
-        } else {
-            connect_upstream_tls(stream, &host).await
-        };
-        #[cfg(not(test))]
-        let tls = connect_upstream_tls(stream, &host).await;
-        let tls = match tls {
-            Ok(s) => s,
+        let tls = match connect_upstream_tls(stream, &host).await {
+            Ok(tls) => {
+                upstream_cert_error = tls.cert_error;
+                tls.stream
+            }
             Err(err) => {
                 return error_response(
                     StatusCode::BAD_GATEWAY,
@@ -1021,6 +978,16 @@ async fn forward_http_request(
                 );
             }
         };
+        if let Err(reason) = upstream_tls::guard_secrets_on_unverified_tls(
+            upstream_cert_error.as_deref(),
+            vault_injected
+                .as_ref()
+                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
+            &host_port,
+            Some(&state.bus),
+        ) {
+            return error_response(StatusCode::BAD_GATEWAY, &reason);
+        }
         let (mut sender, conn) =
             match hyper::client::conn::http1::handshake(TokioIo::new(tls)).await {
                 Ok(pair) => pair,
@@ -1132,6 +1099,8 @@ async fn forward_http_request(
         scheme: scheme_str,
         in_scope: intercept_in_scope,
         has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+        request_intercepted,
+        intercept_response,
     };
     if resp_headers.contains("content-encoding")
         && ((!from_crawler
@@ -1198,7 +1167,7 @@ async fn forward_http_request(
 
     // 4. Response-phase interactive intercept breakpoint
     let response_resolution = if from_crawler {
-        InterceptResolution::Forward
+        None
     } else {
         state
             .intercept
@@ -1211,14 +1180,16 @@ async fn forward_http_request(
             )
             .await
     };
+    // A dropped response is still recorded as received; the client gets the drop page.
+    let mut dropped_reason = None;
     match response_resolution {
-        InterceptResolution::Forward => {}
-        InterceptResolution::Modify {
+        None | Some(InterceptResolution::Forward { .. }) => {}
+        Some(InterceptResolution::Modify {
             status_code: new_st,
             headers,
             body_b64,
             ..
-        } => {
+        }) => {
             if let Some(st) = new_st {
                 status_code = st;
             }
@@ -1230,13 +1201,7 @@ async fn forward_http_request(
                 }
             }
         }
-        InterceptResolution::Drop {
-            status_code: drop_st,
-            reason,
-        } => {
-            let st = StatusCode::from_u16(drop_st).unwrap_or(StatusCode::BAD_GATEWAY);
-            return error_response(st, &reason);
-        }
+        Some(InterceptResolution::Drop { reason }) => dropped_reason = Some(reason),
     }
 
     frame_response(
@@ -1327,6 +1292,9 @@ async fn forward_http_request(
     } else {
         None
     };
+    if let (Some(id), Some(err)) = (recorded_traffic_id, upstream_cert_error.as_deref()) {
+        note_unverified_tls(&state.store, id, err);
+    }
 
     // 6. Record live exchange into attached SuiteLogger (Proxy) and SiteMapTree
     if record_this && (state.pipeline.suite_logger.is_some() || state.pipeline.site_map.is_some()) {
@@ -1348,6 +1316,13 @@ async fn forward_http_request(
         state
             .pipeline
             .record_suite_exchange(ToolSource::Proxy, &exchange, &policy, None);
+    }
+
+    if let Some(reason) = dropped_reason {
+        if let Some(id) = recorded_traffic_id {
+            mark_dropped(&state.store, id, InterceptPhase::Response);
+        }
+        return intercept_dropped_response(&reason);
     }
 
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
@@ -1389,7 +1364,10 @@ async fn handle_websocket_upgrade(
         }
     };
 
-    let req_headers = capture_headers(req.headers());
+    let mut req_headers = capture_headers(req.headers());
+    // Without an extension offer the server cannot pick permessage-deflate, so frames stay
+    // plain text that History, Intercept and rewrite rules can read.
+    req_headers.remove("sec-websocket-extensions");
     let mut raw_handshake = format!("GET {path_and_query} HTTP/1.1\r\n");
     if !req_headers.contains("host") {
         raw_handshake.push_str(&format!("Host: {host_port}\r\n"));
@@ -1402,15 +1380,21 @@ async fn handle_websocket_upgrade(
     raw_handshake.push_str("\r\n");
 
     if upstream_tls {
-        let Ok(tls) = connect_upstream_tls(tcp, host).await else {
-            return error_response(StatusCode::BAD_GATEWAY, "websocket TLS connect failed");
+        let tls = match connect_upstream_tls(tcp, host).await {
+            Ok(tls) => tls,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("websocket TLS connect failed: {err}"),
+                );
+            }
         };
         complete_ws_tunnel(
             req,
-            tls,
+            tls.stream,
             raw_handshake,
             state,
-            (host_port, TrafficScheme::Https),
+            (host_port, TrafficScheme::Https, tls.cert_error),
             path_and_query,
             req_headers,
         )
@@ -1421,7 +1405,7 @@ async fn handle_websocket_upgrade(
             tcp,
             raw_handshake,
             state,
-            (host_port, TrafficScheme::Http),
+            (host_port, TrafficScheme::Http, None),
             path_and_query,
             req_headers,
         )
@@ -1434,7 +1418,7 @@ async fn complete_ws_tunnel<S>(
     mut upstream: S,
     raw_handshake: String,
     state: Arc<ProxyState>,
-    (host_port, scheme): (&str, TrafficScheme),
+    (host_port, scheme, cert_error): (&str, TrafficScheme, Option<String>),
     path_and_query: &str,
     req_headers: HeaderList,
 ) -> Response<Full<Bytes>>
@@ -1519,6 +1503,9 @@ where
     } else {
         None
     };
+    if let (Some(id), Some(err)) = (traffic_id, cert_error.as_deref()) {
+        note_unverified_tls(&state.store, id, err);
+    }
 
     let trailing = header_buf[header_end..].to_vec();
     if status_num == 101 {
@@ -1909,6 +1896,140 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))))
 }
 
+/// History tag on exchanges the operator dropped at Intercept.
+pub const INTERCEPT_DROPPED_TAG: &str = "intercept-dropped";
+
+/// What the client gets for a message the operator dropped at Intercept.
+fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
+    let reason = reason.trim();
+    let detail = if reason.is_empty() {
+        String::new()
+    } else {
+        let escaped = reason
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        format!("<p>Reason: {escaped}</p>")
+    };
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Dropped by Penta Intercept</title></head><body><h1>Dropped by Penta Intercept</h1><p>The operator dropped this message in the Penta Intercept queue.</p>{detail}</body></html>"
+    );
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(hyper::header::CONTENT_LENGTH, body.len())
+        .header(hyper::header::CACHE_CONTROL, "no-store")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Dropped"))))
+}
+
+/// Tag a History row as dropped at Intercept, keeping any annotation already on it.
+fn mark_dropped(store: &WorkspaceStore, traffic_id: i64, phase: InterceptPhase) {
+    let note = match phase {
+        InterceptPhase::Request => "Dropped at Intercept: the request was never sent upstream.",
+        InterceptPhase::Response => {
+            "Dropped at Intercept: the client got a 502 instead of this response."
+        }
+    };
+    let existing = store
+        .list_traffic_annotations()
+        .ok()
+        .and_then(|mut all| all.remove(&traffic_id));
+    let mut ann = existing.unwrap_or_else(|| TrafficAnnotationRecord {
+        traffic_id,
+        color: "danger".to_string(),
+        bookmarked: false,
+        tags: Vec::new(),
+        note: String::new(),
+        updated_at_ms: 0,
+    });
+    if !ann.tags.iter().any(|t| t == INTERCEPT_DROPPED_TAG) {
+        ann.tags.push(INTERCEPT_DROPPED_TAG.to_string());
+    }
+    ann.note = if ann.note.is_empty() {
+        note.to_string()
+    } else {
+        format!("{note} {}", ann.note)
+    };
+    ann.updated_at_ms = now_ms();
+    let _ = store.upsert_traffic_annotation(&ann);
+}
+
+/// Record a request the operator dropped at Intercept: request only, no response.
+fn record_dropped_request(
+    state: &ProxyState,
+    scheme_str: &str,
+    host_port: &str,
+    method: &str,
+    path_and_query: &str,
+    req_headers: &HeaderList,
+    req_bytes: Vec<u8>,
+) {
+    if state.passthrough_out_of_scope
+        && !state
+            .scope_snapshot()
+            .url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
+    {
+        return;
+    }
+    let req_bytes = Bytes::from(req_bytes);
+    let record = TrafficRecord {
+        id: 0,
+        timestamp_ms: now_ms(),
+        method: method.to_string(),
+        host: host_port.to_string(),
+        path: path_and_query.to_string(),
+        status_code: 0,
+        request_blob_hash: maybe_store_blob(state, &req_bytes),
+        response_blob_hash: None,
+        request_headers_json: req_headers.to_json(),
+        response_headers_json: HeaderList::new().to_json(),
+        scheme: TrafficScheme::from_scheme(scheme_str),
+        tool: TrafficTool::Proxy,
+    };
+    let req_text = encoding::decode_body_for_text(
+        req_headers.get_joined("content-encoding").as_deref(),
+        &req_bytes,
+    );
+    let Ok(traffic_id) = state
+        .store
+        .record_traffic_timed(&record, &req_text, "", None)
+    else {
+        return;
+    };
+    mark_dropped(&state.store, traffic_id, InterceptPhase::Request);
+    state.bus.publish_with_payload(
+        Actor::System,
+        EventKind::TrafficExchangeCaptured,
+        format!("{method} {host_port}{path_and_query} -> dropped at Intercept"),
+        json!({
+            "traffic_id": traffic_id,
+            "method": method,
+            "host": host_port,
+            "path": path_and_query,
+            "status": 0,
+            "dropped": true,
+        }),
+    );
+}
+
+/// Answer a request to [`CA_DOWNLOAD_HOST`] from the proxy itself.
+fn ca_download_response(ca: &WorkspaceCa, path_and_query: &str) -> Response<Full<Bytes>> {
+    let download = ca.download(path_and_query);
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(download.status).unwrap_or(StatusCode::OK))
+        .header(hyper::header::CONTENT_TYPE, download.content_type)
+        .header(hyper::header::CONTENT_LENGTH, download.body.len())
+        .header(hyper::header::CACHE_CONTROL, "no-store");
+    if let Some(disposition) = download.disposition {
+        builder = builder.header(hyper::header::CONTENT_DISPOSITION, disposition);
+    }
+    builder
+        .body(Full::new(Bytes::from(download.body)))
+        .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "CA download failed"))
+}
+
 pub(crate) const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -2145,6 +2266,7 @@ mod tests {
             actions: vec![RewriteAction::ReplaceBodyRegex {
                 pattern: "ECHO:".to_string(),
                 replacement: "REWRITTEN:".to_string(),
+                literal: false,
             }],
         })?;
 
@@ -2183,7 +2305,7 @@ mod tests {
         assert_eq!(pending[0].path, "/original");
         let mut mod_headers = pending[0].headers.clone();
         mod_headers.push("X-Intercept-Mod", "modified");
-        assert!(running.intercept.resolve(
+        running.intercept.resolve(
             pending[0].id,
             InterceptResolution::Modify {
                 method: Some("PUT".to_string()),
@@ -2192,10 +2314,11 @@ mod tests {
                 headers: mod_headers,
                 body_b64: Some(base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    "edited=1"
+                    "edited=1",
                 )),
+                intercept_response: false,
             },
-        ));
+        )?;
 
         let intercepted_resp = client_task.await?.unwrap_or_default();
         assert!(intercepted_resp.contains("PUT /tampered"));

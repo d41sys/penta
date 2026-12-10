@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
+use crate::routing::ListenerRouting;
 use crate::suite::ToolSource;
 
 pub const MAX_RACE_CONCURRENCY: usize = 32;
@@ -351,12 +352,14 @@ pub struct LastByteRaceReport {
 /// requests within a fraction of a millisecond (last-byte synchronisation).
 ///
 /// Every request is scope-checked as an active action, and every exchange is recorded.
+/// Connections tunnel through the upstream proxy `routing` picks for their origin.
 pub async fn run_last_byte_race(
     requests: &[ReplayRequest],
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
+    routing: Option<&ListenerRouting>,
     timeout: Duration,
 ) -> Result<LastByteRaceReport, ReplayError> {
     if !(2..=MAX_RACE_CONCURRENCY).contains(&requests.len()) {
@@ -366,7 +369,9 @@ pub async fn run_last_byte_race(
     }
     let mut prepared = Vec::with_capacity(requests.len());
     for req in requests {
-        let target = RawTarget::resolve(&req.url, policy, ActionRisk::Active).await?;
+        let target = RawTarget::resolve(&req.url, policy, ActionRisk::Active)
+            .await?
+            .routed(routing);
         let bytes = serialize_request(req, &target)?;
         prepared.push((target, bytes));
     }

@@ -238,7 +238,7 @@ async fn request_emptied_at_breakpoint_arrives_without_stale_content_length() ->
     let pending = held(&proxy, InterceptPhase::Request).await?;
     assert_eq!(pending.headers.get("content-length"), Some("3"));
     assert_eq!(pending.body_text.as_deref(), Some("abc"));
-    assert!(proxy.intercept.resolve(
+    proxy.intercept.resolve(
         pending.id,
         InterceptResolution::Modify {
             method: None,
@@ -246,8 +246,9 @@ async fn request_emptied_at_breakpoint_arrives_without_stale_content_length() ->
             status_code: None,
             headers: pending.headers.clone(),
             body_b64: Some(String::new()),
+            intercept_response: false,
         },
-    ));
+    )?;
 
     let sent = tokio::time::timeout(STEP, rx.recv())
         .await?
@@ -275,11 +276,9 @@ async fn gzip_response_is_held_unpacked_and_forwarded_unpacked() -> TestResult {
     assert_eq!(pending.body_text.as_deref(), Some(text));
     assert_eq!(STANDARD.decode(&pending.body_b64)?, text.as_bytes());
     assert!(!pending.headers.contains("content-encoding"));
-    assert!(
-        proxy
-            .intercept
-            .resolve(pending.id, InterceptResolution::Forward)
-    );
+    proxy
+        .intercept
+        .resolve(pending.id, InterceptResolution::FORWARD)?;
 
     let resp = tokio::time::timeout(STEP, client).await???;
     assert_eq!(resp.body, text.as_bytes());
@@ -307,6 +306,7 @@ async fn response_body_rule_rewrites_gzip_text() -> TestResult {
         actions: vec![RewriteAction::ReplaceBodyRegex {
             pattern: "gzip".to_string(),
             replacement: "plain".to_string(),
+            literal: false,
         }],
     })?;
 
@@ -340,7 +340,7 @@ async fn header_only_modify_forwards_exact_binary_body() -> TestResult {
     assert_eq!(STANDARD.decode(&pending.body_b64)?, body);
     let mut headers = pending.headers.clone();
     headers.push("X-Edited", "yes");
-    assert!(proxy.intercept.resolve(
+    proxy.intercept.resolve(
         pending.id,
         InterceptResolution::Modify {
             method: None,
@@ -348,8 +348,9 @@ async fn header_only_modify_forwards_exact_binary_body() -> TestResult {
             status_code: None,
             headers,
             body_b64: None,
+            intercept_response: false,
         },
-    ));
+    )?;
 
     let sent = tokio::time::timeout(STEP, rx.recv())
         .await?

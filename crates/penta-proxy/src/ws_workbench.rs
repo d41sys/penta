@@ -1150,6 +1150,8 @@ struct WsUpgraded {
     handshake_headers: HeaderList,
     /// Server bytes that arrived together with the 101 response.
     leftover: Vec<u8>,
+    /// Why the upstream certificate was not trusted, for `wss` targets accepted anyway.
+    cert_error: Option<String>,
 }
 
 /// Scope-check, pin, dial and upgrade `target`, all before `deadline`.
@@ -1257,23 +1259,22 @@ async fn dial_ws_upgrade(
         format!("{raw_host}:{port}")
     };
 
-    let mut stream: Box<dyn WsIo> = if use_tls {
-        Box::new(
-            tokio::time::timeout_at(
-                deadline,
-                crate::connect_upstream_tls(tcp, &host_unbracketed),
-            )
-            .await
-            .map_err(|_| WsWorkbenchError::Timeout {
-                url: sanitized_url.clone(),
-            })?
-            .map_err(|err| WsWorkbenchError::Transport {
-                url: sanitized_url.clone(),
-                reason: format!("TLS handshake failed: {err}"),
-            })?,
+    let (mut stream, cert_error): (Box<dyn WsIo>, _) = if use_tls {
+        let tls = tokio::time::timeout_at(
+            deadline,
+            crate::connect_upstream_tls(tcp, &host_unbracketed),
         )
+        .await
+        .map_err(|_| WsWorkbenchError::Timeout {
+            url: sanitized_url.clone(),
+        })?
+        .map_err(|err| WsWorkbenchError::Transport {
+            url: sanitized_url.clone(),
+            reason: format!("TLS handshake failed: {err}"),
+        })?;
+        (Box::new(tls.stream), tls.cert_error)
     } else {
-        Box::new(tcp)
+        (Box::new(tcp), None)
     };
 
     let mut nonce_bytes = [0_u8; 16];
@@ -1330,6 +1331,7 @@ async fn dial_ws_upgrade(
         handshake_status,
         handshake_headers,
         leftover,
+        cert_error,
     })
 }
 
@@ -1353,6 +1355,8 @@ async fn run_ws_exchange(
         handshake_status,
         handshake_headers,
         leftover,
+        // One-shot replays are not recorded, so there is no history item to flag.
+        cert_error: _,
     } = upgraded;
 
     let mut mask_key = [0_u8; 4];
@@ -1653,6 +1657,18 @@ pub async fn open_ws_repeater(
             request_headers_json: upgraded.sent_headers.to_json(),
         })
         .map_err(|err| WsWorkbenchError::ProtocolError(format!("could not record: {err}")))?;
+    if let Some(err) = &upgraded.cert_error {
+        crate::websocket::record_ws_notice(
+            &recorder.store,
+            &recorder.blobs,
+            WsFrameOwner {
+                connection_id: Some(connection_id),
+                traffic_id: None,
+            },
+            WsDirection::ServerToClient.as_str(),
+            &format!("Upstream TLS certificate not verified: {err}"),
+        );
+    }
 
     let (commands, rx) = mpsc::channel(32);
     let session = WsRepeaterSession {

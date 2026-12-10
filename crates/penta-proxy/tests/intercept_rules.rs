@@ -16,23 +16,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 fn rule(action: InterceptRuleAction) -> InterceptRule {
-    InterceptRule {
-        id: format!("{action:?}"),
-        enabled: true,
-        action,
-        applies_to: InterceptRuleScope::Both,
-        host_regex: None,
-        methods: Vec::new(),
-        path_regex: None,
-        extensions: Vec::new(),
-        has_params: None,
-        content_type_regex: None,
-        status_codes: None,
-        only_in_scope: false,
-    }
+    InterceptRule::new(format!("{action:?}"), action)
 }
 
-fn pause(ctrl: &InterceptController, host: &str, path: &str) -> JoinHandle<InterceptResolution> {
+fn pause(
+    ctrl: &InterceptController,
+    host: &str,
+    path: &str,
+) -> JoinHandle<Option<InterceptResolution>> {
     let (ctrl, host, path) = (ctrl.clone(), host.to_string(), path.to_string());
     tokio::spawn(async move {
         let ex = InterceptExchange {
@@ -42,6 +33,8 @@ fn pause(ctrl: &InterceptController, host: &str, path: &str) -> JoinHandle<Inter
             scheme: "http",
             in_scope: true,
             has_params: false,
+            request_intercepted: false,
+            intercept_response: false,
         };
         ctrl.maybe_pause(InterceptPhase::Request, &ex, None, &HeaderList::new(), b"")
             .await
@@ -179,7 +172,7 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
 
     let mut headers = held.headers.clone();
     headers.push("X-Edited", "yes");
-    assert!(running.intercept.resolve(
+    running.intercept.resolve(
         held.id,
         InterceptResolution::Modify {
             method: None,
@@ -187,8 +180,9 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
             status_code: Some(201),
             headers,
             body_b64: Some(base64::engine::general_purpose::STANDARD.encode("{\"admin\":true}")),
+            intercept_response: false,
         },
-    ));
+    )?;
 
     let out = tokio::time::timeout(Duration::from_secs(3), client).await???;
     assert!(out.starts_with("HTTP/1.1 201"), "{out}");

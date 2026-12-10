@@ -192,6 +192,28 @@ impl UpstreamProxy {
         Some(format!("Basic {encoded}"))
     }
 
+    /// The listener proxy for a legacy pool URL (`http`, `socks5` or `socks5h`, credentials in
+    /// the userinfo, which is used as written, like the pool's `Proxy-Authorization`).
+    pub(crate) fn from_url(raw: &str) -> Result<Self, String> {
+        let parsed = url::Url::parse(raw).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        let kind = match parsed.scheme() {
+            "http" => UpstreamProxyKind::Http,
+            "socks5" | "socks5h" => UpstreamProxyKind::Socks5,
+            other => return Err(format!("upstream proxy scheme '{other}' is not supported")),
+        };
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "upstream proxy URL has no host".to_string())?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| "upstream proxy URL has no port".to_string())?;
+        let proxy = Self::new(kind, host, port)?;
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return Ok(proxy);
+        }
+        proxy.with_credentials(parsed.username(), parsed.password().unwrap_or_default())
+    }
+
     /// Connect to the proxy and, when `tunnel` is set or the proxy is SOCKS5, open a tunnel to
     /// `host:port`. The destination name is handed to the proxy, which resolves it.
     pub(crate) async fn dial(
@@ -200,15 +222,41 @@ impl UpstreamProxy {
         port: u16,
         tunnel: bool,
     ) -> std::io::Result<TcpStream> {
-        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, self.dial_inner(host, port, tunnel))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
-            })?
+        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
+            let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            self.handshake(stream, host, port, tunnel).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
+        })?
     }
 
-    async fn dial_inner(&self, host: &str, port: u16, tunnel: bool) -> std::io::Result<TcpStream> {
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+    /// [`Self::dial`] over a socket already connected to the proxy (e.g. a pinned address).
+    pub(crate) async fn dial_on(
+        &self,
+        stream: TcpStream,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
+        tokio::time::timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            self.handshake(stream, host, port, tunnel),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
+        })?
+    }
+
+    async fn handshake(
+        &self,
+        mut stream: TcpStream,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
         let host = host.trim_matches(['[', ']']);
         match self.kind {
             UpstreamProxyKind::Http if tunnel => self.http_connect(&mut stream, host, port).await?,

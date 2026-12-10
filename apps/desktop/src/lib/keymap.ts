@@ -46,6 +46,8 @@ type FixedCommandId =
   | "notifications.toggle"
   | "proxy.toggle"
   | "intercept.toggle"
+  | "intercept.forward"
+  | "intercept.drop"
   | "curl.import";
 
 export type CommandId = FixedCommandId | `open.${PaneKind}`;
@@ -114,7 +116,26 @@ const FIXED_COMMANDS: readonly KeyCommand[] = [
   },
   { id: "font.reset", group: "terminal", label: "Reset terminal font size", defaults: ["mod+0"] },
   { id: "proxy.toggle", group: "workspace", label: "Start / stop MITM proxy", defaults: [] },
-  { id: "intercept.toggle", group: "workspace", label: "Turn intercept on / off", defaults: [] },
+  // Burp's Ctrl+F / Ctrl+D are taken here (find, split), and chords are app-wide, so Intercept
+  // uses ⌘⇧ chords that work while the message editor has focus.
+  {
+    id: "intercept.toggle",
+    group: "workspace",
+    label: "Turn intercept on / off",
+    defaults: ["mod+shift+i"],
+  },
+  {
+    id: "intercept.forward",
+    group: "workspace",
+    label: "Forward the selected intercepted message",
+    defaults: ["mod+shift+f"],
+  },
+  {
+    id: "intercept.drop",
+    group: "workspace",
+    label: "Drop the selected intercepted message",
+    defaults: ["mod+shift+x"],
+  },
   { id: "curl.import", group: "workspace", label: "Import cURL into Repeater", defaults: [] },
 ];
 

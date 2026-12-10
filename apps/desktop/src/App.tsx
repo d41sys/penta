@@ -72,7 +72,7 @@ import { SplitTree } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { CurlImportDialog } from "./components/traffic/CurlImportDialog";
 import { HistoryPane } from "./components/traffic/HistoryPane";
-import { InterceptPane } from "./components/traffic/InterceptPane";
+import { type InterceptActions, InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import { WebSocketsPane } from "./components/traffic/WebSocketsPane";
 import { WidgetBar } from "./components/WidgetBar";
@@ -342,6 +342,8 @@ export function App() {
   const [explorationEdges, setExplorationEdges] = useState<GraphEdgeData[]>([]);
 
   const [pendingIntercepts, setPendingIntercepts] = useState<PendingInterceptItem[]>([]);
+  /** Forward / drop for the message the Intercept pane is showing; the shortcuts call these. */
+  const interceptActions = useRef<InterceptActions | null>(null);
   const [rewriteRules, setRewriteRules] = useState<RewriteRuleItem[]>([]);
   const [wsFrames, setWsFrames] = useState<WsFrameItem[]>([]);
   const [vaultRoles, setVaultRoles] = useState<VaultRoleItem[]>([]);
@@ -1361,6 +1363,18 @@ export function App() {
         case "intercept.toggle":
           void handleToggleIntercept(!interceptEnabled);
           return;
+        case "intercept.forward":
+        case "intercept.drop": {
+          const actions = interceptActions.current;
+          if (!actions) {
+            showToast("Open the Intercept queue to forward or drop the selected message.");
+          } else if (id === "intercept.forward") {
+            void actions.forward();
+          } else {
+            void actions.drop();
+          }
+          return;
+        }
         case "curl.import":
           setCurlImportOpen(true);
           return;
@@ -1388,6 +1402,7 @@ export function App() {
       handleToggleProxy,
       handleToggleIntercept,
       interceptEnabled,
+      showToast,
       newTabOpens,
       placeAddMenu,
       openBlockInNewTab,
@@ -1846,6 +1861,7 @@ export function App() {
             spinnerStyle={appearance.spinnerStyle}
             onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
             onResolveIntercept={handleResolveIntercept}
+            actionsRef={interceptActions}
             onUpsertRewriteRule={(r) => void handleUpsertRewriteRule(r)}
             onDeleteRewriteRule={(id) => void handleDeleteRewriteRule(id)}
           />

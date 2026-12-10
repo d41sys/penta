@@ -20,6 +20,9 @@ use tokio::sync::oneshot;
 use crate::ws_workbench::{WsDirection, WsOpcode};
 
 pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+/// Opcode label of the row recorded when the relay stops parsing a direction (e.g. a frame
+/// larger than [`DEFAULT_MAX_WS_FRAME_BYTES`]).
+pub const WS_NOTICE_OPCODE: &str = "notice";
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAME_HEADER_BYTES: usize = 14;
 
@@ -456,6 +459,28 @@ pub struct WsFrameOwner {
     pub connection_id: Option<i64>,
     /// Handshake exchange in traffic history, when the connection came through the proxy.
     pub traffic_id: Option<i64>,
+}
+
+/// Store a Penta-authored note (opcode [`WS_NOTICE_OPCODE`]) among a connection's frames.
+pub(crate) fn record_ws_notice(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    owner: WsFrameOwner,
+    direction: &str,
+    text: &str,
+) {
+    let _ = store.record_ws_frame(&WebSocketFrameRecord {
+        id: 0,
+        traffic_id: owner.traffic_id,
+        timestamp_ms: now_ms(),
+        direction: direction.to_string(),
+        opcode: WS_NOTICE_OPCODE.to_string(),
+        payload_preview: text.chars().take(240).collect(),
+        payload_blob_hash: blobs.put(text.as_bytes()).ok(),
+        connection_id: owner.connection_id,
+        payload_len: i64::try_from(text.len()).ok(),
+        edited: false,
+    });
 }
 
 /// Persist one WebSocket message into SQLite + BLAKE3 blobs and announce it on the `EventBus`.
@@ -1050,7 +1075,8 @@ where
                         }
                     }
                     Ok(None) => break,
-                    Err(_) => {
+                    Err(err) => {
+                        state.record_framing_stopped(&err.to_string());
                         framing = false;
                         break;
                     }
@@ -1091,6 +1117,30 @@ impl PumpState {
             payload,
             edited,
         );
+    }
+
+    /// Leave a `notice` row in the connection's message list (and an event) saying why the
+    /// rest of this direction is relayed raw, unrecorded and not interceptable.
+    fn record_framing_stopped(&self, reason: &str) {
+        let text = format!(
+            "Penta stopped reading {} messages on {}: {reason}. The rest of this direction is relayed unchanged and is not recorded, rewritten or intercepted.",
+            self.direction.as_str(),
+            self.ctx.url
+        );
+        self.ctx.bus.publish(
+            Actor::System,
+            EventKind::WebSocketFrameCaptured,
+            text.clone(),
+        );
+        if self.ctx.record {
+            record_ws_notice(
+                &self.ctx.store,
+                &self.ctx.blobs,
+                self.owner,
+                self.direction.as_str(),
+                &text,
+            );
+        }
     }
 
     async fn process(&self, frame: WireWsFrame, assembler: &mut WsFrameDecoder) -> FrameOutcome {

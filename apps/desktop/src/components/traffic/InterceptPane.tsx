@@ -1,7 +1,7 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LoaderStyle } from "../../lib/appearance";
 import { base64ToBytes, bytesToBase64, textToBytes } from "../../lib/bytes";
-import { pathExtension } from "../../lib/interceptRules";
+import { nextSelectedId, pathExtension, targetChangeError } from "../../lib/interceptRules";
 import { invokeNative } from "../../lib/ipc";
 import type { MessageSelection } from "../../lib/messageActions";
 import {
@@ -42,18 +42,39 @@ interface InterceptPaneProps {
   spinnerStyle: LoaderStyle;
   onToggleIntercept: (enabled: boolean) => void;
   onResolveIntercept: (id: number, resolution: InterceptResolution) => Promise<void> | void;
+  /** Filled with the selected message's forward and drop while the queue shows it (shortcuts). */
+  actionsRef?: RefObject<InterceptActions | null>;
   onUpsertRewriteRule: (rule: RewriteRuleItem) => void;
   onDeleteRewriteRule: (id: string) => void;
 }
 
-function InterceptQueueItem({
+export interface InterceptActions {
+  forward: () => Promise<void>;
+  drop: () => Promise<void>;
+}
+
+/** `scheme://host:port/path`: the port is always shown, so the target is never ambiguous. */
+function fullTarget(item: PendingInterceptItem): string {
+  const host = /:\d+$/.test(item.host)
+    ? item.host
+    : `${item.host}:${item.scheme === "https" ? 443 : 80}`;
+  return `${item.scheme}://${host}${item.path}`;
+}
+
+const phaseLabel = (item: PendingInterceptItem) =>
+  item.phase === "request" ? "Request" : `Response ${item.status_code}`;
+
+/** The editor for the one selected held message. Keyed by id, so a new message starts clean. */
+function InterceptEditor({
   item,
   onResolve,
   onQuickExclude,
+  actionsRef,
 }: {
   item: PendingInterceptItem;
   onResolve: InterceptPaneProps["onResolveIntercept"];
   onQuickExclude: (id: number, kind: "host" | "extension") => Promise<void>;
+  actionsRef?: InterceptPaneProps["actionsRef"];
 }) {
   const { bind, run } = useMessageActions();
   const extension = pathExtension(item.path);
@@ -69,6 +90,17 @@ function InterceptQueueItem({
   const [error, setError] = useState("");
   const raw = draft ?? original;
 
+  /** Shown while typing: an edit that aims the request at another host cannot be forwarded. */
+  const targetError = useMemo(() => {
+    if (item.phase !== "request" || draft === null) return null;
+    try {
+      const { url, headers } = parseRawRequest(draft);
+      return targetChangeError(item, { url, headers });
+    } catch {
+      return null;
+    }
+  }, [item, draft]);
+
   /** Edited body bytes (base64), or null to forward the held bytes unchanged. */
   const editedBody = (body: string): string | null => {
     if (binary) {
@@ -82,18 +114,26 @@ function InterceptQueueItem({
       : bytesToBase64(textToBytes(body));
   };
 
-  const resolve = async (action: "forward" | "drop") => {
+  const resolve = async (action: "forward" | "drop", interceptResponse = false) => {
     setError("");
     setBusy(true);
     try {
       let resolution: InterceptResolution;
       if (action === "drop") {
-        resolution = { action, status_code: 499, reason: "Dropped by operator" };
+        resolution = { action, reason: "Dropped by operator" };
       } else if (raw === original) {
-        resolution = { action };
+        resolution = { action, intercept_response: interceptResponse };
       } else if (item.phase === "request") {
-        const { method, path, headers, body } = parseRawRequest(raw);
-        resolution = { action: "modify", method, path, headers, body_b64: editedBody(body) };
+        if (targetError) throw new Error(targetError);
+        const { method, path, url, headers, body } = parseRawRequest(raw);
+        resolution = {
+          action: "modify",
+          method,
+          path: url ?? path,
+          headers,
+          body_b64: editedBody(body),
+          intercept_response: interceptResponse,
+        };
       } else {
         const { statusCode, headers, body } = parseRawResponse(raw);
         resolution = {
@@ -110,6 +150,15 @@ function InterceptQueueItem({
       setBusy(false);
     }
   };
+
+  // Re-registered every render so the shortcuts forward the current draft.
+  useEffect(() => {
+    if (!actionsRef) return;
+    actionsRef.current = { forward: () => resolve("forward"), drop: () => resolve("drop") };
+    return () => {
+      actionsRef.current = null;
+    };
+  });
 
   const selection = (): MessageSelection => {
     if (item.phase === "request" && draft !== null) {
@@ -136,79 +185,90 @@ function InterceptQueueItem({
   return (
     <div
       {...bind(selection)}
-      className="pro-card"
       style={{
-        marginBottom: "var(--space-sm)",
-        padding: "var(--space-sm)",
+        flex: 1,
+        minWidth: 0,
+        padding: "var(--space-sm) var(--space-md)",
         display: "flex",
         flexDirection: "column",
         gap: "var(--space-xs)",
+        overflow: "auto",
       }}
     >
-      <div
-        className="wb-toolbar-group"
-        style={{ justifyContent: "space-between", flexWrap: "wrap" }}
-      >
-        <span className="mono" style={{ fontWeight: 600 }}>
-          #{item.id} [{item.phase}] {item.method} {item.scheme}://{item.host}
-          {item.path}
+      <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+        <span className="pro-row-hint">{phaseLabel(item)}</span>
+        <span className="mono" style={{ fontWeight: 600, overflowWrap: "anywhere" }}>
+          {item.method} {fullTarget(item)}
         </span>
-        <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+      </div>
+      <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="wb-btn wb-btn-primary"
+          disabled={busy || targetError !== null}
+          onClick={() => void resolve("forward")}
+        >
+          <PlayIcon size={13} />
+          Forward
+        </button>
+        {item.phase === "request" && (
           <button
             type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={busy}
-            onClick={() => void resolve("forward")}
+            className="wb-btn"
+            disabled={busy || targetError !== null}
+            title="Forward, then hold the response to this request even when Responses is off"
+            onClick={() => void resolve("forward", true)}
           >
             <PlayIcon size={13} />
-            Forward
+            Forward and intercept response
           </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-danger"
-            disabled={busy}
-            onClick={() => void resolve("drop")}
-          >
-            <CloseCircleIcon size={13} />
-            Drop
-          </button>
-          {item.phase === "request" && (
-            <button
-              type="button"
-              className="wb-btn"
-              disabled={busy}
-              onClick={() => run("repeater", selection)}
-            >
-              <ArrowRightUpIcon size={13} />
-              Send to Repeater
-            </button>
-          )}
+        )}
+        <button
+          type="button"
+          className="wb-btn wb-btn-danger"
+          disabled={busy}
+          title="The client gets a 502 page from Penta Intercept; History marks it dropped"
+          onClick={() => void resolve("drop")}
+        >
+          <CloseCircleIcon size={13} />
+          Drop
+        </button>
+        {item.phase === "request" && (
           <button
             type="button"
             className="wb-btn"
             disabled={busy}
-            title="Add an exclude rule for this host and forward"
-            onClick={() => void onQuickExclude(item.id, "host")}
+            onClick={() => run("repeater", selection)}
           >
-            Don't intercept this host
+            <ArrowRightUpIcon size={13} />
+            Send to Repeater
           </button>
-          {extension && (
-            <button
-              type="button"
-              className="wb-btn"
-              disabled={busy}
-              title={`Add an exclude rule for .${extension} files and forward`}
-              onClick={() => void onQuickExclude(item.id, "extension")}
-            >
-              Don't intercept .{extension}
-            </button>
-          )}
-        </div>
+        )}
+        <button
+          type="button"
+          className="wb-btn"
+          disabled={busy}
+          title="Add an exclude rule for this host and forward"
+          onClick={() => void onQuickExclude(item.id, "host")}
+        >
+          Don't intercept this host
+        </button>
+        {extension && (
+          <button
+            type="button"
+            className="wb-btn"
+            disabled={busy}
+            title={`Add an exclude rule for .${extension} files and forward`}
+            onClick={() => void onQuickExclude(item.id, "extension")}
+          >
+            Don't intercept .{extension}
+          </button>
+        )}
       </div>
       <textarea
         aria-label={`Raw intercepted ${item.phase} ${item.id}`}
-        className="wb-textarea"
-        rows={8}
+        className="wb-textarea mono"
+        style={{ flex: 1, minHeight: 200 }}
         spellCheck={false}
         value={raw}
         onChange={(e) => {
@@ -216,6 +276,7 @@ function InterceptQueueItem({
           setError("");
         }}
       />
+      {targetError && <RuneCallout tone="danger" description={targetError} />}
       {binary && (
         <>
           <span className="wb-muted" role="status">
@@ -225,7 +286,7 @@ function InterceptQueueItem({
           <HttpMessageView raw={raw} bodyB64={item.body_b64} mode="hex" emptyText="" />
         </>
       )}
-      {error && <RuneCallout tone="danger" description={error} />}
+      {error && error !== targetError && <RuneCallout tone="danger" description={error} />}
     </div>
   );
 }
@@ -241,6 +302,7 @@ export function InterceptPane({
   spinnerStyle,
   onToggleIntercept,
   onResolveIntercept,
+  actionsRef,
   onUpsertRewriteRule,
   onDeleteRewriteRule,
 }: InterceptPaneProps) {
@@ -256,6 +318,20 @@ export function InterceptPane({
 
   const settings = useInterceptSettings(pendingIntercepts, showNotice);
   const responsesEnabled = settings.state.responses_enabled;
+  const inScopeOnly = settings.state.in_scope_only;
+  const queueFull = settings.state.queue_full_forwarded;
+  const [queueFullSeen, setQueueFullSeen] = useState(0);
+
+  // Forwarding or dropping the selected message moves the selection to the next held one.
+  const heldIds = pendingIntercepts.map((item) => item.id);
+  const previousIds = useRef<number[]>([]);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const shownId = nextSelectedId(previousIds.current, heldIds, selectedId);
+  const shown = pendingIntercepts.find((item) => item.id === shownId) ?? null;
+  useEffect(() => {
+    previousIds.current = heldIds;
+    if (shownId !== selectedId) setSelectedId(shownId);
+  });
   const rewriteForm = useRewriteRuleForm();
   const sseEvents = useSseEvents(interceptTab === "ws", setNotice);
   const luau = useLuauHooks(interceptTab === "luau", setNotice);
@@ -354,6 +430,19 @@ export function InterceptPane({
           <span
             style={{
               fontSize: "var(--text-xs)",
+              color: inScopeOnly ? "var(--ink-bright)" : "var(--ink-muted)",
+            }}
+          >
+            In scope only
+          </span>
+          <RuneSwitch
+            checked={inScopeOnly}
+            ariaLabel="Intercept only in-scope messages"
+            onToggle={() => void settings.setInScopeOnly(!inScopeOnly)}
+          />
+          <span
+            style={{
+              fontSize: "var(--text-xs)",
               color: interceptEnabled ? "var(--ink-bright)" : "var(--ink-muted)",
             }}
           >
@@ -381,6 +470,17 @@ export function InterceptPane({
       </div>
 
       <TrafficNoticeBanner notice={notice} onDismiss={() => setNotice(null)} />
+
+      {queueFull > queueFullSeen && (
+        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
+          <RuneCallout
+            tone="warn"
+            title="Intercept queue full"
+            description={`${queueFull - queueFullSeen} message(s) were forwarded without holding because the queue was full. Forward or drop held messages to make room.`}
+            onDismiss={() => setQueueFullSeen(queueFull)}
+          />
+        </div>
+      )}
 
       {caCertificate && (
         <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
@@ -434,33 +534,76 @@ export function InterceptPane({
               </span>
             </div>
           ) : (
-            <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
-              <div className="wb-toolbar-group" style={{ marginBottom: "var(--space-sm)" }}>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
-                  onClick={() => void settings.resolveAll(false)}
-                >
-                  <PlayIcon size={13} />
-                  Forward all
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-danger"
-                  onClick={() => void settings.resolveAll(true)}
-                >
-                  <CloseCircleIcon size={13} />
-                  Drop all
-                </button>
+            <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
+              <div
+                className="wb-scroll"
+                style={{
+                  width: 300,
+                  flexShrink: 0,
+                  borderRight: "1px solid var(--border-subtle)",
+                  padding: "var(--space-sm)",
+                }}
+              >
+                <div className="wb-toolbar-group" style={{ marginBottom: "var(--space-sm)" }}>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-primary"
+                    onClick={() => void settings.resolveAll(false)}
+                  >
+                    <PlayIcon size={13} />
+                    Forward all
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-danger"
+                    onClick={() => void settings.resolveAll(true)}
+                  >
+                    <CloseCircleIcon size={13} />
+                    Drop all
+                  </button>
+                </div>
+                <div role="listbox" aria-label="Held messages">
+                  {pendingIntercepts.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={item.id === shownId}
+                      className="wb-muted"
+                      style={{
+                        display: "block",
+                        width: "100%",
+                        textAlign: "left",
+                        padding: "var(--space-xs)",
+                        border: "none",
+                        borderRadius: 4,
+                        background: item.id === shownId ? "var(--bg-active)" : "transparent",
+                        color: "inherit",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={`${phaseLabel(item)} ${item.method} ${fullTarget(item)}`}
+                      onClick={() => setSelectedId(item.id)}
+                    >
+                      <span className="wb-muted">#{item.id} </span>
+                      <span className="mono">
+                        {item.phase === "request" ? item.method : item.status_code} {item.host}
+                        {item.path}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
-              {pendingIntercepts.map((item) => (
-                <InterceptQueueItem
-                  key={`${item.id}:${item.phase}`}
-                  item={item}
+              {shown && (
+                <InterceptEditor
+                  key={shown.id}
+                  item={shown}
                   onResolve={onResolveIntercept}
                   onQuickExclude={settings.quickExclude}
+                  actionsRef={actionsRef}
                 />
-              ))}
+              )}
             </div>
           ))}
 

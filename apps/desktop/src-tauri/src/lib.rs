@@ -26,13 +26,12 @@ use penta_core::{
     CustomToolRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
     HoneytokenRow, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
-    PassiveAlertRecord, PersistedRewriteRule, RsiLessonRecord, SearchableAsset,
-    SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord,
-    TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent, WorkspaceLayout,
-    WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_workspace_archive, filter_assets_dsl, load_manifest,
-    render_alert_payload, restore_workspace_archive,
+    PassiveAlertRecord, RsiLessonRecord, SearchableAsset, SessionCookieRecord, SiteMapHost,
+    SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit,
+    WebSocketFrameRecord, WorkspaceEvent, WorkspaceLayout, WorkspaceStore, build_site_map,
+    enrich_findings, export_executive_report_html, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_sarif, export_traffic_har, export_workspace_archive,
+    filter_assets_dsl, load_manifest, render_alert_payload, restore_workspace_archive,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
@@ -49,15 +48,15 @@ use penta_policy::{
 };
 use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
-    DiffResult, EntropyReport, InterceptResolution, IntruderAttack, IntruderPreview, IntruderRow,
-    IntruderRunResult, JwtInspectionResult, PendingIntercept, ProxyConfig, ProxyStartOptions,
-    ReplayOptions, ReplayRequest, ReplayResponse, RewriteRule, RoleDiffResult, RunningOastCatcher,
-    RunningProxy, RunningSocks5Proxy, SnippetLang, TemplateEvalResult, ToolSource,
-    analyze_token_samples, builtin_intruder_presets, compute_text_diff, decode_body_for_text,
-    diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts, enrich_asset_target,
-    evaluate_yaml_template, execute_auth_macro, generate_request_snippet, import_api_schema,
-    inspect_jwt, parse_yaml_template, preview_intruder_attack, replay_request, run_intruder_attack,
-    sample_audit_template_yaml, start_proxy_with_options, start_socks5_proxy,
+    DiffResult, EntropyReport, InterceptResolution, InterceptResolveError, IntruderAttack,
+    IntruderPreview, IntruderRow, IntruderRunResult, JwtInspectionResult, PendingIntercept,
+    ProxyConfig, ProxyStartOptions, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
+    RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang, TemplateEvalResult,
+    ToolSource, analyze_token_samples, builtin_intruder_presets, compute_text_diff,
+    decode_body_for_text, diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts,
+    enrich_asset_target, evaluate_yaml_template, execute_auth_macro, generate_request_snippet,
+    import_api_schema, inspect_jwt, parse_yaml_template, preview_intruder_attack, replay_request,
+    run_intruder_attack, sample_audit_template_yaml, start_proxy_with_options, start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::{Deserialize, Serialize};
@@ -80,6 +79,7 @@ mod poc_cmds;
 mod proxy_cmds;
 mod repeater_cmds;
 mod rest_api;
+mod rewrite_cmds;
 mod scan_cmds;
 mod target_cmds;
 mod workspace_catalog;
@@ -2620,6 +2620,8 @@ async fn list_pending_intercepts(
         .map_or_else(Vec::new, |p| p.intercept.list_pending()))
 }
 
+/// Resolve a held message. `false` when it is no longer held; an edit that aims the request at
+/// another target is refused with an error and the message stays held.
 #[tauri::command]
 async fn resolve_intercept(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -2630,83 +2632,11 @@ async fn resolve_intercept(
     let proxy = guard
         .as_ref()
         .ok_or_else(|| "proxy is not running".to_string())?;
-    Ok(proxy.intercept.resolve(id, resolution))
-}
-
-#[tauri::command]
-async fn upsert_rewrite_rule(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    rule: RewriteRule,
-) -> Result<(), String> {
-    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy
-            .rewrite
-            .upsert_rule(rule.clone())
-            .map_err(|e| e.to_string())?;
+    match proxy.intercept.resolve(id, resolution) {
+        Ok(()) => Ok(true),
+        Err(InterceptResolveError::NotPending(_)) => Ok(false),
+        Err(err) => Err(err.to_string()),
     }
-    let rule_json = serde_json::to_string(&rule).map_err(|e| e.to_string())?;
-    state
-        .store
-        .upsert_rewrite_rule(&PersistedRewriteRule {
-            id: rule.id,
-            name: rule.name,
-            enabled: rule.enabled,
-            priority: rule.priority,
-            rule_json,
-            updated_at_ms: now_ms(),
-        })
-        .map_err(|e| e.to_string())
-}
-
-/// Workspace variables for `{{name}}` placeholders in match & replace rules.
-#[tauri::command]
-fn get_rewrite_variables(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> std::collections::BTreeMap<String, String> {
-    penta_proxy::load_rewrite_variables(&state.store)
-}
-
-#[tauri::command]
-async fn set_rewrite_variables(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    variables: std::collections::BTreeMap<String, String>,
-) -> Result<(), String> {
-    penta_proxy::save_rewrite_variables(&state.store, &variables)?;
-    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy.rewrite.set_variables(variables);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn list_rewrite_rules(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<RewriteRule>, String> {
-    let rows = state
-        .store
-        .list_rewrite_rules()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Ok(rule) = serde_json::from_str::<RewriteRule>(&row.rule_json) {
-            out.push(rule);
-        }
-    }
-    Ok(out)
-}
-
-#[tauri::command]
-async fn delete_rewrite_rule(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-) -> Result<bool, String> {
-    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy.rewrite.remove_rule(&id);
-    }
-    state
-        .store
-        .delete_rewrite_rule(&id)
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5753,6 +5683,7 @@ pub fn run() {
         next_attack_id: std::sync::atomic::AtomicU64::new(0),
         workspace_chosen: std::sync::atomic::AtomicBool::new(workspace_chosen),
     });
+    proxy_cmds::apply_upstream_tls_setting(&state);
 
     let live_state = Arc::clone(&state);
     let _ = tauri::Builder::default()
@@ -5799,6 +5730,7 @@ pub fn run() {
             proxy_cmds::get_proxy_ca,
             proxy_cmds::export_proxy_ca,
             proxy_cmds::regenerate_proxy_ca,
+            proxy_cmds::reveal_proxy_ca,
             proxy_cmds::get_proxy_listener_settings,
             proxy_cmds::save_proxy_listener_settings,
             stop_proxy_session,
@@ -5811,16 +5743,21 @@ pub fn run() {
             intercept_cmds::add_intercept_quick_exclusion,
             intercept_cmds::resolve_all_intercepts,
             intercept_cmds::clear_intercept_history,
-            upsert_rewrite_rule,
-            list_rewrite_rules,
-            get_rewrite_variables,
-            set_rewrite_variables,
-            delete_rewrite_rule,
+            intercept_cmds::set_intercept_in_scope_only,
+            rewrite_cmds::upsert_rewrite_rule,
+            rewrite_cmds::list_rewrite_rules,
+            rewrite_cmds::rewrite_rule_problems,
+            rewrite_cmds::validate_rewrite_rule_draft,
+            rewrite_cmds::get_rewrite_variables,
+            rewrite_cmds::set_rewrite_variables,
+            rewrite_cmds::delete_rewrite_rule,
             run_lab_assessment,
             run_autonomous_agent,
             repeater_cmds::repeater_send,
             repeater_cmds::repeater_cancel,
             repeater_cmds::repeater_race,
+            repeater_cmds::load_repeater_tabs,
+            repeater_cmds::save_repeater_tabs,
             diff_auth_roles_request,
             pty_ensure,
             pty_spawn,

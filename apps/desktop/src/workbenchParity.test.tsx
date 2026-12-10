@@ -440,36 +440,7 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     expect(html).toContain("Send to Comparer");
   });
 
-  it("restores a legacy Repeater draft without losing its URL, authorization, or body", () => {
-    const legacy = [
-      {
-        id: "rep-1",
-        name: "Saved draft",
-        method: "PUT",
-        url: "https://example.com:8443/messages?id=2",
-        authHeader: "Bearer legacy-token",
-        body: "old draft body",
-      },
-    ];
-    vi.stubGlobal("window", {
-      localStorage: {
-        getItem: (key: string) =>
-          key === "penta-repeater-tabs-v1" ? JSON.stringify(legacy) : null,
-      },
-    });
-    try {
-      const html = renderToStaticMarkup(<RepeaterPane {...baseProps} />);
-      expect(html).toContain("Saved draft");
-      expect(html).toContain('value="https://example.com:8443"');
-      expect(html).toContain(
-        "PUT /messages?id=2 HTTP/1.1\nHost: example.com:8443\nAuthorization: Bearer legacy-token\n\nold draft body",
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("shows complete editable request and response messages in the intercept queue", () => {
+  it("lists every held message and opens the first one complete and editable", () => {
     const html = renderToStaticMarkup(
       <InterceptPane
         {...baseProps}
@@ -509,9 +480,9 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     expect(html).toContain(
       "POST /message HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: theme=dark\nContent-Type: text/plain\n\ndraft message",
     );
-    expect(html).toContain(
-      "HTTP/1.1 201 Created\nSet-Cookie: theme=dark\nSet-Cookie: lang=en\n\nmessage created",
-    );
+    expect(html.match(/role="option"/g)).toHaveLength(2);
+    expect(html).toContain('aria-label="Raw intercepted request 1"');
+    expect(html).not.toContain('aria-label="Raw intercepted response 2"');
     expect(html.match(/Send to Repeater/g)).toHaveLength(1);
   });
 

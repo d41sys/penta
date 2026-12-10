@@ -4,8 +4,12 @@ import {
   draftFromRule,
   EMPTY_RULE_DRAFT,
   moveRule,
+  nextSelectedId,
   pathExtension,
   ruleFromDraft,
+  STATIC_FILES_RULE_ID,
+  targetChangeError,
+  withStaticFilesRule,
 } from "./interceptRules";
 
 describe("intercept rule drafts", () => {
@@ -59,5 +63,74 @@ describe("pathExtension", () => {
     expect(pathExtension("/v1.2/users")).toBeNull();
     expect(pathExtension("/.env")).toBeNull();
     expect(pathExtension("/file.")).toBeNull();
+  });
+});
+
+describe("default rules", () => {
+  it("restores the static-files exclude rule on top only when it is missing", () => {
+    const own = ruleFromDraft({ ...EMPTY_RULE_DRAFT, pathRegex: "^/api" }, "own");
+    const restored = withStaticFilesRule([own]);
+    expect(restored.map((r) => r.id)).toEqual([STATIC_FILES_RULE_ID, "own"]);
+    expect(restored[0]).toMatchObject({ action: "exclude", enabled: true, applies_to: "both" });
+    for (const ext of ["png", "js", "css", "woff2", "map", "mp4"]) {
+      expect(restored[0]?.extensions).toContain(ext);
+    }
+    expect(withStaticFilesRule(restored)).toEqual(restored);
+  });
+
+  it("round-trips the request-was-intercepted condition", () => {
+    const rule = ruleFromDraft(
+      { ...EMPTY_RULE_DRAFT, appliesTo: "response", requestIntercepted: "yes" },
+      "r",
+    );
+    expect(rule.request_intercepted).toBe(true);
+    expect(draftFromRule(rule).requestIntercepted).toBe("yes");
+    expect(describeRule(rule)).toBe("request was intercepted");
+  });
+});
+
+describe("nextSelectedId", () => {
+  it("keeps a held selection and moves to the next held message after forward or drop", () => {
+    expect(nextSelectedId([1, 2, 3], [1, 2, 3], 2)).toBe(2);
+    expect(nextSelectedId([1, 2, 3], [1, 3], 2)).toBe(3);
+    expect(nextSelectedId([1, 2, 3], [1, 2], 3)).toBe(2);
+    expect(nextSelectedId([1, 2, 3], [4], 2)).toBe(4);
+    expect(nextSelectedId([], [5, 6], null)).toBe(5);
+    expect(nextSelectedId([1], [], 1)).toBeNull();
+  });
+});
+
+describe("targetChangeError", () => {
+  const held = {
+    scheme: "https",
+    host: "shop.test:443",
+    headers: [["Host", "shop.test"]] as [string, string][],
+  };
+
+  it("accepts the held target in any spelling", () => {
+    expect(targetChangeError(held, { headers: held.headers })).toBeNull();
+    expect(
+      targetChangeError(held, { url: "https://SHOP.test/a", headers: [["Host", "shop.test:443"]] }),
+    ).toBeNull();
+    expect(targetChangeError(held, { headers: [] })).toBeNull();
+  });
+
+  it("refuses another host, port or scheme", () => {
+    expect(targetChangeError(held, { url: "https://evil.test/a", headers: [] })).toContain(
+      "evil.test",
+    );
+    expect(targetChangeError(held, { url: "http://shop.test/a", headers: [] })).not.toBeNull();
+    expect(targetChangeError(held, { headers: [["host", "shop.test:8443"]] })).toContain(
+      "Host: shop.test:8443",
+    );
+  });
+
+  it("refuses a second Host line even when the held one is kept", () => {
+    const doubled = (extra: string): [string, string][] => [
+      ["Host", "shop.test"],
+      ["Host", extra],
+    ];
+    expect(targetChangeError(held, { headers: doubled("evil.test") })).toContain("Host: evil.test");
+    expect(targetChangeError(held, { headers: doubled("shop.test") })).not.toBeNull();
   });
 });

@@ -1,12 +1,12 @@
-//! Intercept settings: per-phase switches, ordered rules saved with the workspace, quick
-//! exclusions, bulk forward/drop and the recent-decision history.
+//! Intercept settings: per-phase switches, the "in scope only" switch and ordered rules saved
+//! with the workspace, quick exclusions, bulk forward/drop and the recent-decision history.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use penta_proxy::{
     InterceptController, InterceptDecision, InterceptPhase, InterceptRule, QuickExclusion,
-    validate_intercept_rules,
+    default_intercept_rules, validate_intercept_rules,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,40 +14,54 @@ use crate::DesktopState;
 
 const RULES_FILE: &str = "intercept-rules.json";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct SavedInterceptRules {
+const fn default_true() -> bool {
+    true
+}
+
+/// What `intercept-rules.json` holds. A workspace without the file starts from [`Self::default`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedInterceptSettings {
     rules: Vec<InterceptRule>,
+    #[serde(default = "default_true")]
+    in_scope_only: bool,
+}
+
+impl Default for SavedInterceptSettings {
+    fn default() -> Self {
+        Self {
+            rules: default_intercept_rules(),
+            in_scope_only: true,
+        }
+    }
 }
 
 fn rules_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(RULES_FILE)
 }
 
-fn load_rules(workspace_dir: &Path) -> Result<Vec<InterceptRule>, String> {
+fn load_settings(workspace_dir: &Path) -> Result<SavedInterceptSettings, String> {
     match std::fs::read(rules_path(workspace_dir)) {
-        Ok(bytes) => serde_json::from_slice::<SavedInterceptRules>(&bytes)
-            .map(|saved| saved.rules)
+        Ok(bytes) => serde_json::from_slice::<SavedInterceptSettings>(&bytes)
             .map_err(|e| format!("{RULES_FILE} is unreadable: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SavedInterceptSettings::default()),
         Err(e) => Err(e.to_string()),
     }
 }
 
-fn save_rules(workspace_dir: &Path, rules: &[InterceptRule]) -> Result<(), String> {
+fn save_settings(workspace_dir: &Path, settings: &SavedInterceptSettings) -> Result<(), String> {
     let path = rules_path(workspace_dir);
     let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_vec_pretty(&SavedInterceptRules {
-        rules: rules.to_vec(),
-    })
-    .map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
-/// Load the workspace's saved rules into a freshly started proxy.
+/// Load the workspace's saved settings into a freshly started proxy.
 pub(crate) fn restore_intercept_rules(workspace_dir: &Path, intercept: &InterceptController) {
-    let restored = load_rules(workspace_dir)
-        .and_then(|rules| intercept.set_rules(rules).map_err(|e| e.to_string()));
+    let restored = load_settings(workspace_dir).and_then(|saved| {
+        intercept.set_in_scope_only(saved.in_scope_only);
+        intercept.set_rules(saved.rules).map_err(|e| e.to_string())
+    });
     if let Err(err) = restored {
         eprintln!("penta: intercept rules not restored: {err}");
     }
@@ -58,8 +72,11 @@ pub(crate) struct InterceptStatePayload {
     proxy_running: bool,
     requests_enabled: bool,
     responses_enabled: bool,
+    in_scope_only: bool,
     rules: Vec<InterceptRule>,
     history: Vec<InterceptDecision>,
+    /// Messages forwarded without holding because the queue was full, since the proxy started.
+    queue_full_forwarded: u64,
 }
 
 #[tauri::command]
@@ -72,16 +89,23 @@ pub(crate) async fn get_intercept_state(
             proxy_running: true,
             requests_enabled: proxy.intercept.phase_enabled(InterceptPhase::Request),
             responses_enabled: proxy.intercept.phase_enabled(InterceptPhase::Response),
+            in_scope_only: proxy.intercept.in_scope_only(),
             rules: proxy.intercept.rules(),
             history: proxy.intercept.history(),
+            queue_full_forwarded: proxy.intercept.queue_full_forwarded(),
         },
-        None => InterceptStatePayload {
-            proxy_running: false,
-            requests_enabled: false,
-            responses_enabled: false,
-            rules: load_rules(&state.workspace_dir)?,
-            history: Vec::new(),
-        },
+        None => {
+            let saved = load_settings(&state.workspace_dir)?;
+            InterceptStatePayload {
+                proxy_running: false,
+                requests_enabled: false,
+                responses_enabled: false,
+                in_scope_only: saved.in_scope_only,
+                rules: saved.rules,
+                history: Vec::new(),
+                queue_full_forwarded: 0,
+            }
+        }
     })
 }
 
@@ -99,7 +123,8 @@ pub(crate) async fn set_intercept_phase_enabled(
     Ok(proxy.intercept.phase_enabled(phase))
 }
 
-/// Validate, save and apply the ordered rule list. Rules are saved even while the proxy is off.
+/// Validate, save and apply the ordered rule list; held messages the new rules no longer pause
+/// are forwarded. Rules are saved even while the proxy is off.
 #[tauri::command]
 pub(crate) async fn set_intercept_rules(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -107,7 +132,11 @@ pub(crate) async fn set_intercept_rules(
 ) -> Result<Vec<InterceptRule>, String> {
     validate_intercept_rules(&rules).map_err(|e| e.to_string())?;
     let guard = state.active_proxy.lock().await;
-    save_rules(&state.workspace_dir, &rules)?;
+    let saved = SavedInterceptSettings {
+        rules: rules.clone(),
+        ..load_settings(&state.workspace_dir)?
+    };
+    save_settings(&state.workspace_dir, &saved)?;
     if let Some(proxy) = guard.as_ref() {
         proxy
             .intercept
@@ -115,6 +144,24 @@ pub(crate) async fn set_intercept_rules(
             .map_err(|e| e.to_string())?;
     }
     Ok(rules)
+}
+
+/// Save and apply the "in scope only" switch; switching it on forwards held out-of-scope messages.
+#[tauri::command]
+pub(crate) async fn set_intercept_in_scope_only(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let guard = state.active_proxy.lock().await;
+    let saved = SavedInterceptSettings {
+        in_scope_only: enabled,
+        ..load_settings(&state.workspace_dir)?
+    };
+    save_settings(&state.workspace_dir, &saved)?;
+    if let Some(proxy) = guard.as_ref() {
+        proxy.intercept.set_in_scope_only(enabled);
+    }
+    Ok(enabled)
 }
 
 /// Exclude the held message's host or extension from now on and forward it.
@@ -137,7 +184,13 @@ pub(crate) async fn add_intercept_quick_exclusion(
                 format!("Intercept #{id} is gone or its path has no file extension.")
             }
         })?;
-    save_rules(&state.workspace_dir, &proxy.intercept.rules())?;
+    save_settings(
+        &state.workspace_dir,
+        &SavedInterceptSettings {
+            rules: proxy.intercept.rules(),
+            in_scope_only: proxy.intercept.in_scope_only(),
+        },
+    )?;
     Ok(rule)
 }
 
@@ -170,25 +223,54 @@ pub(crate) async fn clear_intercept_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use penta_proxy::InterceptRuleAction;
+    use penta_proxy::{InterceptRuleAction, STATIC_FILES_RULE_ID};
+
+    fn temp_dir(tag: &str) -> Result<PathBuf, String> {
+        let dir =
+            std::env::temp_dir().join(format!("penta-intercept-cmds-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
 
     #[test]
-    fn saved_rules_round_trip_in_order() -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("penta-intercept-cmds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        assert!(load_rules(&dir)?.is_empty());
+    fn saved_settings_round_trip_in_order() -> Result<(), String> {
+        let dir = temp_dir("round-trip")?;
         let rules: Vec<InterceptRule> = serde_json::from_value(serde_json::json!([
             { "id": "a", "action": "exclude", "extensions": ["png"] },
             { "id": "b", "action": "include", "path_regex": "^/api", "enabled": false },
         ]))
         .map_err(|e| e.to_string())?;
-        save_rules(&dir, &rules)?;
-        let loaded = load_rules(&dir)?;
+        let saved = SavedInterceptSettings {
+            rules: rules.clone(),
+            in_scope_only: false,
+        };
+        save_settings(&dir, &saved)?;
+        let loaded = load_settings(&dir)?;
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded, rules);
-        assert_eq!(loaded[0].action, InterceptRuleAction::Exclude);
-        assert!(loaded[0].enabled);
-        assert!(!loaded[1].enabled);
+        assert_eq!(loaded, saved);
+        assert_eq!(loaded.rules[0].action, InterceptRuleAction::Exclude);
+        assert!(loaded.rules[0].enabled);
+        assert!(!loaded.rules[1].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_workspace_starts_with_the_static_files_rule_and_in_scope_only() -> Result<(), String> {
+        let dir = temp_dir("defaults")?;
+        let fresh = load_settings(&dir)?;
+        assert!(fresh.in_scope_only);
+        assert_eq!(fresh.rules.len(), 1);
+        assert_eq!(fresh.rules[0].id, STATIC_FILES_RULE_ID);
+        assert_eq!(fresh.rules[0].action, InterceptRuleAction::Exclude);
+        assert!(fresh.rules[0].extensions.iter().any(|e| e == "woff2"));
+
+        // A saved file from before the switch existed keeps its rules and turns the switch on.
+        std::fs::write(rules_path(&dir), br#"{"rules":[]}"#).map_err(|e| e.to_string())?;
+        let legacy = load_settings(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(legacy.rules.is_empty());
+        assert!(legacy.in_scope_only);
         Ok(())
     }
 }

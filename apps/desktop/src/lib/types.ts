@@ -185,8 +185,10 @@ export type PendingInterceptItem = {
 } & ({ phase: "request" } | { phase: "response"; status_code: number });
 
 export type InterceptResolution =
-  | { action: "forward" }
-  | { action: "drop"; status_code: number; reason: string }
+  /** `intercept_response`: hold the response to this request even when Responses is off. */
+  | { action: "forward"; intercept_response?: boolean }
+  /** The client gets a 502 page naming Penta Intercept; History records it as dropped. */
+  | { action: "drop"; reason: string }
   | {
       action: "modify";
       method?: string;
@@ -195,6 +197,7 @@ export type InterceptResolution =
       headers: HeaderLine[];
       /** Edited body bytes, base64; null forwards the held bytes unchanged. */
       body_b64: string | null;
+      intercept_response?: boolean;
     };
 
 export interface RoleDiffResponseItem {
@@ -223,14 +226,18 @@ export interface RewriteRuleItem {
     method?: string;
     status_code?: number;
   };
-  actions: Array<
-    | { kind: "set_header"; name: string; value: string }
-    | { kind: "remove_header"; name: string }
-    | { kind: "replace_body_regex"; pattern: string; replacement: string }
-    | { kind: "replace_path_regex"; pattern: string; replacement: string }
-    | { kind: "set_status"; code: number }
-  >;
+  actions: RewriteActionItem[];
 }
+
+/** Pattern actions read `pattern` as a regex unless `literal` is set. */
+export type RewriteActionItem =
+  | { kind: "set_header"; name: string; value: string }
+  | { kind: "remove_header"; name: string }
+  | { kind: "replace_body_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_path_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_header_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_first_line"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "set_status"; code: number };
 
 export interface WsFrameItem {
   id: number;

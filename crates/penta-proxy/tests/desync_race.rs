@@ -183,6 +183,7 @@ async fn last_byte_race_releases_every_request_together() -> TestResult {
         &store,
         None,
         None,
+        None,
         Duration::from_secs(5),
     )
     .await?;
@@ -228,6 +229,7 @@ async fn last_byte_race_refuses_out_of_scope_targets() -> TestResult {
         &requests,
         &policy,
         &store,
+        None,
         None,
         None,
         Duration::from_secs(1),

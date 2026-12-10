@@ -1,13 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invokeNative } from "../../lib/ipc";
+import {
+  describeRewriteAction,
+  describeRewriteMatcher,
+  draftFromRule,
+  EMPTY_REWRITE_DRAFT,
+  isPatternKind,
+  moveRewriteRule,
+  REWRITE_ACTION_KINDS,
+  type RewriteActionKind,
+  type RewriteRuleDraft,
+  ruleFromDraft,
+  sortRewriteRules,
+} from "../../lib/rewriteRules";
 import {
   REWRITE_BUILTIN_VARIABLES,
   type RewriteVariableRow,
   validateRewriteVariables,
 } from "../../lib/rewriteVariables";
 import type { RewriteRuleItem } from "../../lib/types";
-import { AddIcon, TrashBinMinimalisticIcon } from "../PentaIcons";
+import { AddIcon, CloseIcon, TrashBinMinimalisticIcon } from "../PentaIcons";
 import { ProSelect } from "../ProSelect";
+import { RuneCallout } from "../RunePrimitives";
 import type { ShowNotice } from "./trafficShared";
 
 type VariableDraft = RewriteVariableRow & { key: number };
@@ -162,45 +176,257 @@ function RewriteVariablesSection({
   );
 }
 
-/** Rule draft state, owned by InterceptPane so it survives switching sub-tabs. */
+/** Rule editor state, owned by InterceptPane so an open dialog survives switching sub-tabs. */
 export function useRewriteRuleForm() {
-  const [ruleName, setRuleName] = useState("Add audit header");
-  const [rulePhase, setRulePhase] = useState<"request" | "response">("request");
-  const [rulePathRegex, setRulePathRegex] = useState("/api/.*");
-  const [ruleActionKind, setRuleActionKind] = useState<"set_header" | "replace_body_regex">(
-    "set_header",
-  );
-  const [ruleKeyOrPattern, setRuleKeyOrPattern] = useState("X-Penta-Audit");
-  const [ruleValOrRepl, setRuleValOrRepl] = useState("authorized-test");
-  return {
-    ruleName,
-    setRuleName,
-    rulePhase,
-    setRulePhase,
-    rulePathRegex,
-    setRulePathRegex,
-    ruleActionKind,
-    setRuleActionKind,
-    ruleKeyOrPattern,
-    setRuleKeyOrPattern,
-    ruleValOrRepl,
-    setRuleValOrRepl,
+  const [editorDraft, setEditorDraft] = useState<RewriteRuleDraft | null>(null);
+  return { editorDraft, setEditorDraft };
+}
+
+function RewriteRuleDialog({
+  draft,
+  setDraft,
+  rules,
+  placeholders,
+  onSave,
+}: {
+  draft: RewriteRuleDraft;
+  setDraft: (draft: RewriteRuleDraft | null) => void;
+  rules: RewriteRuleItem[];
+  placeholders: string;
+  onSave: (rule: RewriteRuleItem) => void;
+}) {
+  const titleId = useId();
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const update = (patch: Partial<RewriteRuleDraft>) => setDraft({ ...draft, ...patch });
+  const close = () => setDraft(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDraft(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [setDraft]);
+
+  const save = async () => {
+    let rule: RewriteRuleItem;
+    try {
+      rule = ruleFromDraft(draft, rules, `rule-${Date.now()}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    setSaving(true);
+    try {
+      await invokeNative("validate_rewrite_rule_draft", { rule });
+    } catch (e) {
+      setError(String(e));
+      setSaving(false);
+      return;
+    }
+    setSaving(false);
+    onSave(rule);
+    setDraft(null);
   };
+
+  const pattern = isPatternKind(draft.kind);
+  const targetLabel = pattern ? (draft.literal ? "Match text" : "Match regex") : "Header name";
+  const valueLabel =
+    draft.kind === "set_status"
+      ? "Status code"
+      : pattern
+        ? "Replace with (empty removes)"
+        : "Header value";
+  const hint: Partial<Record<RewriteActionKind, string>> = {
+    replace_header_regex:
+      "Runs over each header line as 'Name: value', repeats included. An empty result removes the line.",
+    replace_first_line:
+      "Runs over 'METHOD /path HTTP/1.1' for requests and 'HTTP/1.1 200 OK' for responses.",
+    replace_path_regex: "Runs over the path and query of the request.",
+    replace_body_regex: "Runs over text bodies; compressed responses are unpacked first.",
+  };
+
+  return (
+    <div
+      className="wb-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <div className="wb-modal" style={{ width: "min(640px, 100%)", maxHeight: "86vh" }}>
+        <div className="rune-dialog-head">
+          <h2 id={titleId} style={{ fontSize: "var(--text-md)", fontWeight: 600, margin: 0 }}>
+            {draft.id ? "Edit match & replace rule" : "Add match & replace rule"}
+          </h2>
+          <button
+            type="button"
+            className="wb-term-icon-btn"
+            aria-label="Close rule editor"
+            onClick={close}
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "140px 1fr",
+            alignItems: "center",
+            gap: "var(--space-xs) var(--space-sm)",
+            padding: "var(--space-md)",
+            overflow: "auto",
+          }}
+        >
+          <label htmlFor={`${titleId}-name`}>Name</label>
+          <input
+            id={`${titleId}-name`}
+            className="wb-input"
+            value={draft.name}
+            onChange={(e) => update({ name: e.target.value })}
+          />
+          <span>Enabled</span>
+          <label style={{ display: "flex", gap: "var(--space-xs)", alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={draft.enabled}
+              onChange={(e) => update({ enabled: e.target.checked })}
+            />
+            Apply this rule
+          </label>
+          <span>Phase</span>
+          <ProSelect
+            ariaLabel="Rewrite phase"
+            value={draft.phase}
+            options={[
+              { value: "request", label: "Request" },
+              { value: "response", label: "Response" },
+              { value: "both", label: "Both" },
+            ]}
+            onChange={(phase) => update({ phase })}
+          />
+          <label htmlFor={`${titleId}-host`}>Host regex</label>
+          <input
+            id={`${titleId}-host`}
+            className="wb-input mono"
+            value={draft.hostRegex}
+            placeholder="any host"
+            onChange={(e) => update({ hostRegex: e.target.value })}
+          />
+          <label htmlFor={`${titleId}-method`}>Method</label>
+          <input
+            id={`${titleId}-method`}
+            className="wb-input mono"
+            value={draft.method}
+            placeholder="any method"
+            onChange={(e) => update({ method: e.target.value })}
+          />
+          <label htmlFor={`${titleId}-path`}>Path regex</label>
+          <input
+            id={`${titleId}-path`}
+            className="wb-input mono"
+            value={draft.pathRegex}
+            placeholder="any path"
+            onChange={(e) => update({ pathRegex: e.target.value })}
+          />
+          <label htmlFor={`${titleId}-status`}>Response status</label>
+          <input
+            id={`${titleId}-status`}
+            className="wb-input mono"
+            value={draft.statusCode}
+            placeholder="any status (responses only)"
+            onChange={(e) => update({ statusCode: e.target.value })}
+          />
+          <span>Action</span>
+          <ProSelect
+            ariaLabel="Rewrite action kind"
+            value={draft.kind}
+            options={REWRITE_ACTION_KINDS.map(({ kind, label }) => ({ value: kind, label }))}
+            onChange={(kind) => update({ kind })}
+          />
+          {draft.kind !== "set_status" && (
+            <>
+              <label htmlFor={`${titleId}-target`}>{targetLabel}</label>
+              <input
+                id={`${titleId}-target`}
+                className="wb-input mono"
+                value={draft.target}
+                onChange={(e) => update({ target: e.target.value })}
+              />
+            </>
+          )}
+          {draft.kind !== "remove_header" && (
+            <>
+              <label htmlFor={`${titleId}-value`}>{valueLabel}</label>
+              <input
+                id={`${titleId}-value`}
+                className="wb-input mono"
+                value={draft.value}
+                onChange={(e) => update({ value: e.target.value })}
+              />
+            </>
+          )}
+          {pattern && (
+            <>
+              <span>Match mode</span>
+              <label style={{ display: "flex", gap: "var(--space-xs)", alignItems: "center" }}>
+                <input
+                  type="checkbox"
+                  checked={draft.literal}
+                  onChange={(e) => update({ literal: e.target.checked })}
+                />
+                Literal text (no regex, no $1 groups)
+              </label>
+            </>
+          )}
+        </div>
+        <div
+          className="mono"
+          style={{
+            padding: "0 var(--space-md)",
+            fontSize: "var(--text-2xs)",
+            color: "var(--ink-muted)",
+          }}
+        >
+          {hint[draft.kind] ?? ""} Placeholders: {placeholders}.
+        </div>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "var(--space-sm)",
+            padding: "var(--space-md)",
+          }}
+        >
+          {error && <RuneCallout tone="danger" title="Rule not saved" description={error} />}
+          <div className="wb-toolbar-group" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="wb-btn" onClick={close}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="wb-btn wb-btn-primary"
+              disabled={saving}
+              onClick={() => void save()}
+            >
+              Save rule
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function RewriteRulesTab({
-  ruleName,
-  setRuleName,
-  rulePhase,
-  setRulePhase,
-  rulePathRegex,
-  setRulePathRegex,
-  ruleActionKind,
-  setRuleActionKind,
-  ruleKeyOrPattern,
-  setRuleKeyOrPattern,
-  ruleValOrRepl,
-  setRuleValOrRepl,
+  editorDraft,
+  setEditorDraft,
   rewriteRules,
   onUpsertRewriteRule,
   onDeleteRewriteRule,
@@ -211,136 +437,130 @@ export function RewriteRulesTab({
   onDeleteRewriteRule: (id: string) => void;
   showNotice: ShowNotice;
 }) {
-  const handleAddRule = () => {
-    if (!ruleName.trim() || !ruleKeyOrPattern.trim()) {
-      return;
-    }
-    const id = `rule-${Date.now()}`;
-    const action =
-      ruleActionKind === "set_header"
-        ? ({ kind: "set_header", name: ruleKeyOrPattern.trim(), value: ruleValOrRepl } as const)
-        : ({
-            kind: "replace_body_regex",
-            pattern: ruleKeyOrPattern.trim(),
-            replacement: ruleValOrRepl,
-          } as const);
-    onUpsertRewriteRule({
-      id,
-      name: ruleName.trim(),
-      enabled: true,
-      priority: (rewriteRules.length + 1) * 10,
-      phase: rulePhase,
-      matcher: { path_regex: rulePathRegex.trim() || undefined },
-      actions: [action],
-    });
-    showNotice(`Saved rewrite rule "${ruleName.trim()}".`, "info");
-  };
-
   const [variableNames, setVariableNames] = useState<string[]>([]);
+  const [problems, setProblems] = useState<string[]>([]);
   const placeholders = [...variableNames, ...REWRITE_BUILTIN_VARIABLES]
     .map((n) => `{{${n}}}`)
     .join(" ");
+  const ordered = sortRewriteRules(rewriteRules);
+
+  useEffect(() => {
+    if (rewriteRules.length === 0) {
+      setProblems([]);
+      return;
+    }
+    invokeNative<string[]>("rewrite_rule_problems")
+      .then((list) => setProblems(list ?? []))
+      .catch((e) => setProblems([String(e)]));
+  }, [rewriteRules]);
+
+  const move = (id: string, direction: -1 | 1) => {
+    for (const changed of moveRewriteRule(rewriteRules, id, direction)) {
+      onUpsertRewriteRule(changed);
+    }
+  };
 
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <RewriteVariablesSection showNotice={showNotice} onNamesChange={setVariableNames} />
       <div
+        className="wb-toolbar-group"
         style={{
           padding: "var(--space-sm) var(--space-md)",
           borderBottom: "1px solid var(--border-subtle)",
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))",
-          gap: "var(--space-xs)",
+          justifyContent: "space-between",
         }}
       >
-        <input
-          aria-label="Rewrite rule name"
-          className="wb-input"
-          value={ruleName}
-          onChange={(e) => setRuleName(e.target.value)}
-          placeholder="Rule name"
-        />
-        <ProSelect
-          ariaLabel="Rewrite phase"
-          value={rulePhase}
-          options={[
-            { value: "request", label: "Request" },
-            { value: "response", label: "Response" },
-          ]}
-          onChange={setRulePhase}
-        />
-        <input
-          aria-label="Path regex matcher"
-          className="wb-input mono"
-          value={rulePathRegex}
-          onChange={(e) => setRulePathRegex(e.target.value)}
-          placeholder="/api/.*"
-        />
-        <ProSelect
-          ariaLabel="Rewrite action kind"
-          value={ruleActionKind}
-          options={[
-            { value: "set_header", label: "Set header" },
-            { value: "replace_body_regex", label: "Replace body" },
-          ]}
-          onChange={setRuleActionKind}
-        />
-        <input
-          aria-label="Header name or regex pattern"
-          className="wb-input mono"
-          value={ruleKeyOrPattern}
-          onChange={(e) => setRuleKeyOrPattern(e.target.value)}
-          placeholder="Header / regex"
-        />
-        <input
-          aria-label="Header value or replacement"
-          className="wb-input mono"
-          value={ruleValOrRepl}
-          onChange={(e) => setRuleValOrRepl(e.target.value)}
-          placeholder="Value"
-        />
-        <button type="button" className="wb-btn wb-btn-primary" onClick={handleAddRule}>
+        <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+          Rules run top to bottom on every proxied message they match.
+        </span>
+        <button
+          type="button"
+          className="wb-btn wb-btn-primary"
+          onClick={() => setEditorDraft({ ...EMPTY_REWRITE_DRAFT })}
+        >
           <AddIcon size={14} />
-          Add
+          Add rule
         </button>
       </div>
-      <div
-        className="mono"
-        style={{
-          padding: "4px var(--space-md)",
-          borderBottom: "1px solid var(--border-subtle)",
-          fontSize: "var(--text-2xs)",
-          color: "var(--ink-muted)",
-        }}
-      >
-        Value / replacement placeholders: {placeholders}. Unknown names stay literal.
-      </div>
+      {problems.length > 0 && (
+        <div style={{ padding: "var(--space-sm) var(--space-md)" }}>
+          <RuneCallout
+            tone="warn"
+            title="Some saved rules are not applied"
+            description={
+              <ul style={{ margin: 0, paddingLeft: "var(--space-md)" }}>
+                {problems.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            }
+          />
+        </div>
+      )}
 
-      {rewriteRules.length === 0 ? (
+      {ordered.length === 0 ? (
         <div className="wb-empty">
-          <strong>No rewrite rules</strong>
-          <span>Add a rule above to rewrite headers or bodies in flight through the proxy.</span>
+          <strong>No match & replace rules</strong>
+          <span>
+            Add a rule to rewrite headers, the first line, the path or the body in flight.
+          </span>
         </div>
       ) : (
         <div className="wb-scroll">
           <table className="wb-table">
             <thead>
               <tr>
+                <th>On</th>
                 <th>Rule</th>
                 <th>Phase</th>
-                <th>Path match</th>
+                <th>Match</th>
                 <th>Action</th>
                 <th />
               </tr>
             </thead>
             <tbody>
-              {rewriteRules.map((rule) => (
+              {ordered.map((rule, index) => (
                 <tr key={rule.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`Enable rule ${rule.name}`}
+                      checked={rule.enabled}
+                      onChange={() => onUpsertRewriteRule({ ...rule, enabled: !rule.enabled })}
+                    />
+                  </td>
                   <td style={{ fontWeight: 500 }}>{rule.name}</td>
                   <td>{rule.phase}</td>
-                  <td className="mono">{rule.matcher.path_regex ?? "any"}</td>
-                  <td className="mono">{JSON.stringify(rule.actions)}</td>
-                  <td>
+                  <td className="mono">{describeRewriteMatcher(rule.matcher)}</td>
+                  <td className="mono">{rule.actions.map(describeRewriteAction).join("; ")}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-ghost"
+                      aria-label={`Move rule ${rule.name} up`}
+                      disabled={index === 0}
+                      onClick={() => move(rule.id, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-ghost"
+                      aria-label={`Move rule ${rule.name} down`}
+                      disabled={index === ordered.length - 1}
+                      onClick={() => move(rule.id, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-ghost"
+                      aria-label={`Edit rule ${rule.name}`}
+                      onClick={() => setEditorDraft(draftFromRule(rule))}
+                    >
+                      Edit
+                    </button>
                     <button
                       type="button"
                       className="wb-btn wb-btn-xs wb-btn-ghost"
@@ -355,6 +575,18 @@ export function RewriteRulesTab({
             </tbody>
           </table>
         </div>
+      )}
+      {editorDraft && (
+        <RewriteRuleDialog
+          draft={editorDraft}
+          setDraft={setEditorDraft}
+          rules={rewriteRules}
+          placeholders={placeholders}
+          onSave={(rule) => {
+            onUpsertRewriteRule(rule);
+            showNotice(`Saved match & replace rule "${rule.name}".`, "info");
+          }}
+        />
       )}
     </div>
   );
