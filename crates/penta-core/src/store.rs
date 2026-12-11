@@ -613,7 +613,8 @@ CREATE INDEX idx_traffic_pending ON traffic_exchanges(state) WHERE state = 'pend
 "#;
 
 /// Highlight colours are stored under their own names. The old theme-token names map to the
-/// nearest colour; `accent`, which every note used to get, becomes no highlight.
+/// nearest colour; `accent`, which every note used to get, becomes no highlight. An annotation
+/// left with nothing in it is removed, as `patch_traffic_annotations` does.
 const MIGRATION_0019_NAME: &str = "0019_highlight_colour_names";
 const MIGRATION_0019_SQL: &str = r#"
 UPDATE traffic_annotations SET color = CASE color
@@ -624,6 +625,8 @@ UPDATE traffic_annotations SET color = CASE color
     ELSE ''
 END
 WHERE color IN ('danger', 'warn', 'ok', 'info', 'accent');
+DELETE FROM traffic_annotations
+WHERE color = '' AND bookmarked = 0 AND note = '' AND tags_json IN ('[]', '');
 "#;
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -5605,7 +5608,12 @@ mod hardening_unit_tests {
                 apply_migration(&mut conn, name, sql)?;
             }
         }
-        for (id, color) in [(1, "danger"), (2, "accent"), (3, "cyan")] {
+        for (id, color, note) in [
+            (1, "danger", "kept"),
+            (2, "accent", "kept"),
+            (3, "cyan", "kept"),
+            (4, "accent", ""),
+        ] {
             conn.execute(
                 "INSERT INTO traffic_exchanges (id, timestamp_ms, method, host, path, status_code)
                  VALUES (?1, 1000, 'GET', 'legacy.example', '/old', 200)",
@@ -5613,8 +5621,8 @@ mod hardening_unit_tests {
             )?;
             conn.execute(
                 "INSERT INTO traffic_annotations (traffic_id, color, note, updated_at_ms)
-                 VALUES (?1, ?2, 'kept', 1000)",
-                rusqlite::params![id, color],
+                 VALUES (?1, ?2, ?3, 1000)",
+                rusqlite::params![id, color, note],
             )?;
         }
         let store = WorkspaceStore::configure_and_migrate(conn)?;
@@ -5623,6 +5631,7 @@ mod hardening_unit_tests {
         assert_eq!(colour(1), Some("red"));
         assert_eq!(colour(2), Some(""));
         assert_eq!(colour(3), Some("cyan"));
+        assert_eq!(colour(4), None);
         Ok(())
     }
 
