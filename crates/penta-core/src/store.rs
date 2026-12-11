@@ -612,6 +612,20 @@ ALTER TABLE traffic_exchanges ADD COLUMN http_version TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_traffic_pending ON traffic_exchanges(state) WHERE state = 'pending';
 "#;
 
+/// Highlight colours are stored under their own names. The old theme-token names map to the
+/// nearest colour; `accent`, which every note used to get, becomes no highlight.
+const MIGRATION_0019_NAME: &str = "0019_highlight_colour_names";
+const MIGRATION_0019_SQL: &str = r#"
+UPDATE traffic_annotations SET color = CASE color
+    WHEN 'danger' THEN 'red'
+    WHEN 'warn' THEN 'orange'
+    WHEN 'ok' THEN 'green'
+    WHEN 'info' THEN 'blue'
+    ELSE ''
+END
+WHERE color IN ('danger', 'warn', 'ok', 'info', 'accent');
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -639,6 +653,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (issues::MIGRATION_0016_NAME, issues::MIGRATION_0016_SQL),
     (MIGRATION_0017_NAME, MIGRATION_0017_SQL),
     (MIGRATION_0018_NAME, MIGRATION_0018_SQL),
+    (MIGRATION_0019_NAME, MIGRATION_0019_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -5572,6 +5587,42 @@ mod hardening_unit_tests {
         assert_eq!(row.state, TrafficState::Complete);
         assert_eq!(row.http_version, "");
         assert_eq!(row.state_reason, "");
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_migration_renames_old_colours_and_clears_the_default_one() -> Result<(), StoreError>
+    {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0019_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        for (id, color) in [(1, "danger"), (2, "accent"), (3, "cyan")] {
+            conn.execute(
+                "INSERT INTO traffic_exchanges (id, timestamp_ms, method, host, path, status_code)
+                 VALUES (?1, 1000, 'GET', 'legacy.example', '/old', 200)",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT INTO traffic_annotations (traffic_id, color, note, updated_at_ms)
+                 VALUES (?1, ?2, 'kept', 1000)",
+                rusqlite::params![id, color],
+            )?;
+        }
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let annotations = store.list_traffic_annotations()?;
+        let colour = |id: i64| annotations.get(&id).map(|a| a.color.as_str());
+        assert_eq!(colour(1), Some("red"));
+        assert_eq!(colour(2), Some(""));
+        assert_eq!(colour(3), Some("cyan"));
         Ok(())
     }
 

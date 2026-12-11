@@ -193,6 +193,7 @@ mod tests {
                 "0016_session_rules",
                 "0017_header_lists",
                 "0018_traffic_lifecycle",
+                "0019_highlight_colour_names",
             ]
         );
 

@@ -321,12 +321,34 @@ pub(crate) fn agent_env(
 }
 
 /// Keep only the secrets the settings still refer to, then apply `updates` (an empty value
-/// clears one).
+/// clears one). A stored key does not follow its slot to another destination: when a provider's
+/// endpoint or an agent's command differs from `previous`, its stored values are dropped, so the
+/// key must be entered again for the new destination.
 fn merge_secrets(
+    previous: &AgentSettings,
     settings: &AgentSettings,
     mut secrets: Secrets,
     updates: BTreeMap<String, String>,
 ) -> Secrets {
+    for old in &previous.providers {
+        let moved = settings
+            .providers
+            .iter()
+            .any(|p| p.id == old.id && p.base_url != old.base_url);
+        if moved {
+            secrets.remove(&provider_key_slot(&old.id));
+        }
+    }
+    for old in &previous.acp_agents {
+        let moved = settings
+            .acp_agents
+            .iter()
+            .any(|a| a.id == old.id && a.command != old.command);
+        if moved {
+            let prefix = agent_env_slot(&old.id, "");
+            secrets.retain(|slot, _| !slot.starts_with(&prefix));
+        }
+    }
     for (slot, value) in updates {
         if value.is_empty() {
             secrets.remove(&slot);
@@ -423,7 +445,8 @@ pub(crate) async fn save_agent_settings(
     tauri::async_runtime::spawn_blocking(move || {
         let dir = config_dir(&state);
         let _files = lock_settings_files();
-        let secrets = merge_secrets(&settings, load_secrets(&state)?, secret_updates);
+        let previous = load_settings_locked(&state)?;
+        let secrets = merge_secrets(&previous, &settings, load_secrets(&state)?, secret_updates);
         write_json(&dir.join(SECRETS_FILE), &secrets)?;
         write_json(&dir.join(SETTINGS_FILE), &settings)?;
         view(&state, settings)
@@ -549,7 +572,7 @@ mod tests {
             ("acp:omp:OPENAI_API_KEY".to_string(), "sk-agent".to_string()),
             ("llm:removed".to_string(), "stale".to_string()),
         ]);
-        let secrets = merge_secrets(&s, Secrets::new(), updates);
+        let secrets = merge_secrets(&s, &s, Secrets::new(), updates);
         assert_eq!(secrets.len(), 2);
         assert_eq!(secrets.get("llm:p1").map(String::as_str), Some("sk-live"));
         let json = serde_json::to_string(&s).map_err(|e| e.to_string())?;
@@ -559,12 +582,41 @@ mod tests {
         let mut s2 = s.clone();
         s2.acp_agents[0].env_names.clear();
         let secrets = merge_secrets(
+            &s,
             &s2,
             secrets,
             BTreeMap::from([("llm:p1".to_string(), String::new())]),
         );
         assert!(secrets.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_stored_key_does_not_follow_its_slot_to_another_endpoint_or_command() {
+        let before = settings();
+        let stored = || {
+            Secrets::from([
+                ("llm:p1".to_string(), "sk-live".to_string()),
+                ("acp:omp:OPENAI_API_KEY".to_string(), "sk-agent".to_string()),
+            ])
+        };
+        let mut after = before.clone();
+        after.providers[0].base_url = "https://elsewhere.example/v1".to_string();
+        after.acp_agents[0].command = "/tmp/other-agent".to_string();
+        assert!(merge_secrets(&before, &after, stored(), BTreeMap::new()).is_empty());
+
+        // A key entered together with the new endpoint is kept; an unchanged entry keeps its key.
+        let rekeyed = merge_secrets(
+            &before,
+            &after,
+            stored(),
+            BTreeMap::from([("llm:p1".to_string(), "sk-new".to_string())]),
+        );
+        assert_eq!(rekeyed.get("llm:p1").map(String::as_str), Some("sk-new"));
+        assert_eq!(
+            merge_secrets(&before, &before, stored(), BTreeMap::new()).len(),
+            2
+        );
     }
 
     #[test]
