@@ -320,6 +320,15 @@ pub(crate) fn agent_env(
         .collect())
 }
 
+/// Whether two provider endpoints are the same destination: a trailing slash or letter case
+/// alone is not a change.
+fn same_endpoint(a: &str, b: &str) -> bool {
+    fn trim(url: &str) -> &str {
+        url.trim().trim_end_matches('/')
+    }
+    trim(a).eq_ignore_ascii_case(trim(b))
+}
+
 /// Keep only the secrets the settings still refer to, then apply `updates` (an empty value
 /// clears one). A stored key does not follow its slot to another destination: when a provider's
 /// endpoint or an agent's command differs from `previous`, its stored values are dropped, so the
@@ -334,7 +343,7 @@ fn merge_secrets(
         let moved = settings
             .providers
             .iter()
-            .any(|p| p.id == old.id && p.base_url != old.base_url);
+            .any(|p| p.id == old.id && !same_endpoint(&p.base_url, &old.base_url));
         if moved {
             secrets.remove(&provider_key_slot(&old.id));
         }
@@ -446,9 +455,15 @@ pub(crate) async fn save_agent_settings(
         let dir = config_dir(&state);
         let _files = lock_settings_files();
         let previous = load_settings_locked(&state)?;
-        let secrets = merge_secrets(&previous, &settings, load_secrets(&state)?, secret_updates);
+        let stored = load_secrets(&state)?;
+        let secrets = merge_secrets(&previous, &settings, stored.clone(), secret_updates);
         write_json(&dir.join(SECRETS_FILE), &secrets)?;
-        write_json(&dir.join(SETTINGS_FILE), &settings)?;
+        // The two files must agree: a key saved for an endpoint the settings never got would go
+        // to the old endpoint.
+        if let Err(err) = write_json(&dir.join(SETTINGS_FILE), &settings) {
+            write_json(&dir.join(SECRETS_FILE), &stored)?;
+            return Err(err);
+        }
         view(&state, settings)
     })
     .await
@@ -615,6 +630,15 @@ mod tests {
         assert_eq!(rekeyed.get("llm:p1").map(String::as_str), Some("sk-new"));
         assert_eq!(
             merge_secrets(&before, &before, stored(), BTreeMap::new()).len(),
+            2
+        );
+
+        // A trailing slash or letter case alone is the same endpoint.
+        let mut respelled = before.clone();
+        respelled.providers[0].base_url =
+            format!("{}/", before.providers[0].base_url.to_uppercase());
+        assert_eq!(
+            merge_secrets(&before, &respelled, stored(), BTreeMap::new()).len(),
             2
         );
     }

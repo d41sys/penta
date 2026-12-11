@@ -53,6 +53,12 @@ interface Probe {
   agentName: string | null;
 }
 
+/** Mirrors the backend rule: a trailing slash or letter case alone is not another endpoint. */
+function sameEndpoint(a: string, b: string): boolean {
+  const trim = (url: string) => url.trim().replace(/\/+$/, "").toLowerCase();
+  return trim(a) === trim(b);
+}
+
 /** Settings › Agent & AI: LLM providers (default + failover) and the ACP agents. */
 export function AgentAiSettings() {
   const [view, setView] = useState<AgentSettingsView | null>(null);
@@ -237,6 +243,10 @@ export function AgentAiSettings() {
             const isDefault = provider.id === draft.default_provider;
             const breaker = breakers.find((b) => b.profile_id === provider.id);
             const keySlot = providerKeySlot(provider.id);
+            const savedProvider = view?.settings.providers.find((p) => p.id === provider.id);
+            const endpointChanged =
+              savedProvider !== undefined &&
+              !sameEndpoint(savedProvider.base_url, provider.base_url);
             return (
               <div key={provider.id} className="pro-row pro-row-stack">
                 <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
@@ -350,7 +360,9 @@ export function AgentAiSettings() {
                     onChange={(e) => editSecret(keySlot, e.target.value)}
                     placeholder={
                       view?.secrets_set.includes(keySlot)
-                        ? "saved (unchanged)"
+                        ? endpointChanged
+                          ? "enter again (endpoint changed)"
+                          : "saved (unchanged)"
                         : provider.kind === "ollama"
                           ? "no key needed"
                           : "API key"
@@ -386,6 +398,8 @@ export function AgentAiSettings() {
           {draft.acp_agents.map((agent, index) => {
             const isDefault = agent.id === draft.default_acp_agent;
             const models = probes[agent.id]?.models ?? [];
+            const savedAgent = view?.settings.acp_agents.find((a) => a.id === agent.id);
+            const commandChanged = savedAgent !== undefined && savedAgent.command !== agent.command;
             return (
               <div key={agent.id} className="pro-row pro-row-stack">
                 <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
@@ -477,7 +491,11 @@ export function AgentAiSettings() {
                         value={secrets[slot] ?? ""}
                         onChange={(e) => editSecret(slot, e.target.value)}
                         placeholder={
-                          view?.secrets_set.includes(slot) ? "saved (unchanged)" : "value"
+                          view?.secrets_set.includes(slot)
+                            ? commandChanged
+                              ? "enter again (command changed)"
+                              : "saved (unchanged)"
+                            : "value"
                         }
                       />
                       <IconButton
