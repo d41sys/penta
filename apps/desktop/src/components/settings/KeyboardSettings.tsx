@@ -16,7 +16,9 @@ import {
   toAccelerator,
   unbindChord,
 } from "../../lib/keymap";
+import { notify } from "../../lib/notify";
 import "./KeyboardSettings.css";
+import { Button, Pressable, TextInput } from "../ui";
 
 interface Props {
   appearance: AppearanceConfig;
@@ -113,7 +115,6 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
   const bindings = appearance.keybindings;
   const [query, setQuery] = useState("");
   const [recording, setRecording] = useState<Recording>(null);
-  const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const keymap = useMemo(() => resolveKeymap(bindings), [bindings]);
   const conflicts = useMemo(() => keymapConflicts(bindings), [bindings]);
   const anyChanged = KEY_COMMANDS.some((c) => isCommandChanged(bindings, c.id));
@@ -133,11 +134,9 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
     setRecording(null);
     const { bindings: next, takenFrom } = bindChord(bindings, id, chord);
     setBindings(next);
-    setNotice(
-      takenFrom
-        ? { text: `${formatChord(chord)} · ${t.takenFrom} ${LABELS.get(takenFrom)}`, tone: "info" }
-        : null,
-    );
+    if (takenFrom) {
+      notify(`${formatChord(chord)} · ${t.takenFrom} ${LABELS.get(takenFrom)}`);
+    }
   };
 
   const onRecordGlobal = (event: ReactKeyboardEvent) => {
@@ -152,10 +151,9 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
     setRecording(null);
     if (!toAccelerator(chord)) {
       const plain = !/^(mod|ctrl|meta|alt)\+/.test(chord);
-      setNotice({ text: plain ? t.globalNeedsKey : t.globalUnsupported, tone: "error" });
+      notify(plain ? t.globalNeedsKey : t.globalUnsupported, "error");
       return;
     }
-    setNotice(null);
     onChange({ ...appearance, globalHotkey: chord });
   };
 
@@ -203,9 +201,9 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
             ) : (
               <span className="kb-none">{t.notSet}</span>
             )}
-            <button
-              type="button"
-              className={`wb-btn ${recording === "global" ? "kb-recording" : "wb-btn-ghost"}`}
+            <Button
+              variant={recording === "global" ? "secondary" : "ghost"}
+              className={recording === "global" ? "kb-recording" : undefined}
               onClick={(event) => {
                 // WebKit does not focus a clicked button; the recorder listens for keys on it.
                 event.currentTarget.focus();
@@ -215,15 +213,11 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
               onBlur={() => recording === "global" && setRecording(null)}
             >
               {recording === "global" ? t.press : t.record}
-            </button>
+            </Button>
             {appearance.globalHotkey && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-ghost"
-                onClick={() => onChange({ ...appearance, globalHotkey: "" })}
-              >
+              <Button variant="ghost" onClick={() => onChange({ ...appearance, globalHotkey: "" })}>
                 {t.clear}
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -234,31 +228,25 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
         <p className="pro-section-desc">{t.desc}</p>
       </div>
       <div className="kb-toolbar">
-        <input
+        <TextInput
           type="search"
-          className="wb-input pro-text-input"
+          className="pro-text-input"
           placeholder={t.search}
           aria-label={t.search}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <button
-          type="button"
-          className="wb-btn wb-btn-ghost"
+        <Button
+          variant="ghost"
           disabled={!anyChanged}
           onClick={() => {
             setBindings({});
-            setNotice({ text: t.restored, tone: "info" });
+            notify(t.restored);
           }}
         >
           {t.restoreAll}
-        </button>
+        </Button>
       </div>
-      {notice && (
-        <p className={`kb-notice ${notice.tone}`} role="status">
-          {notice.text}
-        </p>
-      )}
       {conflicts.map((conflict) => (
         <p key={conflict.chord} className="kb-notice error" role="alert">
           {formatChord(conflict.chord)} {t.conflict}{" "}
@@ -286,20 +274,19 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
                   {chords.map((chord) => (
                     <span key={chord} className="kb-chord">
                       <Keycaps chord={chord} />
-                      <button
-                        type="button"
+                      <Pressable
                         className="kb-remove"
                         aria-label={`${t.remove} ${formatChord(chord)}`}
                         title={t.remove}
                         onClick={() => setBindings(unbindChord(bindings, command.id, chord))}
                       >
                         ×
-                      </button>
+                      </Pressable>
                     </span>
                   ))}
-                  <button
-                    type="button"
-                    className={`wb-btn ${isRecording ? "kb-recording" : "wb-btn-ghost"}`}
+                  <Button
+                    variant={isRecording ? "secondary" : "ghost"}
+                    className={isRecording ? "kb-recording" : undefined}
                     aria-label={`${t.add}: ${command.label}`}
                     title={t.add}
                     onClick={(event) => {
@@ -312,15 +299,14 @@ export function KeyboardSettings({ appearance, onChange, locale }: Props) {
                     onBlur={() => isRecording && setRecording(null)}
                   >
                     {isRecording ? t.press : "+"}
-                  </button>
+                  </Button>
                   {changed && (
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-ghost"
+                    <Button
+                      variant="ghost"
                       onClick={() => setBindings(resetCommand(bindings, command.id))}
                     >
                       {t.reset}
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>

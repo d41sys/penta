@@ -25,6 +25,17 @@ import {
 } from "../PentaIcons";
 import { ProSelect } from "../ProSelect";
 import { RuneSwitch } from "../RunePrimitives";
+import {
+  Button,
+  Checkbox,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "../ui";
 import { methodClass, type ShowNotice } from "./trafficShared";
 
 const EMPTY_STATE: InterceptState = {
@@ -98,12 +109,8 @@ export function useInterceptSettings(
         });
         if (rule) showNotice(`Added exclude rule: ${describeRule(rule)}.`);
       }),
-    resolveAll: (drop: boolean) =>
-      run(async () => {
-        const count = await invokeNative<number>("resolve_all_intercepts", { drop });
-        if (count !== null)
-          showNotice(`${drop ? "Dropped" : "Forwarded"} ${count} held message(s).`);
-      }),
+    // The emptied queue shows the result; only failures toast.
+    resolveAll: (drop: boolean) => run(() => invokeNative("resolve_all_intercepts", { drop })),
     clearHistory: () => run(() => invokeNative("clear_intercept_history")),
   };
 }
@@ -145,30 +152,30 @@ function RuleForm({
         ]}
         onChange={(v) => set("appliesTo", v)}
       />
-      <input
+      <TextInput
+        mono
         aria-label="Host regex"
-        className="wb-input mono"
         value={draft.hostRegex}
         onChange={(e) => set("hostRegex", e.target.value)}
         placeholder="Host regex"
       />
-      <input
+      <TextInput
+        mono
         aria-label="Methods"
-        className="wb-input mono"
         value={draft.methods}
         onChange={(e) => set("methods", e.target.value)}
         placeholder="Methods: GET, POST"
       />
-      <input
+      <TextInput
+        mono
         aria-label="Path regex"
-        className="wb-input mono"
         value={draft.pathRegex}
         onChange={(e) => set("pathRegex", e.target.value)}
         placeholder="Path regex: ^/api"
       />
-      <input
+      <TextInput
+        mono
         aria-label="File extensions"
-        className="wb-input mono"
         value={draft.extensions}
         onChange={(e) => set("extensions", e.target.value)}
         placeholder="Extensions: png, css"
@@ -185,16 +192,16 @@ function RuleForm({
       />
       {responseFields && (
         <>
-          <input
+          <TextInput
+            mono
             aria-label="Response content type regex"
-            className="wb-input mono"
             value={draft.contentTypeRegex}
             onChange={(e) => set("contentTypeRegex", e.target.value)}
             placeholder="Content type: json"
           />
-          <input
+          <TextInput
+            mono
             aria-label="Response status codes"
-            className="wb-input mono"
             value={draft.statusCodes}
             onChange={(e) => set("statusCodes", e.target.value)}
             placeholder="Status: 302, 4xx, 500-599"
@@ -211,14 +218,9 @@ function RuleForm({
           />
         </>
       )}
-      <label className="wb-row-wrap" style={{ fontSize: "var(--text-xs)" }}>
-        <input
-          type="checkbox"
-          checked={draft.onlyInScope}
-          onChange={(e) => set("onlyInScope", e.target.checked)}
-        />
+      <Checkbox checked={draft.onlyInScope} onChange={(on) => set("onlyInScope", on)}>
         Only in scope
-      </label>
+      </Checkbox>
     </div>
   );
 }
@@ -254,14 +256,12 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
         </span>
         <RuleForm draft={draft} onChange={setDraft} />
         <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn wb-btn-primary" onClick={submit}>
+          <Button variant="primary" onClick={submit}>
             {editingId ? <CheckIcon size={13} /> : <AddIcon size={13} />}
             {editingId ? "Save rule" : "Add rule"}
-          </button>
+          </Button>
           {editingId && (
-            <button
-              type="button"
-              className="wb-btn"
+            <Button
               onClick={() => {
                 setEditingId(null);
                 setDraft(EMPTY_RULE_DRAFT);
@@ -269,18 +269,16 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
             >
               <CloseIcon size={13} />
               Cancel
-            </button>
+            </Button>
           )}
           {!rules.some((r) => r.id === STATIC_FILES_RULE_ID) && (
-            <button
-              type="button"
-              className="wb-btn"
+            <Button
               title="Put the default rule that passes images, fonts, scripts, styles and media back on top"
               onClick={() => void settings.saveRules(withStaticFilesRule(rules))}
             >
               <AddIcon size={13} />
               Restore static-files rule
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -292,22 +290,22 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
         </div>
       ) : (
         <div className="wb-scroll">
-          <table className="wb-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>On</th>
-                <th>Action</th>
-                <th>Applies to</th>
-                <th>Match</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>#</TableHeaderCell>
+                <TableHeaderCell>On</TableHeaderCell>
+                <TableHeaderCell>Action</TableHeaderCell>
+                <TableHeaderCell>Applies to</TableHeaderCell>
+                <TableHeaderCell>Match</TableHeaderCell>
+                <TableHeaderCell />
+              </TableRow>
+            </TableHead>
+            <TableBody>
               {rules.map((rule, index) => (
-                <tr key={rule.id} style={{ opacity: rule.enabled ? 1 : 0.55 }}>
-                  <td className="mono">{index + 1}</td>
-                  <td>
+                <TableRow key={rule.id} style={{ opacity: rule.enabled ? 1 : 0.55 }}>
+                  <TableCell className="mono">{index + 1}</TableCell>
+                  <TableCell>
                     <RuneSwitch
                       checked={rule.enabled}
                       ariaLabel={`Enable rule ${index + 1}`}
@@ -317,43 +315,42 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
                         )
                       }
                     />
-                  </td>
-                  <td>{rule.action === "include" ? "Hold" : "Pass"}</td>
-                  <td>{rule.applies_to}</td>
-                  <td className="mono">{describeRule(rule)}</td>
-                  <td>
+                  </TableCell>
+                  <TableCell>{rule.action === "include" ? "Hold" : "Pass"}</TableCell>
+                  <TableCell>{rule.applies_to}</TableCell>
+                  <TableCell className="mono">{describeRule(rule)}</TableCell>
+                  <TableCell>
                     <div className="wb-toolbar-group">
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                      <Button
+                        size="sm"
+                        variant="ghost"
                         aria-label={`Move rule ${index + 1} up`}
                         disabled={index === 0}
                         onClick={() => void settings.saveRules(moveRule(rules, index, -1))}
                       >
                         <ArrowUpIcon size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
                         aria-label={`Move rule ${index + 1} down`}
                         disabled={index === rules.length - 1}
                         onClick={() => void settings.saveRules(moveRule(rules, index, 1))}
                       >
                         <AltArrowDownIcon size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs"
+                      </Button>
+                      <Button
+                        size="sm"
                         onClick={() => {
                           setEditingId(rule.id);
                           setDraft(draftFromRule(rule));
                         }}
                       >
                         Edit
-                      </button>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
                         aria-label={`Delete rule ${index + 1}`}
                         onClick={() => {
                           if (editingId === rule.id) {
@@ -364,13 +361,13 @@ export function InterceptRulesTab({ settings }: { settings: InterceptSettings })
                         }}
                       >
                         <TrashBinMinimalisticIcon size={13} />
-                      </button>
+                      </Button>
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>
@@ -402,14 +399,13 @@ export function InterceptHistoryTab({ settings }: { settings: InterceptSettings 
         style={{ padding: "var(--space-xs) var(--space-md)", justifyContent: "space-between" }}
       >
         <span className="pro-row-hint">Most recent first, for this proxy session.</span>
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
+        <Button
+          size="sm"
           disabled={history.length === 0}
           onClick={() => void settings.clearHistory()}
         >
           Clear
-        </button>
+        </Button>
       </div>
       {history.length === 0 ? (
         <div className="wb-empty">
@@ -418,22 +414,24 @@ export function InterceptHistoryTab({ settings }: { settings: InterceptSettings 
         </div>
       ) : (
         <div className="wb-scroll">
-          <table className="wb-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Decision</th>
-                <th>Phase</th>
-                <th>Method</th>
-                <th>URL</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>Time</TableHeaderCell>
+                <TableHeaderCell>Decision</TableHeaderCell>
+                <TableHeaderCell>Phase</TableHeaderCell>
+                <TableHeaderCell>Method</TableHeaderCell>
+                <TableHeaderCell>URL</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
               {history.map((d) => (
-                <tr key={`${d.intercept_id}:${d.timestamp_ms}`}>
-                  <td className="mono">{new Date(d.timestamp_ms).toLocaleTimeString()}</td>
-                  <td>
+                <TableRow key={`${d.intercept_id}:${d.timestamp_ms}`}>
+                  <TableCell className="mono">
+                    {new Date(d.timestamp_ms).toLocaleTimeString()}
+                  </TableCell>
+                  <TableCell>
                     {OUTCOME_LABEL[d.outcome]}
                     {d.automatic_reason && (
                       <span className="pro-row-hint">
@@ -441,17 +439,17 @@ export function InterceptHistoryTab({ settings }: { settings: InterceptSettings 
                         (auto: {REASON_LABEL[d.automatic_reason] ?? d.automatic_reason})
                       </span>
                     )}
-                  </td>
-                  <td>{d.phase}</td>
-                  <td className={`mono ${methodClass(d.method)}`}>{d.method}</td>
-                  <td className="mono" style={{ overflowWrap: "anywhere" }}>
+                  </TableCell>
+                  <TableCell>{d.phase}</TableCell>
+                  <TableCell className={`mono ${methodClass(d.method)}`}>{d.method}</TableCell>
+                  <TableCell className="mono" style={{ overflowWrap: "anywhere" }}>
                     {buildTrafficUrl({ host: d.host, path: d.path })}
-                  </td>
-                  <td className="mono">{d.status_code ?? ""}</td>
-                </tr>
+                  </TableCell>
+                  <TableCell className="mono">{d.status_code ?? ""}</TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>

@@ -9,6 +9,7 @@ import {
 import { type MessageSide, trafficMessage } from "../../lib/messageActions";
 import type { TrafficEntry } from "../../lib/types";
 import { useMessageActions } from "../MessageContextMenu";
+import { Button } from "../ui";
 
 const MAX_RENDERED_CHARS = 200_000;
 
@@ -118,16 +119,17 @@ export function IssueEvidence({ issue }: { issue: IssueRecord }) {
         {proofIds.map((id) => {
           const selection = { ...trafficMessage(id, "request"), analysisOnly: true };
           return (
-            <button
+            <Button
               key={id}
-              type="button"
-              className={`wb-btn wb-btn-xs mono ${id === activeId ? "wb-btn-primary" : ""}`}
+              size="sm"
+              variant={id === activeId ? "primary" : "secondary"}
+              className="mono"
               title="Show this exchange; right-click for message actions"
               {...bind(selection)}
               onClick={() => setActiveId(id)}
             >
               #{id}
-            </button>
+            </Button>
           );
         })}
       </div>

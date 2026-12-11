@@ -16,11 +16,13 @@ import {
 } from "../lib/historyFilter";
 import { findTraffic } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import type { TrafficExchangeItem, TrafficTool } from "../lib/types";
 import { MessageMenuButton } from "./MessageContextMenu";
 import { FilterExpressionBar } from "./traffic/FilterExpressionBar";
 import { HttpMessageView, type InspectorMode } from "./traffic/HttpMessageView";
 import { TrafficGrid, useTrafficQuery } from "./traffic/TrafficGrid";
+import { Chip, Pressable } from "./ui";
 
 const NO_ROWS: never[] = [];
 
@@ -30,10 +32,8 @@ function readStorage(): Storage | null {
 
 /** Every request from every tool as it is recorded, newest first. */
 export function LoggerPane({
-  isTabActive,
   workspaceName = "",
 }: {
-  isTabActive: boolean;
   /** Saved filter expressions are kept per workspace. */
   workspaceName?: string;
 }) {
@@ -46,7 +46,6 @@ export function LoggerPane({
   const [showColumns, setShowColumns] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<TrafficExchangeItem | null>(null);
-  const [detailError, setDetailError] = useState<string | null>(null);
   const [reqMode, setReqMode] = useState<InspectorMode>("pretty");
   const [resMode, setResMode] = useState<InspectorMode>("pretty");
 
@@ -56,7 +55,9 @@ export function LoggerPane({
   );
   const { rows, total, error, loadMore } = useTrafficQuery(query, sort, NO_ROWS);
   const expressionError = filterExpressionError(error);
-  const queryError = expressionError ? null : error;
+  useEffect(() => {
+    if (error && !filterExpressionError(error)) notify(`Traffic query failed: ${error}`, "error");
+  }, [error]);
   const selectedRow = rows.find((r) => r.record.id === selectedId) ?? rows[0] ?? null;
   const selectedRowId = selectedRow?.record.id ?? null;
   // A pending row finishes in place: re-read its detail when its state changes.
@@ -67,12 +68,10 @@ export function LoggerPane({
     let active = true;
     void findTraffic(selectedRowId)
       .then((item) => {
-        if (!active) return;
-        setDetail(item);
-        setDetailError(null);
+        if (active) setDetail(item);
       })
       .catch((err) => {
-        if (active) setDetailError(`Failed to load #${selectedRowId}: ${String(err)}`);
+        if (active) notify(`Failed to load #${selectedRowId}: ${String(err)}`, "error");
       });
     return () => {
       active = false;
@@ -100,34 +99,22 @@ export function LoggerPane({
       >
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
           <span style={{ color: "var(--ink-muted)" }}>Tool</span>
-          <button
-            type="button"
-            className={`pro-chip ${tools.length === 0 ? "active" : ""}`}
-            aria-pressed={tools.length === 0}
-            onClick={() => setTools([])}
-          >
+          <Chip pressed={tools.length === 0} onClick={() => setTools([])}>
             All
-          </button>
+          </Chip>
           {FILTER_TOOLS.map((t) => (
-            <button
+            <Chip
               key={t}
-              type="button"
-              className={`pro-chip ${tools.includes(t) ? "active" : ""}`}
-              aria-pressed={tools.includes(t)}
+              pressed={tools.includes(t)}
               style={{ textTransform: "capitalize" }}
               onClick={() => setTools((prev) => toggleIn(prev, t))}
             >
               {t}
-            </button>
+            </Chip>
           ))}
-          <button
-            type="button"
-            className={`pro-chip ${showColumns ? "active" : ""}`}
-            aria-pressed={showColumns}
-            onClick={() => setShowColumns((v) => !v)}
-          >
+          <Chip pressed={showColumns} onClick={() => setShowColumns((v) => !v)}>
             Columns
-          </button>
+          </Chip>
         </div>
         <span
           className="mono"
@@ -146,35 +133,23 @@ export function LoggerPane({
             className="wb-toolbar-group"
             aria-label="Logger columns"
             style={{
-              border: 0,
-              margin: 0,
-              padding: 0,
-              minWidth: 0,
               width: "100%",
               flexWrap: "wrap",
               gap: "var(--space-xs)",
             }}
           >
             {HISTORY_COLUMNS.map((c) => (
-              <button
+              <Chip
                 key={c.id}
-                type="button"
-                className={`pro-chip ${columns.includes(c.id) ? "active" : ""}`}
-                aria-pressed={columns.includes(c.id)}
+                pressed={columns.includes(c.id)}
                 onClick={() => setColumnsPersisted(toggleIn(columns, c.id))}
               >
                 {c.label}
-              </button>
+              </Chip>
             ))}
           </fieldset>
         )}
       </div>
-
-      {(queryError || detailError) && (
-        <div className="wb-empty" role="alert" style={{ flex: "none", padding: "6px" }}>
-          <span>{queryError ? `Traffic query failed: ${queryError}` : detailError}</span>
-        </div>
-      )}
 
       {rows.length === 0 && (expression || tools.length > 0) ? (
         <div className="wb-empty">
@@ -200,8 +175,10 @@ export function LoggerPane({
               selectedId={selectedRowId}
               onSelect={setSelectedId}
               onNearEnd={loadMore}
-              isTabActive={isTabActive}
               ariaLabel="Logged requests from every tool"
+              onRevealColumn={(c) => {
+                if (!columns.includes(c)) setColumnsPersisted([...columns, c]);
+              }}
             />
           </div>
           <div className="wb-split-h">
@@ -221,14 +198,14 @@ export function LoggerPane({
                     </div>
                     <div className="wb-toolbar-group">
                       {(["pretty", "headers", "raw", "hex"] as const).map((m) => (
-                        <button
+                        <Pressable
                           key={m}
-                          type="button"
                           className={`wb-seg-btn ${mode === m ? "active" : ""}`}
+                          style={{ textTransform: "capitalize" }}
                           onClick={() => setMode(m)}
                         >
                           {m}
-                        </button>
+                        </Pressable>
                       ))}
                     </div>
                   </div>

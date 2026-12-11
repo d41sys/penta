@@ -34,6 +34,7 @@ import {
   widgetKeys,
 } from "../lib/widgets";
 import "./WidgetBar.css";
+import { Pressable } from "./ui";
 
 interface Props {
   settings: WidgetBarSettings;
@@ -165,16 +166,9 @@ function Widget({
     </>
   );
   return onClick ? (
-    <button
-      type="button"
-      className="wg"
-      data-widget={id}
-      data-tone={tone}
-      title={title}
-      onClick={onClick}
-    >
+    <Pressable className="wg" data-widget={id} data-tone={tone} title={title} onClick={onClick}>
       {body}
-    </button>
+    </Pressable>
   ) : (
     <span className="wg" data-widget={id} data-tone={tone} title={title}>
       {body}

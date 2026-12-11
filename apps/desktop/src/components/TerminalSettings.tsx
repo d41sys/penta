@@ -47,8 +47,8 @@ import { OMP_THEME_NAMES } from "../tsp/theme/ompTheme";
 import { RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneSwitch } from "./RunePrimitives";
-import { SlidingSeg } from "./SlidingSeg";
 import { TerminalFontSetting } from "./TerminalFontSetting";
+import { Button, Pressable, SegmentedControl, TextArea, TextInput } from "./ui";
 
 type Choice<T extends string> = { value: T; label: string };
 type Limit = { readonly min: number; readonly max: number; readonly step: number };
@@ -62,31 +62,6 @@ function Row({ label, hint, children }: { label: string; hint: string; children:
       </div>
       {children}
     </div>
-  );
-}
-
-function Seg<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: ReadonlyArray<Choice<T>>;
-  onChange: (next: T) => void;
-}) {
-  return (
-    <SlidingSeg activeKey={value}>
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          className={`wb-seg-btn ${value === option.value ? "active" : ""}`}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </SlidingSeg>
   );
 }
 
@@ -108,25 +83,23 @@ function Stepper({
     onChange(clampSetting(value + direction * limit.step, limit, value));
   return (
     <div className="pro-stepper">
-      <button
-        type="button"
+      <Pressable
         className="pro-stepper-btn"
         aria-label={`Decrease ${name}`}
         disabled={value <= limit.min}
         onClick={() => step(-1)}
       >
         −
-      </button>
+      </Pressable>
       <span className="pro-stepper-val">{format(value)}</span>
-      <button
-        type="button"
+      <Pressable
         className="pro-stepper-btn"
         aria-label={`Increase ${name}`}
         disabled={value >= limit.max}
         onClick={() => step(1)}
       >
         +
-      </button>
+      </Pressable>
     </div>
   );
 }
@@ -179,8 +152,9 @@ function NumberField({
   };
   return (
     <div className="pro-row-control">
-      <input
-        className="wb-input pro-num-input mono"
+      <TextInput
+        mono
+        className="pro-num-input"
         type="number"
         inputMode="numeric"
         aria-label={name}
@@ -228,8 +202,8 @@ function TextField({
   };
   return (
     <>
-      <input
-        className="wb-input pro-text-input"
+      <TextInput
+        className="pro-text-input"
         aria-label={name}
         placeholder={placeholder}
         list={suggestMonoFonts ? listId : undefined}
@@ -271,7 +245,8 @@ function LinesField({
     if (next.join("\n") !== value.join("\n")) onChange(next);
   };
   return (
-    <textarea
+    <TextArea
+      bare
       aria-label={name}
       className="wb-input mono"
       rows={3}
@@ -531,7 +506,8 @@ export function TerminalSettings({
           label="Renderer"
           hint="What draws terminals. WebGL is faster with heavy output and falls back to the DOM if it fails; Thicken text has no effect under it."
         >
-          <Seg
+          <SegmentedControl
+            label="Renderer"
             value={a.termRenderer}
             options={RENDERERS}
             onChange={(termRenderer) => set("termRenderer", termRenderer)}
@@ -730,7 +706,8 @@ export function TerminalSettings({
           />
         </Row>
         <Row label="Pointer" hint="The mouse pointer over terminals.">
-          <Seg
+          <SegmentedControl
+            label="Pointer"
             value={a.pointerShape}
             options={POINTER_SHAPES}
             onChange={(pointerShape) => set("pointerShape", pointerShape)}
@@ -762,7 +739,8 @@ export function TerminalSettings({
           </div>
         </Row>
         <Row label="Scrollbar" hint="When the scrollbar shows beside the text.">
-          <Seg
+          <SegmentedControl
+            label="Scrollbar"
             value={a.scrollbar}
             options={SCROLLBARS}
             onChange={(scrollbar) => set("scrollbar", scrollbar)}
@@ -782,7 +760,8 @@ export function TerminalSettings({
           label="Option as Meta"
           hint="Which Option keys send Meta (Esc-prefixed keys) instead of typing symbols."
         >
-          <Seg
+          <SegmentedControl
+            label="Option as Meta"
             value={a.optionAsMeta}
             options={OPTION_AS_META}
             onChange={(optionAsMeta) => set("optionAsMeta", optionAsMeta)}
@@ -859,7 +838,8 @@ export function TerminalSettings({
           label="Program links"
           hint="OSC 8 links, whose text need not show where they go. Ask shows the address before opening; Never ignores them."
         >
-          <Seg
+          <SegmentedControl
+            label="Program links"
             value={a.hyperlinks}
             options={PERMISSIONS}
             onChange={(hyperlinks) => set("hyperlinks", hyperlinks)}
@@ -869,7 +849,8 @@ export function TerminalSettings({
           label="Programs copy to the clipboard"
           hint="vim, tmux and programs over ssh copy with OSC 52. Ask shows what a program copies first. Programs never read the clipboard."
         >
-          <Seg
+          <SegmentedControl
+            label="Programs copy to the clipboard"
             value={a.clipboardWrite}
             options={PERMISSIONS}
             onChange={(clipboardWrite) => set("clipboardWrite", clipboardWrite)}
@@ -972,7 +953,8 @@ export function GeneralSettings({
           }
         >
           <div className="pro-row-control">
-            <Seg
+            <SegmentedControl
+              label="New terminals start in"
               value={a.newTerminalFolder}
               options={NEW_TERMINAL_FOLDERS}
               onChange={(newTerminalFolder) => set("newTerminalFolder", newTerminalFolder)}
@@ -989,7 +971,8 @@ export function GeneralSettings({
           </div>
         </Row>
         <Row label="⌘T opens" hint="A new tab with a shell, or the chooser of every block.">
-          <Seg
+          <SegmentedControl
+            label="⌘T opens"
             value={a.newTabOpens}
             options={NEW_TAB_OPENS}
             onChange={(newTabOpens) => set("newTabOpens", newTabOpens)}
@@ -999,7 +982,8 @@ export function GeneralSettings({
           label="⌘D splits"
           hint="Where the new pane goes: along the focused pane's longer side, or always right or below. ⌘⇧D splits the other way."
         >
-          <Seg
+          <SegmentedControl
+            label="⌘D splits"
             value={a.splitPlacement}
             options={SPLIT_PLACEMENTS}
             onChange={(splitPlacement) => set("splitPlacement", splitPlacement)}
@@ -1009,7 +993,8 @@ export function GeneralSettings({
           label="At the edge of a tab"
           hint="What moving focus past the last pane (⌘⌥ arrows) does: stay, go on to the next tab, or wrap to the other side."
         >
-          <Seg
+          <SegmentedControl
+            label="At the edge of a tab"
             value={a.paneFocusEdge}
             options={PANE_FOCUS_EDGES}
             onChange={(paneFocusEdge) => set("paneFocusEdge", paneFocusEdge)}
@@ -1019,7 +1004,8 @@ export function GeneralSettings({
           label="Open links with"
           hint="Which click opens a link in terminal output; ⌘-click always does."
         >
-          <Seg
+          <SegmentedControl
+            label="Open links with"
             value={a.linkClick}
             options={LINK_CLICKS}
             onChange={(linkClick) => set("linkClick", linkClick)}
@@ -1029,7 +1015,8 @@ export function GeneralSettings({
           label="Open web links in"
           hint="The system browser, or Penta's testing browser, whose traffic goes through the proxy."
         >
-          <Seg
+          <SegmentedControl
+            label="Open web links in"
             value={a.linkTarget}
             options={LINK_TARGETS}
             onChange={(linkTarget) => set("linkTarget", linkTarget)}
@@ -1046,7 +1033,8 @@ export function GeneralSettings({
           label="Confirm before closing"
           hint="Running programs: only when closing would end a program other than an idle shell."
         >
-          <Seg
+          <SegmentedControl
+            label="Confirm before closing"
             value={a.confirmClose}
             options={CONFIRM_CLOSE}
             onChange={(confirmClose) => set("confirmClose", confirmClose)}
@@ -1068,15 +1056,15 @@ export function InterfaceFontRows({ appearance: a, onChange }: SectionProps) {
         hint={`What the window's frame, panes, sheets and popups draw at. Default follows Penta's ${UI_FONT_SIZE_DEFAULT} px.`}
       >
         <div className="pro-row-control">
-          <button
-            type="button"
-            className={`wb-btn wb-btn-ghost ${a.uiFontSize === null ? "active" : ""}`}
+          <Button
+            variant="ghost"
+            className={a.uiFontSize === null ? "active" : undefined}
             aria-pressed={a.uiFontSize === null}
             disabled={a.uiFontSize === null}
             onClick={() => set("uiFontSize", null)}
           >
             Default
-          </button>
+          </Button>
           <Stepper
             name="interface font size"
             value={a.uiFontSize ?? UI_FONT_SIZE_DEFAULT}
@@ -1187,7 +1175,8 @@ export function TabsAndPanesRows({ appearance: a, onChange }: SectionProps) {
         }
       >
         <div className="pro-row-control">
-          <Seg
+          <SegmentedControl
+            label="Tabs"
             value={a.tabsPosition}
             options={TABS_POSITIONS}
             onChange={(tabsPosition) => set("tabsPosition", tabsPosition)}
@@ -1228,7 +1217,8 @@ export function TabsAndPanesRows({ appearance: a, onChange }: SectionProps) {
         label="Closing a pane"
         hint="How a closing terminal leaves: switched off like a CRT, a short fade, or at once."
       >
-        <Seg
+        <SegmentedControl
+          label="Closing a pane"
           value={a.closeAnimation}
           options={CLOSE_ANIMATIONS}
           onChange={(closeAnimation) => set("closeAnimation", closeAnimation)}
@@ -1238,7 +1228,8 @@ export function TabsAndPanesRows({ appearance: a, onChange }: SectionProps) {
         label="Terminal pane headers"
         hint="A header with the title, folder and git branch: always, only when a tab is split, or never."
       >
-        <Seg
+        <SegmentedControl
+          label="Terminal pane headers"
           value={a.paneHeaders}
           options={PANE_HEADERS}
           onChange={(paneHeaders) => set("paneHeaders", paneHeaders)}
@@ -1346,14 +1337,16 @@ export function ProgramSettings({
           />
         </Row>
         <Row label="Chat style" hint="Layout of an agent's chat transcript.">
-          <Seg
+          <SegmentedControl
+            label="Chat style"
             value={p.chatStyle}
             options={CHAT_STYLES}
             onChange={(chatStyle) => set("chatStyle", chatStyle)}
           />
         </Row>
         <Row label="Chat width" hint="Width of the chat column.">
-          <Seg
+          <SegmentedControl
+            label="Chat width"
             value={p.chatWidth}
             options={CHAT_WIDTHS}
             onChange={(chatWidth) => set("chatWidth", chatWidth)}
@@ -1383,21 +1376,28 @@ export function ProgramSettings({
           />
         </Row>
         <Row label="Markdown headings" hint="Auto follows the chat style.">
-          <Seg
+          <SegmentedControl
+            label="Markdown headings"
             value={p.headings}
             options={HEADINGS}
             onChange={(headings) => set("headings", headings)}
           />
         </Row>
         <Row label="Markdown colors" hint="Plain text, or the program theme's Markdown colours.">
-          <Seg
+          <SegmentedControl
+            label="Markdown colors"
             value={p.markdownColors}
             options={MARKDOWN_COLORS}
             onChange={(markdownColors) => set("markdownColors", markdownColors)}
           />
         </Row>
         <Row label="Edits" hint="Show edit diffs inline or side by side.">
-          <Seg value={p.diffs} options={DIFF_LAYOUTS} onChange={(diffs) => set("diffs", diffs)} />
+          <SegmentedControl
+            label="Edits"
+            value={p.diffs}
+            options={DIFF_LAYOUTS}
+            onChange={(diffs) => set("diffs", diffs)}
+          />
         </Row>
         <Row label="Tab width" hint="Tab stops in code and diff views.">
           <Stepper
@@ -1416,7 +1416,8 @@ export function ProgramSettings({
           />
         </Row>
         <Row label="Composer" hint="Draw the composer's text plain or as Markdown.">
-          <Seg
+          <SegmentedControl
+            label="Composer"
             value={p.composerText}
             options={COMPOSER_TEXT}
             onChange={(composerText) => set("composerText", composerText)}
@@ -1444,7 +1445,8 @@ export function ProgramSettings({
           hint="Open a program's settings over the chat, or docked beside it at this width."
         >
           <div className="pro-row-control">
-            <Seg
+            <SegmentedControl
+              label="omp settings"
               value={p.prefsPlacement}
               options={PREFS_PLACEMENTS}
               onChange={(prefsPlacement) => set("prefsPlacement", prefsPlacement)}
@@ -1470,14 +1472,13 @@ export function ProgramSettings({
           <span className="pro-footer-status mono">
             {p.enabled ? `${p.chatStyle}, ${p.diffs} edits` : "surfaces off"}
           </span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-ghost"
+          <Button
+            variant="ghost"
             onClick={() => onChange({ ...appearance, programs: DEFAULT_TSP_SETTINGS })}
           >
             <RefreshIcon size={13} />
             Reset programs
-          </button>
+          </Button>
         </div>
       </div>
     </section>

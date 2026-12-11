@@ -432,8 +432,9 @@ pub fn resolve_shell_setting(line: &str) -> Result<Option<ShellLaunch>, PtyError
 
 /// The `PATH` the account's login shell sets up (Homebrew, `~/.cargo/bin`, ... live there, not in
 /// the minimal environment of an app opened from Finder), asked once and kept; Penta's own `PATH`
-/// where the login shell cannot say.
-fn login_path() -> Option<&'static OsStr> {
+/// where the login shell cannot say. Returns `None` only when neither is known. Other launchers
+/// (ACP agents) use it to look up bare program names the way the Terminal does.
+pub fn login_path() -> Option<&'static OsStr> {
     static LOGIN_PATH: LazyLock<Option<OsString>> = LazyLock::new(|| {
         ask_login_path(&default_shell(), None, std::time::Duration::from_secs(5))
             .or_else(|| std::env::var_os("PATH"))

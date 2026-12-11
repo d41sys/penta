@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { invokeNative, isTauriRuntime } from "../lib/ipc";
 import type { WorkspaceCatalog } from "../lib/types";
+import { Button, Pressable } from "./ui";
 
 /** Shows the workspace chooser on launch; renders `children` once a workspace is chosen. */
 export function WorkspaceGate({ children }: { children: ReactNode }) {
@@ -71,8 +72,7 @@ function WorkspaceChooser({ onReady }: { onReady: () => void }) {
           <ul className="workspace-chooser-list">
             {listed.map((entry) => (
               <li key={entry.path}>
-                <button
-                  type="button"
+                <Pressable
                   className="workspace-chooser-item"
                   disabled={pending !== null}
                   onClick={() => void choose(entry.path)}
@@ -84,7 +84,7 @@ function WorkspaceChooser({ onReady }: { onReady: () => void }) {
                     )}
                   </span>
                   <span className="workspace-chooser-path mono">{entry.path}</span>
-                </button>
+                </Pressable>
               </li>
             ))}
           </ul>
@@ -95,14 +95,9 @@ function WorkspaceChooser({ onReady }: { onReady: () => void }) {
           </p>
         )}
         <div className="workspace-chooser-actions">
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={pending !== null}
-            onClick={() => void pickFolder()}
-          >
+          <Button variant="primary" disabled={pending !== null} onClick={() => void pickFolder()}>
             {pending ? "Opening…" : "Choose folder…"}
-          </button>
+          </Button>
         </div>
       </section>
     </main>

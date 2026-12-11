@@ -6,12 +6,14 @@ interface Props {
   activeKey: string;
   className?: string;
   style?: CSSProperties;
+  /** Accessible name of the tab list. */
+  ariaLabel?: string;
 }
 
 /**
  * Segmented control wrapper with spring-physics gliding active pill + gliding hover/focus pill.
  */
-export function SlidingSeg({ children, activeKey, className = "", style }: Props) {
+export function SlidingSeg({ children, activeKey, className = "", style, ariaLabel }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLSpanElement | null>(null);
   const hoverPillRef = useRef<HTMLSpanElement | null>(null);
@@ -52,6 +54,7 @@ export function SlidingSeg({ children, activeKey, className = "", style }: Props
     <div
       ref={wrapRef}
       role="tablist"
+      aria-label={ariaLabel}
       className={`wb-seg wb-seg-sliding ${className}`}
       style={style}
       onMouseOver={(e) => trackTarget(e.target)}

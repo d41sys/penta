@@ -46,9 +46,13 @@ import {
   CodeSquareIcon,
   Columns2Icon,
   CopyIcon,
+  DiplomaVerifiedIcon,
   FlaskIcon,
+  Folder2Icon,
+  GlobalIcon,
   Home2Icon,
   MagnifierIcon,
+  MenuDotsIcon,
   MoonIcon,
   PANE_ICONS,
   PlayIcon,
@@ -67,17 +71,20 @@ import { RuneKeybind, RuneToast } from "./components/RunePrimitives";
 import { ScanTasksPane } from "./components/ScanTasksPane";
 import { SequencerPane } from "./components/SequencerPane";
 import { SettingsPane } from "./components/SettingsPane";
+import { SideQuestionDrawer } from "./components/SideQuestionDrawer";
 import { OutOfScopeCapturePrompt, SiteMapPane } from "./components/SiteMapPane";
-import { SplitTree } from "./components/SplitTree";
+import { PaneDropPreview, SplitTree, usePaneDrag } from "./components/SplitTree";
 import { TerminalPane } from "./components/TerminalPane";
 import { CurlImportDialog } from "./components/traffic/CurlImportDialog";
 import { HistoryPane } from "./components/traffic/HistoryPane";
 import { type InterceptActions, InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import { WebSocketsPane } from "./components/traffic/WebSocketsPane";
+import { IconButton, Pressable } from "./components/ui";
 import { WidgetBar } from "./components/WidgetBar";
 import { WorkflowPane } from "./components/WorkflowPane";
 import { WorkspacePathDialog } from "./components/WorkspacePathDialog";
+import { useLlmConfig } from "./lib/agentSettings";
 import { registerAgentMessageAction } from "./lib/agentTasks";
 import {
   type AppearanceConfig,
@@ -96,6 +103,7 @@ import { playCloseAnimation } from "./lib/closeAnimation";
 import { OPEN_COLLABORATOR_EVENT, registerCollaboratorMessageAction } from "./lib/collaborator";
 import { registerRunScriptAction } from "./lib/extensions";
 import { defaultHistoryFilter, type TrafficQueryResult, toNativeQuery } from "./lib/historyFilter";
+import { useInterceptQueue } from "./lib/interceptQueue";
 import { type InterceptState, interceptSummary } from "./lib/interceptRules";
 import {
   findTraffic,
@@ -108,9 +116,9 @@ import {
 import { registerJwtAttackMessageAction } from "./lib/jwt";
 import {
   type CommandId,
+  commandForKey,
   eventChord,
   formatChord,
-  isPlainChord,
   normalizeChord,
   type ResolvedKeymap,
   resolveKeymap,
@@ -123,7 +131,11 @@ import {
   liveTargetsForEvent,
   mergeExchanges,
 } from "./lib/liveRefresh";
-import { registerWorkbenchMessageActions, resolveMessage } from "./lib/messageActions";
+import {
+  messageShortcutAction,
+  registerWorkbenchMessageActions,
+  resolveMessage,
+} from "./lib/messageActions";
 import { onNotify } from "./lib/notify";
 import { registerOrganizerMessageAction } from "./lib/organizer";
 import {
@@ -148,8 +160,11 @@ import {
 } from "./lib/settingsRegistry";
 import { promptOutOfScopeCaptureIfNeeded } from "./lib/siteMap";
 import {
+  applyDrop,
   closeLeaf,
   countLeaves,
+  type DragSource,
+  type DropTarget,
   findFirstTerminalId,
   findLeafByKind,
   listLeaves,
@@ -171,20 +186,16 @@ import {
   terminalLiveState,
 } from "./lib/terminalPool";
 import type {
-  AcpProvider,
-  AgentToolTrace,
   ApprovalRecord,
   FindingItem,
   GraphEdgeData,
   GraphNodeData,
   InterceptResolution,
   LeafPane,
-  LlmConfig,
   MentorCardItem,
   OperatingMode,
   PaneKind,
   PendingApproval,
-  PendingInterceptItem,
   PluginItem,
   RepeaterRequest,
   RewriteRuleItem,
@@ -204,6 +215,8 @@ import { setTspViewSettings } from "./tsp/settings";
 
 /** Recent exchanges (with bodies) kept in memory for Repeater, Comparer and message lookups. */
 const TRAFFIC_CACHE_SIZE = 250;
+/** The width the workspace badge, a tab and `+` need before the header folds its tools away. */
+const HEADER_TABS_ROOM_PX = 320;
 
 interface NativeFinding {
   id: string;
@@ -260,6 +273,19 @@ function findPane(canvas: HTMLElement | undefined, paneId: string): HTMLElement 
   return canvas?.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(paneId)}"]`) ?? null;
 }
 
+/**
+ * Focuses a block's tile once its tab shows, unless focus is already inside it, so keys (⌘R,
+ * arrows) reach the block a shortcut just opened instead of the page.
+ */
+function focusTileSoon(canvases: Map<string, HTMLElement>, tabId: string, paneId: string): void {
+  requestAnimationFrame(() => {
+    const tile = findPane(canvases.get(tabId), paneId);
+    if (tile && !tile.contains(document.activeElement)) {
+      tile.focus({ preventScroll: true });
+    }
+  });
+}
+
 /** A tooltip with its shortcut, when it has one. */
 function withShortcut(text: string, keys: string | undefined): string {
   return keys ? `${text} (${keys})` : text;
@@ -289,6 +315,8 @@ export function App() {
     }));
   }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** The palette's `/btw` drawer, with the question typed after `/btw` (if any). */
+  const [btw, setBtw] = useState<{ question?: string } | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [discoverOpen, setDiscoverOpen] = useState(shouldShowDiscoverOnLaunch);
   const [curlImportOpen, setCurlImportOpen] = useState(false);
@@ -320,8 +348,6 @@ export function App() {
   const [labBaseUrl, setLabBaseUrl] = useState<string | null>(null);
 
   const [mode, setMode] = useState<OperatingMode>("guided_learn");
-  const [acpProvider, setAcpProvider] = useState<AcpProvider>("claude_code");
-
   const [plugins, setPlugins] = useState<PluginItem[]>(STARTER_PLUGINS);
   const [activeGuide, setActiveGuide] = useState<PluginItem | null>(STARTER_PLUGINS[0] ?? null);
   const [notes, setNotes] = useState(
@@ -343,20 +369,19 @@ export function App() {
   const [explorationNodes, setExplorationNodes] = useState<GraphNodeData[]>([]);
   const [explorationEdges, setExplorationEdges] = useState<GraphEdgeData[]>([]);
 
-  const [pendingIntercepts, setPendingIntercepts] = useState<PendingInterceptItem[]>([]);
   /** Forward / drop for the message the Intercept pane is showing; the shortcuts call these. */
   const interceptActions = useRef<InterceptActions | null>(null);
   const [rewriteRules, setRewriteRules] = useState<RewriteRuleItem[]>([]);
   const [wsFrames, setWsFrames] = useState<WsFrameItem[]>([]);
   const [vaultRoles, setVaultRoles] = useState<VaultRoleItem[]>([]);
-  const [llmConfig, setLlmConfig] = useState<LlmConfig>({
-    provider: "ollama",
-    baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-    model: "llama3.1",
-    apiKey: "",
-  });
+  const llmConfig = useLlmConfig();
 
   const [interceptEnabled, setInterceptEnabled] = useState(false);
+  const {
+    items: pendingIntercepts,
+    refresh: refreshInterceptQueue,
+    settle: settleIntercept,
+  } = useInterceptQueue(interceptEnabled);
   const [proxyAddr, setProxyAddr] = useState<string | null>(null);
   const [openingBrowser, setOpeningBrowser] = useState(false);
   const [assessmentBusy, setAssessmentBusy] = useState(false);
@@ -372,7 +397,6 @@ export function App() {
       return [];
     }
   });
-  const [toolTraces, setToolTraces] = useState<AgentToolTrace[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifOpen, setNotifOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -560,6 +584,7 @@ export function App() {
             setTabs((prev) =>
               prev.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: existing.id } : t)),
             );
+            focusTileSoon(tabCanvasRefs.current, tab.id, existing.id);
             return;
           }
         }
@@ -571,6 +596,9 @@ export function App() {
         { id: tabId, root: { type: "leaf", pane: leaf }, focusedPaneId: leaf.id },
       ]);
       setActiveTabId(tabId);
+      if (kind !== "terminal") {
+        focusTileSoon(tabCanvasRefs.current, tabId, leaf.id);
+      }
     },
     [tabs, makeLeaf],
   );
@@ -809,6 +837,28 @@ export function App() {
     [tabs, askBeforeClosing],
   );
 
+  // Drag a pane by its header (or a tab by its tab) onto another pane or the tab bar.
+  const handlePaneDrop = useCallback(
+    (source: DragSource, target: DropTarget) => {
+      const result = applyDrop(tabs, source, target, `tab-${nextTabRef.current}`);
+      if (!result) {
+        return;
+      }
+      if (target.kind === "new-tab") {
+        nextTabRef.current++;
+      }
+      setTabs(result.tabs);
+      setActiveTabId(result.activeTabId);
+    },
+    [tabs],
+  );
+  const paneDrag = usePaneDrag({
+    tabs,
+    activeTabId,
+    onShowTab: setActiveTabId,
+    onDrop: handlePaneDrop,
+  });
+
   const handleClosePane = useCallback(
     (tabId: string, paneId: string) => {
       const target = tabs.find((t) => t.id === tabId);
@@ -907,19 +957,15 @@ export function App() {
   const loadLive = useCallback(
     async (targets: ReadonlySet<LiveTarget>) => {
       const want = (t: LiveTarget) => targets.has(t);
-      const [info, rawFindings, rawIntercepts, rawGraphs, rawMentor, rawRules, rawWs] =
-        await Promise.all([
-          want("info") ? invokeNative<WorkspaceInfoPayload>("get_workspace_info") : null,
-          want("findings") ? invokeNative<NativeFinding[]>("list_findings") : null,
-          want("intercepts")
-            ? invokeNative<PendingInterceptItem[]>("list_pending_intercepts")
-            : null,
-          want("graphs") ? invokeNative<NativeDualGraphs>("load_dual_graphs") : null,
-          want("mentor") ? invokeNative<NativeMentorCard[]>("latest_mentor_cards") : null,
-          want("rules") ? invokeNative<RewriteRuleItem[]>("list_rewrite_rules") : null,
-          want("ws") ? invokeNative<WsFrameItem[]>("list_ws_frames", { limit: 200 }) : null,
-          want("traffic") ? syncTraffic() : null,
-        ]);
+      const [info, rawFindings, rawGraphs, rawMentor, rawRules, rawWs] = await Promise.all([
+        want("info") ? invokeNative<WorkspaceInfoPayload>("get_workspace_info") : null,
+        want("findings") ? invokeNative<NativeFinding[]>("list_findings") : null,
+        want("graphs") ? invokeNative<NativeDualGraphs>("load_dual_graphs") : null,
+        want("mentor") ? invokeNative<NativeMentorCard[]>("latest_mentor_cards") : null,
+        want("rules") ? invokeNative<RewriteRuleItem[]>("list_rewrite_rules") : null,
+        want("ws") ? invokeNative<WsFrameItem[]>("list_ws_frames", { limit: 200 }) : null,
+        want("traffic") ? syncTraffic() : null,
+      ]);
 
       if (info) {
         setWorkspaceDir(info.workspace_dir);
@@ -952,10 +998,6 @@ export function App() {
             pocCurl: f.poc_script ?? "",
           })),
         );
-      }
-
-      if (rawIntercepts) {
-        setPendingIntercepts(rawIntercepts);
       }
 
       if (rawGraphs) {
@@ -1062,20 +1104,6 @@ export function App() {
           if (!active) {
             return;
           }
-          if (ev?.kind || ev?.message) {
-            setToolTraces((prev) =>
-              [
-                ...prev,
-                {
-                  id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                  timestamp: Date.now(),
-                  kind: String(ev.kind ?? "event"),
-                  summary: String(ev.message ?? ""),
-                  detail: ev.payload ? JSON.stringify(ev.payload, null, 2) : undefined,
-                },
-              ].slice(-60),
-            );
-          }
           // A proxied browser emits dozens of events per page: gather what they changed and
           // refresh only that, once per burst.
           for (const target of liveTargetsForEvent(ev?.kind)) pendingTargets.add(target);
@@ -1103,18 +1131,24 @@ export function App() {
         await invokeNative("stop_proxy_session");
         setProxyAddr(null);
         setInterceptEnabled(false);
-        setPendingIntercepts([]);
+        refreshInterceptQueue();
         showToast("MITM proxy stopped");
         return;
       }
-      const res = await invokeNative<{ listen_addr: string }>("start_proxy_session");
+      const res = await invokeNative<{ listen_addr: string; warnings: string[] }>(
+        "start_proxy_session",
+      );
       const addr = res ? res.listen_addr : "127.0.0.1:8788";
       setProxyAddr(addr);
+      refreshInterceptQueue();
       showToast(`MITM proxy listening on ${addr}`);
+      for (const warning of res?.warnings ?? []) {
+        showToast(warning, "error");
+      }
     } catch (err) {
       showToast(`Proxy error: ${String(err)}`, "error");
     }
-  }, [proxyAddr, showToast]);
+  }, [proxyAddr, showToast, refreshInterceptQueue]);
 
   const scopeHost = scopeHosts[0];
   const defaultTargetUrl =
@@ -1152,16 +1186,14 @@ export function App() {
     try {
       const res = await invokeNative<{ base_url: string; scope_host: string }>("start_lab_session");
       if (res) {
-        setLabBaseUrl(res.base_url);
-        setScopeHosts([res.scope_host]);
-        setAllowLoopbackLab(true);
         await refreshLiveWorkspace();
         showToast(`Practice lab running at ${res.base_url}`);
       } else {
-        setLabBaseUrl("http://127.0.0.1:3000");
-        setScopeHosts(["127.0.0.1:3000"]);
+        const previewHost = "127.0.0.1:3000";
+        setLabBaseUrl(`http://${previewHost}`);
+        setScopeHosts((hosts) => (hosts.includes(previewHost) ? hosts : [...hosts, previewHost]));
         setAllowLoopbackLab(true);
-        showToast("Practice lab preview ready at http://127.0.0.1:3000");
+        showToast(`Practice lab preview ready at http://${previewHost}`);
       }
     } catch (err) {
       showToast(`Lab error: ${String(err)}`, "error");
@@ -1174,10 +1206,9 @@ export function App() {
     }
     setAssessmentBusy(true);
     try {
-      const scopeHost = scopeHosts[0] ?? new URL(labBaseUrl).host;
       const res = await invokeNative<{ verified_findings: NativeFinding[] }>("run_lab_assessment", {
         baseUrl: labBaseUrl,
-        scopeHost,
+        scopeHost: new URL(labBaseUrl).host,
       });
       if (res) {
         await refreshLiveWorkspace();
@@ -1191,7 +1222,7 @@ export function App() {
     } finally {
       setAssessmentBusy(false);
     }
-  }, [labBaseUrl, scopeHosts, refreshLiveWorkspace, openBlockInNewTab, showToast]);
+  }, [labBaseUrl, refreshLiveWorkspace, openBlockInNewTab, showToast]);
 
   useEffect(() => {
     const onOpen = (event: Event) =>
@@ -1244,6 +1275,7 @@ export function App() {
       try {
         const on = (await invokeNative<boolean>("set_intercept_enabled", { enabled })) ?? enabled;
         setInterceptEnabled(on);
+        refreshInterceptQueue();
         await refreshLiveWorkspace();
         const state = await invokeNative<InterceptState>("get_intercept_state");
         showToast(
@@ -1256,7 +1288,7 @@ export function App() {
         showToast(String(err), "error");
       }
     },
-    [refreshLiveWorkspace, showToast],
+    [refreshLiveWorkspace, showToast, refreshInterceptQueue],
   );
 
   const keymap = useMemo(() => resolveKeymap(appearance.keybindings), [appearance.keybindings]);
@@ -1418,35 +1450,75 @@ export function App() {
     ],
   );
 
-  // Keyboard shortcuts from the keymap (Settings → Keyboard), with Tern's defaults.
+  // Keyboard shortcuts from the keymap (Settings → Keyboard), with Tern's defaults. The window
+  // hears them in the capture phase, before xterm, editors or pane handlers can swallow them.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (workspaceDialog || e.isComposing) {
         return;
       }
-      const chord = eventChord(e);
-      const id = chord ? keymap.commandFor(chord) : undefined;
-      if (!chord || !id) {
-        return;
-      }
-      if (isPlainChord(chord)) {
-        // `?` and other unmodified keys type text in fields and terminals.
-        const target = e.target instanceof HTMLElement ? e.target : null;
-        if (
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const id = commandForKey(e, keymap, {
+        typing:
           target instanceof HTMLInputElement ||
           target instanceof HTMLTextAreaElement ||
           target?.isContentEditable === true ||
-          target?.closest(".xterm")
-        ) {
-          return;
-        }
+          target?.closest(".xterm") != null,
+        recording: target?.closest(".kb-recording") != null,
+      });
+      if (!id) {
+        return;
       }
       e.preventDefault();
+      e.stopPropagation();
       runCommand(id);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [keymap, runCommand, workspaceDialog]);
+
+  // ⌘R / ⌘I with focus outside a message (a pane just opened, a queue row, the pane header):
+  // hand the key to the focused pane's selected message, which runs the action itself.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // A replayed key that nothing took stays unhandled, instead of replaying again.
+      if (!e.isTrusted || e.defaultPrevented || workspaceDialog) {
+        return;
+      }
+      const chord = eventChord(e);
+      const sink = chord ? messageShortcutAction(chord) : undefined;
+      if (!chord || !sink) {
+        return;
+      }
+      e.preventDefault();
+      const pane = activeTab
+        ? findPane(tabCanvasRefs.current.get(activeTab.id), activeTab.focusedPaneId)
+        : null;
+      const message =
+        pane?.querySelector<HTMLElement>('[data-message-actions][aria-selected="true"]') ??
+        pane?.querySelector<HTMLElement>("[data-message-actions]");
+      if (!message) {
+        if (!pane?.classList.contains("tern-tile-term")) {
+          showToast(`Select a request first, then press ${formatChord(chord)} again.`);
+        }
+        return;
+      }
+      message.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: e.key,
+          code: e.code,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [keymap, runCommand, workspaceDialog]);
+  }, [activeTab, showToast, workspaceDialog]);
 
   // The global hotkey: registered here, toggled by the Rust handler (`toggle_main_window`).
   const globalHotkey = appearance.globalHotkey;
@@ -1491,19 +1563,19 @@ export function App() {
   }, [globalHotkey, showToast]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
-    const renderIcon = (kind: PaneKind) => {
-      const Icon = PANE_ICONS[kind];
-      return Icon ? <Icon size={14} /> : undefined;
-    };
-    const openViews: PaletteAction[] = PANE_CATALOG.map((item) => ({
-      id: `tab-${item.kind}`,
-      group: "Open View",
-      label: item.title,
-      keywords: `${item.kind} tab open`,
-      icon: renderIcon(item.kind),
-      shortcut: keymap.label(`open.${item.kind}`),
-      run: () => openBlockInNewTab(item.kind),
-    }));
+    const openViews: PaletteAction[] = PANE_CATALOG.map((item) => {
+      const Icon = PANE_ICONS[item.kind];
+      return {
+        id: `tab-${item.kind}`,
+        group: "Open View",
+        label: item.title,
+        keywords: `${item.kind} tab open`,
+        primary: true,
+        icon: <Icon size={14} />,
+        shortcut: keymap.label(`open.${item.kind}`),
+        run: () => openBlockInNewTab(item.kind),
+      };
+    });
     const splitRight: PaletteAction[] = PANE_CATALOG.map((item) => ({
       id: `split-r-${item.kind}`,
       group: "Split Right",
@@ -1812,8 +1884,10 @@ export function App() {
     if (resolved === null) {
       throw new Error("Live interception runs inside Penta.app.");
     }
-    await refreshLiveWorkspace();
-    if (!resolved) {
+    if (resolved) {
+      settleIntercept(id);
+    } else {
+      refreshInterceptQueue();
       showToast(`Intercept #${id} is no longer pending.`, "error");
     }
   };
@@ -1828,18 +1902,36 @@ export function App() {
     setRewriteRules((prev) => prev.filter((r) => r.id !== id));
   };
 
-  const handleRequestInstallGuide = (plugin: PluginItem) => {
-    if (requiresApprovalForPlugin(plugin)) {
+  const handleRequestInstallGuide = async (plugin: PluginItem) => {
+    const intrusive = requiresApprovalForPlugin(plugin);
+    const command = intrusive
+      ? `penta plugin add ${plugin.id} --verify-sha256`
+      : `penta plugin add ${plugin.id}`;
+    // The operator's saved approval rules decide first; this also records the command audit.
+    const gate = await invokeNative<{
+      decision: "allow" | "require_approval" | "deny";
+      reason?: string;
+    }>("evaluate_terminal_command", { command });
+    if (gate?.decision === "deny") {
+      showToast(`Blocked by your approval rules: ${gate.reason ?? command}`, "error");
+      return;
+    }
+    if (intrusive || gate?.decision === "require_approval") {
       setApproval({
         pluginId: plugin.id,
-        actionSummary: `Approve intrusive Tier ${plugin.tier} tool ${plugin.name}`,
-        commandPreview: `penta plugin add ${plugin.id} --verify-sha256`,
+        actionSummary: intrusive
+          ? `Approve intrusive Tier ${plugin.tier} tool ${plugin.name}`
+          : `Approve ${plugin.name}`,
+        commandPreview: command,
         risk: plugin.risk,
-        reason: "Intrusive tools require explicit operator approval before execution.",
+        reason:
+          gate?.decision === "require_approval" && gate.reason
+            ? gate.reason
+            : "Intrusive tools require explicit operator approval before execution.",
       });
       return;
     }
-    sendCommandToTerminal(`penta plugin add ${plugin.id}`);
+    sendCommandToTerminal(command);
   };
 
   const renderLeaf = (pane: LeafPane, isTabActive: boolean, focused: boolean) => {
@@ -1865,9 +1957,6 @@ export function App() {
             wsFrames={wsFrames}
             interceptEnabled={interceptEnabled}
             proxyAddr={proxyAddr}
-            openingBrowser={openingBrowser}
-            onOpenBrowser={() => void handleOpenBrowser()}
-            spinnerStyle={appearance.spinnerStyle}
             onToggleIntercept={(enabled) => void handleToggleIntercept(enabled)}
             onResolveIntercept={handleResolveIntercept}
             actionsRef={interceptActions}
@@ -1898,7 +1987,7 @@ export function App() {
           />
         );
       case "logger":
-        return <LoggerPane isTabActive={isTabActive} workspaceName={workspaceName} />;
+        return <LoggerPane workspaceName={workspaceName} />;
       case "websockets":
         return <WebSocketsPane />;
       case "comparer":
@@ -1968,14 +2057,12 @@ export function App() {
         return (
           <MentorPane
             mode={mode}
-            acpProvider={acpProvider}
             llmConfig={llmConfig}
             spinnerStyle={appearance.spinnerStyle}
             cards={mentorCards}
             approvalRecords={approvalRecords}
-            toolTraces={toolTraces}
             onChangeMode={setMode}
-            onChangeAcpProvider={setAcpProvider}
+            onRecordApproval={recordApprovalDecision}
             onSendToTerminal={sendCommandToTerminal}
             onClearApprovals={() => {
               setApprovalRecords([]);
@@ -1985,7 +2072,6 @@ export function App() {
                 // Ignore storage remove errors
               }
             }}
-            onRefreshWorkspace={() => void refreshLiveWorkspace()}
           />
         );
       case "tools":
@@ -2030,11 +2116,10 @@ export function App() {
             denyHosts={denyHosts}
             allowLoopbackLab={allowLoopbackLab}
             vaultRoles={vaultRoles}
-            llmConfig={llmConfig}
             workspaceDir={workspaceDir}
+            proxyAddr={proxyAddr}
             onSaveScope={handleSaveScope}
             onStoreVaultRole={(r, h, s) => void handleStoreVaultRole(r, h, s)}
-            onChangeLlmConfig={setLlmConfig}
           />
         );
     }
@@ -2047,6 +2132,20 @@ export function App() {
     getTarget: () => tabElsRef.current.get(activeTabId) ?? null,
     duration: 280,
   });
+
+  // The active tab stays whole in a crowded tab bar: when it is opened or selected past the
+  // edge, and when the bar narrows because the header beside it grew.
+  useLayoutEffect(() => {
+    const reveal = () =>
+      tabElsRef.current.get(activeTabId)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    // The strip is as wide as its tabs; the element that narrows is the bar scrolling it.
+    const bar = tabStripRef.current?.parentElement;
+    if (!bar) return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [activeTabId, tabStripRef]);
 
   // Spring-physics gliding hover pill across tabs
   useFlipIndicator(tabStripRef, tabHoverRef, {
@@ -2357,6 +2456,88 @@ export function App() {
     };
   }, []);
 
+  // The header's tools fold into a ⋯ menu when the window leaves the tabs too little room.
+  const headerToolsRef = useRef<HTMLDivElement | null>(null);
+  const expandedToolsWidth = useRef(0);
+  const [headerCompact, setHeaderCompact] = useState(false);
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    const tools = headerToolsRef.current;
+    if (!header || !tools) {
+      return;
+    }
+    const measure = () => {
+      if (!headerCompact) {
+        expandedToolsWidth.current = tools.offsetWidth;
+      }
+      setHeaderCompact(header.clientWidth < expandedToolsWidth.current + HEADER_TABS_ROOM_PX);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    observer.observe(tools);
+    return () => observer.disconnect();
+  }, [headerCompact]);
+
+  /** Opens a header button's menu under it, or closes it when it is already open. */
+  const toggleHeaderMenu = (element: HTMLElement, label: string, entries: ContextMenuEntry[]) => {
+    if (contextMenu?.trigger?.element === element) {
+      setContextMenu(null);
+      element.focus();
+      return;
+    }
+    const { left, bottom } = element.getBoundingClientRect();
+    element.focus();
+    setAddMenuOpen(false);
+    setContextMenu({ x: left, y: bottom + 4, trigger: { element, label }, entries });
+  };
+
+  const caMenuEntries: ContextMenuEntry[] = [
+    {
+      type: "item",
+      id: "ca-copy",
+      label: "Copy CA certificate (PEM)",
+      icon: <CopyIcon size={14} />,
+      onSelect: () => {
+        void invokeNative<{ pem: string }>("get_proxy_ca")
+          .then(async (ca) => {
+            if (!ca) {
+              showToast("The proxy CA certificate is available inside Penta.app.");
+              return;
+            }
+            await navigator.clipboard.writeText(ca.pem);
+            showToast("Copied the proxy CA certificate. Import it as a trusted root.");
+          })
+          .catch((err: unknown) => showToast(String(err), "error"));
+      },
+    },
+    {
+      type: "item",
+      id: "ca-reveal",
+      label: "Show CA certificate in Finder",
+      icon: <Folder2Icon size={14} />,
+      onSelect: () => {
+        if (!isTauriRuntime()) {
+          showToast("The proxy CA certificate is available inside Penta.app.");
+          return;
+        }
+        void invokeNative("reveal_proxy_ca").catch((err: unknown) =>
+          showToast(String(err), "error"),
+        );
+      },
+    },
+    {
+      type: "item",
+      id: "ca-settings",
+      label: "Proxy listener settings",
+      icon: <SettingsIcon size={14} />,
+      onSelect: () => {
+        const listener = SETTINGS_REGISTRY.find((item) => item.id === "proxy-listener");
+        if (listener) openSettingsEntry(listener);
+      },
+    },
+  ];
+
   // The tab list, along the top or down the side (Settings → Tabs).
   const tabList = (
     <div
@@ -2382,6 +2563,8 @@ export function App() {
               }
             }}
             role="tab"
+            data-tab-id={tab.id}
+            onPointerDown={(e) => paneDrag.start({ tabId: tab.id }, e)}
             aria-selected={isActive}
             tabIndex={isActive ? 0 : -1}
             className={`tern-tab ${isActive ? "active" : ""}`}
@@ -2402,8 +2585,7 @@ export function App() {
           >
             <span className="tern-tab-label">{tabDisplayTitle(tab.root)}</span>
             {tabs.length > 1 && (
-              <button
-                type="button"
+              <Pressable
                 className="tern-tab-close"
                 aria-label={`Close tab ${tabDisplayTitle(tab.root)}`}
                 onClick={(e) => {
@@ -2412,7 +2594,7 @@ export function App() {
                 }}
               >
                 <CloseIcon size={11} />
-              </button>
+              </Pressable>
             )}
           </div>
         );
@@ -2425,8 +2607,7 @@ export function App() {
       {/* Native macOS Draggable Overlay Titlebar + Rune TabStrip (single handler prevents double toggleMaximize) */}
       <header ref={headerRef} className={`tern-tabbar ${isTauriRuntime() ? "macos-native" : ""}`}>
         <div className="tern-tabbar-left">
-          <button
-            type="button"
+          <Pressable
             className="tern-session-badge"
             title={workspaceDir}
             aria-label={`Switch workspace: ${workspaceName}`}
@@ -2472,19 +2653,18 @@ export function App() {
           >
             <Home2Icon size={15} style={{ color: "var(--ink-secondary)" }} />
             <span>{workspaceName}</span>
-          </button>
+          </Pressable>
 
           {!sideTabs && (
             <>
               <span className="tern-vsep" aria-hidden="true" />
-              {tabList}
+              <div className="tern-tab-scroll">{tabList}</div>
             </>
           )}
 
           <div className="tern-add-wrap">
-            <button
+            <Pressable
               ref={addBtnRef}
-              type="button"
               className="tern-tool-icon"
               aria-label="Open tab or split block"
               title="Open tab or split block"
@@ -2494,7 +2674,7 @@ export function App() {
               }}
             >
               <AddIcon size={15} />
-            </button>
+            </Pressable>
 
             {addMenuOpen && (
               <div
@@ -2526,41 +2706,32 @@ export function App() {
                       }}
                       className={`tern-popover-row ${hoveredAddKind === item.kind ? "highlighted" : ""}`}
                     >
-                      <button
-                        type="button"
+                      <Pressable
                         role="menuitem"
                         className="tern-popover-main"
                         onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => openBlockInNewTab(item.kind)}
                       >
                         <span className="wb-toolbar-group">
-                          {Icon && <Icon size={15} className="tern-pane-icon" />}
+                          <Icon size={15} className="tern-pane-icon" />
                           <span>{item.title}</span>
                         </span>
                         {keymap.label(`open.${item.kind}`) && (
                           <RuneKeybind shortcut={keymap.label(`open.${item.kind}`) ?? ""} />
                         )}
-                      </button>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
+                      </Pressable>
+                      <IconButton
+                        icon={<Columns2Icon size={14} />}
                         aria-label={`Split ${item.title} right`}
-                        title={`Split ${item.title} right`}
                         onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => splitFocusedWith(item.kind, "horizontal")}
-                      >
-                        <Columns2Icon size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        className="wb-term-icon-btn"
+                      />
+                      <IconButton
+                        icon={<Rows2Icon size={14} />}
                         aria-label={`Split ${item.title} down`}
-                        title={`Split ${item.title} down`}
                         onMouseEnter={() => setHoveredAddKind(item.kind)}
                         onClick={() => splitFocusedWith(item.kind, "vertical")}
-                      >
-                        <Rows2Icon size={14} />
-                      </button>
+                      />
                     </div>
                   );
                 })}
@@ -2570,91 +2741,200 @@ export function App() {
           <div className="tern-drag-spacer" />
         </div>
 
-        <div className="tern-tabbar-right">
-          <button
-            type="button"
-            className="tern-tool-icon"
-            aria-label="Split shell right"
-            title={withShortcut("Split right", splitShortcut(keymap, splitPlacement, "horizontal"))}
-            onClick={() => splitFocusedWith("terminal", "horizontal")}
-          >
-            <Columns2Icon size={16} />
-          </button>
+        <div ref={headerToolsRef} className="tern-tabbar-right">
+          {!headerCompact && (
+            <>
+              <Pressable
+                className="tern-tool-icon"
+                aria-label="Split shell right"
+                title={withShortcut(
+                  "Split right",
+                  splitShortcut(keymap, splitPlacement, "horizontal"),
+                )}
+                onClick={() => splitFocusedWith("terminal", "horizontal")}
+              >
+                <Columns2Icon size={16} />
+              </Pressable>
 
-          <button
-            type="button"
-            className="tern-tool-icon"
-            aria-label="Split shell down"
-            title={withShortcut("Split down", splitShortcut(keymap, splitPlacement, "vertical"))}
-            onClick={() => splitFocusedWith("terminal", "vertical")}
-          >
-            <Rows2Icon size={16} />
-          </button>
+              <Pressable
+                className="tern-tool-icon"
+                aria-label="Split shell down"
+                title={withShortcut(
+                  "Split down",
+                  splitShortcut(keymap, splitPlacement, "vertical"),
+                )}
+                onClick={() => splitFocusedWith("terminal", "vertical")}
+              >
+                <Rows2Icon size={16} />
+              </Pressable>
+            </>
+          )}
 
-          <button
-            type="button"
+          <Pressable
             className="tern-tool-icon"
             aria-label="Open command palette"
             title={titleWithKeys("Command palette", "palette.toggle")}
             onClick={() => setPaletteOpen(true)}
           >
             <MagnifierIcon size={16} />
-          </button>
+          </Pressable>
+
+          <span className="tern-vsep" aria-hidden="true" />
 
           {(interceptEnabled || pendingIntercepts.length > 0) && (
-            <button
-              type="button"
+            <Pressable
               className="tern-tool-icon warn"
-              aria-label={`Intercept active (${pendingIntercepts.length} queued)`}
-              title={`Intercept holding traffic (${pendingIntercepts.length} queued)`}
+              aria-label={`Intercept on, ${pendingIntercepts.length} held`}
+              title={withShortcut(
+                `Intercept is holding traffic (${pendingIntercepts.length} held)`,
+                keymap.label("intercept.toggle"),
+              )}
               onClick={() => openBlockInNewTab("intercept")}
             >
               <ShieldWarningIcon size={15} />
               <span className="mono">{pendingIntercepts.length}</span>
-            </button>
+            </Pressable>
           )}
 
-          <button
-            type="button"
+          <Pressable
             className={`tern-tool-icon ${proxyAddr ? "live" : ""}`}
-            aria-label={proxyAddr ? `MITM Proxy active on ${proxyAddr}` : "Start MITM Proxy"}
-            title={proxyAddr ? `Stop MITM Proxy (${proxyAddr})` : "Start MITM Proxy (:8788)"}
+            aria-label={
+              proxyAddr ? `Proxy listening on ${proxyAddr}. Stop it` : "Proxy off. Start it"
+            }
+            title={proxyAddr ? `Proxy listening on ${proxyAddr}. Click to stop` : "Start the proxy"}
             onClick={() => void handleToggleProxy()}
           >
             <RadioMinimalisticIcon size={16} />
-            {proxyAddr && <span className="mono">:{proxyAddr.split(":")[1] ?? proxyAddr}</span>}
-          </button>
+            <span className={proxyAddr ? "mono" : undefined}>
+              {proxyAddr
+                ? headerCompact
+                  ? `:${proxyAddr.split(":").at(-1) ?? proxyAddr}`
+                  : proxyAddr
+                : "Proxy off"}
+            </span>
+          </Pressable>
 
-          {labBaseUrl ? (
-            <button
-              type="button"
-              className="tern-tool-icon live"
-              disabled={assessmentBusy}
-              aria-label="Run lab assessment"
-              title={`Run assessment on Practice Lab (${labBaseUrl})`}
-              onClick={() => void handleRunAssessment()}
-            >
-              {assessmentBusy ? (
-                <PentaSpinner variant={appearance.spinnerStyle} size={14} label="Assessing lab" />
-              ) : (
-                <PlayIcon size={14} />
-              )}
-              <span>Assess</span>
-            </button>
-          ) : (
-            <button
-              type="button"
+          {headerCompact ? (
+            <Pressable
               className="tern-tool-icon"
-              aria-label="Start Practice Lab"
-              title="Start Practice Lab"
-              onClick={() => void handleStartLab()}
+              aria-label="More actions"
+              title="More actions"
+              aria-haspopup="menu"
+              aria-expanded={contextMenu?.trigger?.label === "More actions"}
+              onClick={(e) =>
+                toggleHeaderMenu(e.currentTarget, "More actions", [
+                  {
+                    type: "item",
+                    id: "more-browser",
+                    label: "Open browser",
+                    icon: <GlobalIcon size={14} />,
+                    disabled: openingBrowser,
+                    onSelect: () => void handleOpenBrowser(),
+                  },
+                  ...caMenuEntries,
+                  { type: "sep", id: "more-sep-split" },
+                  {
+                    type: "item",
+                    id: "more-split-right",
+                    label: "Split right",
+                    icon: <Columns2Icon size={14} />,
+                    shortcut: splitShortcut(keymap, splitPlacement, "horizontal"),
+                    onSelect: () => splitFocusedWith("terminal", "horizontal"),
+                  },
+                  {
+                    type: "item",
+                    id: "more-split-down",
+                    label: "Split down",
+                    icon: <Rows2Icon size={14} />,
+                    shortcut: splitShortcut(keymap, splitPlacement, "vertical"),
+                    onSelect: () => splitFocusedWith("terminal", "vertical"),
+                  },
+                  { type: "sep", id: "more-sep-lab" },
+                  labBaseUrl
+                    ? {
+                        type: "item",
+                        id: "more-assess",
+                        label: "Run lab assessment",
+                        icon: <PlayIcon size={14} />,
+                        disabled: assessmentBusy,
+                        onSelect: () => void handleRunAssessment(),
+                      }
+                    : {
+                        type: "item",
+                        id: "more-lab",
+                        label: "Start Practice Lab",
+                        icon: <FlaskIcon size={14} />,
+                        onSelect: () => void handleStartLab(),
+                      },
+                ])
+              }
             >
-              <FlaskIcon size={16} />
-            </button>
+              <MenuDotsIcon size={16} />
+            </Pressable>
+          ) : (
+            <>
+              <Pressable
+                className="tern-tool-icon"
+                disabled={openingBrowser}
+                title="Open a browser that goes through the proxy and trusts its certificate"
+                onClick={() => void handleOpenBrowser()}
+              >
+                {openingBrowser ? (
+                  <PentaSpinner
+                    variant={appearance.spinnerStyle}
+                    size={14}
+                    label="Opening browser"
+                  />
+                ) : (
+                  <GlobalIcon size={16} />
+                )}
+                <span>Open browser</span>
+              </Pressable>
+
+              <Pressable
+                className="tern-tool-icon"
+                aria-haspopup="menu"
+                aria-expanded={contextMenu?.trigger?.label === "CA certificate"}
+                title="The proxy's CA certificate, for browsers Penta did not open"
+                onClick={(e) => toggleHeaderMenu(e.currentTarget, "CA certificate", caMenuEntries)}
+              >
+                <DiplomaVerifiedIcon size={16} />
+                <span>CA certificate</span>
+              </Pressable>
+
+              {labBaseUrl ? (
+                <Pressable
+                  className="tern-tool-icon live"
+                  disabled={assessmentBusy}
+                  aria-label="Run lab assessment"
+                  title={`Run assessment on Practice Lab (${labBaseUrl})`}
+                  onClick={() => void handleRunAssessment()}
+                >
+                  {assessmentBusy ? (
+                    <PentaSpinner
+                      variant={appearance.spinnerStyle}
+                      size={14}
+                      label="Assessing lab"
+                    />
+                  ) : (
+                    <PlayIcon size={14} />
+                  )}
+                  <span>Assess</span>
+                </Pressable>
+              ) : (
+                <Pressable
+                  className="tern-tool-icon"
+                  aria-label="Start Practice Lab"
+                  title="Start Practice Lab"
+                  onClick={() => void handleStartLab()}
+                >
+                  <FlaskIcon size={16} />
+                </Pressable>
+              )}
+            </>
           )}
 
-          <button
-            type="button"
+          <Pressable
             data-notif-trigger="true"
             className={`tern-tool-icon ${notifOpen ? "accent" : ""}`}
             aria-label="Notifications"
@@ -2668,17 +2948,16 @@ export function App() {
             {notifications.some((n) => !n.read) && (
               <span className="tern-notif-dot" aria-hidden="true" />
             )}
-          </button>
+          </Pressable>
 
-          <button
-            type="button"
+          <Pressable
             className="tern-tool-icon"
             aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
             {theme === "dark" ? <Sun2Icon size={16} /> : <MoonIcon size={16} />}
-          </button>
+          </Pressable>
         </div>
       </header>
 
@@ -2705,6 +2984,7 @@ export function App() {
                   tabCanvasRefs.current.delete(tab.id);
                 }
               }}
+              data-tab-canvas={tab.id}
               className={`tern-tab-canvas ${isActive ? "" : "hidden"}`}
               aria-hidden={!isActive}
             >
@@ -2728,6 +3008,9 @@ export function App() {
                   }
                   onClosePane={(paneId) => handleClosePane(tab.id, paneId)}
                   onContextMenuPane={(pane, e) => openPaneContextMenu(tab.id, leavesCount, pane, e)}
+                  onPaneHeaderPointerDown={(paneId, e) =>
+                    paneDrag.start({ tabId: tab.id, paneId }, e)
+                  }
                   renderLeaf={(pane, focused) => (
                     <MessageActionsProvider
                       paneId={pane.id}
@@ -2766,6 +3049,7 @@ export function App() {
       />
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      <PaneDropPreview box={paneDrag.preview} />
       <OutOfScopeCapturePrompt onNotify={showToast} />
 
       <CommandPalette
@@ -2773,7 +3057,23 @@ export function App() {
         actions={paletteActions}
         onClose={() => setPaletteOpen(false)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenSideQuestion={(question) => {
+          setPaletteOpen(false);
+          setBtw({ question });
+        }}
       />
+      {btw && (
+        <SideQuestionDrawer
+          key={btw.question ?? "btw"}
+          open
+          floating
+          initialQuestion={btw.question}
+          llmConfig={llmConfig}
+          spinnerStyle={appearance.spinnerStyle}
+          onClose={() => setBtw(null)}
+          onSendToTerminal={sendCommandToTerminal}
+        />
+      )}
 
       <KeyboardShortcutsModal
         open={shortcutsOpen}

@@ -13,6 +13,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspDocument, TspNodeRecord } from "../document";
 import type { TspNodeEvent } from "../protocol";
 import { useSurface, useTspSettings } from "../view/context";
@@ -191,8 +192,7 @@ function Switch({
   onFlip: () => void;
 }): ReactNode {
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className={cx("pf-sw", on && "on", small && "sm")}
       role="switch"
@@ -203,7 +203,7 @@ function Switch({
       }}
     >
       <i className="knob" />
-    </button>
+    </Pressable>
   );
 }
 
@@ -252,9 +252,8 @@ function ChoiceMenu({
         </div>
       ) : null}
       {options.map((option) => (
-        <button
+        <Pressable
           key={option.value}
-          type="button"
           tabIndex={-1}
           role="option"
           data-v={option.value}
@@ -283,7 +282,7 @@ function ChoiceMenu({
             <span className="t">{optionLabel(option, option.value)}</span>
             {option.detail ? <span className="d">{option.detail}</span> : null}
           </span>
-        </button>
+        </Pressable>
       ))}
     </div>
   );
@@ -338,9 +337,8 @@ function Choice({
     return (
       <div className={cx("pf-seg", control.mono && "mono")}>
         {options.map((option) => (
-          <button
+          <Pressable
             key={option.value}
-            type="button"
             tabIndex={-1}
             aria-pressed={option.value === value}
             className={cx(option.value === value && "on")}
@@ -351,7 +349,7 @@ function Choice({
             }}
           >
             {optionLabel(option, option.value)}
-          </button>
+          </Pressable>
         ))}
       </div>
     );
@@ -359,8 +357,7 @@ function Choice({
   const current = options.find((option) => option.value === value);
   return (
     <div ref={popRef} className={cx("pf-pop", open && "open")}>
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className={cx("pf-pick", control.mono && "mono")}
         aria-haspopup="listbox"
@@ -377,7 +374,7 @@ function Choice({
       >
         <span className="v">{optionLabel(current, value)}</span>
         <IconGlyph name="chev" />
-      </button>
+      </Pressable>
       {open && editing ? (
         <ChoiceMenu
           row={row.id}
@@ -427,9 +424,8 @@ function Multi({
         {options.map((option) => {
           const on = values.includes(option.value);
           return (
-            <button
+            <Pressable
               key={option.value}
-              type="button"
               tabIndex={-1}
               className={cx("pf-chip", on && "on", sel === option.value && "sel")}
               aria-pressed={on}
@@ -443,7 +439,7 @@ function Multi({
               }}
             >
               {optionLabel(option, option.value)}
-            </button>
+            </Pressable>
           );
         })}
       </div>
@@ -560,8 +556,7 @@ function ControlView({
       };
       return (
         <div className="pf-step">
-          <button
-            type="button"
+          <Pressable
             tabIndex={-1}
             aria-label="Decrease"
             disabled={down === undefined}
@@ -571,10 +566,9 @@ function ControlView({
             }}
           >
             −
-          </button>
+          </Pressable>
           <span className="v">{label ?? `${number}${control.unit ? ` ${control.unit}` : ""}`}</span>
-          <button
-            type="button"
+          <Pressable
             tabIndex={-1}
             aria-label="Increase"
             disabled={up === undefined}
@@ -584,7 +578,7 @@ function ControlView({
             }}
           >
             +
-          </button>
+          </Pressable>
         </div>
       );
     }
@@ -595,8 +589,7 @@ function ControlView({
       const cursor = Math.max(0, Math.min(draft.length, editing?.cursor ?? draft.length));
       const shown = (text: string) => (control.secret ? "•".repeat([...text].length) : text);
       return (
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className={cx(
             "pf-in",
@@ -620,7 +613,7 @@ function ControlView({
           ) : (
             <span className="ph">{control.placeholder ?? "Not set"}</span>
           )}
-        </button>
+        </Pressable>
       );
     }
     case "keys":
@@ -648,8 +641,7 @@ function ControlView({
       );
     case "action":
       return (
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="pf-act"
           onClick={(event) => {
@@ -658,7 +650,7 @@ function ControlView({
           }}
         >
           {control.label ?? "Edit…"}
-        </button>
+        </Pressable>
       );
     default:
       return null;
@@ -722,8 +714,7 @@ function RowView({
       </div>
       <div className="pf-ctl">
         {resettable ? (
-          <button
-            type="button"
+          <Pressable
             tabIndex={-1}
             className="pf-reset"
             onClick={(event) => {
@@ -732,7 +723,7 @@ function RowView({
             }}
           >
             Reset
-          </button>
+          </Pressable>
         ) : null}
         <ControlView row={row} editing={editing} emit={emit} id={id} />
       </div>
@@ -986,8 +977,7 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
           return (
             <div key={key} className="pf-part">
               {part.page ? (
-                <button
-                  type="button"
+                <Pressable
                   tabIndex={-1}
                   className={cx("pf-part-h", target?.disabled && "off")}
                   title={target?.disabled}
@@ -995,7 +985,7 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
                 >
                   <IconGlyph name={target?.icon ?? "sliders"} />
                   <span>{target?.label ?? part.page}</span>
-                </button>
+                </Pressable>
               ) : null}
               <div className="pf-part-b">{sectionViews(part.sections)}</div>
             </div>
@@ -1029,15 +1019,14 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
           <span className="pf-mark" />
           <span className="pf-brand-t">{title}</span>
           {sheet ? (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               className="icon-btn pf-close"
               aria-label="Close"
               onClick={close}
             >
               <IconGlyph name="x" />
-            </button>
+            </Pressable>
           ) : null}
         </div>
         <div className={cx("pf-search", searchChild && "has-field")}>
@@ -1066,9 +1055,8 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
               {group.heading ? <div className="nav-head">{group.heading}</div> : null}
               <div className="pf-items">
                 {group.pages.map((entry) => (
-                  <button
+                  <Pressable
                     key={entry.id}
-                    type="button"
                     tabIndex={-1}
                     className={cx(
                       "nav-row",
@@ -1092,7 +1080,7 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
                         {entry.changed}
                       </span>
                     ) : null}
-                  </button>
+                  </Pressable>
                 ))}
               </div>
             </div>
@@ -1126,9 +1114,9 @@ export function PrefsView({ node, root }: KindViewProps): ReactNode {
       </div>
       {sheet ? null : (
         <div className="pf-top">
-          <button type="button" tabIndex={-1} className="btn sm quiet" onClick={close}>
+          <Pressable tabIndex={-1} className="btn sm quiet" onClick={close}>
             <span className="kbd">esc</span>Close
-          </button>
+          </Pressable>
         </div>
       )}
       <div className={cx("pf-editor", editors.length > 0 && "on")}>

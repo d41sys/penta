@@ -1,6 +1,15 @@
 import { type LastByteRaceReport, summarizeRace } from "../../lib/repeaterRace";
 import { CloseIcon } from "../PentaIcons";
 import { RuneBadge } from "../RunePrimitives";
+import {
+  IconButton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from "../ui";
 
 /** Results of a last-byte race: summary line plus one row per released request. */
 export function RepeaterRacePanel({
@@ -31,33 +40,29 @@ export function RepeaterRacePanel({
             {summarizeRace(report)}
           </span>
         </div>
-        <button
-          type="button"
-          className="wb-term-icon-btn"
+        <IconButton
+          icon={<CloseIcon size={12} />}
           aria-label="Close race results"
-          title="Close race results"
           onClick={onClose}
-        >
-          <CloseIcon size={12} />
-        </button>
+        />
       </div>
       <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
-        <table className="wb-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Status</th>
-              <th>Length</th>
-              <th>ms</th>
-              <th>Traffic</th>
-              <th>Error</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>#</TableHeaderCell>
+              <TableHeaderCell>Status</TableHeaderCell>
+              <TableHeaderCell>Length</TableHeaderCell>
+              <TableHeaderCell>ms</TableHeaderCell>
+              <TableHeaderCell>Traffic</TableHeaderCell>
+              <TableHeaderCell>Error</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {report.outcomes.map((o) => (
-              <tr key={o.index}>
-                <td className="mono">{o.index + 1}</td>
-                <td>
+              <TableRow key={o.index}>
+                <TableCell className="mono">{o.index + 1}</TableCell>
+                <TableCell>
                   {o.statusCode === null ? (
                     <RuneBadge variant="danger" mono>
                       failed
@@ -78,15 +83,17 @@ export function RepeaterRacePanel({
                       {o.statusCode}
                     </RuneBadge>
                   )}
-                </td>
-                <td className="mono">{o.bodyLen}</td>
-                <td className="mono">{o.responseMs}</td>
-                <td className="mono">{o.trafficId === null ? "—" : `#${o.trafficId}`}</td>
-                <td>{o.error ?? ""}</td>
-              </tr>
+                </TableCell>
+                <TableCell className="mono">{o.bodyLen}</TableCell>
+                <TableCell className="mono">{o.responseMs}</TableCell>
+                <TableCell className="mono">
+                  {o.trafficId === null ? "—" : `#${o.trafficId}`}
+                </TableCell>
+                <TableCell>{o.error ?? ""}</TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
     </section>
   );

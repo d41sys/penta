@@ -95,10 +95,6 @@ pub(crate) struct ListenerSettingsView {
     settings: ListenerSettings,
     /// Rule ids that have a saved password.
     passwords_set: Vec<String>,
-    /// Address of the running proxy, if any.
-    running_addr: Option<String>,
-    /// The running proxy listens elsewhere; stop and start it to use the saved address.
-    restart_required: bool,
 }
 
 fn passwords_path(workspace_dir: &Path) -> PathBuf {
@@ -125,8 +121,15 @@ fn save_passwords(
             _ => Ok(()),
         };
     }
-    let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_vec(passwords).map_err(|e| e.to_string())?;
+    write_owner_only(&path, &json)
+}
+
+/// Replace `path` atomically with `bytes`, readable by the owner only.
+pub(crate) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -135,9 +138,15 @@ fn save_passwords(
         options.mode(0o600);
     }
     let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(&json).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    file.write_all(bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 /// Saved listener settings. Before the first save, the active entry of the legacy upstream
@@ -287,7 +296,7 @@ pub(crate) fn client_proxy_addr(addr: SocketAddr) -> String {
     SocketAddr::new(ip, addr.port()).to_string()
 }
 
-async fn settings_view(
+fn settings_view(
     state: &DesktopState,
     settings: ListenerSettings,
 ) -> Result<ListenerSettingsView, String> {
@@ -298,16 +307,9 @@ async fn settings_view(
         .filter(|r| passwords.contains_key(&r.id))
         .map(|r| r.id.clone())
         .collect();
-    let running = state.active_proxy.lock().await.as_ref().map(|p| p.addr);
-    let restart_required = match running {
-        Some(addr) => settings.listen_addr().is_ok_and(|want| want != addr),
-        None => false,
-    };
     Ok(ListenerSettingsView {
         settings,
         passwords_set,
-        running_addr: running.map(|a| a.to_string()),
-        restart_required,
     })
 }
 
@@ -316,7 +318,7 @@ pub(crate) async fn get_proxy_listener_settings(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<ListenerSettingsView, String> {
     let settings = load_listener_settings(&state)?;
-    settings_view(&state, settings).await
+    settings_view(&state, settings)
 }
 
 /// Save listener settings. `password_updates` maps a rule id to its new password; an empty
@@ -360,7 +362,7 @@ pub(crate) async fn save_proxy_listener_settings(
             settings.upstream_rules.len()
         ),
     );
-    settings_view(&state, settings).await
+    settings_view(&state, settings)
 }
 
 /// The proxy CA is shared by every workspace so a manually trusted certificate survives

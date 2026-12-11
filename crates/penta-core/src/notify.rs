@@ -34,6 +34,13 @@ pub struct AlertChannelConfig {
     pub min_severity: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Only alert on findings whose vulnerability class contains one of these keywords
+    /// (case-insensitive substring; empty = every class). ARTEX `vulnclass_include`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vulnclass_include: Vec<String>,
+    /// Never alert on findings whose class contains one of these keywords; wins over include.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vulnclass_exclude: Vec<String>,
 }
 
 /// Alias for [`AlertChannelConfig`].
@@ -49,6 +56,8 @@ impl fmt::Debug for AlertChannelConfig {
             .field("endpoint_url", &masked_endpoint)
             .field("min_severity", &self.min_severity)
             .field("enabled", &self.enabled)
+            .field("vulnclass_include", &self.vulnclass_include)
+            .field("vulnclass_exclude", &self.vulnclass_exclude)
             .finish()
     }
 }
@@ -277,7 +286,8 @@ pub fn severity_rank(sev: &str) -> u8 {
     parse_severity_rank(sev).unwrap_or(0)
 }
 
-/// Check whether an alert meets a channel's `enabled` flag and `min_severity` threshold.
+/// Check whether an alert meets a channel's `enabled` flag, `min_severity` threshold and
+/// vulnerability-class keywords (exclude first, then include; ARTEX `notify.Match`).
 ///
 /// Fails closed (returns `false`) if either `channel.min_severity` or `alert.severity` is
 /// unrecognized or empty.
@@ -292,7 +302,25 @@ pub fn should_dispatch_alert(channel: &AlertChannelConfig, alert: &AlertSnapshot
     ) else {
         return false;
     };
-    alert_rank >= min_rank
+    if alert_rank < min_rank {
+        return false;
+    }
+    if contains_any_keyword(&alert.vuln_class, &channel.vulnclass_exclude) {
+        return false;
+    }
+    let has_include = channel
+        .vulnclass_include
+        .iter()
+        .any(|k| !k.trim().is_empty());
+    !has_include || contains_any_keyword(&alert.vuln_class, &channel.vulnclass_include)
+}
+
+fn contains_any_keyword(text: &str, keywords: &[String]) -> bool {
+    let lower = text.to_lowercase();
+    keywords
+        .iter()
+        .map(|k| k.trim().to_lowercase())
+        .any(|k| !k.is_empty() && lower.contains(&k))
 }
 
 /// Mask webhook URL credentials, paths, query tokens, and fragments for safe display
@@ -573,6 +601,36 @@ mod tests {
     }
 
     #[test]
+    fn vuln_class_exclude_wins_over_include_case_insensitively() {
+        let ch = AlertChannelConfig {
+            id: "ch-1".to_string(),
+            name: "Web only".to_string(),
+            kind: AlertChannelKind::Slack,
+            endpoint_url: "https://hooks.slack.com/services/T/B/X".to_string(),
+            min_severity: "low".to_string(),
+            enabled: true,
+            vulnclass_include: vec!["cwe-639".to_string(), " xss ".to_string()],
+            vulnclass_exclude: vec!["DOM".to_string()],
+        };
+        let alert = |class: &str| AlertSnapshot {
+            vuln_class: class.to_string(),
+            ..sample_alert()
+        };
+        assert!(should_dispatch_alert(&ch, &alert("CWE-639 IDOR")));
+        assert!(should_dispatch_alert(&ch, &alert("Reflected XSS")));
+        assert!(!should_dispatch_alert(&ch, &alert("DOM XSS")));
+        assert!(!should_dispatch_alert(&ch, &alert("SQL injection")));
+
+        // Blank keywords mean "no filter", never "match nothing".
+        let open = AlertChannelConfig {
+            vulnclass_include: vec!["  ".to_string()],
+            vulnclass_exclude: Vec::new(),
+            ..ch
+        };
+        assert!(should_dispatch_alert(&open, &alert("SQL injection")));
+    }
+
+    #[test]
     fn filters_by_severity_and_fails_closed_on_unknown_min_severity() {
         let ch = AlertChannelConfig {
             id: "ch-1".to_string(),
@@ -581,6 +639,8 @@ mod tests {
             endpoint_url: "https://hooks.slack.com/services/T000/B000/SECRETTOKEN".to_string(),
             min_severity: "high".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let high = sample_alert();
         let low = AlertSnapshot {

@@ -3,12 +3,14 @@ import {
   describeRule,
   draftFromRule,
   EMPTY_RULE_DRAFT,
+  heldClock,
   interceptSummary,
   moveRule,
   nextSelectedId,
   pathExtension,
   ruleFromDraft,
   STATIC_FILES_RULE_ID,
+  steppedSelection,
   targetChangeError,
   withStaticFilesRule,
 } from "./interceptRules";
@@ -147,5 +149,30 @@ describe("interceptSummary", () => {
     expect(interceptSummary(true, { requests: false, responses: false })).toBe(
       "Intercept on: only responses you ask for",
     );
+  });
+});
+
+describe("steppedSelection", () => {
+  it("moves through the held list with the arrow keys and stops at its ends", () => {
+    const ids = [4, 7, 9];
+    expect(steppedSelection(ids, 7, "ArrowDown")).toBe(9);
+    expect(steppedSelection(ids, 9, "ArrowDown")).toBe(9);
+    expect(steppedSelection(ids, 7, "ArrowUp")).toBe(4);
+    expect(steppedSelection(ids, 4, "ArrowUp")).toBe(4);
+    expect(steppedSelection(ids, 7, "Home")).toBe(4);
+    expect(steppedSelection(ids, 4, "End")).toBe(9);
+  });
+
+  it("starts from an end when nothing is selected and ignores other keys", () => {
+    expect(steppedSelection([4, 7], null, "ArrowDown")).toBe(4);
+    expect(steppedSelection([4, 7], null, "ArrowUp")).toBe(7);
+    expect(steppedSelection([4, 7], 4, "Enter")).toBeNull();
+    expect(steppedSelection([], null, "ArrowDown")).toBeNull();
+  });
+});
+
+describe("heldClock", () => {
+  it("shows the local hold time as HH:MM:SS", () => {
+    expect(heldClock(new Date(2026, 11, 11, 9, 5, 3).getTime())).toBe("09:05:03");
   });
 });

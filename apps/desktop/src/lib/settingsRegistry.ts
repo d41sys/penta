@@ -15,8 +15,10 @@ export type SettingsSectionId =
   | "scope"
   | "vault"
   | "agent"
+  | "acp"
   | "noise"
   | "llm-alerts"
+  | "proxy"
   | "storage"
   | "rest-api";
 
@@ -41,9 +43,11 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSectionId, string>
   keyboard: "Keyboard",
   scope: "Target scope",
   vault: "Credential vault",
-  agent: "Autonomous agent",
+  agent: "LLM providers",
+  acp: "ACP agents",
   noise: "Noise governor",
-  "llm-alerts": "LLM failover & alerts",
+  "llm-alerts": "Outbound alerts",
+  proxy: "HTTP proxy",
   storage: "Workspace & storage",
   "rest-api": "REST API",
 };
@@ -211,9 +215,13 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
   ),
   entry("vault", "Credential vault", "vault", "workspace", "secret token role header auth"),
   entry("vault-roles", "Sealed roles", "vault", "workspace", "user role authorization bearer"),
-  entry("agent", "Autonomous agent", "agent", "user", "llm provider model ai mentor"),
+  entry("agent", "LLM providers", "agent", "user", "llm provider model ai mentor default"),
   entry("agent-endpoint", "LLM endpoint URL", "agent", "user", "provider ollama openai api"),
   entry("agent-api-key", "LLM API key", "agent", "user", "provider secret token"),
+  entry("llm-pool", "LLM failover", "agent", "user", "provider fallback breaker backup"),
+  entry("acp", "ACP agents", "acp", "user", "omp claude code codex copilot gemini bridge"),
+  entry("acp-detect", "Detect installed agents", "acp", "user", "acp scan find install npx"),
+  entry("acp-model", "ACP agent model", "acp", "user", "acp model default switch"),
   entry("noise", "Noise governor", "noise", "workspace", "rate limit throttle pace"),
   entry("noise-profile", "Noise profile", "noise", "workspace", "rate concurrency requests"),
   entry("approval-rules", "Approval rules", "noise", "workspace", "command allow deny confirm"),
@@ -225,16 +233,11 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
     "workspace",
     "cidr host intercept rule",
   ),
-  entry("llm-pool", "LLM failover chain", "llm-alerts", "user", "provider fallback breaker"),
   entry("alerts", "Outbound alert channels", "llm-alerts", "workspace", "slack webhook notify"),
   entry("storage", "Workspace storage", "storage", "workspace", "directory data disk"),
   entry("integrity", "Blob integrity check", "storage", "workspace", "blake3 verify corrupt"),
   entry("archive", "Archive export & restore", "storage", "workspace", "backup zip import"),
   entry("gc", "Compact storage", "storage", "workspace", "garbage collect vacuum cleanup"),
-  entry("proxy-listener", "Proxy listener", "storage", "workspace", "port bind address mitm"),
-  entry("tls-passthrough", "TLS pass-through", "storage", "workspace", "ssl https bypass"),
-  entry("upstream-proxy", "Upstream proxy rules", "storage", "workspace", "chain socks http"),
-  entry("ca-cert", "Proxy CA certificate", "storage", "workspace", "certificate trust install"),
   entry(
     "assessment-identity",
     "Assessment User-Agent",
@@ -242,6 +245,17 @@ export const SETTINGS_REGISTRY: readonly SettingsEntry[] = [
     "workspace",
     "identification header origin",
   ),
+  entry("proxy-listener", "Proxy listener", "proxy", "workspace", "port bind address mitm http"),
+  entry("ca-cert", "Proxy CA certificate", "proxy", "workspace", "certificate trust install"),
+  entry(
+    "testing-browser",
+    "Testing browser",
+    "proxy",
+    "user",
+    "chrome chromium edge brave profile isolated",
+  ),
+  entry("tls-passthrough", "TLS pass-through", "proxy", "workspace", "ssl https bypass advanced"),
+  entry("upstream-proxy", "Upstream proxy rules", "proxy", "workspace", "chain socks http"),
   entry(
     "rest-api",
     "Listen for requests",
@@ -350,6 +364,7 @@ export type SettingsTabId =
   | "keyboard"
   | "programs"
   | "target"
+  | "proxy"
   | "agent"
   | "workspace";
 
@@ -375,7 +390,13 @@ export const SETTINGS_TABS: readonly [SettingsTab, ...SettingsTab[]] = [
   { id: "keyboard", label: "Keyboard", group: "Workbench", sections: ["keyboard"] },
   { id: "programs", label: "Programs", group: "Workbench", sections: ["programs"] },
   { id: "target", label: "Target", group: "Engagement", sections: ["scope", "noise"] },
-  { id: "agent", label: "Agent & AI", group: "Engagement", sections: ["agent", "llm-alerts"] },
+  { id: "proxy", label: "Proxy", group: "Engagement", sections: ["proxy"] },
+  {
+    id: "agent",
+    label: "Agent & AI",
+    group: "Engagement",
+    sections: ["agent", "acp", "llm-alerts"],
+  },
   {
     id: "workspace",
     label: "Workspace",

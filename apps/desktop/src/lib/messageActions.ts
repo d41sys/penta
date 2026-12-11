@@ -63,6 +63,7 @@ type ActionOptions = { slot?: CompareSlot; paneId?: string };
 interface MessageAction {
   id: SinkId;
   label: string;
+  /** The letter that runs it with ⌘ (Ctrl elsewhere) while a message is selected. */
   shortcut?: string;
   group: string;
   accepts: (selection: MessageSelection) => boolean;
@@ -84,6 +85,14 @@ export function registerMessageAction(action: MessageAction): () => void {
 
 export function messageActionsFor(selection: MessageSelection): MessageAction[] {
   return Array.from(actions.values()).filter((action) => action.accepts(selection));
+}
+
+/** The action a chord (`mod+r`, as `eventChord` writes it) runs on the selected message. */
+export function messageShortcutAction(chord: string): SinkId | undefined {
+  for (const action of actions.values()) {
+    if (action.shortcut && chord === `mod+${action.shortcut}`) return action.id;
+  }
+  return undefined;
 }
 
 export function trafficMessage(id: number, side: MessageSide = "request"): MessageSelection {

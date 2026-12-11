@@ -69,6 +69,12 @@ pub struct HookHttpResponse {
 pub trait RequestResponseHook: Send + Sync + fmt::Debug {
     fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String>;
     fn on_response(&self, resp: &mut HookHttpResponse) -> Result<(), String>;
+
+    /// Whether `on_response` can read or change a response; the pipeline decompresses response
+    /// bodies before running hooks that do.
+    fn handles_responses(&self) -> bool {
+        true
+    }
 }
 
 /// Composite hook executing a list of [`RequestResponseHook`] instances in order.
@@ -106,6 +112,10 @@ impl RequestResponseHook for HookChain {
             hook.on_response(resp)?;
         }
         Ok(())
+    }
+
+    fn handles_responses(&self) -> bool {
+        self.hooks.iter().any(|h| h.handles_responses())
     }
 }
 
@@ -157,6 +167,17 @@ impl SessionJarStore {
             guard.remove(0);
         }
         guard.push(cookie);
+    }
+
+    /// Remove the cookie with canonical `id`; returns whether one was present.
+    pub fn remove(&self, id: &str) -> bool {
+        let mut guard = self
+            .cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|c| c.id != id);
+        guard.len() != before
     }
 
     /// Parse all `Set-Cookie` response headers for `origin_host` and upsert RFC-6265 domain-valid
@@ -680,6 +701,9 @@ pub struct ProxyPipelineControls {
     pub identity_rules: Vec<AssessmentIdentity>,
     pub upstream_proxies: Option<Arc<UpstreamProxySelector>>,
     pub session_jar: Option<Arc<SessionJarStore>>,
+    /// Whether responses' `Set-Cookie` headers are added to `session_jar`. Off for a jar holding
+    /// only operator-saved cookies (see [`Self::with_saved_session_jar`]).
+    pub learn_session_cookies: bool,
     pub hooks: Option<Arc<dyn RequestResponseHook>>,
     pub suite_logger: Option<Arc<Mutex<SuiteLogger>>>,
     pub site_map: Option<Arc<Mutex<SiteMapTree>>>,
@@ -697,6 +721,7 @@ impl Default for ProxyPipelineControls {
             identity_rules: Vec::new(),
             upstream_proxies: None,
             session_jar: None,
+            learn_session_cookies: false,
             hooks: None,
             suite_logger: None,
             site_map: None,
@@ -743,9 +768,22 @@ impl ProxyPipelineControls {
         self
     }
 
+    /// Inject the jar's cookies into requests and learn `Set-Cookie` from responses, for traffic
+    /// Penta originates (agent, crawler, replay).
     #[must_use]
     pub fn with_session_jar(mut self, jar: Arc<SessionJarStore>) -> Self {
         self.session_jar = Some(jar);
+        self.learn_session_cookies = true;
+        self
+    }
+
+    /// Inject only the cookies already in `jar` (the ones the operator saved), never learning
+    /// cookies from responses: browser traffic keeps its own session, so one login does not leak
+    /// into an anonymous or second-user browser profile.
+    #[must_use]
+    pub fn with_saved_session_jar(mut self, jar: Arc<SessionJarStore>) -> Self {
+        self.session_jar = Some(jar);
+        self.learn_session_cookies = false;
         self
     }
 
@@ -849,19 +887,32 @@ impl ProxyPipelineControls {
         validate_hook_request(req)
     }
 
-    /// Run response hooks, validate mutated headers, and ingest `Set-Cookie` headers into
-    /// `session_jar`.
+    /// Run response hooks (on a decompressed body), validate mutated headers, and ingest
+    /// `Set-Cookie` headers into a learning `session_jar`.
     pub fn process_incoming_response(
         &self,
         origin_host: &str,
         resp: &mut HookHttpResponse,
         now_ms: i64,
     ) -> Result<(), String> {
-        if let Some(ref hook) = self.hooks {
+        if let Some(hook) = &self.hooks
+            && hook.handles_responses()
+        {
+            // Hooks see and edit text; the plain body is sent without its `Content-Encoding`,
+            // as body rules do.
+            if resp.headers.contains("content-encoding") {
+                crate::encoding::unpack_body(
+                    &mut resp.headers,
+                    &mut resp.body,
+                    crate::encoding::DEFAULT_MAX_DECODED_BYTES,
+                );
+            }
             hook.on_response(resp)?;
         }
         validate_hook_response(resp)?;
-        if let Some(ref jar) = self.session_jar {
+        if self.learn_session_cookies
+            && let Some(jar) = &self.session_jar
+        {
             jar.ingest_set_cookie_headers(origin_host, &resp.headers, now_ms);
         }
         Ok(())
@@ -1072,5 +1123,112 @@ mod tests {
             apply_assessment_identity_ua(&mut other, "http://127.0.0.1:9090/api", &rules).is_none()
         );
         assert_eq!(other.get("User-Agent"), Some("curl/8.0"));
+    }
+
+    #[test]
+    fn saved_session_jar_injects_only_saved_cookies_and_never_learns_from_responses() {
+        let jar = Arc::new(SessionJarStore::with_cookies(vec![SessionCookieRecord {
+            id: "app.local:/:sid".to_string(),
+            domain: "app.local".to_string(),
+            path: "/".to_string(),
+            name: "sid".to_string(),
+            value: "operator-saved".to_string(),
+            secure: false,
+            http_only: true,
+            updated_at_ms: 1,
+        }]));
+        let pipeline = ProxyPipelineControls::default().with_saved_session_jar(Arc::clone(&jar));
+
+        // The browser logs in as someone else: its Set-Cookie must not enter the jar.
+        let mut resp = HookHttpResponse {
+            method: "POST".to_string(),
+            host: "app.local".to_string(),
+            path: "/login".to_string(),
+            status_code: 200,
+            headers: [("Set-Cookie", "session=browser-login; Path=/")]
+                .into_iter()
+                .collect(),
+            body: Vec::new(),
+        };
+        assert!(
+            pipeline
+                .process_incoming_response("app.local", &mut resp, 1000)
+                .is_ok()
+        );
+        assert_eq!(jar.snapshot().len(), 1, "{:?}", jar.snapshot());
+
+        let request = |cookie: Option<&str>| HookHttpRequest {
+            method: "GET".to_string(),
+            host: "app.local".to_string(),
+            path: "/me".to_string(),
+            headers: cookie.map(|c| ("Cookie", c)).into_iter().collect(),
+            body: Vec::new(),
+        };
+        // Absent: the saved cookie is added; the browser's learned one is not.
+        let mut req = request(None);
+        assert!(
+            pipeline
+                .prepare_outgoing_request("http://app.local/me", &mut req)
+                .is_ok()
+        );
+        let sent = req.headers.get_joined("cookie").unwrap_or_default();
+        assert!(sent.contains("sid=operator-saved"), "{sent}");
+        assert!(!sent.contains("browser-login"), "{sent}");
+
+        // Present: the request's own cookie of that name wins.
+        let mut req = request(Some("sid=fresh-profile"));
+        assert!(
+            pipeline
+                .prepare_outgoing_request("http://app.local/me", &mut req)
+                .is_ok()
+        );
+        let sent = req.headers.get_joined("cookie").unwrap_or_default();
+        assert_eq!(sent, "sid=fresh-profile");
+    }
+
+    #[derive(Debug)]
+    struct UppercaseBodyHook;
+
+    impl RequestResponseHook for UppercaseBodyHook {
+        fn on_request(&self, _req: &mut HookHttpRequest) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn on_response(&self, resp: &mut HookHttpResponse) -> Result<(), String> {
+            let text = String::from_utf8(resp.body.clone()).map_err(|e| e.to_string())?;
+            resp.body = text.to_uppercase().into_bytes();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn response_hooks_see_a_decompressed_body_and_its_encoding_is_dropped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"{\"role\":\"user\"}")?;
+        let compressed = gz.finish()?;
+        let pipeline =
+            ProxyPipelineControls::default()
+                .with_hooks(Arc::new(HookChain::new(vec![
+                    Arc::new(UppercaseBodyHook) as Arc<dyn RequestResponseHook>
+                ])));
+        let mut resp = HookHttpResponse {
+            method: "GET".to_string(),
+            host: "app.local".to_string(),
+            path: "/me".to_string(),
+            status_code: 200,
+            headers: [
+                ("Content-Encoding", "gzip".to_string()),
+                ("Content-Length", compressed.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            body: compressed,
+        };
+        pipeline.process_incoming_response("app.local", &mut resp, 1000)?;
+        assert_eq!(resp.body, b"{\"ROLE\":\"USER\"}");
+        assert!(!resp.headers.contains("content-encoding"));
+        Ok(())
     }
 }

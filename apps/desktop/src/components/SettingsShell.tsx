@@ -19,6 +19,7 @@ import {
   BotIcon,
   CodeSquareIcon,
   Folder2Icon,
+  GlobalIcon,
   KeyboardIcon,
   MagnifierIcon,
   PaletteIcon,
@@ -26,6 +27,7 @@ import {
   Tuning2Icon,
   Widget5Icon,
 } from "./PentaIcons";
+import { Button, Pressable, TextInput } from "./ui";
 
 function breadcrumb(item: SettingsEntry): string {
   if (item.pane === "settings") return SETTINGS_SECTION_LABELS[item.section];
@@ -39,6 +41,7 @@ const TAB_ICONS: Record<SettingsTabId, typeof BotIcon> = {
   keyboard: KeyboardIcon,
   programs: Widget5Icon,
   target: TargetIcon,
+  proxy: GlobalIcon,
   agent: BotIcon,
   workspace: Folder2Icon,
 };
@@ -131,9 +134,10 @@ export function SettingsShell({ children }: { children: ReactNode }) {
     >
       <style>{hiddenRule}</style>
       <nav className="pro-settings-nav" aria-label="Settings pages">
-        <label className="pro-settings-find">
+        <div className="pro-settings-find">
           <MagnifierIcon size={14} aria-hidden="true" />
-          <input
+          <TextInput
+            bare
             type="search"
             aria-label="Search settings"
             placeholder="Search"
@@ -145,7 +149,7 @@ export function SettingsShell({ children }: { children: ReactNode }) {
               if (e.key === "Escape") setQuery("");
             }}
           />
-        </label>
+        </div>
         <div className="pro-settings-groups" ref={navRef}>
           <span ref={pillRef} className="pro-settings-nav-pill" aria-hidden="true" />
           {NAV_GROUPS.map((group) => (
@@ -155,9 +159,8 @@ export function SettingsShell({ children }: { children: ReactNode }) {
                 const Icon = TAB_ICONS[id];
                 const active = !filtering && tab === id;
                 return (
-                  <button
+                  <Pressable
                     key={id}
-                    type="button"
                     className={`pro-settings-nav-row${active ? " active" : ""}`}
                     aria-current={active ? "page" : undefined}
                     title={label}
@@ -170,7 +173,7 @@ export function SettingsShell({ children }: { children: ReactNode }) {
                   >
                     <Icon size={15} aria-hidden="true" />
                     <span className="pro-settings-nav-label">{label}</span>
-                  </button>
+                  </Pressable>
                 );
               })}
             </div>
@@ -192,14 +195,13 @@ export function SettingsShell({ children }: { children: ReactNode }) {
                 {results.length === 0 && <li className="wb-muted">No setting matches.</li>}
                 {results.slice(0, 12).map((item) => (
                   <li key={item.id}>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
+                    <Button
+                      size="sm"
                       title={`${breadcrumb(item)} › ${item.label}${item.scope === "workspace" ? " (saved in this workspace)" : ""}`}
                       onClick={() => openSettingsEntry(item)}
                     >
                       <span className="wb-muted">{breadcrumb(item)} ›</span> {item.label}
-                    </button>
+                    </Button>
                   </li>
                 ))}
               </ul>

@@ -1,6 +1,7 @@
 import type { IssueTypeGroup } from "../../lib/issues";
 import { triageLabel } from "../../lib/issues";
 import { RuneBadge } from "../RunePrimitives";
+import { Checkbox } from "../ui";
 
 interface Props {
   group: IssueTypeGroup;
@@ -34,11 +35,10 @@ export function IssueGroupRows({
     <>
       <tr className="wb-group-row">
         <td>
-          <input
-            type="checkbox"
+          <Checkbox
             aria-label={`Select all ${group.type} issues`}
             checked={groupIds.every((id) => checked.has(id))}
-            onChange={(e) => onToggle(groupIds, e.target.checked)}
+            onChange={(on) => onToggle(groupIds, on)}
           />
         </td>
         <td colSpan={3} style={{ fontWeight: 600 }}>
@@ -51,11 +51,10 @@ export function IssueGroupRows({
         return [
           <tr key={`${location.host}${location.path}`}>
             <td style={{ paddingLeft: 16 }}>
-              <input
-                type="checkbox"
+              <Checkbox
                 aria-label={`Select issues at ${location.host}${location.path}`}
                 checked={locationIds.every((id) => checked.has(id))}
-                onChange={(e) => onToggle(locationIds, e.target.checked)}
+                onChange={(on) => onToggle(locationIds, on)}
               />
             </td>
             <td
@@ -76,12 +75,11 @@ export function IssueGroupRows({
               onClick={() => onSelect(issue.id)}
             >
               <td style={{ paddingLeft: 28 }}>
-                <input
-                  type="checkbox"
+                <Checkbox
                   aria-label={`Select ${issue.title}`}
                   checked={checked.has(issue.id)}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => onToggle([issue.id], e.target.checked)}
+                  isolate
+                  onChange={(on) => onToggle([issue.id], on)}
                 />
               </td>
               <td style={{ whiteSpace: "nowrap" }}>

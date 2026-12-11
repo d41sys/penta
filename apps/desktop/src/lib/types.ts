@@ -54,7 +54,6 @@ export interface WorkspaceTab {
   focusedPaneId: string;
 }
 
-export type AcpProvider = "claude_code" | "codex" | "github_copilot";
 type ActionRisk = "passive" | "active" | "intrusive";
 
 export interface PluginItem {
@@ -169,14 +168,6 @@ export interface ApprovalRecord {
   reason: string;
 }
 
-export interface AgentToolTrace {
-  id: string;
-  timestamp: number;
-  kind: string;
-  summary: string;
-  detail?: string;
-}
-
 export type PendingInterceptItem = {
   id: number;
   method: string;
@@ -191,7 +182,25 @@ export type PendingInterceptItem = {
   body_text: string | null;
   /** Protocol of the held message: the browser's for a request, the upstream's for a response. */
   http_version?: string;
-} & ({ phase: "request" } | { phase: "response"; status_code: number });
+  /** When the proxy held it, Unix milliseconds. */
+  held_at_ms: number;
+} & (
+  | { phase: "request" }
+  | {
+      phase: "response";
+      status_code: number;
+      /** The request this response answers, as sent upstream (`method`/`host`/`path` are its). */
+      request: HeldRequestItem | null;
+    }
+);
+
+interface HeldRequestItem {
+  headers: HeaderLine[];
+  body_b64: string;
+  body_text: string | null;
+  /** The operator held (and possibly edited) the request before it went upstream. */
+  was_held: boolean;
+}
 
 export type InterceptResolution =
   /** `intercept_response`: hold the response to this request even when Responses is off. */
@@ -387,17 +396,6 @@ export interface SideQuestionAnswer {
   coverage_count: number;
 }
 
-export interface LlmPoolProfileItem {
-  id: string;
-  name: string;
-  provider: "anthropic" | "open_ai_compatible" | "ollama";
-  base_url: string;
-  model: string;
-  api_key?: string | null;
-  enabled: boolean;
-  priority: number;
-}
-
 export interface BreakerStatusItem {
   profile_id: string;
   consecutive_failures: number;
@@ -447,6 +445,10 @@ export interface AlertChannelItem {
   endpoint_url: string;
   min_severity: "critical" | "high" | "medium" | "low";
   enabled: boolean;
+  /** Alert only findings whose vuln class contains one of these (case-insensitive); empty = all. */
+  vulnclass_include?: string[];
+  /** Never alert findings whose vuln class contains one of these; wins over include. */
+  vulnclass_exclude?: string[];
 }
 
 export interface HypothesisItem {
@@ -715,15 +717,6 @@ export interface RsiLessonItem {
   updated_at_ms: number;
 }
 
-export interface TrafficAnnotationItem {
-  traffic_id: number;
-  color: string;
-  bookmarked: boolean;
-  tags: string[];
-  note: string;
-  updated_at_ms: number;
-}
-
 export interface EntropyReportItem {
   sample_count: number;
   unique_count: number;
@@ -850,6 +843,8 @@ export interface CustomToolExecutionRequest {
   tool_name: string;
   arguments?: Record<string, unknown>;
   workspace_path?: string;
+  /** The operator approved a run the approval rules ask about. */
+  approved?: boolean;
 }
 
 export interface CustomToolExecutionResult {

@@ -12,11 +12,23 @@ import {
   takePendingJwtAttack,
 } from "../../lib/jwt";
 import { trafficMessage } from "../../lib/messageActions";
+import { notify } from "../../lib/notify";
 import { toWireRequest } from "../../lib/rawHttp";
 import { Check, TextField } from "../intruder/fields";
 import { useMessageActions } from "../MessageContextMenu";
 import { CopyIcon, PlayIcon } from "../PentaIcons";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
+import {
+  Button,
+  Field,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+} from "../ui";
 
 const MAX_VARIANTS = 64;
 const NATIVE_ONLY = "JWT attacks run in the Penta desktop app; this preview cannot run them.";
@@ -52,8 +64,6 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
   const [raw, setRaw] = useState("");
   const [report, setReport] = useState<JwtAttackReport | null>(null);
   const [busy, setBusy] = useState<"forge" | "attack" | "collaborator" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const apply = (seed: JwtAttackSeed) => {
@@ -72,19 +82,17 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
   const overrideError = overridesProblem(overrides);
   const chosen = forged?.variants.filter(({ id }) => !excluded.has(id)) ?? [];
 
-  const fail = (err: unknown) => setError(err instanceof Error ? err.message : String(err));
+  const fail = (err: unknown) => notify(err instanceof Error ? err.message : String(err), "error");
 
   const copy = (text: string, what: string) => {
     if (!navigator.clipboard) {
-      setError("The clipboard is unavailable.");
+      notify("The clipboard is unavailable.", "error");
       return;
     }
-    navigator.clipboard.writeText(text).then(() => setNotice(`${what} copied.`), fail);
+    navigator.clipboard.writeText(text).then(() => notify(`${what} copied.`, "info"), fail);
   };
 
   const handleForge = async () => {
-    setError(null);
-    setNotice(null);
     setBusy("forge");
     try {
       const result = await invokeNative<JwtForgeResult>("jwt_forge", {
@@ -100,7 +108,7 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
         },
       });
       if (!result) {
-        setNotice(NATIVE_ONLY);
+        notify(NATIVE_ONLY, "info");
         return;
       }
       setForged(result);
@@ -114,13 +122,12 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
   };
 
   const handleCollaborator = async () => {
-    setError(null);
     setBusy("collaborator");
     try {
       const payloads = await generatePayloads(1);
       const url = payloads?.[0]?.url;
       if (url) setCallbackUrl(url);
-      else setNotice("Collaborator payloads come from the Penta desktop app.");
+      else notify("Collaborator payloads come from the Penta desktop app.", "info");
     } catch (err) {
       fail(err);
     } finally {
@@ -129,10 +136,8 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
   };
 
   const handleAttack = async () => {
-    setError(null);
-    setNotice(null);
     if (chosen.length === 0 || chosen.length > MAX_VARIANTS) {
-      setError(`Pick 1 to ${MAX_VARIANTS} variants to send.`);
+      notify(`Pick 1 to ${MAX_VARIANTS} variants to send.`, "error");
       return;
     }
     setBusy("attack");
@@ -144,7 +149,7 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
         variants: chosen,
       });
       if (!result) {
-        setNotice(NATIVE_ONLY);
+        notify(NATIVE_ONLY, "info");
         return;
       }
       setReport(result);
@@ -168,47 +173,46 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
       <span style={{ fontWeight: 600 }}>Attack</span>
-      {error && <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />}
-      {notice && <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />}
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--space-sm)" }}>
-        <label style={columnStyle}>
-          <span style={labelStyle}>Claim overrides (JSON object)</span>
-          <textarea
-            aria-label="JWT claim overrides"
-            className="wb-textarea mono"
-            rows={4}
-            value={overrides}
-            placeholder='{"role": "admin"}'
-            onChange={(e) => setOverrides(e.target.value)}
-          />
-          {overrideError && (
-            <span style={{ fontSize: "var(--text-xs)", color: "var(--danger)" }}>
-              {overrideError}
-            </span>
+        <Field label="Claim overrides (JSON object)" error={overrideError}>
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              aria-label="JWT claim overrides"
+              rows={4}
+              value={overrides}
+              placeholder='{"role": "admin"}'
+              onChange={(e) => setOverrides(e.target.value)}
+            />
           )}
-        </label>
-        <label style={columnStyle}>
-          <span style={labelStyle}>Public key PEM (for key confusion)</span>
-          <textarea
-            aria-label="JWT public key PEM"
-            className="wb-textarea mono"
-            rows={4}
-            value={publicKeyPem}
-            placeholder="-----BEGIN PUBLIC KEY-----"
-            onChange={(e) => setPublicKeyPem(e.target.value)}
-          />
-        </label>
-        <label style={columnStyle}>
-          <span style={labelStyle}>Extra secrets to try (one per line)</span>
-          <textarea
-            aria-label="JWT extra secrets"
-            className="wb-textarea mono"
-            rows={4}
-            value={secrets}
-            onChange={(e) => setSecrets(e.target.value)}
-          />
-        </label>
+        </Field>
+        <Field label="Public key PEM (for key confusion)">
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              aria-label="JWT public key PEM"
+              rows={4}
+              value={publicKeyPem}
+              placeholder="-----BEGIN PUBLIC KEY-----"
+              onChange={(e) => setPublicKeyPem(e.target.value)}
+            />
+          )}
+        </Field>
+        <Field label="Extra secrets to try (one per line)">
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              aria-label="JWT extra secrets"
+              rows={4}
+              value={secrets}
+              onChange={(e) => setSecrets(e.target.value)}
+            />
+          )}
+        </Field>
         <div style={columnStyle}>
           <div className="wb-toolbar-group" style={{ alignItems: "flex-end" }}>
             <TextField
@@ -217,25 +221,19 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
               onChange={setCallbackUrl}
               placeholder="https://…"
             />
-            <button
-              type="button"
-              className="wb-btn"
-              disabled={busy !== null}
-              onClick={() => void handleCollaborator()}
-            >
+            <Button disabled={busy !== null} onClick={() => void handleCollaborator()}>
               Use Collaborator
-            </button>
+            </Button>
           </div>
           <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button
+              variant="primary"
               disabled={busy !== null || overrideError !== null || token === ""}
               onClick={() => void handleForge()}
             >
               <PlayIcon size={13} />
               {busy === "forge" ? "Forging…" : "Forge"}
-            </button>
+            </Button>
           </div>
         </div>
       </div>
@@ -257,51 +255,46 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
             <span style={labelStyle}>
               Variants · {chosen.length} of {forged.variants.length} selected
             </span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              onClick={() => copy(forged.jwksJson, "JWKS")}
-            >
+            <Button size="sm" onClick={() => copy(forged.jwksJson, "JWKS")}>
               <CopyIcon size={12} />
               Copy JWKS
-            </button>
+            </Button>
           </div>
-          <table className="wb-table">
-            <thead>
-              <tr>
-                <th>Send</th>
-                <th>Variant</th>
-                <th>Description</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>Send</TableHeaderCell>
+                <TableHeaderCell>Variant</TableHeaderCell>
+                <TableHeaderCell>Description</TableHeaderCell>
+                <TableHeaderCell />
+              </TableRow>
+            </TableHead>
+            <TableBody>
               {forged.variants.map((variant) => (
-                <tr key={variant.id}>
-                  <td>
+                <TableRow key={variant.id}>
+                  <TableCell>
                     <Check
                       label=""
                       checked={!excluded.has(variant.id)}
                       onChange={(include) => toggle(variant.id, include)}
                     />
-                  </td>
-                  <td className="mono">{variant.id}</td>
-                  <td>{variant.description}</td>
-                  <td>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
+                  </TableCell>
+                  <TableCell className="mono">{variant.id}</TableCell>
+                  <TableCell>{variant.description}</TableCell>
+                  <TableCell>
+                    <Button
+                      size="sm"
                       aria-label={`Copy ${variant.id} token`}
                       onClick={() => copy(variant.token, "Token")}
                     >
                       <CopyIcon size={12} />
                       Copy token
-                    </button>
-                  </td>
-                </tr>
+                    </Button>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </>
       )}
 
@@ -316,24 +309,23 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
         onChange={setOrigin}
         placeholder="https://app.example"
       />
-      <textarea
+      <TextArea
+        className="mono"
         aria-label="JWT target raw request"
-        className="wb-textarea mono"
         rows={8}
         value={raw}
         placeholder={"GET /api/me HTTP/1.1\nHost: app.example\nAuthorization: Bearer eyJ…"}
         onChange={(e) => setRaw(e.target.value)}
       />
       <div className="wb-toolbar-group">
-        <button
-          type="button"
-          className="wb-btn wb-btn-primary"
+        <Button
+          variant="primary"
           disabled={busy !== null || chosen.length === 0 || raw.trim() === ""}
           onClick={() => void handleAttack()}
         >
           <PlayIcon size={13} />
           {busy === "attack" ? "Attacking…" : "Run attack"}
-        </button>
+        </Button>
       </div>
 
       {report && (
@@ -364,37 +356,37 @@ export function JwtAttackPanel({ token, onSeed }: Props) {
               )
               .join(" · ")}
           </span>
-          <table className="wb-table">
-            <thead>
-              <tr>
-                <th>Variant</th>
-                <th>Status</th>
-                <th>Length</th>
-                <th>Result</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>Variant</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell>Length</TableHeaderCell>
+                <TableHeaderCell>Result</TableHeaderCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
               {report.results.map((result) => (
-                <tr
+                <TableRow
                   key={result.id}
                   {...(result.response ? bind(trafficMessage(result.response.trafficId)) : {})}
                 >
-                  <td className="mono" title={result.description}>
+                  <TableCell className="mono" title={result.description}>
                     {result.id}
-                  </td>
-                  <td className="mono">{result.response?.status ?? "—"}</td>
-                  <td className="mono">{result.response?.length ?? "—"}</td>
-                  <td>
+                  </TableCell>
+                  <TableCell className="mono">{result.response?.status ?? "—"}</TableCell>
+                  <TableCell className="mono">{result.response?.length ?? "—"}</TableCell>
+                  <TableCell>
                     {result.accepted ? (
                       <RuneBadge variant="danger">accepted</RuneBadge>
                     ) : (
                       <RuneBadge variant="neutral">rejected</RuneBadge>
                     )}
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </>
       )}
     </div>

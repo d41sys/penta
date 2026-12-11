@@ -21,9 +21,22 @@ import {
   subscribeAgentAttachments,
 } from "../../lib/agentTasks";
 import { invokeNative, listenNative } from "../../lib/ipc";
+import { notify } from "../../lib/notify";
 import type { LlmConfig, PlaybookSkillItem } from "../../lib/types";
 import { TrashBinMinimalisticIcon } from "../PentaIcons";
 import { RuneBadge } from "../RunePrimitives";
+import {
+  Button,
+  Pressable,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "../ui";
 import { AgentComposer } from "./AgentComposer";
 import { AgentTranscript } from "./AgentTranscript";
 
@@ -44,7 +57,6 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [title, setTitle] = useState("");
   const [mode, setMode] = useState<ApprovalMode>("ask_targets");
-  const [error, setError] = useState<string | null>(null);
   const [skills, setSkills] = useState<PlaybookSkillItem[]>([]);
   const [attachments, setAttachments] = useState<AgentAttachment[]>([]);
   const [streams, dispatchStream] = useReducer(reduceAgentStreams, {});
@@ -76,7 +88,7 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
           if (active && list) setTasks(list);
         })
         .catch((err) => {
-          if (active) setError(String(err));
+          if (active) notify(String(err), "error");
         });
     refresh();
     let unlisten: (() => void) | null = null;
@@ -94,30 +106,28 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
   }, []);
 
   const create = async () => {
-    setError(null);
     try {
       const task = await createAgentTask(title.trim(), mode);
       if (!task) {
-        setError("Agent tasks run in the desktop app.");
+        notify("Agent tasks run in the desktop app.", "error");
         return;
       }
       setTasks((prev) => [...prev.filter((item) => item.id !== task.id), task]);
       setSelectedId(task.id);
       setTitle("");
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
   const remove = async (taskId: number) => {
-    setError(null);
     try {
       await deleteAgentTask(taskId);
       setTasks((prev) => prev.filter((task) => task.id !== taskId));
       if (selectedId === taskId) setSelectedId(null);
       dispatchStream({ kind: "settled", taskId });
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -133,44 +143,24 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
         }}
       >
         <div className="wb-toolbar-group" style={{ flex: 1 }}>
-          <input
+          <TextInput
             aria-label="New task title"
-            className="wb-input"
             style={{ flex: 1, minWidth: 160 }}
             placeholder="Task title, for example: Check order access across roles"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
           />
-          <select
-            aria-label="Approval mode for the new task"
-            className="wb-input"
+          <Select
+            label="Approval mode for the new task"
             value={mode}
-            onChange={(e) => setMode(e.target.value as ApprovalMode)}
-          >
-            {APPROVAL_MODES.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-          <button type="submit" className="wb-btn wb-btn-primary" disabled={!title.trim()}>
+            options={[...APPROVAL_MODES]}
+            onChange={setMode}
+          />
+          <Button variant="primary" type="submit" disabled={!title.trim()}>
             New task
-          </button>
+          </Button>
         </div>
       </form>
-      {error && (
-        <div className="wb-row-wrap" role="alert" style={{ padding: "4px 8px" }}>
-          <RuneBadge variant="danger">error</RuneBadge>
-          <span style={{ flex: 1 }}>{error}</span>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-ghost"
-            onClick={() => setError(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
       <div
         className="wb-split-h"
         style={{ gridTemplateColumns: "minmax(220px, 30%) minmax(0, 1fr)" }}
@@ -185,36 +175,35 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
               </span>
             </div>
           ) : (
-            <table className="wb-table">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>State</th>
-                  <th aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>Task</TableHeaderCell>
+                  <TableHeaderCell>State</TableHeaderCell>
+                  <TableHeaderCell aria-label="Actions" />
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {tasks.map((task) => (
-                  <tr
+                  <TableRow
                     key={task.id}
-                    className={task.id === selectedId ? "selected" : undefined}
-                    aria-selected={task.id === selectedId}
+                    selected={task.id === selectedId}
                     onClick={() => setSelectedId(task.id)}
                   >
-                    <td>
+                    <TableCell>
                       <div style={{ fontWeight: 600 }}>{task.title}</div>
                       <div className="wb-muted">
                         #{task.id} · {new Date(task.createdAtMs).toLocaleString()}
                       </div>
-                    </td>
-                    <td>
+                    </TableCell>
+                    <TableCell>
                       <RuneBadge variant={STATE_VARIANT[task.state]}>
                         {STATE_LABEL[task.state]}
                       </RuneBadge>
                       {task.queued > 0 && <span className="wb-muted"> +{task.queued} queued</span>}
-                    </td>
-                    <td>
-                      <button
+                    </TableCell>
+                    <TableCell>
+                      <Pressable
                         type="button"
                         className="wb-term-icon-btn"
                         aria-label={`Delete ${task.title}`}
@@ -225,12 +214,12 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
                         }}
                       >
                         <TrashBinMinimalisticIcon size={13} />
-                      </button>
-                    </td>
-                  </tr>
+                      </Pressable>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           )}
         </div>
         {selected ? (
@@ -246,7 +235,7 @@ export function AgentTasksPanel({ llmConfig }: { llmConfig: LlmConfig }) {
             }
             onSent={() => setAttachments([])}
             onSettled={() => dispatchStream({ kind: "settled", taskId: selected.id })}
-            onError={setError}
+            onError={(message) => notify(message, "error")}
           />
         ) : (
           <div className="wb-empty">
@@ -343,31 +332,22 @@ function AgentTaskView({
           <RuneBadge variant={STATE_VARIANT[summary.state]}>{STATE_LABEL[summary.state]}</RuneBadge>
         </div>
         <div className="wb-toolbar-group">
-          <select
-            aria-label="Approval mode"
-            className="wb-input"
+          <Select
+            label="Approval mode"
             value={summary.approvalMode}
-            onChange={(e) =>
-              void setAgentApprovalMode(taskId, e.target.value as ApprovalMode).catch((err) =>
-                onError(String(err)),
-              )
+            options={[...APPROVAL_MODES]}
+            onChange={(next) =>
+              void setAgentApprovalMode(taskId, next).catch((err) => onError(String(err)))
             }
-          >
-            {APPROVAL_MODES.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-danger"
+          />
+          <Button
+            variant="danger"
             disabled={!busy}
             title="Stop the run, clear the queue and cancel waiting tool calls"
             onClick={() => void cancelAgentTask(taskId).catch((err) => onError(String(err)))}
           >
             Stop
-          </button>
+          </Button>
         </div>
       </div>
       {detail && detail.alwaysAllowed.length > 0 && (

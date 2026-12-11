@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { Button, TextInput } from "./ui";
 
 interface RestApiStatus {
   enabled: boolean;
@@ -17,11 +19,7 @@ interface RestApiUpdate {
 }
 
 /** Settings block for the opt-in loopback REST API. */
-export function RestApiSettings({
-  onStatus,
-}: {
-  onStatus: (text: string, tone?: "ok" | "warn" | "danger" | "info") => void;
-}) {
+export function RestApiSettings() {
   const [status, setStatus] = useState<RestApiStatus | null>(null);
   const [port, setPort] = useState("8790");
   const [newKey, setNewKey] = useState<string | null>(null);
@@ -40,14 +38,14 @@ export function RestApiSettings({
     try {
       const update = await invokeNative<RestApiUpdate>(command, args);
       if (!update) {
-        onStatus("The REST API runs inside Penta.app.", "info");
+        notify("The REST API runs inside Penta.app.");
         return;
       }
       setStatus(update.status);
       setPort(String(update.status.port));
       if (update.apiKey) setNewKey(update.apiKey);
     } catch (err) {
-      onStatus(`REST API: ${String(err)}`, "danger");
+      notify(`REST API: ${String(err)}`, "error");
     } finally {
       setBusy(false);
     }
@@ -82,29 +80,27 @@ export function RestApiSettings({
       </div>
       <div className="pro-row">
         <div className="pro-row-meta">
-          <label htmlFor="penta-rest-api-port" className="pro-row-label">
+          <span id="penta-rest-api-port-label" className="pro-row-label">
             Port
-          </label>
+          </span>
           <span className="pro-row-hint">1024–65535. Changing it restarts a running API.</span>
         </div>
         <div className="wb-toolbar-group">
-          <input
-            id="penta-rest-api-port"
-            className="wb-input mono"
+          <TextInput
+            mono
+            aria-labelledby="penta-rest-api-port-label"
             inputMode="numeric"
             style={{ width: 90 }}
             value={port}
             aria-invalid={!portValid}
             onChange={(e) => setPort(e.target.value.trim())}
           />
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
+          <Button
             disabled={busy || !portValid || !status?.enabled || portNumber === status.port}
             onClick={() => void apply("set_rest_api_enabled", { enabled: true, port: portNumber })}
           >
             Apply
-          </button>
+          </Button>
         </div>
       </div>
       <div className="pro-row">
@@ -116,14 +112,12 @@ export function RestApiSettings({
               : "A key is generated the first time you enable the API."}
           </span>
         </div>
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
+        <Button
           disabled={busy || !status?.hasKey}
           onClick={() => void apply("regenerate_rest_api_key")}
         >
           Regenerate key
-        </button>
+        </Button>
       </div>
       {newKey && (
         <RuneCallout
@@ -134,13 +128,9 @@ export function RestApiSettings({
               <code className="mono" style={{ userSelect: "all", wordBreak: "break-all" }}>
                 {newKey}
               </code>{" "}
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                onClick={() => void navigator.clipboard?.writeText(newKey)}
-              >
+              <Button size="sm" onClick={() => void navigator.clipboard?.writeText(newKey)}>
                 Copy
-              </button>
+              </Button>
             </span>
           }
           onDismiss={() => setNewKey(null)}

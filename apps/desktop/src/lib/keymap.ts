@@ -477,6 +477,31 @@ export function resolveKeymap(bindings: Keybindings, mac: boolean = IS_MAC): Res
   };
 }
 
+/** Where a keydown landed, as far as the keymap cares. */
+interface KeyTarget {
+  /** A text field, an editable region or a terminal: unmodified keys type there. */
+  typing: boolean;
+  /** Settings → Keyboard is recording a chord: every key belongs to the recorder. */
+  recording: boolean;
+}
+
+/**
+ * The command a keydown runs, or undefined when the key belongs to its target. The window runs it
+ * before the target sees the key, so chords work in editors, terminals and inputs alike.
+ */
+export function commandForKey(
+  e: KeyEventLike,
+  keymap: ResolvedKeymap,
+  target: KeyTarget,
+  mac: boolean = IS_MAC,
+): CommandId | undefined {
+  if (target.recording) return undefined;
+  const chord = eventChord(e, mac);
+  if (!chord) return undefined;
+  const id = keymap.commandFor(chord);
+  return id && target.typing && isPlainChord(chord) ? undefined : id;
+}
+
 export interface KeyConflict {
   chord: string;
   commands: CommandId[];

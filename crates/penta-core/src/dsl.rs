@@ -28,6 +28,8 @@ pub enum DslError {
     UnknownField(String),
     #[error("invalid value '{value}' for field '{field}'")]
     InvalidValue { field: String, value: String },
+    #[error("field '{field}' does not support operator '{op}'")]
+    UnsupportedOperator { field: String, op: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +44,36 @@ enum Token {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CmpOp {
+    /// `=`: substring match on strings (ARTEX `ILIKE '%v%'`).
     Eq,
+    /// `==`: whole-value match on strings.
+    Exact,
     NotEq,
     Gt,
     Gte,
     Lt,
     Lte,
+}
+
+impl CmpOp {
+    const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Exact => "==",
+            Self::NotEq => "!=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringOp {
+    Contains,
+    Exact,
+    NotContains,
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +87,7 @@ enum Expr {
     },
     StringPredicate {
         field: StringField,
-        op: CmpOp,
+        op: StringOp,
         value_lower: String,
     },
     FreeText(String),
@@ -201,11 +227,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
         }
         if ch == '=' {
             if chars.get(i + 1) == Some(&'=') {
+                out.push(Token::Op(CmpOp::Exact));
                 i += 2;
             } else {
+                out.push(Token::Op(CmpOp::Eq));
                 i += 1;
             }
-            out.push(Token::Op(CmpOp::Eq));
             continue;
         }
         if ch == '>' {
@@ -343,67 +370,51 @@ fn parse_primary(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Expr
     }
 }
 
+/// Numeric fields take every operator; string fields take `=` (substring), `==` (whole value;
+/// any one comma-separated technology) and `!=` (no substring), as in ARTEX `buildLeaf`.
 fn build_predicate(field: &str, op: CmpOp, value: String) -> Result<Expr, DslError> {
-    match field {
-        "status_code" | "status" => {
-            let target = value.parse::<i64>().map_err(|_| DslError::InvalidValue {
-                field: field.to_string(),
-                value,
-            })?;
-            Ok(Expr::NumericPredicate {
-                field: NumericField::StatusCode,
-                op,
-                target,
-            })
-        }
-        "port" => {
-            let target = value.parse::<i64>().map_err(|_| DslError::InvalidValue {
-                field: field.to_string(),
-                value,
-            })?;
-            Ok(Expr::NumericPredicate {
-                field: NumericField::Port,
-                op,
-                target,
-            })
-        }
-        "domain" | "host" | "root_domain" => Ok(Expr::StringPredicate {
-            field: StringField::Domain,
+    let numeric = match field {
+        "status_code" | "status" => Some(NumericField::StatusCode),
+        "port" => Some(NumericField::Port),
+        _ => None,
+    };
+    if let Some(numeric_field) = numeric {
+        let target = value.parse::<i64>().map_err(|_| DslError::InvalidValue {
+            field: field.to_string(),
+            value,
+        })?;
+        return Ok(Expr::NumericPredicate {
+            field: numeric_field,
             op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "ip" => Ok(Expr::StringPredicate {
-            field: StringField::Ip,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "kind" | "category" => Ok(Expr::StringPredicate {
-            field: StringField::Kind,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "method" => Ok(Expr::StringPredicate {
-            field: StringField::Method,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "technology" | "tech" | "service" => Ok(Expr::StringPredicate {
-            field: StringField::Technology,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "label" => Ok(Expr::StringPredicate {
-            field: StringField::Label,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        "id" => Ok(Expr::StringPredicate {
-            field: StringField::Id,
-            op,
-            value_lower: value.to_ascii_lowercase(),
-        }),
-        _ => Err(DslError::UnknownField(field.to_string())),
+            target,
+        });
     }
+    let string_field = match field {
+        "domain" | "host" | "root_domain" => StringField::Domain,
+        "ip" => StringField::Ip,
+        "kind" | "category" => StringField::Kind,
+        "method" => StringField::Method,
+        "technology" | "tech" | "service" => StringField::Technology,
+        "label" => StringField::Label,
+        "id" => StringField::Id,
+        _ => return Err(DslError::UnknownField(field.to_string())),
+    };
+    let string_op = match op {
+        CmpOp::Eq => StringOp::Contains,
+        CmpOp::Exact => StringOp::Exact,
+        CmpOp::NotEq => StringOp::NotContains,
+        CmpOp::Gt | CmpOp::Gte | CmpOp::Lt | CmpOp::Lte => {
+            return Err(DslError::UnsupportedOperator {
+                field: field.to_string(),
+                op: op.symbol(),
+            });
+        }
+    };
+    Ok(Expr::StringPredicate {
+        field: string_field,
+        op: string_op,
+        value_lower: value.to_ascii_lowercase(),
+    })
 }
 
 fn eval_expr(expr: &Expr, item: &SearchableAsset) -> bool {
@@ -422,14 +433,19 @@ fn eval_expr(expr: &Expr, item: &SearchableAsset) -> bool {
                 NumericField::StatusCode => item.status_code,
                 NumericField::Port => item.port,
             };
-            actual.is_some_and(|a| match op {
-                CmpOp::Eq => a == *target,
+            // An asset without the field does not have the excluded value (ARTEX
+            // `IS DISTINCT FROM`), and meets no other comparison.
+            let Some(a) = actual else {
+                return *op == CmpOp::NotEq;
+            };
+            match op {
+                CmpOp::Eq | CmpOp::Exact => a == *target,
                 CmpOp::NotEq => a != *target,
                 CmpOp::Gt => a > *target,
                 CmpOp::Gte => a >= *target,
                 CmpOp::Lt => a < *target,
                 CmpOp::Lte => a <= *target,
-            })
+            }
         }
         Expr::StringPredicate {
             field,
@@ -447,12 +463,12 @@ fn eval_expr(expr: &Expr, item: &SearchableAsset) -> bool {
             };
             let h = hay.to_ascii_lowercase();
             match op {
-                CmpOp::Eq => h.contains(value_lower.as_str()),
-                CmpOp::NotEq => !h.contains(value_lower.as_str()),
-                CmpOp::Gt => h.as_str() > value_lower.as_str(),
-                CmpOp::Gte => h.as_str() >= value_lower.as_str(),
-                CmpOp::Lt => h.as_str() < value_lower.as_str(),
-                CmpOp::Lte => h.as_str() <= value_lower.as_str(),
+                StringOp::Contains => h.contains(value_lower.as_str()),
+                StringOp::NotContains => !h.contains(value_lower.as_str()),
+                StringOp::Exact if *field == StringField::Technology => {
+                    h.split(',').any(|t| t.trim() == value_lower)
+                }
+                StringOp::Exact => h == *value_lower,
             }
         }
     }
@@ -565,6 +581,42 @@ mod tests {
         let only_403 = filter_assets_dsl(&items, "status_code>=400 AND method=POST")?;
         assert_eq!(only_403.len(), 1);
         assert_eq!(only_403[0].id, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn double_equals_is_exact_and_not_equal_keeps_assets_missing_the_field()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut items = sample_assets();
+        items.push(SearchableAsset {
+            id: "3".to_string(),
+            kind: "domain".to_string(),
+            label: "lab.local".to_string(),
+            domain: "lab.local".to_string(),
+            ip: String::new(),
+            method: String::new(),
+            technology: String::new(),
+            status_code: None,
+            port: None,
+        });
+        let ids = |q: &str| -> Result<Vec<String>, DslError> {
+            Ok(filter_assets_dsl(&items, q)?
+                .into_iter()
+                .map(|a| a.id)
+                .collect())
+        };
+
+        assert_eq!(ids("domain=lab.local")?, ["1", "2", "3"]);
+        assert_eq!(ids("domain==lab.local")?, ["3"]);
+        assert_eq!(ids("domain==API.LAB.LOCAL")?, ["1"]);
+        assert_eq!(ids("tech==rust")?, ["1"]);
+        assert!(ids("tech==rus")?.is_empty());
+        assert_eq!(ids("status_code!=200")?, ["2", "3"]);
+        assert_eq!(ids("status_code==403")?, ["2"]);
+        assert!(matches!(
+            ids("domain>api"),
+            Err(DslError::UnsupportedOperator { op: ">", .. })
+        ));
         Ok(())
     }
 

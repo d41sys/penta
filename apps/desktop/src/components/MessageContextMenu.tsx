@@ -5,17 +5,20 @@ import {
   type ReactNode,
   useContext,
 } from "react";
+import { eventChord, formatChord } from "../lib/keymap";
 import {
   type CompareSlot,
   type MessageRef,
   type MessageSelection,
   messageActionsFor,
+  messageShortcutAction,
   type ResolvedMessage,
   runMessageAction,
   type SinkId,
 } from "../lib/messageActions";
 import type { ContextMenuEntry, ContextMenuState } from "./ContextMenu";
 import { AltArrowDownIcon } from "./PentaIcons";
+import { IconButton } from "./ui";
 
 type Source = MessageSelection | (() => MessageSelection | null) | null;
 
@@ -38,17 +41,14 @@ export function MessageActionsProvider({
 export function MessageMenuButton({ selection }: { selection: MessageSelection }) {
   const { bind, openMenu } = useMessageActions();
   return (
-    <button
-      type="button"
-      className="wb-term-icon-btn"
+    <IconButton
       aria-haspopup="menu"
       aria-label={`HTTP ${selection.side} actions`}
       title={`HTTP ${selection.side} actions`}
       {...bind(selection)}
       onClick={(event) => openMenu(event, selection)}
-    >
-      <AltArrowDownIcon size={13} aria-hidden="true" />
-    </button>
+      icon={<AltArrowDownIcon size={13} aria-hidden="true" />}
+    />
   );
 }
 
@@ -95,14 +95,18 @@ export function useMessageActions() {
     }
   };
 
-  const openMenu = (event: MouseEvent<Element> | KeyboardEvent<Element>, source: Source) => {
+  /** `extra` is a leading group of caller-specific items (row highlights, notes). */
+  const openMenu = (
+    event: MouseEvent<Element> | KeyboardEvent<Element>,
+    source: Source,
+    extra: ContextMenuEntry[] = [],
+  ) => {
     if (!services) return;
     const selection = getSelection(source);
     if (!selection) return;
     const text = selectedText(event.target, event.currentTarget);
     const selected = text === undefined ? selection : { ...selection, text };
     const groups = new Map<string, ContextMenuEntry[]>();
-    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     for (const action of messageActionsFor(selected)) {
       let items = groups.get(action.group);
       if (!items) {
@@ -123,16 +127,16 @@ export function useMessageActions() {
           type: "item",
           id: action.id,
           label: action.label,
-          shortcut: action.shortcut && `${mac ? "⌘" : "Ctrl+"}${action.shortcut.toUpperCase()}`,
+          shortcut: action.shortcut && formatChord(`mod+${action.shortcut}`),
           shortcutKey: action.shortcut,
           onSelect: () => run(action.id, selected),
         });
       }
     }
-    if (!groups.size) return;
+    if (!groups.size && !extra.length) return;
     event.preventDefault();
     event.stopPropagation();
-    const entries: ContextMenuEntry[] = [];
+    const entries: ContextMenuEntry[] = [...extra];
     for (const [group, items] of groups) {
       if (entries.length) entries.push({ type: "sep", id: `message-group-${group}` });
       entries.push(...items);
@@ -150,6 +154,8 @@ export function useMessageActions() {
     run,
     openMenu,
     bind: (source: Source) => ({
+      // The window's ⌘R / ⌘I fallback finds the focused pane's message here.
+      "data-message-actions": "",
       onContextMenu: (event: MouseEvent<HTMLElement>) => openMenu(event, source),
       onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
         if (!services || event.defaultPrevented) return;
@@ -157,9 +163,9 @@ export function useMessageActions() {
           openMenu(event, source);
           return;
         }
-        if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-        const key = event.key.toLowerCase();
-        if (key !== "r") return;
+        const chord = eventChord(event.nativeEvent);
+        const sink = chord ? messageShortcutAction(chord) : undefined;
+        if (!sink) return;
         const selection = getSelection(source);
         if (!selection) {
           if (typeof source === "function") {
@@ -168,11 +174,10 @@ export function useMessageActions() {
           }
           return;
         }
-        const action = messageActionsFor(selection).find(({ shortcut }) => shortcut === key);
-        if (!action) return;
+        if (!messageActionsFor(selection).some(({ id }) => id === sink)) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) run(action.id, selection);
+        if (!event.repeat) run(sink, selection);
       },
     }),
   };

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { subscribeTerminalLiveState, terminalLiveState } from "../lib/terminalPool";
 import { gitInfo, promptText, shortPath, tildePath } from "../lib/widgets";
 import { CloseIcon, PANE_ICONS } from "./PentaIcons";
+import { IconButton } from "./ui";
 
 interface Props {
   sessionId: string;
@@ -63,7 +64,7 @@ export function TerminalPaneHeader({ sessionId, title, closable, onClose }: Prop
   return (
     <div className="tern-pane-bar tern-term-header">
       <span className="tern-pane-title">
-        {Icon && <Icon size={13} className="tern-pane-icon" />}
+        <Icon size={13} className="tern-pane-icon" />
         <span className="tern-term-header-title">{title}</span>
         {where.folder && (
           <span className="tern-term-header-meta" title={where.fullFolder ?? undefined}>
@@ -80,18 +81,15 @@ export function TerminalPaneHeader({ sessionId, title, closable, onClose }: Prop
         )}
       </span>
       {closable && (
-        <button
-          type="button"
-          className="wb-term-icon-btn"
+        <IconButton
           aria-label={`Close ${title}`}
           title="Close pane (⌘W)"
           onClick={(e) => {
             e.stopPropagation();
             onClose();
           }}
-        >
-          <CloseIcon size={12} />
-        </button>
+          icon={<CloseIcon size={12} />}
+        />
       )}
     </div>
   );

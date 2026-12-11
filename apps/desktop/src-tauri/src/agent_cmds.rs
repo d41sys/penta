@@ -408,20 +408,45 @@ fn pump(app: AppHandle, state: Arc<DesktopState>, task_id: u64) {
     tauri::async_runtime::spawn(run_prompt(app, state, task_id, started.0, started.1));
 }
 
+/// Saved approval rules decide first (Deny rejects, Ask always prompts, Allow runs unprompted);
+/// calls no rule matches follow the task's approval mode.
 fn approver(app: AppHandle, task_id: u64) -> penta_agent::ToolApprover {
     Arc::new(move |call: ToolCall| {
         let app = app.clone();
         Box::pin(async move {
+            let ruled = {
+                use tauri::Manager;
+                let state = app.state::<Arc<DesktopState>>();
+                crate::approval_gate::gate_tool_call(
+                    &state.store,
+                    &call.name,
+                    &call.arguments,
+                    "agent",
+                )
+            };
             let rx = {
                 let mut guard = tasks();
                 let Some(task) = guard.get_mut(&task_id) else {
                     return ToolDecision::Reject { message: None };
                 };
-                let ask = match task.approval_mode {
-                    ApprovalMode::Auto => false,
-                    ApprovalMode::AskAll => true,
-                    ApprovalMode::AskTargets => tool_reaches_target(&call.name),
-                } && !task.always_allowed.contains(&call.name);
+                let ask = match ruled {
+                    Some(penta_policy::PolicyDecision::Deny { reason }) => {
+                        return ToolDecision::Reject {
+                            message: Some(format!(
+                                "Blocked by the operator's approval rules: {reason}"
+                            )),
+                        };
+                    }
+                    Some(penta_policy::PolicyDecision::Allow) => false,
+                    Some(penta_policy::PolicyDecision::RequireApproval { .. }) => true,
+                    None => {
+                        (match task.approval_mode {
+                            ApprovalMode::Auto => false,
+                            ApprovalMode::AskAll => true,
+                            ApprovalMode::AskTargets => tool_reaches_target(&call.name),
+                        }) && !task.always_allowed.contains(&call.name)
+                    }
+                };
                 if !ask {
                     return ToolDecision::Allow;
                 }

@@ -13,8 +13,8 @@ import {
   widgetKeys,
 } from "../../lib/widgets";
 import { RuneSwitch } from "../RunePrimitives";
-import { SlidingSeg } from "../SlidingSeg";
 import "../WidgetBar.css";
+import { Button, Pressable, SegmentedControl } from "../ui";
 
 interface Props {
   appearance: AppearanceConfig;
@@ -111,18 +111,12 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
             <span className="pro-row-label">{t.look}</span>
             <span className="pro-row-hint">{t.lookHint}</span>
           </div>
-          <SlidingSeg activeKey={bar.look}>
-            {WIDGET_LOOKS.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={`wb-seg-btn ${bar.look === option.value ? "active" : ""}`}
-                onClick={() => update({ look: option.value })}
-              >
-                {option.label}
-              </button>
-            ))}
-          </SlidingSeg>
+          <SegmentedControl
+            label={t.look}
+            value={bar.look}
+            options={WIDGET_LOOKS}
+            onChange={(look) => update({ look })}
+          />
         </div>
         <div className="pro-row wg-settings-block">
           <div className="pro-row-meta">
@@ -167,8 +161,7 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
                   onDragEnd={() => setDragOver(null)}
                 >
                   <span className="wg-settings-name">{name}</span>
-                  <button
-                    type="button"
+                  <Pressable
                     className="wg-settings-act"
                     aria-label={`${t.left}: ${name}`}
                     title={t.left}
@@ -176,9 +169,8 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
                     onClick={() => setIds(moveWidget(bar.ids, index, index - 1))}
                   >
                     ‹
-                  </button>
-                  <button
-                    type="button"
+                  </Pressable>
+                  <Pressable
                     className="wg-settings-act"
                     aria-label={`${t.right}: ${name}`}
                     title={t.right}
@@ -186,36 +178,29 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
                     onClick={() => setIds(moveWidget(bar.ids, index, index + 1))}
                   >
                     ›
-                  </button>
-                  <button
-                    type="button"
+                  </Pressable>
+                  <Pressable
                     className="wg-settings-act"
                     aria-label={`${t.remove} ${name}`}
                     title={t.remove}
                     onClick={() => setIds(removeWidgetAt(bar.ids, index))}
                   >
                     ×
-                  </button>
+                  </Pressable>
                 </li>
               );
             })}
           </ol>
           <div className="pro-row-footer">
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            <Button
+              variant="ghost"
               onClick={() => update({ ids: [...CLASSIC_WIDGETS], hidden: false })}
             >
               {t.classic}
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
-              disabled={bar.ids.length === 0}
-              onClick={() => setIds([])}
-            >
+            </Button>
+            <Button variant="ghost" disabled={bar.ids.length === 0} onClick={() => setIds([])}>
               {t.clear}
-            </button>
+            </Button>
           </div>
         </div>
         <div className="pro-row wg-settings-block">
@@ -230,9 +215,8 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
               </span>
               <div className="wg-settings-gallery">
                 {WIDGETS.filter((widget) => widget.group === group).map((widget) => (
-                  <button
+                  <Pressable
                     key={widget.id}
-                    type="button"
                     className="wg-settings-tile"
                     disabled={!canAddWidget(bar.ids, widget.id)}
                     title={widget.description}
@@ -240,7 +224,7 @@ export function WidgetSettings({ appearance, onChange, locale }: Props) {
                   >
                     <span className="wg-settings-name">{widget.name}</span>
                     <span className="wg-settings-desc">{widget.description}</span>
-                  </button>
+                  </Pressable>
                 ))}
               </div>
             </div>

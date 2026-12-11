@@ -47,10 +47,11 @@ pub const DEFAULT_CRAWL_MAX_HIDDEN_LINKS: usize = 64;
 /// Hard upper bound for hidden links extracted per page.
 pub const MAX_CRAWL_HIDDEN_LINKS: usize = 512;
 
-/// Default maximum response body bytes read per fetched URL (512 KiB).
-pub const DEFAULT_CRAWL_MAX_BODY_BYTES: usize = 512 * 1024;
-/// Hard upper bound for response body bytes read per fetched URL (2 MiB).
-pub const MAX_CRAWL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum response body bytes read per fetched URL (4 MiB). Single-page apps ship their
+/// API paths in one script bundle that is often well past 1 MiB; reading less hides them.
+pub const DEFAULT_CRAWL_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Hard upper bound for response body bytes read per fetched URL (16 MiB).
+pub const MAX_CRAWL_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default per-request HTTP timeout in milliseconds.
 pub const DEFAULT_CRAWL_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -2030,6 +2031,11 @@ pub fn extract_js_endpoints(js: &str, max_endpoints: usize) -> Vec<String> {
     for token in scan_js_strings(js) {
         let normalized = normalize_template_exprs(&token.value);
         let trimmed = normalized.trim();
+        // `${this.hostServer}/rest/...`: a leading expression is the API base URL.
+        let trimmed = trimmed
+            .strip_prefix("{param}")
+            .filter(|rest| rest.starts_with('/') && !rest.starts_with("//"))
+            .unwrap_or(trimmed);
         if !is_plausible_endpoint_path(trimmed) {
             continue;
         }
@@ -2050,11 +2056,16 @@ struct JsStringToken {
     prefix_context: String,
 }
 
+/// String literals of `js` with the code just before each. Template literals may span lines and
+/// nest `${...}` expressions, and regex literals are skipped, so a quote inside either does not
+/// flip the scanner into reading code as strings for the rest of a minified bundle.
 fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
     let mut out = Vec::new();
     let bytes = js.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    // Last significant byte outside strings and comments; tells a regex from a division.
+    let mut prev = 0u8;
 
     while i < len {
         // Skip single-line comments `// ...`
@@ -2072,6 +2083,11 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                 i += 1;
             }
             i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'/' && regex_may_start_after(prev) {
+            i = skip_regex_literal(bytes, i);
+            prev = b'/';
             continue;
         }
 
@@ -2101,7 +2117,15 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                     i += 1;
                     break;
                 }
-                if b == b'\n' || b == b'\r' {
+                if quote == b'`' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    let end = skip_template_expr(bytes, i + 2, 0);
+                    if val.len() + (end - i) <= 512 {
+                        val.push_str(&js[i..end]);
+                    }
+                    i = end;
+                    continue;
+                }
+                if quote != b'`' && (b == b'\n' || b == b'\r') {
                     break;
                 }
                 let Some(ch) = js.get(i..).and_then(|s| s.chars().next()) else {
@@ -2119,13 +2143,89 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                     prefix_context,
                 });
             }
+            prev = quote;
             continue;
         }
 
+        if !bytes[i].is_ascii_whitespace() {
+            prev = bytes[i];
+        }
         i += 1;
     }
 
     out
+}
+
+/// Nesting depth past which template expressions are no longer followed (hostile input).
+const MAX_TEMPLATE_NESTING: usize = 32;
+
+/// Whether a `/` after the significant byte `prev` opens a regex literal rather than dividing.
+fn regex_may_start_after(prev: u8) -> bool {
+    prev == 0 || b"(,=:[!&|?{};+-*%<>~^".contains(&prev)
+}
+
+/// Index just past the regex literal whose opening `/` is at `start` (or the end of its line).
+fn skip_regex_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => return i + 1,
+            b'\n' | b'\r' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Index just past the `}` closing the template expression whose body starts at `start`.
+fn skip_template_expr(bytes: &[u8], start: usize, nesting: usize) -> usize {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i = skip_js_quoted(bytes, i, quote, nesting + 1);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Index just past the string literal opened by `quote` at `start`.
+fn skip_js_quoted(bytes: &[u8], start: usize, quote: u8, nesting: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b if b == quote => return i + 1,
+            b'$' if quote == b'`'
+                && nesting < MAX_TEMPLATE_NESTING
+                && bytes.get(i + 1) == Some(&b'{') =>
+            {
+                i = skip_template_expr(bytes, i + 2, nesting);
+                continue;
+            }
+            b'\n' | b'\r' if quote != b'`' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn adjust_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -2412,5 +2512,22 @@ mod tests {
         assert!(eps.contains(&"/custom/healthz".to_string()));
         assert!(!eps.contains(&"/api/should-not-match".to_string()));
         assert!(!eps.contains(&"/api/nope".to_string()));
+    }
+
+    #[test]
+    fn js_endpoint_harvester_survives_multiline_templates_and_regex_quotes() {
+        // Shapes from a minified Angular bundle: component CSS in a multi-line template, a regex
+        // literal holding quotes and backticks, nested template expressions, then API paths.
+        let js = "styles:[`.a {\n  color: red;\n}`],v=/^[a-z'`{]+$/.test(x),\
+            t=`${a?`x${\"}\"}`:'y'}`;host=this.hostServer+`/api/Products`;\
+            search(e){return this.http.get(`${this.hostServer}/rest/products/search?q=${e}`)}\
+            n=a/2,m='/api/Quantitys';";
+        let eps = extract_js_endpoints(js, 64);
+        assert!(eps.contains(&"/api/Products".to_string()), "{eps:?}");
+        assert!(eps.contains(&"/api/Quantitys".to_string()), "{eps:?}");
+        assert!(
+            eps.iter().any(|e| e.contains("/rest/products/search")),
+            "{eps:?}"
+        );
     }
 }

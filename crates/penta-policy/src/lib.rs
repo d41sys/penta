@@ -15,8 +15,8 @@ pub mod signing;
 
 pub use approval_rules::{
     ALWAYS_ALLOW_DENYLIST, AlwaysAllowError, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction,
-    ApprovalRuleMatch, evaluate_approval_rules, is_always_allow_denylisted,
-    validate_always_allow_prefix,
+    ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
+    is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};

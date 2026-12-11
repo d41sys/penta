@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   COLLABORATOR_INTERACTION_LIMIT,
   COLLABORATOR_POLL_MS,
@@ -17,10 +17,19 @@ import {
   payloadCount,
 } from "../lib/collaborator";
 import { invokeNative, isTauriRuntime } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import { CopyIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
-
-type Tone = "info" | "ok" | "warn" | "danger";
+import {
+  Button,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "./ui";
 
 function formatTime(ms: number): string {
   return new Date(ms).toLocaleTimeString();
@@ -44,7 +53,8 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
   const [filter, setFilter] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; tone: Tone } | null>(null);
+  // A poll that keeps failing toasts once, not every interval.
+  const pollFailed = useRef(false);
 
   const applySettings = useCallback((status: CollaboratorStatus) => {
     setBindAddress(status.settings.bind_address);
@@ -62,8 +72,10 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
         limit: COLLABORATOR_INTERACTION_LIMIT,
       });
       if (next) setSnapshot(next);
+      pollFailed.current = false;
     } catch (err) {
-      setNotice({ text: `Poll failed: ${String(err)}`, tone: "danger" });
+      if (!pollFailed.current) notify(`Poll failed: ${String(err)}`, "error");
+      pollFailed.current = true;
     }
   }, []);
 
@@ -79,8 +91,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
         applySettings(first.status);
       })
       .catch((err) => {
-        if (active)
-          setNotice({ text: `Collaborator failed to load: ${String(err)}`, tone: "danger" });
+        if (active) notify(`Collaborator failed to load: ${String(err)}`, "error");
       });
     return () => {
       active = false;
@@ -104,8 +115,8 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
   const copy = (text: string, what: string) => {
     void navigator.clipboard
       .writeText(text)
-      .then(() => setNotice({ text: `Copied ${what}`, tone: "info" }))
-      .catch((err) => setNotice({ text: `Clipboard copy failed: ${String(err)}`, tone: "danger" }));
+      .then(() => notify(`Copied ${what}`))
+      .catch((err) => notify(`Clipboard copy failed: ${String(err)}`, "error"));
   };
 
   const run = async (work: () => Promise<void>) => {
@@ -113,7 +124,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
     try {
       await work();
     } catch (err) {
-      setNotice({ text: String(err), tone: "danger" });
+      notify(String(err), "error");
     } finally {
       setBusy(false);
     }
@@ -138,7 +149,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
       });
       if (next) {
         applySettings(next);
-        setNotice({ text: `Listening on ${next.listen_addr ?? ""}`, tone: "ok" });
+        notify(`Listening on ${next.listen_addr ?? ""}`);
       }
       await poll();
     });
@@ -146,7 +157,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
   const stop = () =>
     run(async () => {
       await invokeNative("collaborator_stop");
-      setNotice({ text: "Listener stopped", tone: "info" });
+      notify("Listener stopped");
       await poll();
     });
 
@@ -169,10 +180,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
       });
       if (next) {
         applySettings(next);
-        setNotice({
-          text: `DNS catcher listening on ${next.dns?.listen_addr ?? ""} for ${next.dns?.zone ?? ""}`,
-          tone: "ok",
-        });
+        notify(
+          `DNS catcher listening on ${next.dns?.listen_addr ?? ""} for ${next.dns?.zone ?? ""}`,
+        );
       }
       await poll();
     });
@@ -180,7 +190,7 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
   const stopDns = () =>
     run(async () => {
       await invokeNative("collaborator_dns_stop");
-      setNotice({ text: "DNS catcher stopped", tone: "info" });
+      notify("DNS catcher stopped");
       await poll();
     });
 
@@ -192,12 +202,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
         publicBaseUrl: base.value,
       });
       if (next) applySettings(next);
-      setNotice({
-        text: base.value
-          ? `Payloads now use ${base.value}/cb/…`
-          : "Payloads use the listener address",
-        tone: "ok",
-      });
+      notify(
+        base.value ? `Payloads now use ${base.value}/cb/…` : "Payloads use the listener address",
+      );
       await poll();
     });
 
@@ -254,9 +261,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
           </span>
         </div>
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
-          <input
+          <TextInput
             aria-label="Listener bind address"
-            className="wb-input mono"
+            mono
             style={{ width: 130 }}
             value={bindAddress}
             onChange={(e) => {
@@ -265,44 +272,27 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
             }}
             placeholder="127.0.0.1"
           />
-          <input
+          <TextInput
             aria-label="Listener port"
-            className="wb-input mono"
+            mono
             style={{ width: 80 }}
             inputMode="numeric"
             value={portText}
             onChange={(e) => setPortText(e.target.value.trim())}
           />
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={busy}
-            onClick={() => void start(false)}
-          >
+          <Button variant="primary" disabled={busy} onClick={() => void start(false)}>
             {status?.running ? "Restart" : "Start"}
-          </button>
+          </Button>
           {status?.running && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-danger"
-              disabled={busy}
-              onClick={() => void stop()}
-            >
+            <Button variant="danger" disabled={busy} onClick={() => void stop()}>
               Stop
-            </button>
+            </Button>
           )}
         </div>
       </div>
 
       <div className="wb-scroll" style={{ padding: "var(--space-md)" }}>
         <div className="wb-stack" style={{ gap: "var(--space-sm)" }}>
-          {notice && (
-            <RuneCallout
-              tone={notice.tone}
-              description={notice.text}
-              onDismiss={() => setNotice(null)}
-            />
-          )}
           {confirmNetwork && (
             <RuneCallout
               tone="warn"
@@ -311,16 +301,10 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               onDismiss={() => setConfirmNetwork(false)}
             >
               <div className="wb-toolbar-group">
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-danger"
-                  onClick={() => void start(true)}
-                >
+                <Button variant="danger" onClick={() => void start(true)}>
                   Allow network access
-                </button>
-                <button type="button" className="wb-btn" onClick={() => setConfirmNetwork(false)}>
-                  Cancel
-                </button>
+                </Button>
+                <Button onClick={() => setConfirmNetwork(false)}>Cancel</Button>
               </div>
             </RuneCallout>
           )}
@@ -337,22 +321,17 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               "Public base URL",
               "Optional. The tunnel or DNS name that forwards to the listener root; payloads become <base>/cb/<identifier>.",
             )}
-            <input
+            <TextInput
               aria-label="Public base URL"
-              className="wb-input mono"
+              mono
               style={{ minWidth: 260, flex: 1 }}
               value={publicBase}
               onChange={(e) => setPublicBase(e.target.value)}
               placeholder="https://callbacks.example.test"
             />
-            <button
-              type="button"
-              className="wb-btn"
-              disabled={busy}
-              onClick={() => void savePublicBase()}
-            >
+            <Button disabled={busy} onClick={() => void savePublicBase()}>
               Save
-            </button>
+            </Button>
           </div>
           <span className="wb-muted mono" style={{ fontSize: "var(--text-xs)" }}>
             Payload base: {status?.payload_base ?? ""}/
@@ -376,17 +355,17 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
             </span>
           </div>
           <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
-            <input
+            <TextInput
               aria-label="DNS zone"
-              className="wb-input mono"
+              mono
               style={{ minWidth: 200, flex: 1 }}
               value={dnsZone}
               onChange={(e) => setDnsZone(e.target.value.trim())}
               placeholder="oast.example.com"
             />
-            <input
+            <TextInput
               aria-label="DNS bind address"
-              className="wb-input mono"
+              mono
               style={{ width: 130 }}
               value={dnsBind}
               onChange={(e) => {
@@ -395,39 +374,29 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               }}
               placeholder="127.0.0.1"
             />
-            <input
+            <TextInput
               aria-label="DNS port"
-              className="wb-input mono"
+              mono
               style={{ width: 80 }}
               inputMode="numeric"
               value={dnsPortText}
               onChange={(e) => setDnsPortText(e.target.value.trim())}
             />
-            <input
+            <TextInput
               aria-label="DNS answer IP"
-              className="wb-input mono"
+              mono
               style={{ width: 130 }}
               value={dnsAnswerIp}
               onChange={(e) => setDnsAnswerIp(e.target.value.trim())}
               placeholder="auto"
             />
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
-              disabled={busy}
-              onClick={() => void startDns(false)}
-            >
+            <Button variant="primary" disabled={busy} onClick={() => void startDns(false)}>
               {status?.dns ? "Restart" : "Start"}
-            </button>
+            </Button>
             {status?.dns && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-danger"
-                disabled={busy}
-                onClick={() => void stopDns()}
-              >
+              <Button variant="danger" disabled={busy} onClick={() => void stopDns()}>
                 Stop
-              </button>
+              </Button>
             )}
           </div>
           <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
@@ -443,56 +412,35 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               onDismiss={() => setConfirmDnsNetwork(false)}
             >
               <div className="wb-toolbar-group">
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-danger"
-                  onClick={() => void startDns(true)}
-                >
+                <Button variant="danger" onClick={() => void startDns(true)}>
                   Allow network access
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn"
-                  onClick={() => setConfirmDnsNetwork(false)}
-                >
-                  Cancel
-                </button>
+                </Button>
+                <Button onClick={() => setConfirmDnsNetwork(false)}>Cancel</Button>
               </div>
             </RuneCallout>
           )}
 
           <div className="wb-row-wrap" style={{ alignItems: "center", gap: "var(--space-xs)" }}>
             {sideLabel("Payloads", "Each identifier is unique; hits are attributed to it.")}
-            <input
+            <TextInput
               aria-label="Number of payloads"
-              className="wb-input mono"
+              mono
               style={{ width: 60 }}
               inputMode="numeric"
               value={countText}
               onChange={(e) => setCountText(e.target.value)}
             />
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
-              disabled={busy}
-              onClick={() => void generate("url")}
-            >
+            <Button variant="primary" disabled={busy} onClick={() => void generate("url")}>
               Generate and copy
-            </button>
+            </Button>
             {status?.settings.dns_zone && (
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={busy}
-                onClick={() => void generate("dns")}
-              >
+              <Button disabled={busy} onClick={() => void generate("dns")}>
                 Generate and copy DNS
-              </button>
+              </Button>
             )}
             {(snapshot?.identifiers.length ?? 0) > 0 && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-ghost"
+              <Button
+                variant="ghost"
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
@@ -502,66 +450,57 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                 }
               >
                 Forget all
-              </button>
+              </Button>
             )}
           </div>
           {(snapshot?.identifiers.length ?? 0) > 0 && (
             <div style={{ maxHeight: 180, overflow: "auto" }}>
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Identifier</th>
-                    <th>DNS host</th>
-                    <th>Created</th>
-                    <th>Hits</th>
-                    <th>Last hit</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Identifier</TableHeaderCell>
+                    <TableHeaderCell>DNS host</TableHeaderCell>
+                    <TableHeaderCell>Created</TableHeaderCell>
+                    <TableHeaderCell>Hits</TableHeaderCell>
+                    <TableHeaderCell>Last hit</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {snapshot?.identifiers.map((row) => (
-                    <tr key={row.identifier}>
-                      <td className="mono">{row.identifier}</td>
-                      <td className="mono">{row.dns_host ?? ""}</td>
-                      <td>{formatTime(row.created_at_ms)}</td>
-                      <td>
+                    <TableRow key={row.identifier}>
+                      <TableCell className="mono">{row.identifier}</TableCell>
+                      <TableCell className="mono">{row.dns_host ?? ""}</TableCell>
+                      <TableCell>{formatTime(row.created_at_ms)}</TableCell>
+                      <TableCell>
                         {row.hits > 0 ? <RuneBadge variant="accent">{row.hits}</RuneBadge> : 0}
-                      </td>
-                      <td>{row.last_hit_ms ? formatTime(row.last_hit_ms) : ""}</td>
-                      <td>
+                      </TableCell>
+                      <TableCell>{row.last_hit_ms ? formatTime(row.last_hit_ms) : ""}</TableCell>
+                      <TableCell>
                         <div className="wb-toolbar-group">
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => copy(row.url, row.url)}
-                          >
+                          <Button size="sm" onClick={() => copy(row.url, row.url)}>
                             <CopyIcon size={12} />
                             URL
-                          </button>
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => copy(row.identifier, row.identifier)}
-                          >
+                          </Button>
+                          <Button size="sm" onClick={() => copy(row.identifier, row.identifier)}>
                             <CopyIcon size={12} />
                             ID
-                          </button>
+                          </Button>
                           {row.dns_host && (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
+                            <Button
+                              size="sm"
                               onClick={() => copy(row.dns_host ?? "", row.dns_host ?? "")}
                             >
                               <CopyIcon size={12} />
                               DNS
-                            </button>
+                            </Button>
                           )}
                         </div>
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           )}
 
@@ -576,12 +515,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               onToggle={() => setAutoPoll((v) => !v)}
             />
             <span style={{ fontSize: "var(--text-xs)" }}>Auto-poll</span>
-            <button type="button" className="wb-btn" onClick={() => void poll()}>
-              Poll now
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            <Button onClick={() => void poll()}>Poll now</Button>
+            <Button
+              variant="ghost"
               onClick={() =>
                 void run(async () => {
                   await invokeNative("collaborator_clear_view");
@@ -591,10 +527,9 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
               }
             >
               Clear view
-            </button>
-            <input
+            </Button>
+            <TextInput
               aria-label="Filter interactions"
-              className="wb-input"
               style={{ width: 200 }}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
@@ -614,69 +549,69 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
           ) : (
             <div className="wb-stack" style={{ gap: "var(--space-sm)" }}>
               <div style={{ maxHeight: 260, overflow: "auto" }}>
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>Payload</th>
-                      <th>Method</th>
-                      <th>Path</th>
-                      <th>Source</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Time</TableHeaderCell>
+                      <TableHeaderCell>Payload</TableHeaderCell>
+                      <TableHeaderCell>Method</TableHeaderCell>
+                      <TableHeaderCell>Path</TableHeaderCell>
+                      <TableHeaderCell>Source</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {interactions.map((hit) => (
-                      <tr
+                      <TableRow
                         key={hit.id}
                         className={hit.id === selected?.id ? "selected" : undefined}
                         onClick={() => setSelectedId(hit.id)}
                         style={{ cursor: "pointer" }}
                       >
-                        <td>{formatTime(hit.timestamp_ms)}</td>
-                        <td className="mono">
+                        <TableCell>{formatTime(hit.timestamp_ms)}</TableCell>
+                        <TableCell className="mono">
                           {hit.matched_identifier ?? <span className="wb-muted">{hit.token}</span>}
-                        </td>
-                        <td className="mono">{hit.method}</td>
-                        <td className="mono">{hit.path}</td>
-                        <td className="mono">{hit.remote_addr}</td>
-                      </tr>
+                        </TableCell>
+                        <TableCell className="mono">{hit.method}</TableCell>
+                        <TableCell className="mono">{hit.path}</TableCell>
+                        <TableCell className="mono">{hit.remote_addr}</TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
               {selected && isDnsInteraction(selected) && (
                 <div className="wb-stack" style={{ gap: "var(--space-xs)" }}>
                   <strong className="mono" style={{ fontSize: "var(--text-sm)" }}>
                     {selected.method} {selected.path}
                   </strong>
-                  <table className="wb-table">
-                    <tbody>
-                      <tr>
-                        <td>Query type</td>
-                        <td className="mono">{dnsQueryType(selected)}</td>
-                      </tr>
-                      <tr>
-                        <td>Name</td>
-                        <td className="mono" style={{ wordBreak: "break-all" }}>
+                  <Table>
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>Query type</TableCell>
+                        <TableCell className="mono">{dnsQueryType(selected)}</TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Name</TableCell>
+                        <TableCell className="mono" style={{ wordBreak: "break-all" }}>
                           {selected.path}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td>Resolver</td>
-                        <td className="mono">{selected.remote_addr}</td>
-                      </tr>
-                      <tr>
-                        <td>Time</td>
-                        <td>{new Date(selected.timestamp_ms).toLocaleString()}</td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Resolver</TableCell>
+                        <TableCell className="mono">{selected.remote_addr}</TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Time</TableCell>
+                        <TableCell>{new Date(selected.timestamp_ms).toLocaleString()}</TableCell>
+                      </TableRow>
                       {selected.matched_identifier && (
-                        <tr>
-                          <td>Payload</td>
-                          <td className="mono">{selected.matched_identifier}</td>
-                        </tr>
+                        <TableRow>
+                          <TableCell>Payload</TableCell>
+                          <TableCell className="mono">{selected.matched_identifier}</TableCell>
+                        </TableRow>
                       )}
-                    </tbody>
-                  </table>
+                    </TableBody>
+                  </Table>
                 </div>
               )}
               {selected && !isDnsInteraction(selected) && (
@@ -689,18 +624,18 @@ export function CollaboratorPane({ isTabActive }: { isTabActive: boolean }) {
                     {selected.matched_identifier ? ` · payload ${selected.matched_identifier}` : ""}
                     {selected.label ? ` · canary ${selected.label}` : ""}
                   </span>
-                  <table className="wb-table">
-                    <tbody>
+                  <Table>
+                    <TableBody>
                       {callbackHeaders(selected.headers_json).map(([name, value]) => (
-                        <tr key={name}>
-                          <td className="mono">{name}</td>
-                          <td className="mono" style={{ wordBreak: "break-all" }}>
+                        <TableRow key={name}>
+                          <TableCell className="mono">{name}</TableCell>
+                          <TableCell className="mono" style={{ wordBreak: "break-all" }}>
                             {value}
-                          </td>
-                        </tr>
+                          </TableCell>
+                        </TableRow>
                       ))}
-                    </tbody>
-                  </table>
+                    </TableBody>
+                  </Table>
                   <pre className="mono" style={{ whiteSpace: "pre-wrap", margin: 0 }}>
                     {selected.body_preview || "(empty body)"}
                   </pre>

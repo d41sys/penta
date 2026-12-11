@@ -11,6 +11,7 @@ import {
 } from "../lib/appearance";
 import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type {
   AlertChannelItem,
   AlertDeliveryItem,
@@ -18,10 +19,7 @@ import type {
   ArchiveSummaryItem,
   AssessmentIdentityItem,
   AssetInterceptRuleItem,
-  BreakerStatusItem,
   HostPaceStatsItem,
-  LlmConfig,
-  LlmPoolProfileItem,
   NoiseProfileName,
   NoiseProfileSpecItem,
   Socks5StatusItem,
@@ -41,12 +39,14 @@ import { PentaSpinner } from "./PentaSpinner";
 import { ProSelect } from "./ProSelect";
 import { ProxyListenerSettings } from "./ProxyListenerSettings";
 import { RestApiSettings } from "./RestApiSettings";
-import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
+import { RuneBadge, RuneSwitch } from "./RunePrimitives";
 import { SettingsShell } from "./SettingsShell";
 import { OutOfScopeRecordingSetting } from "./SiteMapPane";
 import { SlidingSeg } from "./SlidingSeg";
+import { AgentAiSettings } from "./settings/AgentAiSettings";
 import { KeyboardSettings } from "./settings/KeyboardSettings";
 import { PromptSettings } from "./settings/PromptSettings";
+import { TestingBrowserSettings } from "./settings/TestingBrowserSettings";
 import { WidgetSettings } from "./settings/WidgetSettings";
 import {
   EffectRows,
@@ -57,6 +57,20 @@ import {
   TabsAndPanesRows,
   TerminalSettings,
 } from "./TerminalSettings";
+import { Button, Pressable, TextInput } from "./ui";
+
+/** "sqli, xss" → ["sqli", "xss"]; blank means no filter. */
+function splitClasses(text: string): string[] {
+  return text
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Outcomes of actions are toasts; `warn`/`danger` read as errors. */
+function showStatus(text: string, tone: "ok" | "warn" | "danger" | "info" = "ok"): void {
+  notify(text, tone === "warn" || tone === "danger" ? "error" : "info");
+}
 
 export function isFailedAlertDelivery(delivery: Pick<AlertDeliveryItem, "status">): boolean {
   return delivery.status.trim().toLowerCase() !== "sent";
@@ -69,11 +83,11 @@ interface Props {
   denyHosts: string[];
   allowLoopbackLab: boolean;
   vaultRoles: VaultRoleItem[];
-  llmConfig: LlmConfig;
   workspaceDir: string;
+  /** Address of the running proxy (the header's live status); null while stopped. */
+  proxyAddr: string | null;
   onSaveScope: (allow: string[], deny: string[], allowLoopback: boolean) => Promise<void> | void;
   onStoreVaultRole: (role: string, headerName: string, secretValue: string) => void;
-  onChangeLlmConfig: (cfg: LlmConfig) => void;
   locale?: UiLocale;
   initialAlertDeliveries?: AlertDeliveryItem[];
   initialPaceStats?: HostPaceStatsItem[];
@@ -86,11 +100,10 @@ export function SettingsPane({
   denyHosts,
   allowLoopbackLab,
   vaultRoles,
-  llmConfig,
   workspaceDir,
+  proxyAddr,
   onSaveScope,
   onStoreVaultRole,
-  onChangeLlmConfig,
   locale: localeProp,
   initialAlertDeliveries = [],
   initialPaceStats = [],
@@ -103,14 +116,7 @@ export function SettingsPane({
   const [vaultRole, setVaultRole] = useState("user_a");
   const [vaultHeader, setVaultHeader] = useState("Authorization");
   const [vaultSecret, setVaultSecret] = useState("");
-  const [statusNotice, setStatusNotice] = useState<{
-    text: string;
-    tone: "ok" | "warn" | "danger" | "info";
-  } | null>(null);
   const nextIdSeqRef = useRef(1);
-  const showStatus = (text: string, tone: "ok" | "warn" | "danger" | "info" = "ok") => {
-    setStatusNotice({ text, tone });
-  };
   const nextLocalId = (prefix: string) => `${prefix}-${Date.now()}-${nextIdSeqRef.current++}`;
   const [integrityStatus, setIntegrityStatus] = useState<string | null>(null);
   const [noiseProfile, setNoiseProfile] = useState<NoiseProfileName>("balanced");
@@ -129,11 +135,6 @@ export function SettingsPane({
   const [ruleKind, setRuleKind] = useState<"argv_prefix" | "string" | "regex">("argv_prefix");
   const [rulePattern, setRulePattern] = useState("");
   const [ruleAction, setRuleAction] = useState<"allow" | "ask" | "deny">("ask");
-  const [poolProfiles, setPoolProfiles] = useState<LlmPoolProfileItem[]>([]);
-  const [breakers, setBreakers] = useState<BreakerStatusItem[]>([]);
-  const [poolName, setPoolName] = useState("");
-  const [poolModel, setPoolModel] = useState("gpt-4o-mini");
-  const [poolUrl, setPoolUrl] = useState("https://api.openai.com/v1/chat/completions");
   const [socks5Status, setSocks5Status] = useState<Socks5StatusItem>({
     running: false,
     listen_addr: null,
@@ -144,6 +145,8 @@ export function SettingsPane({
   const [alertKind, setAlertKind] = useState<AlertChannelItem["kind"]>("slack");
   const [alertUrl, setAlertUrl] = useState("");
   const [alertSev, setAlertSev] = useState<AlertChannelItem["min_severity"]>("high");
+  const [alertInclude, setAlertInclude] = useState("");
+  const [alertExclude, setAlertExclude] = useState("");
   const [alertDeliveries, setAlertDeliveries] =
     useState<AlertDeliveryItem[]>(initialAlertDeliveries);
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<number | null>(null);
@@ -172,7 +175,6 @@ export function SettingsPane({
       const results = await Promise.allSettled([
         invokeNative<NoiseProfileSpecItem>("get_noise_profile"),
         invokeNative<ApprovalRuleItem[]>("list_approval_rules"),
-        invokeNative<LlmPoolProfileItem[]>("list_llm_pool_profiles"),
         invokeNative<Socks5StatusItem>("get_socks5_status"),
         invokeNative<AlertChannelItem[]>("list_alert_channels"),
         invokeNative<AlertDeliveryItem[]>("list_alert_deliveries_cmd", { limit: 20 }),
@@ -188,7 +190,6 @@ export function SettingsPane({
       const [
         noiseRes,
         rulesRes,
-        profilesRes,
         socksRes,
         channelsRes,
         deliveriesRes,
@@ -212,28 +213,6 @@ export function SettingsPane({
         }
       } else {
         failures.push(`approval rules (${String(rulesRes.reason)})`);
-      }
-
-      if (profilesRes.status === "fulfilled") {
-        const profiles = profilesRes.value;
-        if (profiles) {
-          setPoolProfiles(profiles);
-          if (profiles.length > 0) {
-            try {
-              const breakerRows = await invokeNative<BreakerStatusItem[]>(
-                "list_llm_breaker_status",
-                { profileIds: profiles.map((p) => p.id) },
-              );
-              if (active && breakerRows) {
-                setBreakers(breakerRows);
-              }
-            } catch (err) {
-              failures.push(`circuit breakers (${String(err)})`);
-            }
-          }
-        }
-      } else {
-        failures.push(`LLM pool (${String(profilesRes.reason)})`);
       }
 
       if (socksRes.status === "fulfilled") {
@@ -286,72 +265,13 @@ export function SettingsPane({
       }
 
       if (active && failures.length > 0) {
-        setStatusNotice({
-          text: `Some settings failed to load: ${failures.join("; ")}`,
-          tone: "warn",
-        });
+        showStatus(`Some settings failed to load: ${failures.join("; ")}`, "warn");
       }
     })();
     return () => {
       active = false;
     };
   }, []);
-
-  const handleAddPoolProfile = async () => {
-    const model = poolModel.trim();
-    const baseUrl = poolUrl.trim();
-    if (!model || !baseUrl) {
-      return;
-    }
-    const next: LlmPoolProfileItem = {
-      id: nextLocalId("pool"),
-      name: poolName.trim() || model,
-      provider: baseUrl.includes("anthropic")
-        ? "anthropic"
-        : baseUrl.includes("11434")
-          ? "ollama"
-          : "open_ai_compatible",
-      base_url: baseUrl,
-      model,
-      api_key: null,
-      enabled: true,
-      priority: poolProfiles.length + 1,
-    };
-    const updated = [...poolProfiles, next];
-    try {
-      await invokeNative("save_llm_pool_profiles", { profiles: updated });
-      setPoolProfiles(updated);
-      setPoolName("");
-      showStatus(`Added failover profile "${next.name}" (priority #${next.priority}).`, "ok");
-    } catch (err) {
-      showStatus(`Failed to save failover profile: ${String(err)}`, "danger");
-    }
-  };
-
-  const handleRemovePoolProfile = async (id: string) => {
-    const updated = poolProfiles.filter((p) => p.id !== id);
-    try {
-      await invokeNative("save_llm_pool_profiles", { profiles: updated });
-      setPoolProfiles(updated);
-      showStatus("Removed failover profile.", "ok");
-    } catch (err) {
-      showStatus(`Failed to remove failover profile: ${String(err)}`, "danger");
-    }
-  };
-
-  const handleResetBreaker = async (profileId: string) => {
-    try {
-      await invokeNative("reset_llm_breaker", { profileId });
-      setBreakers((prev) =>
-        prev.map((b) =>
-          b.profile_id === profileId ? { ...b, is_open: false, consecutive_failures: 0 } : b,
-        ),
-      );
-      showStatus(`Reset circuit breaker for ${profileId}.`, "ok");
-    } catch (err) {
-      showStatus(`Failed to reset circuit breaker: ${String(err)}`, "danger");
-    }
-  };
 
   const handleToggleSocks5 = async () => {
     try {
@@ -388,6 +308,8 @@ export function SettingsPane({
       endpoint_url: endpoint,
       min_severity: alertSev,
       enabled: true,
+      vulnclass_include: splitClasses(alertInclude),
+      vulnclass_exclude: splitClasses(alertExclude),
     };
     const updated = [next, ...alertChannels];
     try {
@@ -395,6 +317,8 @@ export function SettingsPane({
       setAlertChannels(updated);
       setAlertName("");
       setAlertUrl("");
+      setAlertInclude("");
+      setAlertExclude("");
       showStatus(`Saved outbound alert channel "${next.name}" (>= ${next.min_severity}).`, "ok");
     } catch (err) {
       showStatus(`Failed to save alert channel: ${String(err)}`, "danger");
@@ -749,14 +673,6 @@ export function SettingsPane({
 
   return (
     <SettingsShell>
-      {statusNotice && (
-        <RuneCallout
-          tone={statusNotice.tone}
-          description={statusNotice.text}
-          onDismiss={() => setStatusNotice(null)}
-        />
-      )}
-
       <GeneralSettings appearance={appearance} onChange={onChangeAppearance} locale={locale} />
 
       <section data-settings-section="appearance">
@@ -785,14 +701,14 @@ export function SettingsPane({
                   { id: "light", label: "Kami Light" },
                 ] as const
               ).map((t) => (
-                <button
+                <Pressable
                   key={t.id}
                   type="button"
                   className={`wb-seg-btn ${appearance.theme === t.id ? "active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, theme: t.id })}
                 >
                   {t.label}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -804,7 +720,7 @@ export function SettingsPane({
             </div>
             <fieldset className="pro-swatch-row" aria-label="Accent color">
               {ACCENT_PRESETS.map((preset) => (
-                <button
+                <Pressable
                   key={preset.id}
                   type="button"
                   aria-pressed={appearance.accent === preset.id}
@@ -831,14 +747,14 @@ export function SettingsPane({
                   { id: "flush", label: "Flush" },
                 ] as Array<{ id: LayoutStyle; label: string }>
               ).map((item) => (
-                <button
+                <Pressable
                   key={item.id}
                   type="button"
                   className={`wb-seg-btn ${appearance.layout === item.id ? "active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, layout: item.id })}
                 >
                   {item.label}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -855,14 +771,14 @@ export function SettingsPane({
                   { id: "vi", label: "Tiếng Việt" },
                 ] as Array<{ id: UiLocale; label: string }>
               ).map((item) => (
-                <button
+                <Pressable
                   key={item.id}
                   type="button"
                   className={`wb-seg-btn ${appearance.locale === item.id ? "active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, locale: item.id })}
                 >
                   {item.label}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -880,14 +796,14 @@ export function SettingsPane({
                   { id: "comfortable", label: "Comfortable" },
                 ] as Array<{ id: UiDensity; label: string }>
               ).map((item) => (
-                <button
+                <Pressable
                   key={item.id}
                   type="button"
                   className={`wb-seg-btn ${appearance.density === item.id ? "active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, density: item.id })}
                 >
                   {item.label}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -905,14 +821,14 @@ export function SettingsPane({
                   { id: "round", label: "Round" },
                 ] as Array<{ id: CornerStyle; label: string }>
               ).map((item) => (
-                <button
+                <Pressable
                   key={item.id}
                   type="button"
                   className={`wb-seg-btn ${appearance.corners === item.id ? "active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, corners: item.id })}
                 >
                   {item.label}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -980,14 +896,10 @@ export function SettingsPane({
               {appearance.termFontFamily || "Geist Mono"} {appearance.termFontSize}px,{" "}
               {appearance.layout}
             </span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
-              onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
-            >
+            <Button variant="ghost" onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}>
               <RefreshIcon size={13} />
               Reset defaults
-            </button>
+            </Button>
           </div>
         </div>
       </section>
@@ -1023,16 +935,14 @@ export function SettingsPane({
         <div className="pro-card">
           <div className="pro-row pro-row-stack">
             <div className="pro-row-meta">
-              <label htmlFor="penta-scope-allow" className="pro-row-label">
-                Allowed hosts
-              </label>
+              <span className="pro-row-label">Allowed hosts</span>
               <span className="pro-row-hint">
                 Comma-separated hosts, ports, or wildcards authorized for active testing.
               </span>
             </div>
-            <input
+            <TextInput
+              mono
               id="penta-scope-allow"
-              className="wb-input mono"
               value={allowText}
               onChange={(e) => setAllowText(e.target.value)}
               placeholder="127.0.0.1:3000, *.target.local"
@@ -1041,16 +951,14 @@ export function SettingsPane({
 
           <div className="pro-row pro-row-stack">
             <div className="pro-row-meta">
-              <label htmlFor="penta-scope-deny" className="pro-row-label">
-                Denied hosts
-              </label>
+              <span className="pro-row-label">Denied hosts</span>
               <span className="pro-row-hint">
                 Never contacted, even from your browser. Overrides allowlist rules.
               </span>
             </div>
-            <input
+            <TextInput
+              mono
               id="penta-scope-deny"
-              className="wb-input mono"
               value={denyText}
               onChange={(e) => setDenyText(e.target.value)}
               placeholder="prod.example.com, billing.target.local"
@@ -1081,9 +989,9 @@ export function SettingsPane({
                 {scopeHosts.length} allowed, {denyHosts.length} denied
               </span>
             </span>
-            <button type="button" className="wb-btn wb-btn-primary" onClick={handleSaveScopeClick}>
+            <Button variant="primary" onClick={handleSaveScopeClick}>
               {tr(locale, "settings.saveScope")}
-            </button>
+            </Button>
           </div>
         </div>
       </section>
@@ -1113,9 +1021,9 @@ export function SettingsPane({
                 ]}
                 onChange={setVaultRole}
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Vault header name"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 0 }}
                 value={vaultHeader}
                 onChange={(e) => setVaultHeader(e.target.value)}
@@ -1132,10 +1040,10 @@ export function SettingsPane({
               </span>
             </div>
             <div className="pro-row-control pro-row-control-fixed">
-              <input
+              <TextInput
+                mono
                 aria-label="Vault secret token"
                 type="password"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 0 }}
                 value={vaultSecret}
                 onChange={(e) => setVaultSecret(e.target.value)}
@@ -1146,15 +1054,14 @@ export function SettingsPane({
                 }}
                 placeholder="Bearer eyJ…"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+              <Button
+                variant="primary"
                 disabled={!vaultSecret.trim()}
                 onClick={handleSealCredential}
               >
                 <LockKeyholeIcon size={13} />
                 Seal role
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -1178,87 +1085,7 @@ export function SettingsPane({
         </div>
       </section>
 
-      <section data-settings-section="agent">
-        <div className="pro-section-head">
-          <h2 className="pro-section-title">Autonomous Agent</h2>
-          <p className="pro-section-desc">
-            LLM backend for the scoped tool-calling loop. Supports local Ollama or any
-            OpenAI/Anthropic-compatible endpoint.
-          </p>
-        </div>
-        <div className="pro-card">
-          <div className="pro-row">
-            <div className="pro-row-meta">
-              <span className="pro-row-label">Provider &amp; model</span>
-              <span className="pro-row-hint">Select runtime preset and model identifier.</span>
-            </div>
-            <div className="pro-row-control pro-row-control-fixed">
-              <ProSelect
-                ariaLabel="LLM Provider"
-                value={llmConfig.provider}
-                options={[
-                  { value: "ollama", label: "Ollama (local)" },
-                  { value: "anthropic", label: "Anthropic" },
-                  { value: "openai", label: "OpenAI compatible" },
-                ]}
-                onChange={(p) => {
-                  const defaults =
-                    p === "anthropic"
-                      ? {
-                          baseUrl: "https://api.anthropic.com/v1/messages",
-                          model: "claude-sonnet-4-20250514",
-                        }
-                      : p === "ollama"
-                        ? {
-                            baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-                            model: "llama3.1",
-                          }
-                        : {
-                            baseUrl: "https://api.openai.com/v1/chat/completions",
-                            model: "gpt-4o",
-                          };
-                  onChangeLlmConfig({ ...llmConfig, provider: p, ...defaults });
-                }}
-              />
-              <input
-                aria-label="LLM Model"
-                className="wb-input mono"
-                style={{ flex: 1, minWidth: 0 }}
-                value={llmConfig.model}
-                onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
-              />
-            </div>
-          </div>
-
-          <div className="pro-row">
-            <div className="pro-row-meta">
-              <span className="pro-row-label">Endpoint URL</span>
-              <span className="pro-row-hint">Chat completions or messages API endpoint.</span>
-            </div>
-            <input
-              aria-label="LLM Base URL"
-              className="wb-input mono pro-row-control-fixed"
-              value={llmConfig.baseUrl}
-              onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
-            />
-          </div>
-
-          <div className="pro-row">
-            <div className="pro-row-meta">
-              <span className="pro-row-label">API key</span>
-              <span className="pro-row-hint">Optional for local Ollama instances.</span>
-            </div>
-            <input
-              aria-label="LLM API Key"
-              type="password"
-              className="wb-input mono pro-row-control-fixed"
-              value={llmConfig.apiKey}
-              onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-              placeholder="Blank for local Ollama"
-            />
-          </div>
-        </div>
-      </section>
+      <AgentAiSettings />
 
       <section data-settings-section="noise">
         <div className="pro-section-head">
@@ -1279,14 +1106,14 @@ export function SettingsPane({
             </div>
             <SlidingSeg activeKey={noiseProfile}>
               {(["off", "quiet", "balanced", "aggressive"] as const).map((p) => (
-                <button
+                <Pressable
                   key={p}
                   type="button"
                   className={`wb-seg-btn ${noiseProfile === p ? "active" : ""}`}
                   onClick={() => void handleNoiseProfileChange(p)}
                 >
                   {`${p[0]?.toUpperCase() ?? ""}${p.slice(1)}`}
-                </button>
+                </Pressable>
               ))}
             </SlidingSeg>
           </div>
@@ -1301,16 +1128,15 @@ export function SettingsPane({
                     : `${paceStats.length} active host(s) tracked by the Noise Governor.`}
                 </span>
               </div>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
+              <Button
+                size="sm"
                 disabled={refreshingPaceStats}
                 aria-label={tr(locale, "settings.refreshStats")}
                 onClick={() => void handleRefreshPaceStats()}
               >
                 <RefreshIcon size={12} />
                 {tr(locale, "settings.refreshStats")}
-              </button>
+              </Button>
             </div>
             {paceStats.length > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-xs)" }}>
@@ -1360,23 +1186,22 @@ export function SettingsPane({
                 ]}
                 onChange={setRuleAction}
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Approval rule pattern"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 180 }}
                 value={rulePattern}
                 onChange={(e) => setRulePattern(e.target.value)}
                 placeholder="httpx -silent"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+              <Button
+                variant="primary"
                 disabled={!rulePattern.trim()}
                 onClick={() => void handleAddApprovalRule()}
               >
                 <AddIcon size={13} />
                 Add rule
-              </button>
+              </Button>
             </div>
             {approvalRules.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
@@ -1403,14 +1228,14 @@ export function SettingsPane({
                       </RuneBadge>
                       <code className="penta-inline-code">{rule.pattern}</code>
                     </div>
-                    <button
+                    <Pressable
                       type="button"
                       className="wb-term-icon-btn"
                       aria-label={`Delete rule ${rule.name}`}
                       onClick={() => void handleDeleteApprovalRule(rule.id)}
                     >
                       <TrashBinMinimalisticIcon size={13} />
-                    </button>
+                    </Pressable>
                   </div>
                 ))}
               </div>
@@ -1425,13 +1250,13 @@ export function SettingsPane({
                   : "Opt-in RFC 1928 loopback CONNECT listener enforced by ScopePolicy and PinnedResolver."}
               </span>
             </div>
-            <button
+            <Pressable
               type="button"
               className={`wb-btn ${socks5Status.running ? "wb-btn-danger" : ""}`}
               onClick={() => void handleToggleSocks5()}
             >
               {socks5Status.running ? "Stop SOCKS5" : "Start :10808"}
-            </button>
+            </Pressable>
           </div>
 
           <div className="pro-row pro-row-stack">
@@ -1466,23 +1291,22 @@ export function SettingsPane({
                 ]}
                 onChange={(v) => setAssetRuleAction(v as AssetInterceptRuleItem["action"])}
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Asset rule pattern"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 180 }}
                 value={assetRulePattern}
                 onChange={(e) => setAssetRulePattern(e.target.value)}
                 placeholder="payments.example.com or 10.20.0.0/16"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+              <Button
+                variant="primary"
                 disabled={!assetRulePattern.trim()}
                 onClick={() => void handleAddAssetRule()}
               >
                 <AddIcon size={13} />
                 Add asset rule
-              </button>
+              </Button>
             </div>
             {assetRules.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
@@ -1505,14 +1329,14 @@ export function SettingsPane({
                       </RuneBadge>
                       <code className="penta-inline-code">{ar.pattern}</code>
                     </div>
-                    <button
+                    <Pressable
                       type="button"
                       className="wb-term-icon-btn"
                       aria-label={`Delete asset rule ${ar.pattern}`}
                       onClick={() => void handleDeleteAssetRule(ar.id)}
                     >
                       <TrashBinMinimalisticIcon size={13} />
-                    </button>
+                    </Pressable>
                   </div>
                 ))}
               </div>
@@ -1523,103 +1347,13 @@ export function SettingsPane({
 
       <section data-settings-section="llm-alerts">
         <div className="pro-section-head">
-          <h2 className="pro-section-title">LLM Failover Pool &amp; Outbound Alerts</h2>
+          <h2 className="pro-section-title">Outbound Alerts</h2>
           <p className="pro-section-desc">
-            Configure ordered fallback LLM profiles with automatic 1m/5m/30m circuit breakers and
-            severity-filtered Slack, Discord, Telegram, or webhook alert channels.
+            Severity-filtered Slack, Discord, Telegram, or webhook alert channels for verified
+            findings.
           </p>
         </div>
         <div className="pro-card">
-          <div className="pro-row pro-row-stack">
-            <div className="pro-row-meta">
-              <span className="pro-row-label">Failover profile chain</span>
-              <span className="pro-row-hint">
-                Retries healthy backup profiles on 401/402/429/5xx before any output is emitted.
-              </span>
-            </div>
-            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-              <input
-                aria-label="Failover profile name"
-                className="wb-input"
-                style={{ width: 130 }}
-                value={poolName}
-                onChange={(e) => setPoolName(e.target.value)}
-                placeholder="Backup name"
-              />
-              <input
-                aria-label="Failover model"
-                className="wb-input mono"
-                style={{ width: 150 }}
-                value={poolModel}
-                onChange={(e) => setPoolModel(e.target.value)}
-                placeholder="model id"
-              />
-              <input
-                aria-label="Failover endpoint URL"
-                className="wb-input mono"
-                style={{ flex: 1, minWidth: 180 }}
-                value={poolUrl}
-                onChange={(e) => setPoolUrl(e.target.value)}
-                placeholder="https://api.openai.com/v1/chat/completions"
-              />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
-                disabled={!poolModel.trim() || !poolUrl.trim()}
-                onClick={() => void handleAddPoolProfile()}
-              >
-                <AddIcon size={13} />
-                Add profile
-              </button>
-            </div>
-            {poolProfiles.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
-                {poolProfiles.map((p, idx) => {
-                  const br = breakers.find((b) => b.profile_id === p.id);
-                  return (
-                    <div
-                      key={p.id}
-                      className="wb-toolbar-group"
-                      style={{ justifyContent: "space-between", padding: "var(--space-2xs) 0" }}
-                    >
-                      <div className="wb-toolbar-group">
-                        <RuneBadge variant="subtle" mono>
-                          #{idx + 1}
-                        </RuneBadge>
-                        <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
-                          {p.name}
-                        </span>
-                        <code className="penta-inline-code">{p.model}</code>
-                        <RuneBadge variant={br?.is_open ? "danger" : "ok"}>
-                          {br?.is_open ? "tripped" : "healthy"}
-                        </RuneBadge>
-                      </div>
-                      <div className="wb-toolbar-group">
-                        {br?.is_open && (
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => void handleResetBreaker(p.id)}
-                          >
-                            Reset
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="wb-term-icon-btn"
-                          aria-label={`Remove profile ${p.name}`}
-                          onClick={() => void handleRemovePoolProfile(p.id)}
-                        >
-                          <TrashBinMinimalisticIcon size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
           <div className="pro-row pro-row-stack">
             <div className="pro-row-meta">
               <span className="pro-row-label">Outbound alert channels</span>
@@ -1628,7 +1362,7 @@ export function SettingsPane({
                 custom webhooks.
               </span>
             </div>
-            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
               <ProSelect
                 ariaLabel="Alert channel type"
                 value={alertKind}
@@ -1654,31 +1388,47 @@ export function SettingsPane({
                 ]}
                 onChange={setAlertSev}
               />
-              <input
+              <TextInput
                 aria-label="Alert channel name"
-                className="wb-input"
-                style={{ width: 120 }}
+                style={{ width: 140 }}
                 value={alertName}
                 onChange={(e) => setAlertName(e.target.value)}
                 placeholder="SecOps"
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Alert webhook URL"
-                className="wb-input mono"
-                style={{ flex: 1, minWidth: 180 }}
+                style={{ flex: 1, minWidth: 0 }}
                 value={alertUrl}
                 onChange={(e) => setAlertUrl(e.target.value)}
                 placeholder="https://hooks.slack.com/services/..."
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+            </div>
+            <div className="wb-toolbar-group" style={{ gap: "var(--space-xs)" }}>
+              <TextInput
+                aria-label="Only vulnerability classes"
+                title="Comma-separated; only findings whose class contains one of these alert"
+                style={{ flex: 1, minWidth: 0 }}
+                value={alertInclude}
+                onChange={(e) => setAlertInclude(e.target.value)}
+                placeholder="Only classes: sqli, xss"
+              />
+              <TextInput
+                aria-label="Never vulnerability classes"
+                title="Comma-separated; findings whose class contains one of these never alert"
+                style={{ flex: 1, minWidth: 0 }}
+                value={alertExclude}
+                onChange={(e) => setAlertExclude(e.target.value)}
+                placeholder="Never classes: info-leak"
+              />
+              <Button
+                variant="primary"
                 disabled={!alertUrl.trim()}
                 onClick={() => void handleAddAlertChannel()}
               >
                 <AddIcon size={13} />
                 Add channel
-              </button>
+              </Button>
             </div>
             {alertChannels.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
@@ -1692,23 +1442,29 @@ export function SettingsPane({
                       <RuneBadge variant="accent">{ch.kind}</RuneBadge>
                       <RuneBadge variant="warn">{ch.min_severity}+</RuneBadge>
                       <span style={{ fontWeight: 500, color: "var(--ink-bright)" }}>{ch.name}</span>
+                      {(ch.vulnclass_include ?? []).length > 0 && (
+                        <RuneBadge variant="subtle">
+                          only {(ch.vulnclass_include ?? []).join(", ")}
+                        </RuneBadge>
+                      )}
+                      {(ch.vulnclass_exclude ?? []).length > 0 && (
+                        <RuneBadge variant="subtle">
+                          never {(ch.vulnclass_exclude ?? []).join(", ")}
+                        </RuneBadge>
+                      )}
                     </div>
                     <div className="wb-toolbar-group">
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs"
-                        onClick={() => void handleDispatchTestAlert(ch)}
-                      >
+                      <Button size="sm" onClick={() => void handleDispatchTestAlert(ch)}>
                         Test send
-                      </button>
-                      <button
+                      </Button>
+                      <Pressable
                         type="button"
                         className="wb-term-icon-btn"
                         aria-label={`Delete alert channel ${ch.name}`}
                         onClick={() => void handleDeleteAlertChannel(ch.id)}
                       >
                         <TrashBinMinimalisticIcon size={13} />
-                      </button>
+                      </Pressable>
                     </div>
                   </div>
                 ))}
@@ -1747,16 +1503,15 @@ export function SettingsPane({
                         </span>
                       </div>
                       {failed && (
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
+                        <Button
+                          size="sm"
                           disabled={retryingDeliveryId === d.id}
                           aria-label={`Retry alert delivery ${d.id} for ${d.channel_name}`}
                           onClick={() => void handleRetryAlertDelivery(d)}
                         >
                           <RefreshIcon size={12} />
                           {tr(locale, "settings.retryDelivery")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   );
@@ -1798,13 +1553,11 @@ export function SettingsPane({
               </span>
             </div>
             <div className="wb-toolbar-group">
-              <button type="button" className="wb-btn" onClick={() => void handleIntegrityCheck()}>
+              <Button onClick={() => void handleIntegrityCheck()}>
                 <VerifiedCheckIcon size={14} />
                 {tr(locale, "settings.verifyIntegrity")}
-              </button>
-              <button
-                type="button"
-                className="wb-btn"
+              </Button>
+              <Button
                 onClick={async () => {
                   try {
                     const res = await invokeNative<ArchiveSummaryItem>(
@@ -1822,10 +1575,8 @@ export function SettingsPane({
                 }}
               >
                 {tr(locale, "settings.exportArchive")}
-              </button>
-              <button
-                type="button"
-                className="wb-btn"
+              </Button>
+              <Button
                 onClick={async () => {
                   try {
                     const res = await invokeNative<StorageGcSummaryItem>(
@@ -1843,39 +1594,35 @@ export function SettingsPane({
                 }}
               >
                 {tr(locale, "settings.compactGc")}
-              </button>
+              </Button>
             </div>
           </div>
 
           <div className="pro-row pro-row-stack">
             <div className="pro-row-meta">
-              <label htmlFor="penta-restore-archive-path" className="pro-row-label">
-                {tr(locale, "settings.restoreArchiveLabel")}
-              </label>
+              <span className="pro-row-label">{tr(locale, "settings.restoreArchiveLabel")}</span>
               <span className="pro-row-hint">{tr(locale, "settings.restoreArchiveDesc")}</span>
             </div>
             <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-              <input
+              <TextInput
+                mono
                 id="penta-restore-archive-path"
                 aria-label={tr(locale, "settings.restoreArchiveLabel")}
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 220 }}
                 value={restoreArchivePath}
                 onChange={(e) => setRestoreArchivePath(e.target.value)}
                 placeholder={tr(locale, "settings.restoreArchivePlaceholder")}
               />
-              <label className="pro-row-meta" style={{ flex: 1 }}>
-                <span className="pro-row-label">{tr(locale, "settings.restoreDestination")}</span>
-                <input
-                  className="wb-input mono"
-                  value={restoreDestination}
-                  onChange={(e) => setRestoreDestination(e.target.value)}
-                  placeholder="/path/to/restored-workspace"
-                />
-              </label>
-              <button
-                type="button"
-                className="wb-btn"
+              <TextInput
+                mono
+                aria-label={tr(locale, "settings.restoreDestination")}
+                title={tr(locale, "settings.restoreDestination")}
+                style={{ flex: 1, minWidth: 220 }}
+                value={restoreDestination}
+                onChange={(e) => setRestoreDestination(e.target.value)}
+                placeholder="/path/to/restored-workspace"
+              />
+              <Button
                 disabled={
                   !restoreArchivePath.trim() ||
                   !restoreDestination.trim() ||
@@ -1885,24 +1632,20 @@ export function SettingsPane({
                 onClick={() => void handleRestoreArchive()}
               >
                 {tr(locale, "settings.restoreArchive")}
-              </button>
+              </Button>
             </div>
             {restoredWorkspace && (
               <div className="wb-toolbar-group">
-                <button
-                  type="button"
-                  className="wb-btn"
+                <Button
                   title={restoredWorkspace}
                   disabled={restoringArchive || openingRestoredWorkspace}
                   onClick={() => void handleOpenRestoredWorkspace(restoredWorkspace)}
                 >
                   {tr(locale, "settings.openRestoredWorkspace")}
-                </button>
+                </Button>
               </div>
             )}
           </div>
-
-          <ProxyListenerSettings workspaceDir={workspaceDir} onStatus={showStatus} />
 
           <div className="pro-row pro-row-stack">
             <div className="pro-row-meta">
@@ -1917,9 +1660,9 @@ export function SettingsPane({
                 ariaLabel="Toggle assessment User-Agent"
                 onToggle={() => setIdentity((prev) => ({ ...prev, enabled: !prev.enabled }))}
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Engagement reference"
-                className="wb-input mono"
                 style={{ width: 150 }}
                 value={identity.engagement_ref}
                 onChange={(e) =>
@@ -1927,17 +1670,15 @@ export function SettingsPane({
                 }
                 placeholder="ENG-2026-01"
               />
-              <input
+              <TextInput
+                mono
                 aria-label="Allowed origins for assessment UA"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 180 }}
                 value={identityOriginsText}
                 onChange={(e) => setIdentityOriginsText(e.target.value)}
                 placeholder="http://127.0.0.1:3000"
               />
-              <button
-                type="button"
-                className="wb-btn"
+              <Button
                 onClick={async () => {
                   const next: AssessmentIdentityItem = {
                     ...identity,
@@ -1956,9 +1697,22 @@ export function SettingsPane({
                 }}
               >
                 Save UA
-              </button>
+              </Button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section data-settings-section="proxy">
+        <div className="pro-section-head">
+          <h2 className="pro-section-title">HTTP Proxy</h2>
+          <p className="pro-section-desc">
+            The recording proxy every tool and the testing browser send traffic through.
+          </p>
+        </div>
+        <div className="pro-card">
+          <ProxyListenerSettings workspaceDir={workspaceDir} runningAddr={proxyAddr} />
+          <TestingBrowserSettings />
         </div>
       </section>
 
@@ -1970,7 +1724,7 @@ export function SettingsPane({
             scans over HTTP.
           </p>
         </div>
-        <RestApiSettings onStatus={showStatus} />
+        <RestApiSettings />
       </section>
     </SettingsShell>
   );

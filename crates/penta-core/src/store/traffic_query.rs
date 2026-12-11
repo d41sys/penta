@@ -33,8 +33,8 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
     t.scheme, t.tool, t.response_length, t.mime_type, t.page_title, t.duration_ms, t.extension,
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
-    COALESCE(a.color, ''), COALESCE(a.note, ''),
-    t.http_version, t.state, t.state_reason";
+    COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
+    t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]')";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -248,6 +248,8 @@ pub struct TrafficQueryRow {
     pub has_params: bool,
     pub color: String,
     pub note: String,
+    pub bookmarked: bool,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +513,8 @@ fn map_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficQueryRow> {
         has_params: row.get::<_, i64>(17)? != 0,
         color: row.get(18)?,
         note: row.get(19)?,
+        bookmarked: row.get::<_, i64>(20)? != 0,
+        tags: serde_json::from_str(row.get_ref(24)?.as_str()?).unwrap_or_default(),
     })
 }
 
@@ -815,7 +819,7 @@ pub(super) fn backfill_traffic_metadata(conn: &mut Connection) -> Result<(), Sto
 mod tests {
     use super::super::{MIGRATION_LEDGER_SQL, MIGRATIONS, apply_migration};
     use super::*;
-    use crate::store::{TrafficAnnotationRecord, TrafficScheme};
+    use crate::store::{TrafficAnnotationPatch, TrafficAnnotationRecord, TrafficScheme};
 
     fn headers(content_type: &str) -> String {
         serde_json::json!({ "Content-Type": content_type }).to_string()
@@ -1119,6 +1123,114 @@ mod tests {
             },
         )?;
         assert_eq!(ids(&noted), vec![3]);
+        Ok(())
+    }
+
+    #[test]
+    fn annotation_patches_persist_across_reopen_and_keep_other_fields() -> Result<(), StoreError> {
+        let dir = std::env::temp_dir().join(format!(
+            "penta-annotation-patch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("workspace.db");
+        let row = |rows: &[TrafficQueryRow], id: i64| {
+            rows.iter().find(|r| r.record.id == id).map(|r| {
+                (
+                    r.color.clone(),
+                    r.note.clone(),
+                    r.bookmarked,
+                    r.tags.clone(),
+                )
+            })
+        };
+        {
+            let store = WorkspaceStore::open(&db)?;
+            for (ts, path) in [(1_000, "/a"), (1_001, "/b"), (1_002, "/c")] {
+                record(
+                    &store,
+                    &Seed {
+                        host: "shop.test",
+                        path,
+                        status: 200,
+                        tool: TrafficTool::Proxy,
+                        content_type: "text/plain",
+                        body: "",
+                        duration_ms: None,
+                        ts,
+                    },
+                )?;
+            }
+            let color = |c: &str| TrafficAnnotationPatch {
+                color: Some(c.to_string()),
+                ..TrafficAnnotationPatch::default()
+            };
+            store.patch_traffic_annotations(&[1, 2], &color("red"), 10)?;
+            store.patch_traffic_annotations(
+                &[1],
+                &TrafficAnnotationPatch {
+                    note: Some("  IDOR candidate ".to_string()),
+                    bookmarked: Some(true),
+                    tags: Some(vec![
+                        " authz ".to_string(),
+                        String::new(),
+                        "idor".to_string(),
+                    ]),
+                    ..TrafficAnnotationPatch::default()
+                },
+                11,
+            )?;
+            // Tags alone keep an annotation alive; an empty list then removes them.
+            store.patch_traffic_annotations(
+                &[3],
+                &TrafficAnnotationPatch {
+                    tags: Some(vec!["later".to_string()]),
+                    ..TrafficAnnotationPatch::default()
+                },
+                12,
+            )?;
+            store.patch_traffic_annotations(
+                &[3],
+                &TrafficAnnotationPatch {
+                    tags: Some(Vec::new()),
+                    ..TrafficAnnotationPatch::default()
+                },
+                13,
+            )?;
+            // Clearing the only field of an annotation removes it.
+            store.patch_traffic_annotations(&[2], &color(""), 12)?;
+            // An unknown exchange fails the whole patch, leaving known rows untouched.
+            assert!(matches!(
+                store.patch_traffic_annotations(&[3, 999], &color("blue"), 13),
+                Err(StoreError::TrafficNotFound(999))
+            ));
+        }
+        let store = WorkspaceStore::open(&db)?;
+        let all = query(&store, TrafficQueryFilter::default())?.rows;
+        assert_eq!(
+            row(&all, 1),
+            Some((
+                "red".to_string(),
+                "IDOR candidate".to_string(),
+                true,
+                vec!["authz".to_string(), "idor".to_string()]
+            ))
+        );
+        assert_eq!(
+            row(&all, 2),
+            Some((String::new(), String::new(), false, Vec::new()))
+        );
+        assert_eq!(
+            row(&all, 3),
+            Some((String::new(), String::new(), false, Vec::new()))
+        );
+        let stored = store.list_traffic_annotations()?;
+        assert_eq!(stored.keys().copied().collect::<Vec<_>>(), vec![1]);
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

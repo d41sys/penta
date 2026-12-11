@@ -26,6 +26,7 @@ import { Spans } from "../view/spans";
 import { IconGlyph, iconGlyph } from "./icons";
 import { ToolFoldContext } from "./workFold";
 import "../styles/layout.css";
+import { Pressable } from "../../components/ui";
 
 const GAPS = new Set(["none", "xs", "sm", "md", "lg"]);
 const ALIGNS = new Set(["start", "center", "end", "baseline", "stretch"]);
@@ -354,8 +355,7 @@ function CardView({ node, root }: KindViewProps): ReactNode {
         </div>
       </ToolFoldContext.Provider>
       {clamped ? (
-        <button
-          type="button"
+        <Pressable
           className="sf-more"
           aria-hidden="false"
           title={`Show all  ${more}`}
@@ -366,7 +366,7 @@ function CardView({ node, root }: KindViewProps): ReactNode {
         >
           {more}
           <IconGlyph name="chev" />
-        </button>
+        </Pressable>
       ) : null}
     </div>
   );

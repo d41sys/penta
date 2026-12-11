@@ -7,6 +7,7 @@ import {
   ShieldWarningIcon,
   VerifiedCheckIcon,
 } from "./PentaIcons";
+import { Button, IconButton } from "./ui";
 
 export interface AppNotification {
   id: string;
@@ -104,24 +105,21 @@ export function NotificationCenter({
 
         <div className="wb-toolbar-group">
           {unreadCount > 0 && (
-            <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onMarkAllRead}>
+            <Button size="sm" variant="ghost" onClick={onMarkAllRead}>
               <CheckIcon size={12} aria-hidden="true" />
               Mark read
-            </button>
+            </Button>
           )}
           {notifications.length > 0 && (
-            <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onClearAll}>
+            <Button size="sm" variant="ghost" onClick={onClearAll}>
               Clear
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
             aria-label="Close notifications"
             onClick={onClose}
-          >
-            <CloseIcon size={13} aria-hidden="true" />
-          </button>
+            icon={<CloseIcon size={13} aria-hidden="true" />}
+          />
         </div>
       </div>
 

@@ -1,6 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { FindingsPane, formatTrafficEntryForTemplateTest } from "./components/FindingsPane";
+import {
+  FindingsPane,
+  formatTrafficEntryForTemplateTest,
+  templateTrafficLabel,
+} from "./components/FindingsPane";
 import { ProtectionPane } from "./components/ProtectionPane";
 import { buildWorkflowCliCommand, WorkflowPane } from "./components/WorkflowPane";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
@@ -162,8 +166,13 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
     assertNoTailwindOrBrokenTokens(populatedTemplatesHtml, "FindingsPane (templates populated)");
     assertCspSafeMarkup(populatedTemplatesHtml, "FindingsPane (templates populated)");
     expect(populatedTemplatesHtml).toContain("Select recorded traffic entry…");
-    expect(populatedTemplatesHtml).toContain("#1 GET 127.0.0.1:3000/api/invoices/101 (200)");
-    expect(populatedTemplatesHtml).toContain("#3 GET 127.0.0.1:3000/api/products/search?q=apple");
+    // The picker lists entries in a popover; the label format is checked on the helper.
+    expect(LAB_SAMPLE_TRAFFIC.map(templateTrafficLabel)).toEqual(
+      expect.arrayContaining([
+        "#1 GET 127.0.0.1:3000/api/invoices/101 (200)",
+        expect.stringContaining("#3 GET 127.0.0.1:3000/api/products/search?q=apple"),
+      ]),
+    );
 
     const firstSample = LAB_SAMPLE_TRAFFIC[0];
     expect(firstSample).toBeDefined();

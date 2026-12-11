@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { isTauriRuntime, listenNative } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import {
   type AuditIssue,
   type AuditStrategy,
@@ -48,6 +49,20 @@ import { EndpointFindingList } from "./scans/EndpointFindingList";
 import { ParamDiscoveryFields } from "./scans/ParamDiscoveryFields";
 import { SEVERITY_VARIANT, useProofExchange } from "./scans/shared";
 import { HttpMessageView } from "./traffic/HttpMessageView";
+import {
+  Button,
+  Field,
+  RadioGroup,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 const KIND_LABEL: Record<ScanKind, string> = {
   crawl: "Crawl",
@@ -83,7 +98,6 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
   const [draft, setDraft] = useState<ScanTaskSpec | null>(null);
   const [filterText, setFilterText] = useState("");
   const [filterState, setFilterState] = useState<"all" | "running" | "done">("all");
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const pending = takePendingScanDraft();
@@ -131,17 +145,16 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
   };
 
   const start = async (spec: ScanTaskSpec) => {
-    setError(null);
     try {
       const id = await startScanTask(spec);
       if (id === null) {
-        setError("Scans run in the desktop app.");
+        notify("Scans run in the desktop app.", "error");
         return;
       }
       setDraft(null);
       setSelectedId(id);
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -149,53 +162,36 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
     <div className="wb-pane">
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn wb-btn-primary" onClick={newScan}>
+          <Button variant="primary" onClick={newScan}>
             New scan
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
-            disabled={!anyRunning}
-            onClick={() => void controlScanTask(null, "pause")}
-          >
+          </Button>
+          <Button disabled={!anyRunning} onClick={() => void controlScanTask(null, "pause")}>
             Pause all
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
-            disabled={!anyRunning}
-            onClick={() => void controlScanTask(null, "resume")}
-          >
+          </Button>
+          <Button disabled={!anyRunning} onClick={() => void controlScanTask(null, "resume")}>
             Resume all
-          </button>
+          </Button>
         </div>
         <div className="wb-toolbar-group" style={{ flex: 1 }}>
-          <input
+          <TextInput
             aria-label="Filter scans"
-            className="wb-input"
             style={{ flex: 1, minWidth: 140 }}
             placeholder="Filter by name, type or state…"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
           />
-          <select
-            aria-label="Scan state filter"
-            className="wb-input"
+          <Select
+            label="Scan state filter"
             value={filterState}
-            onChange={(e) => setFilterState(e.target.value as typeof filterState)}
-          >
-            <option value="all">All</option>
-            <option value="running">Running</option>
-            <option value="done">Finished</option>
-          </select>
+            options={[
+              { value: "all", label: "All" },
+              { value: "running", label: "Running" },
+              { value: "done", label: "Finished" },
+            ]}
+            onChange={setFilterState}
+          />
         </div>
       </div>
-      {error && (
-        <div className="wb-row-wrap" role="alert" style={{ padding: "4px 8px" }}>
-          <RuneBadge variant="danger">error</RuneBadge>
-          <span>{error}</span>
-        </div>
-      )}
       <div
         className="wb-split-h"
         style={{ gridTemplateColumns: "minmax(260px, 38%) minmax(0, 1fr)" }}
@@ -212,18 +208,18 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
               )}
             </div>
           ) : (
-            <table className="wb-table">
-              <thead>
-                <tr>
-                  <th>Task</th>
-                  <th>State</th>
-                  <th>Progress</th>
-                  <th>Issues</th>
-                </tr>
-              </thead>
-              <tbody>
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>Task</TableHeaderCell>
+                  <TableHeaderCell>State</TableHeaderCell>
+                  <TableHeaderCell>Progress</TableHeaderCell>
+                  <TableHeaderCell>Issues</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {visible.map((task) => (
-                  <tr
+                  <TableRow
                     key={task.id}
                     className={task.id === selectedId ? "selected" : undefined}
                     aria-selected={task.id === selectedId}
@@ -232,26 +228,26 @@ export function ScanTasksPane({ defaultTargetUrl }: { defaultTargetUrl?: string 
                       setDraft(null);
                     }}
                   >
-                    <td>
+                    <TableCell>
                       <div style={{ fontWeight: 600 }}>{task.name}</div>
                       <div className="wb-muted">
                         #{task.id} · {KIND_LABEL[task.kind]}
                       </div>
-                    </td>
-                    <td>
+                    </TableCell>
+                    <TableCell>
                       <RuneBadge variant={STATE_VARIANT[task.state]}>{task.state}</RuneBadge>
-                    </td>
-                    <td className="mono">
+                    </TableCell>
+                    <TableCell className="mono">
                       <progress max={100} value={progressPercent(task)} style={{ width: 70 }} />{" "}
                       {task.requestsSent} req
-                    </td>
-                    <td>
+                    </TableCell>
+                    <TableCell>
                       <SeverityCounts counts={task.issueCounts} />
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           )}
         </div>
         {draft ? (
@@ -389,49 +385,53 @@ function NewScanForm({
       }}
     >
       <div className="wb-card-title">New scan</div>
-      <fieldset className="wb-row-wrap" style={{ border: 0, padding: 0 }}>
+      <fieldset className="wb-row-wrap">
         <legend className="wb-muted">Scan type</legend>
-        {(Object.keys(KIND_LABEL) as ScanKind[]).map((kind) => (
-          <label key={kind} className="wb-row-wrap">
-            <input
-              type="radio"
-              name="scan-kind"
-              checked={draft.kind === kind}
-              disabled={
-                (kind === "audit" || kind === "desync" || kind === "param_discovery") &&
-                auditTargets === 0
-              }
-              onChange={() => set({ kind })}
-            />
-            {kind === "api" ? "API definition" : KIND_LABEL[kind]}
-          </label>
-        ))}
-      </fieldset>
-      <label className="wb-field">
-        Name
-        <input
-          className="wb-input"
-          value={draft.name}
-          placeholder="Optional"
-          onChange={(e) => set({ name: e.target.value })}
+        <RadioGroup
+          label="Scan type"
+          value={draft.kind}
+          options={(Object.keys(KIND_LABEL) as ScanKind[]).map((kind) => ({
+            value: kind,
+            label: kind === "api" ? "API definition" : KIND_LABEL[kind],
+            disabled:
+              (kind === "audit" || kind === "desync" || kind === "param_discovery") &&
+              auditTargets === 0,
+          }))}
+          onChange={(kind) => set({ kind })}
         />
-      </label>
-      {needsSeeds ? (
-        <label className="wb-field">
-          {discovers ? "Directories to search (one per line)" : "Start URLs (one per line)"}
-          <textarea
-            className="wb-textarea mono"
-            rows={4}
-            value={seedText}
-            placeholder="https://app.example.test/"
-            onChange={(e) => setSeedText(e.target.value)}
+      </fieldset>
+      <Field label="Name">
+        {(control) => (
+          <TextInput
+            {...control}
+            value={draft.name}
+            placeholder="Optional"
+            onChange={(e) => set({ name: e.target.value })}
           />
-          <span className="wb-muted">
-            {parsed.seeds.length} URL(s)
-            {parsed.rejected.length > 0 && ` · skipped: ${parsed.rejected.join(", ")}`} · only
-            in-scope hosts are requested
-          </span>
-        </label>
+        )}
+      </Field>
+      {needsSeeds ? (
+        <Field
+          label={discovers ? "Directories to search (one per line)" : "Start URLs (one per line)"}
+          hint={
+            <>
+              {parsed.seeds.length} URL(s)
+              {parsed.rejected.length > 0 && ` · skipped: ${parsed.rejected.join(", ")}`} · only
+              in-scope hosts are requested
+            </>
+          }
+        >
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              rows={4}
+              value={seedText}
+              placeholder="https://app.example.test/"
+              onChange={(e) => setSeedText(e.target.value)}
+            />
+          )}
+        </Field>
       ) : isApi ? (
         <ApiScanFields
           api={draft.api}
@@ -500,15 +500,17 @@ function NewScanForm({
             onChange={(wordlist) => setDiscovery({ wordlist })}
           />
           <div className="wb-row-wrap">
-            <label className="wb-field" style={{ flex: 1, minWidth: 140 }}>
-              Extensions
-              <input
-                className="wb-input mono"
-                value={extensionsText}
-                placeholder="php, bak, old"
-                onChange={(e) => setExtensionsText(e.target.value)}
-              />
-            </label>
+            <Field label="Extensions" style={{ flex: 1, minWidth: 140 }}>
+              {(control) => (
+                <TextInput
+                  {...control}
+                  mono
+                  value={extensionsText}
+                  placeholder="php, bak, old"
+                  onChange={(e) => setExtensionsText(e.target.value)}
+                />
+              )}
+            </Field>
             <NumField
               label="Depth"
               value={draft.discovery.max_depth}
@@ -536,22 +538,20 @@ function NewScanForm({
       )}
       {audits && (
         <>
-          <fieldset className="wb-row-wrap" style={{ border: 0, padding: 0 }}>
+          <fieldset className="wb-row-wrap">
             <legend className="wb-muted">Audit depth</legend>
-            {(Object.keys(STRATEGY_HELP) as AuditStrategy[]).map((strategy) => (
-              <label key={strategy} className="wb-row-wrap" title={STRATEGY_HELP[strategy]}>
-                <input
-                  type="radio"
-                  name="scan-strategy"
-                  checked={draft.audit.strategy === strategy}
-                  onChange={() => setAudit({ strategy })}
-                />
-                {strategy}
-              </label>
-            ))}
+            <RadioGroup
+              label="Audit depth"
+              value={draft.audit.strategy}
+              options={(Object.keys(STRATEGY_HELP) as AuditStrategy[]).map((strategy) => ({
+                value: strategy,
+                label: <span title={STRATEGY_HELP[strategy]}>{strategy}</span>,
+              }))}
+              onChange={(strategy) => setAudit({ strategy })}
+            />
             <span className="wb-muted">{STRATEGY_HELP[draft.audit.strategy]}</span>
           </fieldset>
-          <fieldset className="wb-stack" style={{ border: 0, padding: 0, gap: 2 }}>
+          <fieldset className="wb-stack" style={{ gap: 2 }}>
             <legend className="wb-muted">Checks</legend>
             {CHECKS.map((check) => (
               <Check
@@ -581,14 +581,16 @@ function NewScanForm({
               max={20}
               onChange={(time_delay_secs) => setAudit({ time_delay_secs })}
             />
-            <label className="wb-field" style={{ flex: 1, minWidth: 160 }}>
-              Headers to test
-              <input
-                className="wb-input mono"
-                value={headersText}
-                onChange={(e) => setHeadersText(e.target.value)}
-              />
-            </label>
+            <Field label="Headers to test" style={{ flex: 1, minWidth: 160 }}>
+              {(control) => (
+                <TextInput
+                  {...control}
+                  mono
+                  value={headersText}
+                  onChange={(e) => setHeadersText(e.target.value)}
+                />
+              )}
+            </Field>
           </div>
           <Check
             label="Out-of-band probes (needs the HTTP or DNS callback catcher)"
@@ -598,12 +600,10 @@ function NewScanForm({
         </>
       )}
       <div className="wb-row-wrap">
-        <button type="submit" className="wb-btn wb-btn-primary" disabled={!ready}>
+        <Button variant="primary" type="submit" disabled={!ready}>
           Start scan
-        </button>
-        <button type="button" className="wb-btn" onClick={onCancel}>
-          Cancel
-        </button>
+        </Button>
+        <Button onClick={onCancel}>Cancel</Button>
         {problem && <span className="wb-muted">{problem}</span>}
       </div>
     </form>
@@ -683,25 +683,19 @@ function TaskDetail({
                 setRenaming(null);
               }}
             >
-              <input
+              <TextInput
                 aria-label="Scan name"
-                className="wb-input"
                 value={renaming}
                 onChange={(e) => setRenaming(e.target.value)}
               />
-              <button type="submit" className="wb-btn wb-btn-xs">
+              <Button size="sm" type="submit">
                 Save
-              </button>
+              </Button>
             </form>
           ) : (
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
-              title="Rename"
-              onClick={() => setRenaming(current.name)}
-            >
+            <Button variant="ghost" title="Rename" onClick={() => setRenaming(current.name)}>
               <strong>{current.name}</strong>
-            </button>
+            </Button>
           )}
           <RuneBadge variant={STATE_VARIANT[current.state]}>{current.state}</RuneBadge>
           <span className="wb-muted mono">
@@ -717,36 +711,23 @@ function TaskDetail({
         </div>
         <div className="wb-toolbar-group">
           {running && current.state !== "paused" && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              onClick={() => void controlScanTask(taskId, "pause")}
-            >
+            <Button size="sm" onClick={() => void controlScanTask(taskId, "pause")}>
               Pause
-            </button>
+            </Button>
           )}
           {current.state === "paused" && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              onClick={() => void controlScanTask(taskId, "resume")}
-            >
+            <Button size="sm" onClick={() => void controlScanTask(taskId, "resume")}>
               Resume
-            </button>
+            </Button>
           )}
           {running && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-danger"
-              onClick={() => void controlScanTask(taskId, "stop")}
-            >
+            <Button variant="danger" size="sm" onClick={() => void controlScanTask(taskId, "stop")}>
               Stop
-            </button>
+            </Button>
           )}
           {!running && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              size="sm"
               onClick={() =>
                 void rerunScanTask(taskId).then((id) => {
                   if (id !== null) onSelect(id);
@@ -754,11 +735,11 @@ function TaskDetail({
               }
             >
               Run again
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-danger"
+          <Button
+            variant="danger"
+            size="sm"
             title="Removes the task; its findings stay in Findings"
             onClick={() => {
               void deleteScanTask(taskId);
@@ -766,7 +747,7 @@ function TaskDetail({
             }}
           >
             Delete
-          </button>
+          </Button>
         </div>
       </div>
       {current.currentUrl && (
@@ -781,12 +762,12 @@ function TaskDetail({
       )}
       <div className="wb-toolbar" role="tablist">
         {TABS[current.kind].map((name) => (
-          <button
+          <Button
+            size="sm"
             key={name}
-            type="button"
             role="tab"
             aria-selected={tab === name}
-            className={`wb-btn wb-btn-xs ${tab === name ? "wb-btn-primary" : "wb-btn-ghost"}`}
+            variant={tab === name ? "primary" : "ghost"}
             onClick={() => setTab(name)}
           >
             {name === "endpoint"
@@ -802,7 +783,7 @@ function TaskDetail({
                       : name === "params"
                         ? `Parameters (${current.pathsFound})`
                         : "Crawl"}
-          </button>
+          </Button>
         ))}
       </div>
       {tab === "endpoint" && (
@@ -890,29 +871,29 @@ function DiscoveredList({ items }: { items: DiscoveredPath[] }) {
   }
   return (
     <div className="wb-scroll">
-      <table className="wb-table">
-        <thead>
-          <tr>
-            <th>Status</th>
-            <th>URL</th>
-            <th>Length</th>
-            <th>Type</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table>
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>Status</TableHeaderCell>
+            <TableHeaderCell>URL</TableHeaderCell>
+            <TableHeaderCell>Length</TableHeaderCell>
+            <TableHeaderCell>Type</TableHeaderCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {items.map((item) => (
-            <tr key={item.traffic_id} {...bind(trafficMessage(item.traffic_id))}>
-              <td className="mono">{item.status}</td>
-              <td className="mono" title={item.location ?? undefined}>
+            <TableRow key={item.traffic_id} {...bind(trafficMessage(item.traffic_id))}>
+              <TableCell className="mono">{item.status}</TableCell>
+              <TableCell className="mono" title={item.location ?? undefined}>
                 {item.url}
                 {item.location && <span className="wb-muted"> → {item.location}</span>}
-              </td>
-              <td className="mono">{item.length}</td>
-              <td>{item.is_directory ? "directory" : "file"}</td>
-            </tr>
+              </TableCell>
+              <TableCell className="mono">{item.length}</TableCell>
+              <TableCell>{item.is_directory ? "directory" : "file"}</TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </div>
   );
 }
@@ -943,42 +924,42 @@ function IssueList({
   return (
     <div className="wb-split-v" style={{ gridTemplateRows: "minmax(120px, 40%) minmax(0, 1fr)" }}>
       <div className="wb-scroll">
-        <table className="wb-table">
-          <thead>
-            <tr>
-              <th>Severity</th>
-              <th>Issue</th>
-              <th>Input</th>
-              <th>Confidence</th>
-              <th>URL</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Severity</TableHeaderCell>
+              <TableHeaderCell>Issue</TableHeaderCell>
+              <TableHeaderCell>Input</TableHeaderCell>
+              <TableHeaderCell>Confidence</TableHeaderCell>
+              <TableHeaderCell>URL</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {issues.map((item, index) => (
-              <tr
+              <TableRow
                 key={`||||`}
                 className={index === selected ? "selected" : undefined}
                 aria-selected={index === selected}
                 onClick={() => onSelect(index)}
                 {...bind(item.traffic_ids[0] ? trafficMessage(item.traffic_ids[0]) : null)}
               >
-                <td>
+                <TableCell>
                   <RuneBadge variant={SEVERITY_VARIANT[item.severity] ?? "subtle"}>
                     {item.severity}
                   </RuneBadge>
-                </td>
-                <td>{item.title}</td>
-                <td className="mono">
+                </TableCell>
+                <TableCell>{item.title}</TableCell>
+                <TableCell className="mono">
                   {item.insertion_point.kind}: {item.insertion_point.name}
-                </td>
-                <td>{item.confidence}</td>
-                <td className="mono" title={item.url}>
+                </TableCell>
+                <TableCell>{item.confidence}</TableCell>
+                <TableCell className="mono" title={item.url}>
                   {item.method} {item.url}
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
       {issue ? (
         <div className="wb-split-v" style={{ gridTemplateRows: "auto minmax(0, 1fr)" }}>

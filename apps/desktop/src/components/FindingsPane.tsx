@@ -24,6 +24,7 @@ import {
   triageLabel,
 } from "../lib/issues";
 import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import { buildTrafficUrl, type HeaderLine, parseHttpUrl } from "../lib/rawHttp";
 import type {
   AuditTemplateItem,
@@ -45,7 +46,21 @@ import { useMessageActions } from "./MessageContextMenu";
 import { AddIcon, CopyIcon, DownloadMinimalisticIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
-import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Checkbox,
+  Pressable,
+  SegmentedControl,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 interface Props {
   findings: FindingItem[];
@@ -69,6 +84,11 @@ export interface FormattedTrafficTemplateTest {
 }
 
 const MAX_TEMPLATE_BODY_PREVIEW_CHARS = 8_192;
+
+/** How a recorded exchange reads in the YAML template test picker. */
+export function templateTrafficLabel(entry: TrafficEntry): string {
+  return `#${entry.id} ${entry.method} ${entry.host}${entry.path} (${entry.statusCode})`;
+}
 
 export function formatTrafficEntryForTemplateTest(
   entry: TrafficEntry,
@@ -181,7 +201,6 @@ export function FindingsPane({
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [retests, setRetests] = useState<FindingRetestItem[]>([]);
   const [retestBusy, setRetestBusy] = useState(false);
   const [fingerprint, setFingerprint] = useState<string | null>(null);
@@ -390,7 +409,7 @@ export function FindingsPane({
     }
     const req = extractRequestFromPoc(selected.poc_script ?? "");
     if (!req) {
-      setExportNotice("Finding has no HTTP PoC URL to retest automatically.");
+      notify("Finding has no HTTP PoC URL to retest automatically.", "error");
       return;
     }
     setRetestBusy(true);
@@ -402,13 +421,13 @@ export function FindingsPane({
       });
       if (rec) {
         setRetests((prev) => [rec, ...prev]);
-        setExportNotice(`Retest verdict: ${rec.verdict.toUpperCase()} — ${rec.summary}`);
+        notify(`Retest verdict: ${rec.verdict.toUpperCase()} — ${rec.summary}`, "info");
         onRefreshFindings?.();
       } else {
-        setExportNotice("Live HTTP finding retests execute inside Penta.app.");
+        notify("Live HTTP finding retests execute inside Penta.app.", "info");
       }
     } catch (err) {
-      setExportNotice(`Retest failed: ${String(err)}`);
+      notify(`Retest failed: ${String(err)}`, "error");
     } finally {
       setRetestBusy(false);
     }
@@ -469,8 +488,9 @@ export function FindingsPane({
               )
               .join("\n\n"));
     await navigator.clipboard.writeText(content);
-    setExportNotice(
+    notify(
       `Copied ${format.toUpperCase()} export (${findings.length} findings, ${content.length} bytes).`,
+      "info",
     );
   };
 
@@ -521,13 +541,14 @@ export function FindingsPane({
         fileName: reportFileName(format, now),
         content,
       });
-      setExportNotice(
+      notify(
         path
           ? `Saved ${format.toUpperCase()} report with ${items.length} issue(s) to ${path}`
           : "Reports are written to the workspace reports/ folder by the desktop app.",
+        "info",
       );
     } catch (err) {
-      setExportNotice(`Report failed: ${String(err)}`);
+      notify(`Report failed: ${String(err)}`, "error");
     } finally {
       setReportBusy(false);
     }
@@ -541,9 +562,9 @@ export function FindingsPane({
         triageState: state,
       });
       await reloadIssues();
-      setExportNotice(`Marked ${changed ?? 0} issue(s) as ${triageLabel(state)}.`);
+      notify(`Marked ${changed ?? 0} issue(s) as ${triageLabel(state)}.`, "info");
     } catch (err) {
-      setExportNotice(`Triage failed: ${String(err)}`);
+      notify(`Triage failed: ${String(err)}`, "error");
     }
   };
 
@@ -561,9 +582,9 @@ export function FindingsPane({
       setChecked(new Set());
       await reloadIssues();
       onRefreshFindings?.();
-      setExportNotice(`Deleted ${deleted ?? 0} issue(s).`);
+      notify(`Deleted ${deleted ?? 0} issue(s).`, "info");
     } catch (err) {
-      setExportNotice(`Delete failed: ${String(err)}`);
+      notify(`Delete failed: ${String(err)}`, "error");
     }
   };
 
@@ -592,9 +613,9 @@ export function FindingsPane({
           i.id === findingId ? { ...i, triage_state: triageStatus, poe_level: poeLevel } : i,
         ),
       );
-      setExportNotice(`Updated triage to ${triageLabel(triageStatus)} (${poeLevel}).`);
+      notify(`Updated triage to ${triageLabel(triageStatus)} (${poeLevel}).`, "info");
     } catch (err) {
-      setExportNotice(`Triage failed: ${String(err)}`);
+      notify(`Triage failed: ${String(err)}`, "error");
     }
   };
 
@@ -630,7 +651,7 @@ export function FindingsPane({
         a.id === alert.id ? { ...a, promoted_finding_id: promoted?.id ?? `passive-${a.id}` } : a,
       ),
     );
-    setExportNotice(`Promoted passive alert '${alert.title}' to Findings.`);
+    notify(`Promoted passive alert '${alert.title}' to Findings.`, "info");
     onRefreshFindings?.();
   };
 
@@ -666,93 +687,47 @@ export function FindingsPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <SlidingSeg activeKey={view}>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "findings" ? "active" : ""}`}
-              onClick={() => setView("findings")}
-            >
-              Findings ({issues.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "passive" ? "active" : ""}`}
-              onClick={() => setView("passive")}
-            >
-              Passive ({passiveAlerts.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "templates" ? "active" : ""}`}
-              onClick={() => setView("templates")}
-            >
-              YAML Rules ({templates.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "coverage" ? "active" : ""}`}
-              onClick={() => setView("coverage")}
-            >
-              Coverage ({coverage.length})
-            </button>
-          </SlidingSeg>
+          <SegmentedControl
+            label="Findings view"
+            value={view}
+            options={[
+              { value: "findings", label: `Findings (${issues.length})` },
+              { value: "passive", label: `Passive (${passiveAlerts.length})` },
+              { value: "templates", label: `YAML Rules (${templates.length})` },
+              { value: "coverage", label: `Coverage (${coverage.length})` },
+            ]}
+            onChange={setView}
+          />
 
           {view === "findings" && (
-            <SlidingSeg activeKey={sevFilter}>
-              {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
-                  onClick={() => setSevFilter(level)}
-                >
-                  {level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`}
-                </button>
-              ))}
-            </SlidingSeg>
+            <SegmentedControl
+              label="Severity filter"
+              value={sevFilter}
+              options={(["all", "critical", "high", "medium", "low"] as const).map((level) => ({
+                value: level,
+                label:
+                  level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`,
+              }))}
+              onChange={setSevFilter}
+            />
           )}
         </div>
 
         <div className="wb-toolbar-group">
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("csv")}
-          >
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("csv")}>
             <CopyIcon size={14} />
             CSV
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("md")}
-          >
+          </Button>
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("md")}>
             <CopyIcon size={14} />
             Markdown
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("sarif")}
-          >
+          </Button>
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("sarif")}>
             <CopyIcon size={14} />
             SARIF
-          </button>
+          </Button>
         </div>
       </div>
-
-      {exportNotice && (
-        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="ok"
-            description={exportNotice}
-            onDismiss={() => setExportNotice(null)}
-          />
-        </div>
-      )}
 
       <div ref={viewBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {view === "passive" ? (
@@ -768,21 +743,21 @@ export function FindingsPane({
               </div>
             ) : (
               <div className="wb-scroll">
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Severity</th>
-                      <th>Rule</th>
-                      <th>Alert</th>
-                      <th>Host &amp; Path</th>
-                      <th>Evidence</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Severity</TableHeaderCell>
+                      <TableHeaderCell>Rule</TableHeaderCell>
+                      <TableHeaderCell>Alert</TableHeaderCell>
+                      <TableHeaderCell>Host &amp; Path</TableHeaderCell>
+                      <TableHeaderCell>Evidence</TableHeaderCell>
+                      <TableHeaderCell />
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {passiveAlerts.map((a) => (
-                      <tr key={a.id}>
-                        <td>
+                      <TableRow key={a.id}>
+                        <TableCell>
                           <RuneBadge
                             variant={
                               a.severity === "high"
@@ -795,35 +770,33 @@ export function FindingsPane({
                           >
                             {a.severity}
                           </RuneBadge>
-                        </td>
-                        <td className="mono">{a.rule_id}</td>
-                        <td style={{ fontWeight: 500 }}>{a.title}</td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                        </TableCell>
+                        <TableCell className="mono">{a.rule_id}</TableCell>
+                        <TableCell style={{ fontWeight: 500 }}>{a.title}</TableCell>
+                        <TableCell className="mono" style={{ fontSize: "var(--text-xs)" }}>
                           {a.host}
                           {a.path}
-                        </td>
-                        <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                        </TableCell>
+                        <TableCell
+                          style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                        >
                           {a.evidence}
-                        </td>
-                        <td>
+                        </TableCell>
+                        <TableCell>
                           {a.promoted_finding_id ? (
                             <RuneBadge variant="ok" mono>
                               promoted
                             </RuneBadge>
                           ) : (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => void handlePromotePassive(a)}
-                            >
+                            <Button size="sm" onClick={() => void handlePromotePassive(a)}>
                               Promote
-                            </button>
+                            </Button>
                           )}
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             )}
           </div>
@@ -842,25 +815,21 @@ export function FindingsPane({
                 Declarative YAML Audit Templates
               </strong>
               <div className="wb-toolbar-group">
-                <button
-                  type="button"
-                  className="wb-btn"
+                <Button
                   onClick={() =>
                     void getSampleActiveCheck().then(
                       (yaml) => {
                         setTplYaml(yaml);
                         setTplEvalResult(null);
                       },
-                      (err) => setExportNotice(String(err)),
+                      (err) => notify(String(err), "error"),
                     )
                   }
                 >
                   Insert active sample
-                </button>
+                </Button>
                 {!tplActive && (
-                  <button
-                    type="button"
-                    className="wb-btn"
+                  <Button
                     onClick={async () => {
                       try {
                         const res = await invokeNative<TemplateEvalItem>(
@@ -882,16 +851,15 @@ export function FindingsPane({
                           },
                         );
                       } catch (err) {
-                        setExportNotice(`Template error: ${String(err)}`);
+                        notify(`Template error: ${String(err)}`, "error");
                       }
                     }}
                   >
                     Test Template
-                  </button>
+                  </Button>
                 )}
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
+                <Button
+                  variant="primary"
                   onClick={async () => {
                     try {
                       const saved = await invokeNative<AuditTemplateItem>(
@@ -907,49 +875,44 @@ export function FindingsPane({
                         updated_at_ms: Date.now(),
                       };
                       setTemplates((prev) => [rec, ...prev.filter((t) => t.id !== rec.id)]);
-                      setExportNotice(`Saved active YAML template ${rec.name}.`);
+                      notify(`Saved active YAML template ${rec.name}.`, "info");
                     } catch (err) {
-                      setExportNotice(`Invalid YAML: ${String(err)}`);
+                      notify(`Invalid YAML: ${String(err)}`, "error");
                     }
                   }}
                 >
                   <AddIcon size={13} />
                   Save Template
-                </button>
+                </Button>
               </div>
             </div>
             <div
               style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "var(--space-sm)" }}
             >
-              <textarea
+              <TextArea
+                className="mono"
                 aria-label="YAML audit template editor"
-                className="wb-textarea mono"
                 rows={11}
                 value={tplYaml}
                 onChange={(e) => setTplYaml(e.target.value)}
               />
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-                <select
-                  aria-label="Select recorded traffic entry for template test"
-                  className="wb-input mono"
+                <Select
+                  label="Select recorded traffic entry for template test"
                   value={selectedTrafficId}
-                  disabled={availableTraffic.length === 0}
-                  onChange={(e) => handleSelectTrafficForTemplate(e.target.value)}
-                >
-                  {availableTraffic.length === 0 ? (
-                    <option value="">No recorded traffic history available</option>
-                  ) : (
-                    <>
-                      <option value="">Select recorded traffic entry…</option>
-                      {availableTraffic.map((entry) => (
-                        <option key={entry.id} value={String(entry.id)}>
-                          #{entry.id} {entry.method} {entry.host}
-                          {entry.path} ({entry.statusCode})
-                        </option>
-                      ))}
-                    </>
-                  )}
-                </select>
+                  options={
+                    availableTraffic.length === 0
+                      ? [{ value: "", label: "No recorded traffic history available" }]
+                      : [
+                          { value: "", label: "Select recorded traffic entry…" },
+                          ...availableTraffic.map((entry) => ({
+                            value: String(entry.id),
+                            label: templateTrafficLabel(entry),
+                          })),
+                        ]
+                  }
+                  onChange={handleSelectTrafficForTemplate}
+                />
                 {tplRequestSummary && (
                   <div
                     className="mono"
@@ -962,9 +925,9 @@ export function FindingsPane({
                   <ActiveCheckBench yamlText={tplYaml} seed={tplBenchSeed} />
                 ) : (
                   <>
-                    <textarea
+                    <TextArea
+                      className="mono"
                       aria-label="Sample HTTP response body for template test"
-                      className="wb-textarea mono"
                       rows={5}
                       value={tplSampleBody}
                       onChange={(e) => setTplSampleBody(e.target.value)}
@@ -981,61 +944,56 @@ export function FindingsPane({
               </div>
             </div>
             {templates.length > 0 && (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Name</th>
-                    <th>Severity</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>ID</TableHeaderCell>
+                    <TableHeaderCell>Name</TableHeaderCell>
+                    <TableHeaderCell>Severity</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {templates.map((t) => (
-                    <tr key={t.id}>
-                      <td className="mono">{t.id}</td>
-                      <td>
+                    <TableRow key={t.id}>
+                      <TableCell className="mono">{t.id}</TableCell>
+                      <TableCell>
                         {t.name}{" "}
                         {isActiveTemplate(t.yaml_text) && (
                           <RuneBadge variant="accent" mono>
                             Active
                           </RuneBadge>
                         )}
-                      </td>
-                      <td>
+                      </TableCell>
+                      <TableCell>
                         <RuneBadge variant="warn" mono>
                           {t.severity}
                         </RuneBadge>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          onClick={() => setTplYaml(t.yaml_text)}
-                        >
+                      </TableCell>
+                      <TableCell>
+                        <Button size="sm" onClick={() => setTplYaml(t.yaml_text)}>
                           Edit
-                        </button>
-                      </td>
-                    </tr>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         ) : view === "coverage" ? (
           <div className="wb-pane" style={{ flex: 1 }}>
             <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
-              <input
+              <TextInput
+                mono
                 aria-label="Tested surface or endpoint"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 180 }}
                 value={covSurface}
                 onChange={(e) => setCovSurface(e.target.value)}
                 placeholder="/api/v1/orders/{id}"
               />
-              <input
+              <TextInput
                 aria-label="Risk area"
-                className="wb-input"
                 style={{ width: 170 }}
                 value={covRisk}
                 onChange={(e) => setCovRisk(e.target.value)}
@@ -1053,23 +1011,21 @@ export function FindingsPane({
                 ]}
                 onChange={setCovOutcome}
               />
-              <input
+              <TextInput
                 aria-label="Coverage reason"
-                className="wb-input"
                 style={{ flex: 1, minWidth: 160 }}
                 value={covReason}
                 onChange={(e) => setCovReason(e.target.value)}
                 placeholder="Evidence / note…"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+              <Button
+                variant="primary"
                 disabled={!covSurface.trim()}
                 onClick={() => void handleAddCoverage()}
               >
                 <AddIcon size={13} />
                 Record
-              </button>
+              </Button>
             </div>
 
             {coverage.length === 0 ? (
@@ -1082,23 +1038,23 @@ export function FindingsPane({
               </div>
             ) : (
               <div className="wb-scroll">
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Surface</th>
-                      <th>Risk Area</th>
-                      <th>Outcome</th>
-                      <th>Note</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Surface</TableHeaderCell>
+                      <TableHeaderCell>Risk Area</TableHeaderCell>
+                      <TableHeaderCell>Outcome</TableHeaderCell>
+                      <TableHeaderCell>Note</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {coverage.map((c) => (
-                      <tr key={c.id}>
-                        <td className="mono" style={{ color: "var(--ink-bright)" }}>
+                      <TableRow key={c.id}>
+                        <TableCell className="mono" style={{ color: "var(--ink-bright)" }}>
                           {c.surface}
-                        </td>
-                        <td>{c.risk_area}</td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        </TableCell>
+                        <TableCell>{c.risk_area}</TableCell>
+                        <TableCell style={{ whiteSpace: "nowrap" }}>
                           <RuneBadge
                             variant={
                               c.outcome === "reported"
@@ -1112,12 +1068,12 @@ export function FindingsPane({
                           >
                             {c.outcome.replace(/_/g, " ")}
                           </RuneBadge>
-                        </td>
-                        <td style={{ color: "var(--ink-secondary)" }}>{c.reason}</td>
-                      </tr>
+                        </TableCell>
+                        <TableCell style={{ color: "var(--ink-secondary)" }}>{c.reason}</TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             )}
           </div>
@@ -1126,9 +1082,8 @@ export function FindingsPane({
             <div ref={statStripRef} className="wb-stat-strip">
               <span ref={statSliderRef} aria-hidden="true" className="wb-stat-slider" />
               {statItems.map((item) => (
-                <button
+                <Pressable
                   key={item.key}
-                  type="button"
                   className={`wb-stat-card ${sevFilter === item.key ? "active" : ""}`}
                   onClick={() => setSevFilter(item.key)}
                 >
@@ -1146,7 +1101,7 @@ export function FindingsPane({
                   <span className="wb-stat-value" style={{ color: item.valueColor }}>
                     {counts[item.key]}
                   </span>
-                </button>
+                </Pressable>
               ))}
             </div>
 
@@ -1157,32 +1112,27 @@ export function FindingsPane({
                     {checked.size} selected
                   </span>
                   {TRIAGE_STATES.filter((s) => s.value !== "duplicate").map((s) => (
-                    <button
+                    <Button
+                      size="sm"
                       key={s.value}
-                      type="button"
-                      className="wb-btn wb-btn-xs"
                       disabled={checked.size === 0}
                       onClick={() => void handleBulkTriage(s.value)}
                     >
                       {s.label}
-                    </button>
+                    </Button>
                   ))}
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-danger"
+                  <Button
+                    size="sm"
+                    variant="danger"
                     disabled={checked.size === 0}
                     onClick={() => void handleBulkDelete()}
                   >
                     Delete
-                  </button>
+                  </Button>
                   {checked.size > 0 && (
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs wb-btn-ghost"
-                      onClick={() => setChecked(new Set())}
-                    >
+                    <Button size="sm" variant="ghost" onClick={() => setChecked(new Set())}>
                       Clear
-                    </button>
+                    </Button>
                   )}
                 </div>
                 <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
@@ -1192,36 +1142,34 @@ export function FindingsPane({
                         Report hosts:
                       </span>
                       {hosts.map((host) => (
-                        <label key={host} className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                          <input
-                            type="checkbox"
-                            checked={reportHosts.has(host)}
-                            onChange={(e) =>
-                              setReportHosts((prev) => {
-                                const next = new Set(prev);
-                                if (e.target.checked) next.add(host);
-                                else next.delete(host);
-                                return next;
-                              })
-                            }
-                          />{" "}
-                          {host}
-                        </label>
+                        <Checkbox
+                          key={host}
+                          checked={reportHosts.has(host)}
+                          onChange={(on) =>
+                            setReportHosts((prev) => {
+                              const next = new Set(prev);
+                              if (on) next.add(host);
+                              else next.delete(host);
+                              return next;
+                            })
+                          }
+                        >
+                          <span className="mono">{host}</span>
+                        </Checkbox>
                       ))}
                     </>
                   )}
                   {(["html", "xml", "json"] as const).map((format) => (
-                    <button
+                    <Button
+                      size="sm"
                       key={format}
-                      type="button"
-                      className="wb-btn wb-btn-xs"
                       disabled={reportScope.length === 0 || reportBusy}
                       title={`Save a ${format.toUpperCase()} report of ${reportScope.length} issue(s) to the workspace reports/ folder`}
                       onClick={() => void handleReport(format)}
                     >
                       <DownloadMinimalisticIcon size={12} />
                       {format.toUpperCase()} report
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </div>
@@ -1234,9 +1182,9 @@ export function FindingsPane({
                   Findings appear here only after concrete proof-of-concept verification by the
                   scanner or autonomous agent.
                 </span>
-                <button type="button" className="wb-btn wb-btn-primary" onClick={onStartLab}>
+                <Button variant="primary" onClick={onStartLab}>
                   Start Practice Lab
-                </button>
+                </Button>
               </div>
             ) : (
               <div className="wb-split-master">
@@ -1248,30 +1196,29 @@ export function FindingsPane({
                       className="tern-row-hover-slider"
                     />
                     <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
-                    <table className="wb-table" onMouseLeave={() => setHoveredId(null)}>
-                      <thead>
-                        <tr>
-                          <th>
-                            <input
-                              type="checkbox"
+                    <Table onMouseLeave={() => setHoveredId(null)}>
+                      <TableHead>
+                        <TableRow>
+                          <TableHeaderCell>
+                            <Checkbox
                               aria-label="Select all shown issues"
                               checked={
                                 ordered.length > 0 && ordered.every((i) => checked.has(i.id))
                               }
-                              onChange={(e) =>
+                              onChange={(on) =>
                                 toggleChecked(
                                   ordered.map((i) => i.id),
-                                  e.target.checked,
+                                  on,
                                 )
                               }
                             />
-                          </th>
-                          <th>Severity</th>
-                          <th>Issue</th>
-                          <th>Triage</th>
-                        </tr>
-                      </thead>
-                      <tbody>
+                          </TableHeaderCell>
+                          <TableHeaderCell>Severity</TableHeaderCell>
+                          <TableHeaderCell>Issue</TableHeaderCell>
+                          <TableHeaderCell>Triage</TableHeaderCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
                         {groups.map((group) => (
                           <IssueGroupRows
                             key={group.type}
@@ -1290,8 +1237,8 @@ export function FindingsPane({
                             }}
                           />
                         ))}
-                      </tbody>
-                    </table>
+                      </TableBody>
+                    </Table>
                   </div>
                 </div>
 
@@ -1343,9 +1290,8 @@ export function FindingsPane({
                         </div>
                         <div className="wb-toolbar-group">
                           {onOpenAgent && (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
+                            <Button
+                              size="sm"
                               onClick={() => {
                                 offerAgentAttachment({
                                   kind: "finding",
@@ -1356,18 +1302,17 @@ export function FindingsPane({
                               }}
                             >
                               Send to agent
-                            </button>
+                            </Button>
                           )}
                           {selected.poc_script && extractRequestFromPoc(selected.poc_script) && (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
+                            <Button
+                              size="sm"
                               disabled={retestBusy}
                               onClick={() => void handleRetestSelected()}
                             >
                               <RefreshIcon size={12} />
                               {retestBusy ? "Retesting…" : "Retest"}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       </div>
@@ -1460,9 +1405,9 @@ export function FindingsPane({
                             gap: "var(--space-xs)",
                           }}
                         >
-                          <input
+                          <TextInput
+                            mono
                             aria-label="Traffic ID to bind"
-                            className="wb-input mono"
                             value={bindTrafficId}
                             onChange={(e) => setBindTrafficId(e.target.value)}
                             placeholder="#ID"
@@ -1476,21 +1421,16 @@ export function FindingsPane({
                             }))}
                             onChange={setBindPoeLevel}
                           />
-                          <input
+                          <TextInput
                             aria-label="Traffic evidence note"
-                            className="wb-input"
                             value={bindNote}
                             onChange={(e) => setBindNote(e.target.value)}
                             placeholder="Evidence note for traffic binding"
                           />
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => void handleBindEvidence()}
-                          >
+                          <Button size="sm" onClick={() => void handleBindEvidence()}>
                             <AddIcon size={12} />
                             Bind
-                          </button>
+                          </Button>
                         </div>
 
                         {evidenceList.length > 0 && (
@@ -1501,16 +1441,16 @@ export function FindingsPane({
                                 analysisOnly: true,
                               };
                               return (
-                                <button
+                                <Button
+                                  size="sm"
+                                  className="mono"
                                   key={ev.id}
-                                  type="button"
-                                  className="wb-btn wb-btn-xs mono"
                                   title="Message actions"
                                   {...bind(evidence)}
                                   onClick={(event) => openMenu(event, evidence)}
                                 >
                                   Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
-                                </button>
+                                </Button>
                               );
                             })}
                           </div>

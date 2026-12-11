@@ -1,6 +1,7 @@
 /** `checklist`: a phased todo list, https://docs.stencil.so/tern/elements/work.html#checklist */
 
 import { type ReactNode, useRef } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspNodeRecord } from "../document";
 import type { TspSpan } from "../protocol";
 import { useSurface, useViewState } from "../view/context";
@@ -169,8 +170,7 @@ function PhaseView({
   }
   return (
     <div className={cx("sf-ck-phase", complete && "done", folded && "folded")}>
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className="sf-ck-ph"
         aria-expanded={!folded}
@@ -183,7 +183,7 @@ function PhaseView({
         <span className="n">
           {done}/{total}
         </span>
-      </button>
+      </Pressable>
       {folded ? null : <Items items={phase.items} fresh={fresh} />}
     </div>
   );
@@ -224,8 +224,7 @@ export function ChecklistView({ node, root }: KindViewProps): ReactNode {
         : "Todos";
     return (
       <div {...root} className={cx(root.className, "hud", isOpen && "open")}>
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="sf-ck-pill"
           aria-expanded={isOpen}
@@ -243,7 +242,7 @@ export function ChecklistView({ node, root }: KindViewProps): ReactNode {
           <span className="n">
             {done}/{items.length}
           </span>
-        </button>
+        </Pressable>
         <div className={cx("sf-ck-pop", !isOpen && "sf-hidden")}>
           <FullList node={node} phases={phases} fresh={fresh} />
         </div>
@@ -255,8 +254,7 @@ export function ChecklistView({ node, root }: KindViewProps): ReactNode {
     const left = items.filter((item) => !closed(item));
     return (
       <div {...root} className={cx(root.className, "reminder", isOpen && "open")}>
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="sf-ck-rh"
           aria-expanded={isOpen}
@@ -279,7 +277,7 @@ export function ChecklistView({ node, root }: KindViewProps): ReactNode {
           <span className="sf-chev">
             <IconGlyph name="chev" />
           </span>
-        </button>
+        </Pressable>
         {isOpen ? <Items items={left} fresh={fresh} /> : null}
       </div>
     );

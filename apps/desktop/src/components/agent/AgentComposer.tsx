@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   type AgentAttachment,
   type AgentDocument,
@@ -20,6 +20,7 @@ import {
 import type { PlaybookSkillItem } from "../../lib/types";
 import { ArrowUpIcon, CloseIcon } from "../PentaIcons";
 import { RuneBadge } from "../RunePrimitives";
+import { FilePicker, Pressable, TextArea } from "../ui";
 
 export function AgentComposer({
   taskId,
@@ -48,7 +49,6 @@ export function AgentComposer({
   const [notice, setNotice] = useState<string | null>(null);
   const [highlight, setHighlight] = useState(0);
   const [sending, setSending] = useState(false);
-  const fileRef = useRef<HTMLInputElement | null>(null);
   const suggestions = useMemo(() => slashSuggestions(text, skills), [text, skills]);
   const active = suggestions.length > 0 ? Math.min(highlight, suggestions.length - 1) : -1;
 
@@ -108,7 +108,7 @@ export function AgentComposer({
                 {item.goal ? `Goal: ${item.goal} · ` : ""}
                 {item.text}
               </span>
-              <button
+              <Pressable
                 type="button"
                 className="wb-term-icon-btn"
                 aria-label="Remove queued prompt"
@@ -117,7 +117,7 @@ export function AgentComposer({
                 }
               >
                 <CloseIcon size={12} />
-              </button>
+              </Pressable>
             </div>
           ))}
         </section>
@@ -136,21 +136,21 @@ export function AgentComposer({
                 <span key={key} className="wb-chip">
                   {att.kind === "finding" ? "Finding: " : ""}
                   {att.label}
-                  <button
+                  <Pressable
                     type="button"
                     className="wb-term-icon-btn"
                     aria-label={`Remove ${att.label}`}
                     onClick={() => onRemoveAttachment(key)}
                   >
                     <CloseIcon size={11} />
-                  </button>
+                  </Pressable>
                 </span>
               );
             })}
             {documents.map((doc) => (
               <span key={doc.name} className="wb-chip" title="Document available to the agent">
                 {doc.name} · {formatBytes(doc.bytes)}
-                <button
+                <Pressable
                   type="button"
                   className="wb-term-icon-btn"
                   aria-label={`Remove document ${doc.name}`}
@@ -159,12 +159,12 @@ export function AgentComposer({
                   }
                 >
                   <CloseIcon size={11} />
-                </button>
+                </Pressable>
               </span>
             ))}
           </div>
         )}
-        <textarea
+        <TextArea
           rows={3}
           aria-label="Agent prompt"
           className="codex-textarea"
@@ -191,7 +191,7 @@ export function AgentComposer({
         {suggestions.length > 0 && (
           <div role="listbox" aria-label="Commands" className="wb-stack" style={{ padding: 4 }}>
             {suggestions.map((item, index) => (
-              <button
+              <Pressable
                 key={item.command}
                 type="button"
                 role="option"
@@ -203,38 +203,31 @@ export function AgentComposer({
               >
                 <span className="mono">{item.command}</span>
                 <span className="wb-muted">{item.description}</span>
-              </button>
+              </Pressable>
             ))}
           </div>
         )}
         <div className="codex-composer-bar">
           <div className="codex-composer-meta">
-            <input
-              ref={fileRef}
-              type="file"
-              hidden
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                e.target.value = "";
-                if (file) void attachDocument(file);
-              }}
-            />
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
+            <FilePicker
+              variant="ghost"
+              size="sm"
               disabled={documents.length >= MAX_AGENT_DOCUMENTS}
               title={`Text files up to ${formatBytes(MAX_AGENT_DOCUMENT_BYTES)}, at most ${MAX_AGENT_DOCUMENTS}`}
-              onClick={() => fileRef.current?.click()}
+              onFiles={(files) => {
+                const file = files[0];
+                if (file) void attachDocument(file);
+              }}
             >
               Attach document
-            </button>
+            </FilePicker>
             <RuneBadge variant="subtle" mono>
               {llm.provider} / {llm.model}
             </RuneBadge>
           </div>
           <div className="codex-composer-actions">
             <span className="codex-key-hint">Shift+Enter newline</span>
-            <button
+            <Pressable
               type="button"
               aria-label={running ? "Queue prompt" : "Send prompt"}
               title={running ? "Queue (Enter)" : "Send (Enter)"}
@@ -243,7 +236,7 @@ export function AgentComposer({
               onClick={() => void send()}
             >
               <ArrowUpIcon size={15} />
-            </button>
+            </Pressable>
           </div>
         </div>
       </div>

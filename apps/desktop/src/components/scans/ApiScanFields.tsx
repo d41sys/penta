@@ -2,6 +2,7 @@ import { useState } from "react";
 import { API_SPEC_EXTENSIONS, apiSpecFileProblem, type ScanTaskSpec } from "../../lib/scanTasks";
 import { Check } from "../intruder/fields";
 import { RuneBadge } from "../RunePrimitives";
+import { Field, FilePicker, TextArea, TextInput } from "../ui";
 
 type ApiOptions = ScanTaskSpec["api"];
 
@@ -37,33 +38,32 @@ export function ApiScanFields({
 
   return (
     <>
-      <label className="wb-field">
-        API definition (OpenAPI / Swagger JSON or YAML, or a GraphQL schema)
-        <textarea
-          className="wb-textarea mono"
-          rows={8}
-          spellCheck={false}
-          value={api.spec}
-          placeholder="openapi: 3.0.0"
-          onChange={(e) => {
-            setLoadedName(null);
-            onChange({ spec: e.target.value });
-          }}
-        />
-      </label>
-      <div className="wb-row-wrap">
-        <label className="wb-row-wrap">
-          Load file (up to 2 MiB)
-          <input
-            type="file"
-            accept={API_SPEC_EXTENSIONS.join(",")}
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              event.currentTarget.value = "";
-              if (file) void load(file);
+      <Field label="API definition (OpenAPI / Swagger JSON or YAML, or a GraphQL schema)">
+        {(control) => (
+          <TextArea
+            {...control}
+            className="mono"
+            rows={8}
+            spellCheck={false}
+            value={api.spec}
+            placeholder="openapi: 3.0.0"
+            onChange={(e) => {
+              setLoadedName(null);
+              onChange({ spec: e.target.value });
             }}
           />
-        </label>
+        )}
+      </Field>
+      <div className="wb-row-wrap">
+        <FilePicker
+          size="sm"
+          accept={API_SPEC_EXTENSIONS.join(",")}
+          onFiles={([file]) => {
+            if (file) void load(file);
+          }}
+        >
+          Load file (up to 2 MiB)
+        </FilePicker>
         {loadedName && <span className="wb-muted">Loaded {loadedName}</span>}
       </div>
       {fileError && (
@@ -77,27 +77,33 @@ export function ApiScanFields({
           ? `${selectedRequests} selected request(s) are scanned along with the definition's endpoints.`
           : "Leave the definition empty only if you send requests here from History."}
       </p>
-      <label className="wb-field">
-        Base URL
-        <input
-          className="wb-input mono"
-          value={api.baseUrl}
-          placeholder="https://api.example.test (empty = the servers listed in the definition)"
-          onChange={(e) => onChange({ baseUrl: e.target.value })}
-        />
-      </label>
-      <label className="wb-field">
-        Extra headers for definition requests (one "Name: value" per line)
-        <textarea
-          className="wb-textarea mono"
-          rows={3}
-          spellCheck={false}
-          value={headersText}
-          placeholder="Authorization: Bearer …"
-          onChange={(e) => onHeadersText(e.target.value)}
-        />
-        {headersError && <span role="alert">{headersError}</span>}
-      </label>
+      <Field label="Base URL">
+        {(control) => (
+          <TextInput
+            {...control}
+            mono
+            value={api.baseUrl}
+            placeholder="https://api.example.test (empty = the servers listed in the definition)"
+            onChange={(e) => onChange({ baseUrl: e.target.value })}
+          />
+        )}
+      </Field>
+      <Field
+        label={`Extra headers for definition requests (one "Name: value" per line)`}
+        error={headersError}
+      >
+        {(control) => (
+          <TextArea
+            {...control}
+            className="mono"
+            rows={3}
+            spellCheck={false}
+            value={headersText}
+            placeholder="Authorization: Bearer …"
+            onChange={(e) => onHeadersText(e.target.value)}
+          />
+        )}
+      </Field>
       <div className="wb-stack" style={{ gap: 2 }}>
         <Check
           label="Probe CORS with a foreign Origin"

@@ -1,33 +1,15 @@
 import { buildCurlCommand } from "../../lib/messageActions";
+import { notify } from "../../lib/notify";
 import type { HeaderLine } from "../../lib/rawHttp";
 import type { SnippetLang } from "../../lib/types";
-import { RuneCallout } from "../RunePrimitives";
 
-export type NoticeTone = "info" | "warn" | "danger";
-
-export interface TrafficNotice {
-  text: string;
-  tone: NoticeTone;
-}
+type NoticeTone = "info" | "warn" | "danger";
 
 export type ShowNotice = (text: string, tone?: NoticeTone) => void;
 
-export function TrafficNoticeBanner({
-  notice,
-  onDismiss,
-}: {
-  notice: TrafficNotice | null;
-  onDismiss: () => void;
-}) {
-  if (!notice) {
-    return null;
-  }
-  return (
-    <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-      <RuneCallout tone={notice.tone} description={notice.text} onDismiss={onDismiss} />
-    </div>
-  );
-}
+/** Transient status goes to the app's toasts, never into the pane. */
+export const toast: ShowNotice = (text, tone = "info") =>
+  notify(text, tone === "info" ? "info" : "error");
 
 /**
  * Starts a pane data load from an effect and returns its cleanup. Once the cleanup runs,
@@ -35,7 +17,7 @@ export function TrafficNoticeBanner({
  */
 export function runPaneLoad(
   load: (isActive: () => boolean) => Promise<void>,
-  setNotice: (notice: TrafficNotice) => void,
+  showNotice: ShowNotice,
 ): () => void {
   let active = true;
   void (async () => {
@@ -43,7 +25,7 @@ export function runPaneLoad(
       await load(() => active);
     } catch (err) {
       if (active) {
-        setNotice({ text: `Traffic panel load error: ${String(err)}`, tone: "danger" });
+        showNotice(`Traffic panel load error: ${String(err)}`, "danger");
       }
     }
   })();

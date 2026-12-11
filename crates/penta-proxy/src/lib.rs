@@ -132,12 +132,12 @@ pub use encoding::{
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
-    DEFAULT_MAX_PENDING_INTERCEPTS, InterceptController, InterceptDecision, InterceptExchange,
-    InterceptOutcome, InterceptPhase, InterceptResolution, InterceptResolveError, InterceptRule,
-    InterceptRuleAction, InterceptRuleError, InterceptRuleScope, MAX_INTERCEPT_HISTORY,
-    PendingIntercept, QuickExclusion, STATIC_FILE_EXTENSIONS, STATIC_FILES_RULE_ID,
-    decode_body_b64, default_intercept_rules, encode_body_b64, path_extension, request_has_params,
-    validate_intercept_rules,
+    DEFAULT_MAX_PENDING_INTERCEPTS, ExchangeRequest, HeldRequest, InterceptController,
+    InterceptDecision, InterceptExchange, InterceptOutcome, InterceptPhase, InterceptResolution,
+    InterceptResolveError, InterceptRule, InterceptRuleAction, InterceptRuleError,
+    InterceptRuleScope, MAX_INTERCEPT_HISTORY, PendingIntercept, QuickExclusion,
+    STATIC_FILE_EXTENSIONS, STATIC_FILES_RULE_ID, decode_body_b64, default_intercept_rules,
+    encode_body_b64, path_extension, request_has_params, validate_intercept_rules,
 };
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
@@ -318,7 +318,7 @@ struct ProxyState {
     intercept: InterceptController,
     ws: WsInterceptController,
     vault_broker: Option<AgentVaultBroker>,
-    pipeline: ProxyPipelineControls,
+    pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     passthrough_out_of_scope: bool,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
 }
@@ -341,6 +341,15 @@ impl ProxyState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     }
+
+    fn pipeline_snapshot(&self) -> Arc<ProxyPipelineControls> {
+        Arc::clone(
+            &self
+                .pipeline
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 /// Running local proxy server handle with live rewrite/intercept controllers and graceful shutdown.
@@ -354,7 +363,7 @@ pub struct RunningProxy {
     pub intercept: InterceptController,
     /// WebSocket frame interception and rewrite rules.
     pub ws: WsInterceptController,
-    pub pipeline: ProxyPipelineControls,
+    pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -377,6 +386,15 @@ impl RunningProxy {
             .routing
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(routing);
+    }
+
+    /// Replace the runtime pipeline controls (hooks, session jar, identity, asset rules, pacer)
+    /// for new requests without restarting the listener.
+    pub fn update_pipeline(&self, pipeline: ProxyPipelineControls) {
+        *self
+            .pipeline
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
     pub fn shutdown(mut self) {
@@ -494,7 +512,7 @@ pub async fn start_proxy_with_options(
     let intercept = InterceptController::new(bus.clone());
     let ws = WsInterceptController::new(bus.clone());
     let _ = ws.set_rules(load_ws_rewrite_rules(&store));
-    let pipeline = options.pipeline;
+    let pipeline = Arc::new(RwLock::new(Arc::new(options.pipeline)));
     let policy = Arc::new(RwLock::new(Arc::new(policy)));
     let routing = Arc::new(RwLock::new(Arc::new(options.routing)));
 
@@ -510,7 +528,7 @@ pub async fn start_proxy_with_options(
         intercept: intercept.clone(),
         ws: ws.clone(),
         vault_broker: options.vault_broker,
-        pipeline: pipeline.clone(),
+        pipeline: Arc::clone(&pipeline),
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         routing: Arc::clone(&routing),
     });
@@ -774,6 +792,7 @@ async fn forward_http_exchange(
 
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
+    let pipeline = state.pipeline_snapshot();
     // A CONNECT already chose MITM for this host; only plain HTTP is routed here.
     if state.passthrough_out_of_scope && mitm_host.is_none() && !initial_policy.in_scope(&host_port)
     {
@@ -792,7 +811,7 @@ async fn forward_http_exchange(
         }
     }
 
-    if let Err(reason) = state.pipeline.check_asset_intercept(&host_port, None) {
+    if let Err(reason) = pipeline.check_asset_intercept(&host_port, None) {
         return denied_response(&reason);
     }
 
@@ -813,10 +832,7 @@ async fn forward_http_exchange(
         return error_response(StatusCode::BAD_GATEWAY, "no pinned target address");
     };
 
-    if let Err(reason) = state
-        .pipeline
-        .check_asset_intercept(&host_port, Some(target_addr.ip()))
-    {
+    if let Err(reason) = pipeline.check_asset_intercept(&host_port, Some(target_addr.ip())) {
         return denied_response(&reason);
     }
 
@@ -839,11 +855,11 @@ async fn forward_http_exchange(
         .await;
     }
 
-    let _lease_guard = match state.pipeline.acquire_lease(&host_port, "proxy") {
+    let _lease_guard = match pipeline.acquire_lease(&host_port, "proxy") {
         Ok(guard) => guard,
         Err(reason) => return error_response(StatusCode::LOCKED, &reason),
     };
-    state.pipeline.pace_egress(&host_port).await;
+    pipeline.pace_egress(&host_port).await;
 
     let mut req_headers = capture_headers(req.headers());
     let from_crawler = req_headers
@@ -893,7 +909,7 @@ async fn forward_http_exchange(
         headers: req_headers,
         body: req_bytes,
     };
-    if let Err(err) = state.pipeline.prepare_outgoing_request(
+    if let Err(err) = pipeline.prepare_outgoing_request(
         &format!("{scheme_str}://{host_port}{path_and_query}"),
         &mut hook_req,
     ) {
@@ -955,6 +971,7 @@ async fn forward_http_exchange(
                     request_intercepted: false,
                     intercept_response: false,
                     http_version: client_http_version,
+                    request: None,
                 },
                 None,
                 &req_headers,
@@ -1082,7 +1099,7 @@ async fn forward_http_exchange(
     let upstream_proxy = if routed_proxy.is_some() {
         None
     } else {
-        match state.pipeline.select_upstream_proxy() {
+        match pipeline.select_upstream_proxy() {
             Ok(selected) => selected,
             Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
         }
@@ -1119,8 +1136,7 @@ async fn forward_http_exchange(
                 ),
             );
         }
-        let pinned_proxy_addr = match state
-            .pipeline
+        let pinned_proxy_addr = match pipeline
             .resolve_and_pin_upstream_proxy(&state.resolver, &policy, proxy_entry)
             .await
         {
@@ -1130,7 +1146,7 @@ async fn forward_http_exchange(
         let stream = match TcpStream::connect(pinned_proxy_addr).await {
             Ok(s) => s,
             Err(err) => {
-                if let Some(ref sel) = state.pipeline.upstream_proxies {
+                if let Some(ref sel) = pipeline.upstream_proxies {
                     sel.mark_healthy(proxy_entry.id(), false);
                 }
                 return error_response(
@@ -1261,8 +1277,8 @@ async fn forward_http_exchange(
     let mut resp_bytes = if egress::is_sse_response(&resp_headers) {
         match egress::read_sse_body_bounded(
             resp_body,
-            state.pipeline.sse_capture_max_bytes,
-            state.pipeline.sse_capture_duration,
+            pipeline.sse_capture_max_bytes,
+            pipeline.sse_capture_duration,
         )
         .await
         {
@@ -1308,7 +1324,7 @@ async fn forward_http_exchange(
         out
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-    state.pipeline.record_egress_status(&host_port, status_code);
+    pipeline.record_egress_status(&host_port, status_code);
 
     // Unpack a compressed body the operator will read (response breakpoint) or a body rule will
     // edit, so hold, rules, recording and client all see the same plain bytes.
@@ -1322,6 +1338,10 @@ async fn forward_http_exchange(
         request_intercepted,
         intercept_response,
         http_version,
+        request: Some(ExchangeRequest {
+            headers: &req_headers,
+            body: &req_bytes,
+        }),
     };
     if resp_headers.contains("content-encoding")
         && ((!from_crawler
@@ -1362,10 +1382,7 @@ async fn forward_http_exchange(
         headers: resp_headers,
         body: resp_bytes,
     };
-    if let Err(err) = state
-        .pipeline
-        .process_incoming_response(&host, &mut hook_resp, ts_ms)
-    {
+    if let Err(err) = pipeline.process_incoming_response(&host, &mut hook_resp, ts_ms) {
         return error_response(
             StatusCode::BAD_GATEWAY,
             &format!("response hook error: {err}"),
@@ -1526,7 +1543,7 @@ async fn forward_http_exchange(
     }
 
     // 6. Record live exchange into attached SuiteLogger (Proxy) and SiteMapTree
-    if record_this && (state.pipeline.suite_logger.is_some() || state.pipeline.site_map.is_some()) {
+    if record_this && (pipeline.suite_logger.is_some() || pipeline.site_map.is_some()) {
         let exchange = HttpExchange {
             id: recorded_traffic_id.map(|id| id.to_string()),
             timestamp_ms: ts_ms,
@@ -1542,9 +1559,7 @@ async fn forward_http_exchange(
             response_body: resp_bytes_obj.to_vec(),
             duration_ms,
         };
-        state
-            .pipeline
-            .record_suite_exchange(ToolSource::Proxy, &exchange, &policy, None);
+        pipeline.record_suite_exchange(ToolSource::Proxy, &exchange, &policy, None);
     }
 
     if let Some(reason) = dropped_reason {
@@ -1836,6 +1851,7 @@ impl Refusal {
 /// Pass-through hosts and out-of-scope targets (with passthrough on) are tunneled; other targets
 /// must be allowed by scope and asset-intercept rules and are decrypted with a CA-signed leaf.
 async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<TlsPlan, Refusal> {
+    let pipeline = state.pipeline_snapshot();
     let host_port = format!("{host}:{port}");
     let policy = state.scope_snapshot();
     let tls_passthrough = state.routing_snapshot().is_tls_passthrough(host, port)
@@ -1855,8 +1871,7 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
             return Err(Refusal::Denied(reason));
         }
     }
-    state
-        .pipeline
+    pipeline
         .check_asset_intercept(&host_port, None)
         .map_err(Refusal::Denied)?;
     state
@@ -1908,13 +1923,13 @@ async fn connect_passthrough(
     port: u16,
     host_port: &str,
 ) -> Result<TcpStream, Refusal> {
+    let pipeline = state.pipeline_snapshot();
     if policy.denies(host_port) {
         return Err(Refusal::Denied(format!(
             "target '{host_port}' matches workspace denylist"
         )));
     }
-    state
-        .pipeline
+    pipeline
         .check_asset_intercept(host_port, None)
         .map_err(Refusal::Denied)?;
     if let Some(proxy) = state.routing_snapshot().upstream_for(host, port) {
@@ -1925,8 +1940,7 @@ async fn connect_passthrough(
             )
         });
     }
-    if state
-        .pipeline
+    if pipeline
         .upstream_proxies
         .as_ref()
         .is_some_and(|pool| !pool.is_empty())
@@ -1945,8 +1959,7 @@ async fn connect_passthrough(
         })?
         .collect();
     for addr in &addrs {
-        state
-            .pipeline
+        pipeline
             .check_asset_intercept(host_port, Some(addr.ip()))
             .map_err(Refusal::Denied)?;
     }

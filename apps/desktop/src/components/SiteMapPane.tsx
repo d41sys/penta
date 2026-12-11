@@ -1,6 +1,7 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import {
   buildSiteMap,
   getScopeCaptureStatus,
@@ -28,6 +29,19 @@ import {
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
 import { RuneBadge, RuneSwitch } from "./RunePrimitives";
+import {
+  Button,
+  Checkbox,
+  IconButton,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "./ui";
 
 /** Minimum gap between automatic reloads while traffic keeps arriving. */
 const AUTO_REFRESH_MS = 1500;
@@ -247,8 +261,8 @@ export function SiteMapPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group" style={{ flex: 1 }}>
-          <input
-            className="wb-input mono"
+          <TextInput
+            mono
             style={{ flex: 1, minWidth: 160 }}
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
@@ -263,24 +277,16 @@ export function SiteMapPane({
             ariaLabel="Hide out-of-scope items"
             onToggle={() => setHideOutOfScope((prev) => !prev)}
           />
-          <button
-            type="button"
-            className="wb-btn"
-            aria-pressed={showRules}
-            onClick={() => setShowRules((prev) => !prev)}
-          >
+          <Button aria-pressed={showRules} onClick={() => setShowRules((prev) => !prev)}>
             Scope rules ({rules.length})
-          </button>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          </Button>
+          <IconButton
             aria-label="Reload site map"
             title="Reload site map"
             disabled={loading}
             onClick={() => void load()}
-          >
-            <RefreshIcon size={14} />
-          </button>
+            icon={<RefreshIcon size={14} />}
+          />
         </div>
       </div>
 
@@ -331,50 +337,49 @@ export function SiteMapPane({
                 {selected.findings > 0 && (
                   <RuneBadge variant="danger">{selected.findings} issues</RuneBadge>
                 )}
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
+                <Button
+                  size="sm"
                   style={{ marginLeft: "auto" }}
                   onClick={() => onOpenHistory(historyQueryForNode(selected))}
                 >
                   Open in History
-                </button>
+                </Button>
               </div>
-              <table className="wb-table" aria-label="Requests for the selected node">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Method</th>
-                    <th>Path</th>
-                    <th>Status</th>
-                    <th>Tool</th>
-                    <th>Issues</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table aria-label="Requests for the selected node">
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>#</TableHeaderCell>
+                    <TableHeaderCell>Method</TableHeaderCell>
+                    <TableHeaderCell>Path</TableHeaderCell>
+                    <TableHeaderCell>Status</TableHeaderCell>
+                    <TableHeaderCell>Tool</TableHeaderCell>
+                    <TableHeaderCell>Issues</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {selectedRequests.map((row) => (
-                    <tr
+                    <TableRow
                       key={row.id}
                       tabIndex={0}
                       style={row.in_scope ? undefined : { opacity: 0.5 }}
                       {...bind(trafficMessage(row.id))}
                     >
-                      <td className="mono">{row.id}</td>
-                      <td className="mono">{row.method}</td>
-                      <td className="mono" style={{ overflowWrap: "anywhere" }}>
+                      <TableCell className="mono">{row.id}</TableCell>
+                      <TableCell className="mono">{row.method}</TableCell>
+                      <TableCell className="mono" style={{ overflowWrap: "anywhere" }}>
                         {row.path}
-                      </td>
-                      <td>
+                      </TableCell>
+                      <TableCell>
                         <RuneBadge variant={statusVariant(row.status_code)} mono>
                           {row.status_code || "—"}
                         </RuneBadge>
-                      </td>
-                      <td>{row.tool}</td>
-                      <td>{row.findings || ""}</td>
-                    </tr>
+                      </TableCell>
+                      <TableCell>{row.tool}</TableCell>
+                      <TableCell>{row.findings || ""}</TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </>
           ) : (
             <div className="wb-empty">
@@ -433,9 +438,7 @@ function SiteMapTreeRow({
       }}
       onContextMenu={onContextMenu}
     >
-      <button
-        type="button"
-        className="wb-term-icon-btn"
+      <IconButton
         aria-label={expanded ? "Collapse" : "Expand"}
         style={{ visibility: hasChildren ? "visible" : "hidden" }}
         tabIndex={-1}
@@ -443,13 +446,14 @@ function SiteMapTreeRow({
           event.stopPropagation();
           onToggle();
         }}
-      >
-        <AltArrowDownIcon
-          size={12}
-          style={{ transform: expanded ? undefined : "rotate(-90deg)" }}
-          aria-hidden="true"
-        />
-      </button>
+        icon={
+          <AltArrowDownIcon
+            size={12}
+            style={{ transform: expanded ? undefined : "rotate(-90deg)" }}
+            aria-hidden="true"
+          />
+        }
+      />
       {depth === 0 && (
         <span
           role="img"
@@ -510,76 +514,72 @@ function ScopeRulesEditor({
         matches no denied host and no exclude rule. Host is exact (<code>*.</code> for subdomains)
         or a regex; path is a regex matched from the start of the path.
       </p>
-      <table className="wb-table" aria-label="Scope rules">
-        <thead>
-          <tr>
-            <th>On</th>
-            <th>Rule</th>
-            <th>Protocol</th>
-            <th>Host</th>
-            <th>Regex</th>
-            <th>Port</th>
-            <th>Path prefix (regex)</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
+      <Table aria-label="Scope rules">
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>On</TableHeaderCell>
+            <TableHeaderCell>Rule</TableHeaderCell>
+            <TableHeaderCell>Protocol</TableHeaderCell>
+            <TableHeaderCell>Host</TableHeaderCell>
+            <TableHeaderCell>Regex</TableHeaderCell>
+            <TableHeaderCell>Port</TableHeaderCell>
+            <TableHeaderCell>Path prefix (regex)</TableHeaderCell>
+            <TableHeaderCell />
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {draft.map((rule, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: rules are positional and editable.
-            <tr key={index}>
-              <td>
-                <input
-                  type="checkbox"
+            <TableRow key={index}>
+              <TableCell>
+                <Checkbox
                   aria-label="Rule enabled"
                   checked={rule.enabled}
-                  onChange={(e) => update(index, { enabled: e.target.checked })}
+                  onChange={(enabled) => update(index, { enabled })}
                 />
-              </td>
-              <td>
-                <select
-                  className="wb-select"
-                  aria-label="Rule kind"
+              </TableCell>
+              <TableCell>
+                <Select<ScopeRuleKind>
+                  label="Rule kind"
                   value={rule.kind}
-                  onChange={(e) => update(index, { kind: e.target.value as ScopeRuleKind })}
-                >
-                  <option value="include">Include</option>
-                  <option value="exclude">Exclude</option>
-                </select>
-              </td>
-              <td>
-                <select
-                  className="wb-select"
-                  aria-label="Protocol"
+                  options={[
+                    { value: "include", label: "Include" },
+                    { value: "exclude", label: "Exclude" },
+                  ]}
+                  onChange={(kind) => update(index, { kind })}
+                />
+              </TableCell>
+              <TableCell>
+                <Select<ScopeRuleSpec["protocol"]>
+                  label="Protocol"
                   value={rule.protocol}
-                  onChange={(e) =>
-                    update(index, { protocol: e.target.value as ScopeRuleSpec["protocol"] })
-                  }
-                >
-                  <option value="any">Any</option>
-                  <option value="http">HTTP</option>
-                  <option value="https">HTTPS</option>
-                </select>
-              </td>
-              <td>
-                <input
-                  className="wb-input mono"
+                  options={[
+                    { value: "any", label: "Any" },
+                    { value: "http", label: "HTTP" },
+                    { value: "https", label: "HTTPS" },
+                  ]}
+                  onChange={(protocol) => update(index, { protocol })}
+                />
+              </TableCell>
+              <TableCell>
+                <TextInput
+                  mono
                   aria-label="Host"
                   value={rule.host}
                   placeholder="shop.test"
                   onChange={(e) => update(index, { host: e.target.value })}
                 />
-              </td>
-              <td>
-                <input
-                  type="checkbox"
+              </TableCell>
+              <TableCell>
+                <Checkbox
                   aria-label="Host is a regex"
                   checked={rule.host_regex}
-                  onChange={(e) => update(index, { host_regex: e.target.checked })}
+                  onChange={(host_regex) => update(index, { host_regex })}
                 />
-              </td>
-              <td>
-                <input
-                  className="wb-input mono"
+              </TableCell>
+              <TableCell>
+                <TextInput
+                  mono
                   aria-label="Port"
                   style={{ width: 72 }}
                   inputMode="numeric"
@@ -590,59 +590,49 @@ function ScopeRulesEditor({
                     update(index, { port: Number.isFinite(port) ? port : null });
                   }}
                 />
-              </td>
-              <td>
-                <input
-                  className="wb-input mono"
+              </TableCell>
+              <TableCell>
+                <TextInput
+                  mono
                   aria-label="Path prefix regex"
                   value={rule.path}
                   placeholder="any path"
                   onChange={(e) => update(index, { path: e.target.value })}
                 />
-              </td>
-              <td style={{ whiteSpace: "nowrap" }}>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
+              </TableCell>
+              <TableCell style={{ whiteSpace: "nowrap" }}>
+                <Button
+                  size="sm"
                   aria-label="Move rule up"
                   disabled={index === 0}
                   onClick={() => move(index, -1)}
                 >
                   ↑
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
+                </Button>
+                <Button
+                  size="sm"
                   aria-label="Move rule down"
                   disabled={index === draft.length - 1}
                   onClick={() => move(index, 1)}
                 >
                   ↓
-                </button>
-                <button
-                  type="button"
-                  className="wb-term-icon-btn"
+                </Button>
+                <IconButton
                   aria-label="Delete rule"
                   onClick={() => setDraft((prev) => prev.filter((_, i) => i !== index))}
-                >
-                  <TrashBinMinimalisticIcon size={13} />
-                </button>
-              </td>
-            </tr>
+                  icon={<TrashBinMinimalisticIcon size={13} />}
+                />
+              </TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
       <div className="pro-row-footer">
-        <button
-          type="button"
-          className="wb-btn"
-          onClick={() => setDraft((prev) => [...prev, EMPTY_RULE])}
-        >
+        <Button onClick={() => setDraft((prev) => [...prev, EMPTY_RULE])}>
           <AddIcon size={13} /> Add rule
-        </button>
-        <button
-          type="button"
-          className="wb-btn wb-btn-primary"
+        </Button>
+        <Button
+          variant="primary"
           disabled={saving}
           onClick={() => {
             setSaving(true);
@@ -650,7 +640,7 @@ function ScopeRulesEditor({
           }}
         >
           Save rules
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -659,11 +649,10 @@ function ScopeRulesEditor({
 /** Settings row for the out-of-scope recording choice. */
 export function OutOfScopeRecordingSetting() {
   const [record, setRecord] = useState<boolean | null>(null);
-  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     void getScopeCaptureStatus()
       .then((status) => setRecord(status?.record_out_of_scope ?? null))
-      .catch((err: unknown) => setError(String(err)));
+      .catch((err: unknown) => notify(String(err), "error"));
   }, []);
   return (
     <div className="pro-row">
@@ -671,8 +660,7 @@ export function OutOfScopeRecordingSetting() {
         <span className="pro-row-label">Record out-of-scope traffic</span>
         <span className="pro-row-hint">
           Off: once scope is set, the proxy passes out-of-scope traffic through without recording
-          it. On: History records everything; scope still decides what automated tools may touch.{" "}
-          {error && <span role="alert">{error}</span>}
+          it. On: History records everything; scope still decides what automated tools may touch.
         </span>
       </div>
       <RuneSwitch
@@ -682,7 +670,7 @@ export function OutOfScopeRecordingSetting() {
           const next = record !== true;
           void setRecordOutOfScope(next)
             .then(() => setRecord(next))
-            .catch((err: unknown) => setError(String(err)));
+            .catch((err: unknown) => notify(String(err), "error"));
         }}
       />
     </div>
@@ -727,12 +715,10 @@ export function OutOfScopeCapturePrompt({
         </p>
       </div>
       <div className="rune-dialog-footer">
-        <button type="button" className="wb-btn" onClick={() => answer(true)}>
-          Keep recording
-        </button>
-        <button type="button" className="wb-btn wb-btn-primary" onClick={() => answer(false)}>
+        <Button onClick={() => answer(true)}>Keep recording</Button>
+        <Button variant="primary" onClick={() => answer(false)}>
           Stop recording
-        </button>
+        </Button>
       </div>
     </dialog>
   );

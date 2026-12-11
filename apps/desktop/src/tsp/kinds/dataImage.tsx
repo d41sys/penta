@@ -17,6 +17,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { Pressable, TextInput } from "../../components/ui";
 import type { TspMenuEntry } from "../protocol";
 import { type SurfaceContextValue, useBlob, useSurface } from "../view/context";
 import { Children, cssExtent, cx, emitAction, type KindViewProps, num, str } from "../view/node";
@@ -118,35 +119,27 @@ function ZoomViewer({
             {index + 1} / {images.length}
           </span>
         )}
-        <button
-          type="button"
-          className="sf-img-tool"
-          aria-label="Close"
-          title="Close (esc)"
-          onClick={onClose}
-        >
+        <Pressable className="sf-img-tool" aria-label="Close" title="Close (esc)" onClick={onClose}>
           <IconGlyph name="x" />
-        </button>
+        </Pressable>
       </div>
       <img className="sf-img-viewer-pic" src={image.url} alt={image.title} />
       {images.length > 1 && (
         <>
-          <button
-            type="button"
+          <Pressable
             className="sf-img-viewer-step prev"
             aria-label="Previous image"
             onClick={() => step(-1)}
           >
             <IconGlyph name="chev-r" />
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className="sf-img-viewer-step next"
             aria-label="Next image"
             onClick={() => step(1)}
           >
             <IconGlyph name="chev-r" />
-          </button>
+          </Pressable>
         </>
       )}
     </div>
@@ -471,9 +464,8 @@ function Annotator({
     >
       <div className="sf-img-ann-bar" role="toolbar" aria-label="Annotation tools">
         {TOOLS.map((entry) => (
-          <button
+          <Pressable
             key={entry.tool}
-            type="button"
             className={cx("sf-img-tool", tool === entry.tool && "on")}
             aria-pressed={tool === entry.tool}
             aria-label={entry.label}
@@ -481,13 +473,12 @@ function Annotator({
             onClick={() => setTool(entry.tool)}
           >
             <IconGlyph name={entry.icon} />
-          </button>
+          </Pressable>
         ))}
         <span className="sf-img-ann-sep" />
         {COLORS.map((swatch) => (
-          <button
+          <Pressable
             key={swatch}
-            type="button"
             className={cx("sf-img-swatch", color === swatch && "on")}
             style={{ "--sw": swatch } as CSSProperties}
             aria-label={`Colour ${swatch}`}
@@ -496,8 +487,7 @@ function Annotator({
           />
         ))}
         <span className="sf-img-ann-sep" />
-        <button
-          type="button"
+        <Pressable
           className="sf-img-tool"
           aria-label="Undo"
           title="Undo (⌘Z)"
@@ -505,14 +495,14 @@ function Annotator({
           onClick={undo}
         >
           <IconGlyph name="undo" />
-        </button>
+        </Pressable>
         <span className="sf-img-ann-grow" />
-        <button type="button" className="sf-img-btn" onClick={onClose}>
+        <Pressable className="sf-img-btn" onClick={onClose}>
           Cancel <KeyCaps keys={["esc"]} />
-        </button>
-        <button type="button" className="sf-img-btn primary" disabled={!image} onClick={done}>
+        </Pressable>
+        <Pressable className="sf-img-btn primary" disabled={!image} onClick={done}>
           Done <KeyCaps keys={["cmd", "enter"]} />
-        </button>
+        </Pressable>
       </div>
       <div className="sf-img-ann-stage">
         <div className="sf-img-ann-pic">
@@ -525,7 +515,8 @@ function Annotator({
             onPointerCancel={onPointerUp}
           />
           {typing && (
-            <input
+            <TextInput
+              bare
               className="sf-img-ann-text"
               style={{ left: typing.left, top: typing.top, color }}
               ref={(input) => input?.focus()}

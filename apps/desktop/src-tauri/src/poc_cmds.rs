@@ -109,7 +109,7 @@ pub(crate) async fn open_poc_in_testing_browser(
     html: String,
 ) -> Result<String, String> {
     let url = host_poc_page(html).await?;
-    crate::open_testing_browser(state, Some(url.clone())).await?;
+    crate::testing_browser::open_testing_browser(state, Some(url.clone())).await?;
     Ok(url)
 }
 

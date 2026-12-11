@@ -32,6 +32,8 @@ pub enum LuauError {
     Runtime(#[from] mlua::Error),
     #[error("Luau script exceeded execution budget")]
     BudgetExceeded,
+    #[error("Luau script does not define function `{0}`")]
+    MissingFunction(String),
 }
 
 fn map_luau_err(err: mlua::Error) -> LuauError {
@@ -359,6 +361,22 @@ pub fn run_sandboxed_parser(script: &str, raw_input: &str) -> Result<JsonValue, 
     validate_lua_value_bounds(&result, 0, &mut nodes)?;
     let json: JsonValue = lua.from_value(result)?;
     Ok(json)
+}
+
+/// Compile an HTTP rewrite hook and require each of `fn_names` (`on_request`, `on_response`)
+/// to be a function, without running any of them against traffic.
+pub fn validate_luau_http_hook(script: &str, fn_names: &[&str]) -> Result<(), LuauError> {
+    let lua = new_sandboxed_lua()?;
+    lua.load(script)
+        .set_name("rewrite_hook.luau")
+        .exec()
+        .map_err(map_luau_err)?;
+    for name in fn_names {
+        if !matches!(lua.globals().get::<LuaValue>(*name)?, LuaValue::Function(_)) {
+            return Err(LuauError::MissingFunction((*name).to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Execute a sandboxed Luau HTTP rewrite hook (`on_request(msg)` or `on_response(msg)`).

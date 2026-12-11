@@ -26,6 +26,7 @@ import { nodeText, plainText, Spans } from "../view/spans";
 import { fitStatus, placeAnchored, type StatusItem } from "./chromeMath";
 import { IconGlyph, iconGlyph } from "./icons";
 import "../styles/chrome.css";
+import { Pressable } from "../../components/ui";
 
 // --- status / seg ---
 
@@ -556,9 +557,9 @@ function ToastNotice(): ReactNode {
       <span>{toast.text}</span>
       {toast.sub ? <span className="toast-sub">{toast.sub}</span> : null}
       {toast.action ? (
-        <button type="button" className="toast-act" onClick={toast.pick}>
+        <Pressable className="toast-act" onClick={toast.pick}>
           {toast.label}
-        </button>
+        </Pressable>
       ) : null}
     </div>,
     document.body,

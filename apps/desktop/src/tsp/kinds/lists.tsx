@@ -22,6 +22,7 @@ import { Marked } from "./marked";
 import { MenuView } from "./menu";
 import { PickerView } from "./picker";
 import "../styles/lists.css";
+import { Pressable } from "../../components/ui";
 
 /** Past this many `item` children a list virtualizes its rows. */
 const VIRTUAL_MIN = 200;
@@ -116,8 +117,7 @@ function ItemView({ node, root }: KindViewProps): ReactNode {
   const handlers = rowHandlers(emit, inList?.id ?? node.id, node.id, disabled);
   const option = inList ? { role: "option", "aria-selected": selected } : {};
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       {...root}
       {...option}
@@ -127,7 +127,7 @@ function ItemView({ node, root }: KindViewProps): ReactNode {
       onDoubleClick={root.onDoubleClick ?? handlers.onDoubleClick}
     >
       <ItemParts p={node.p} filter={inList?.filter ?? ""} />
-    </button>
+    </Pressable>
   );
 }
 
@@ -140,8 +140,7 @@ function VirtualRow({ id, list, top }: { id: string; list: ListState; top: numbe
   const selected = list.selected === id;
   const tone = str(node.p.tone);
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className={cx("sf sf-item", selected && "sel", disabled && "off")}
       role="option"
@@ -153,7 +152,7 @@ function VirtualRow({ id, list, top }: { id: string; list: ListState; top: numbe
       {...rowHandlers(emit, list.id, id, disabled)}
     >
       <ItemParts p={node.p} filter={list.filter} />
-    </button>
+    </Pressable>
   );
 }
 
@@ -316,9 +315,8 @@ function TabsView({ node, root }: KindViewProps): ReactNode {
       {items.map((item) => {
         const on = item.id === active;
         return (
-          <button
+          <Pressable
             key={item.id}
-            type="button"
             tabIndex={-1}
             className={cx("sf-tab", on && "on")}
             role="tab"
@@ -330,7 +328,7 @@ function TabsView({ node, root }: KindViewProps): ReactNode {
             }}
           >
             <Spans text={item.label} />
-          </button>
+          </Pressable>
         );
       })}
     </div>

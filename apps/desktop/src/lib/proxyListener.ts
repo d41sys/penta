@@ -27,8 +27,6 @@ export interface ListenerSettingsView {
   settings: ListenerSettings;
   /** Rule ids that already have a saved password. */
   passwords_set: string[];
-  running_addr: string | null;
-  restart_required: boolean;
 }
 
 export interface ProxyCaInfo {
@@ -143,6 +141,33 @@ export function formatProxyEndpoint(rule: Pick<UpstreamRuleSetting, "proxy_host"
 export function isLoopbackBind(address: string): boolean {
   const value = address.trim().toLowerCase();
   return value === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+}
+
+/**
+ * The address clients use for a listener bound to `bind`:`port`, as the backend reports a running
+ * proxy (`client_proxy_addr`): an unspecified bind becomes loopback, IPv6 goes in brackets.
+ */
+function clientAddr(bind: string, port: number): string {
+  const value = bind.trim();
+  const host = value === "0.0.0.0" ? "127.0.0.1" : value === "::" ? "::1" : value;
+  return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+/**
+ * Status line for the listener: `runningAddr` is the live proxy address the app header shows
+ * (null when stopped); a running proxy on another address than the saved one needs a restart.
+ */
+export function listenerStatus(
+  saved: Pick<ListenerSettings, "bind_address" | "port"> | null,
+  runningAddr: string | null,
+): { running: boolean; restartRequired: boolean } {
+  return {
+    running: runningAddr !== null,
+    restartRequired:
+      runningAddr !== null &&
+      saved !== null &&
+      clientAddr(saved.bind_address, saved.port) !== runningAddr,
+  };
 }
 
 /** Move the rule at `index` by `delta` positions; out-of-range moves return the same list. */

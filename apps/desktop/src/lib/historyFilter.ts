@@ -148,6 +148,8 @@ export interface TrafficQueryRow {
   has_params: boolean;
   color: string;
   note: string;
+  bookmarked: boolean;
+  tags: string[];
 }
 
 export interface TrafficQueryResult {
@@ -267,21 +269,21 @@ export interface HistoryColumn {
 export const HISTORY_COLUMNS: readonly HistoryColumn[] = [
   { id: "id", label: "#", width: "56px" },
   { id: "tool", label: "Tool", width: "76px" },
-  { id: "host", label: "Host", width: "minmax(0, 1fr)" },
+  { id: "host", label: "Host", width: "minmax(120px, 1fr)" },
   { id: "method", label: "Method", width: "64px" },
-  { id: "url", label: "URL", width: "minmax(0, 2.5fr)" },
+  { id: "url", label: "URL", width: "minmax(220px, 2.5fr)" },
   { id: "params", label: "Params", width: "52px" },
   { id: "status", label: "Status", width: "56px" },
   { id: "length", label: "Length", width: "64px" },
   { id: "mime", label: "MIME", width: "60px" },
   { id: "extension", label: "Ext", width: "48px" },
-  { id: "title", label: "Title", width: "minmax(0, 1fr)" },
+  { id: "title", label: "Title", width: "minmax(96px, 1fr)" },
   { id: "tls", label: "TLS", width: "40px" },
   { id: "version", label: "Version", width: "68px" },
   { id: "time", label: "Time", width: "84px" },
   { id: "duration", label: "Duration", width: "72px" },
   { id: "color", label: "Color", width: "52px" },
-  { id: "note", label: "Note", width: "minmax(0, 1fr)" },
+  { id: "note", label: "Note", width: "minmax(96px, 1fr)" },
 ];
 
 export const DEFAULT_HISTORY_COLUMNS: readonly SortColumn[] = [
@@ -296,7 +298,7 @@ export const DEFAULT_HISTORY_COLUMNS: readonly SortColumn[] = [
   "title",
   "tool",
   "duration",
-  "color",
+  "note",
 ];
 
 /** Keep known, unique column ids in catalog order; fall back to the defaults when empty. */
@@ -321,6 +323,7 @@ export const DEFAULT_LOGGER_COLUMNS: readonly SortColumn[] = [
   "mime",
   "time",
   "duration",
+  "note",
 ];
 
 // ---- Saved presets (localStorage, per workspace) --------------------------------------

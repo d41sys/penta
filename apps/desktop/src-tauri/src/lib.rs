@@ -13,11 +13,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
-    BreakerStatus, CredentialVault, KnowledgeEntry, LlmPool, LlmPoolEntry, LlmProviderKind,
-    MentorCard, MentorLens, ModelProfile, PlaybookSkill, ScanFormat, ScanIngestionReport,
-    SideQuestionResponse, answer_side_question, compute_finding_fingerprint, ingest_scan_output,
-    list_playbook_skills, run_autonomous_loop, run_two_phase_assessment, save_playbook_skill,
-    search_knowledge,
+    BreakerStatus, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, CredentialVault, KnowledgeEntry,
+    LlmPool, LlmPoolEntry, LlmProviderKind, MentorCard, MentorLens, ModelProfile, PlaybookSkill,
+    ScanFormat, ScanIngestionReport, SideQuestionExchange, SideQuestionResponse,
+    answer_side_question, compute_finding_fingerprint, ingest_scan_output, list_playbook_skills,
+    run_autonomous_loop, run_two_phase_assessment, save_playbook_skill, search_knowledge,
 };
 use penta_core::{
     Actor, AlertChannelConfig, AlertDeliveryRecord, AlertSnapshot, ApprovalRuleRecord,
@@ -27,9 +27,9 @@ use penta_core::{
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
     HoneytokenRow, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
     PassiveAlertRecord, RsiLessonRecord, SearchableAsset, SessionCookieRecord, SiteMapHost,
-    SseEventRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit,
-    WebSocketFrameRecord, WorkspaceEvent, WorkspaceLayout, WorkspaceStore, build_site_map,
-    enrich_findings, export_executive_report_html, export_findings_csv, export_findings_json,
+    SseEventRecord, TaskGoalRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord,
+    WorkspaceEvent, WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings,
+    export_executive_report_html, export_findings_csv, export_findings_json,
     export_findings_markdown, export_findings_sarif, export_traffic_har, export_workspace_archive,
     filter_assets_dsl, load_manifest, render_alert_payload, restore_workspace_archive,
 };
@@ -41,10 +41,9 @@ use penta_plugins::{
     run_tier0_http_probe,
 };
 use penta_policy::{
-    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
-    EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
-    ScopePolicy, ScopeRule, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
-    parse_shell_commands, run_sandboxed_command, score_command_risk, validate_always_allow_prefix,
+    ActionRisk, AssessmentIdentity, EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec,
+    PolicyDecision, SandboxProfile, ScopePolicy, ScopeRule, WorkspaceRoot, parse_shell_commands,
+    run_sandboxed_command, validate_always_allow_prefix,
 };
 use penta_proxy::{
     ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
@@ -64,8 +63,11 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
+mod acp_cmds;
 mod agent_cmds;
+mod agent_settings;
 mod analysis_cmds;
+mod approval_gate;
 mod authz_cmds;
 mod collaborator_cmds;
 mod extensibility_cmds;
@@ -77,11 +79,13 @@ mod jwt_cmds;
 mod organizer_cmds;
 mod poc_cmds;
 mod proxy_cmds;
+mod proxy_pipeline;
 mod repeater_cmds;
 mod rest_api;
 mod rewrite_cmds;
 mod scan_cmds;
 mod target_cmds;
+mod testing_browser;
 mod workspace_catalog;
 mod ws_cmds;
 
@@ -323,6 +327,20 @@ struct ValidatedCustomTool {
     template: CustomToolTemplate,
     dry_run: CustomToolDryRunResult,
     command_argv: Option<(String, Vec<String>)>,
+    /// Saved approval rules and the shell policy; `RequireApproval` runs only once approved.
+    decision: PolicyDecision,
+    /// What the rules matched and the command audit records.
+    policy_subject: String,
+}
+
+/// The stricter of two decisions: Deny, then RequireApproval, then Allow.
+fn stricter(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
+    match (&a, &b) {
+        (PolicyDecision::Deny { .. }, _) => a,
+        (_, PolicyDecision::Deny { .. }) => b,
+        (PolicyDecision::RequireApproval { .. }, _) => a,
+        _ => b,
+    }
 }
 
 fn validate_custom_tool_name(tool_name: &str) -> Result<(), String> {
@@ -724,25 +742,12 @@ fn validate_custom_tool_execution(
 
     let params = validate_custom_tool_arguments(&record.schema_json, arguments)?;
 
-    let command_argv = if record.kind.eq_ignore_ascii_case("command") {
+    let (command_argv, policy_subject) = if record.kind.eq_ignore_ascii_case("command") {
         let (program, args, rendered_for_policy) =
             render_validated_custom_command(tool_name, &template.target, &params)?;
-        match evaluate_shell_command(&rendered_for_policy) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::RequireApproval { reason } => {
-                return Err(format!(
-                    "custom tool '{tool_name}' blocked by policy (ask): {reason}"
-                ));
-            }
-            PolicyDecision::Deny { reason } => {
-                return Err(format!(
-                    "custom tool '{tool_name}' blocked by policy (deny): {reason}"
-                ));
-            }
-        }
-        Some((program, args))
+        (Some((program, args)), rendered_for_policy)
     } else if record.kind.eq_ignore_ascii_case("http") {
-        None
+        (None, String::new())
     } else {
         return Err(format!(
             "unsupported custom tool kind '{}' for '{tool_name}'",
@@ -751,16 +756,33 @@ fn validate_custom_tool_execution(
     };
 
     let dry_run = dry_run_custom_tool(&record.kind, &template, &params, scope);
-    if dry_run.policy_decision != "allow" {
-        return Err(format!(
-            "custom tool '{tool_name}' blocked by policy ({}): {}",
-            dry_run.policy_decision, dry_run.policy_reason
-        ));
-    }
+    let dry_run_decision = match dry_run.policy_decision.as_str() {
+        "allow" => PolicyDecision::Allow,
+        // A command the shell policy asks about can run once the operator approves it.
+        "ask" if command_argv.is_some() => PolicyDecision::RequireApproval {
+            reason: dry_run.policy_reason.clone(),
+        },
+        _ => {
+            return Err(format!(
+                "custom tool '{tool_name}' blocked by policy ({}): {}",
+                dry_run.policy_decision, dry_run.policy_reason
+            ));
+        }
+    };
 
-    if record.kind.eq_ignore_ascii_case("http") {
+    let (decision, policy_subject) = if command_argv.is_some() {
+        let decision = approval_gate::decide_command(store, &policy_subject);
+        (decision, policy_subject)
+    } else {
         validate_outbound_endpoint_against_scope(&dry_run.rendered_target, scope, "custom tool")?;
-    }
+        let input = json!({ "url": dry_run.rendered_target, "arguments": arguments }).to_string();
+        let decision = approval_gate::decide_tool_call(store, &record.name, &input)
+            .unwrap_or(PolicyDecision::Allow);
+        (
+            decision,
+            approval_gate::tool_call_subject(&record.name, &input),
+        )
+    };
 
     Ok(ValidatedCustomTool {
         canonical_workspace,
@@ -768,14 +790,19 @@ fn validate_custom_tool_execution(
         template,
         dry_run,
         command_argv,
+        decision: stricter(dry_run_decision, decision),
+        policy_subject,
     })
 }
 
+/// Run a saved custom tool. A tool the approval rules ask about runs only with `approved`
+/// (the operator confirmed it); every run attempt lands in the command audit.
 async fn execute_custom_tool_in_workspace(
     ctx: &CustomToolExecContext<'_>,
     tool_name: &str,
     arguments: &Value,
     requested_workspace_path: Option<&str>,
+    approved: bool,
 ) -> Result<CustomToolExecutionResult, String> {
     let validated = validate_custom_tool_execution(
         ctx.workspace_dir,
@@ -785,6 +812,29 @@ async fn execute_custom_tool_in_workspace(
         arguments,
         requested_workspace_path,
     )?;
+    let decision = match validated.decision {
+        PolicyDecision::RequireApproval { .. } if approved => PolicyDecision::Allow,
+        other => other,
+    };
+    approval_gate::audit(
+        ctx.store,
+        validated.policy_subject.clone(),
+        Some(&decision),
+        "custom_tool",
+    );
+    match decision {
+        PolicyDecision::Allow => {}
+        PolicyDecision::RequireApproval { reason } => {
+            return Err(format!(
+                "custom tool '{tool_name}' needs your approval: {reason}"
+            ));
+        }
+        PolicyDecision::Deny { reason } => {
+            return Err(format!(
+                "custom tool '{tool_name}' blocked by policy (deny): {reason}"
+            ));
+        }
+    }
 
     if validated.record.kind.eq_ignore_ascii_case("http") {
         if let Ok((host, _)) = parse_http_endpoint_host_and_port(&validated.dry_run.rendered_target)
@@ -1627,18 +1677,36 @@ fn rebuild_scope_preserving_safety(
         .with_rules(current.rules().to_vec())
 }
 
-/// The lab session narrows scope to the lab host. Operator exclude rules still apply (they
-/// only narrow it further); include rules are dropped because they would widen it.
-fn scope_for_lab_session(current: &ScopePolicy, lab_scope_host: String) -> ScopePolicy {
-    let excludes = current
-        .rules()
+/// Starting the lab adds its host to the operator's scope; the hosts, deny list, rules and
+/// passive-only lock already there are kept, so the proxy keeps recording and intercepting the
+/// real target. The host of a lab this one replaces (`previous_lab_host`) is dropped.
+///
+/// Loopback dialling is switched on only when the lab is all there is in scope. An operator
+/// with hosts or include rules of their own keeps their setting: forcing it on would let the
+/// agent and scanners dial loopback through any of those hosts that resolves there.
+fn scope_for_lab_session(
+    current: &ScopePolicy,
+    lab_scope_host: String,
+    previous_lab_host: Option<&str>,
+) -> ScopePolicy {
+    let mut allow: Vec<String> = current
+        .allow_hosts()
         .iter()
-        .filter(|rule| rule.spec().kind == penta_policy::ScopeRuleKind::Exclude)
+        .filter(|host| Some(host.as_str()) != previous_lab_host && **host != lab_scope_host)
         .cloned()
         .collect();
-    ScopePolicy::new(vec![lab_scope_host], current.deny_hosts().to_vec(), true)
-        .with_passive_only_lock(current.passive_only_lock())
-        .with_rules(excludes)
+    let operator_scoped = !allow.is_empty()
+        || current
+            .rules()
+            .iter()
+            .any(|rule| rule.spec().kind == penta_policy::ScopeRuleKind::Include);
+    allow.push(lab_scope_host);
+    rebuild_scope_preserving_safety(
+        current,
+        allow,
+        current.deny_hosts().to_vec(),
+        current.allow_loopback_lab() || !operator_scoped,
+    )
 }
 
 #[derive(Debug)]
@@ -1684,6 +1752,8 @@ struct DesktopState {
     active_oast_dns: Mutex<Option<penta_proxy::oast_dns::RunningDnsCatcher>>,
     llm_breakers: BreakerRegistry,
     pacer: Mutex<EgressPacer>,
+    /// Session cookies the browser proxy injects: saved cookies plus `Set-Cookie` it observed.
+    session_jar: penta_proxy::SessionJarStore,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
     intruder_attacks: std::sync::Mutex<BTreeMap<u64, IntruderAttackEntry>>,
     next_attack_id: std::sync::atomic::AtomicU64,
@@ -1774,6 +1844,8 @@ pub struct LabLaunchResult {
 pub struct ProxyLaunchResult {
     pub listen_addr: String,
     pub ca_pem: String,
+    /// Settings that could not be applied; the proxy started without them.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2376,8 +2448,18 @@ async fn start_lab_session(
     let scope_host = lab.addr.to_string();
 
     {
+        // Scope stays locked across the swap, so two starts cannot leave both lab hosts in it.
         let mut scope_guard = state.scope.lock().await;
-        *scope_guard = scope_for_lab_session(&scope_guard, scope_host.clone());
+        let previous_lab = state.active_lab.lock().await.replace(lab);
+        let previous_lab_host = previous_lab.as_ref().map(|prev| prev.addr.to_string());
+        if let Some(prev) = previous_lab {
+            prev.shutdown();
+        }
+        *scope_guard = scope_for_lab_session(
+            &scope_guard,
+            scope_host.clone(),
+            previous_lab_host.as_deref(),
+        );
         if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
             proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
         }
@@ -2414,12 +2496,6 @@ async fn start_lab_session(
         });
     }
 
-    let mut guard = state.active_lab.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.shutdown();
-    }
-    *guard = Some(lab);
-
     state.bus.publish_with_payload(
         Actor::System,
         EventKind::AssetDiscovered,
@@ -2453,6 +2529,9 @@ async fn launch_proxy(
         ..ProxyConfig::default()
     };
     let mut guard = state.active_proxy.lock().await;
+    // Build the controls before stopping the running proxy, so a failure leaves it running.
+    let (pipeline, identity_error) =
+        proxy_pipeline::build_pipeline(&state.store, &state.session_jar)?;
     // Free the port before binding when restarting on the same address.
     if let Some(prev) = guard.take() {
         prev.shutdown();
@@ -2467,7 +2546,8 @@ async fn launch_proxy(
         ProxyStartOptions::default()
             .with_ca_dir(proxy_cmds::proxy_ca_dir(&state.workspace_dir))
             .with_passthrough_out_of_scope(true)
-            .with_routing(routing),
+            .with_routing(routing)
+            .with_pipeline(pipeline),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2476,6 +2556,7 @@ async fn launch_proxy(
     let res = ProxyLaunchResult {
         listen_addr: running.addr.to_string(),
         ca_pem: running.ca_pem.clone(),
+        warnings: identity_error.into_iter().collect(),
     };
     *guard = Some(running);
     Ok(res)
@@ -2487,13 +2568,6 @@ async fn start_proxy_session(
     listen_addr: Option<String>,
 ) -> Result<ProxyLaunchResult, String> {
     launch_proxy(&state, listen_addr.as_deref()).await
-}
-
-#[derive(Debug, Serialize)]
-pub struct TestingBrowserLaunch {
-    pub browser: String,
-    pub proxy_addr: String,
-    pub profile_dir: String,
 }
 
 /// Address and CA key of the recording proxy, started if it is not running.
@@ -2521,71 +2595,6 @@ pub(crate) fn proxy_browser_flags(proxy_addr: &str, ca_spki_sha256: &str) -> Vec
         format!("--proxy-bypass-list=<-loopback>;{}", poc_cmds::POC_HOST),
         format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
     ]
-}
-
-/// Flags that route an isolated profile through the proxy and trust only the Penta CA's key.
-fn testing_browser_args(
-    proxy_addr: &str,
-    ca_spki_sha256: &str,
-    profile_dir: &Path,
-    start_url: &str,
-) -> Vec<String> {
-    let mut args = vec![format!("--user-data-dir={}", profile_dir.display())];
-    args.extend(proxy_browser_flags(proxy_addr, ca_spki_sha256));
-    args.extend(
-        [
-            "--no-first-run",
-            "--no-default-browser-check",
-            // Without it Chrome shows "unsupported command-line flag ... stability and security
-            // will suffer" for the CA pin above; `--test-type` skips its startup warning bars.
-            "--test-type",
-            // Keep Chrome's own update/sync calls out of the history and the intercept queue.
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-sync",
-            start_url,
-        ]
-        .map(str::to_string),
-    );
-    args
-}
-
-#[tauri::command]
-async fn open_testing_browser(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    start_url: Option<String>,
-) -> Result<TestingBrowserLaunch, String> {
-    let browser = penta_proxy::browser::find_chromium().ok_or_else(|| {
-        "No Chrome, Chromium, Edge or Brave installation found. Install one, or point another browser at the proxy and import the CA certificate.".to_string()
-    })?;
-    let (proxy_addr, spki) = running_proxy(&state).await?;
-    let start_url = start_url
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-        .unwrap_or_else(|| "about:blank".to_string());
-    let profile_dir = state.workspace_dir.join("browser-profile");
-    std::fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
-    std::process::Command::new(&browser)
-        .args(testing_browser_args(
-            &proxy_addr,
-            &spki,
-            &profile_dir,
-            &start_url,
-        ))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", browser.display()))?;
-    state.bus.publish(
-        Actor::Operator,
-        EventKind::AssetUpdated,
-        format!("Opened testing browser through proxy {proxy_addr}"),
-    );
-    Ok(TestingBrowserLaunch {
-        browser: browser.display().to_string(),
-        proxy_addr,
-        profile_dir: profile_dir.display().to_string(),
-    })
 }
 
 #[tauri::command]
@@ -2828,7 +2837,7 @@ fn desktop_llm_pool(
         "ollama" => LlmProviderKind::Ollama,
         _ => LlmProviderKind::OpenAiCompatible,
     };
-    let mut pool_entries = vec![LlmPoolEntry {
+    let primary = LlmPoolEntry {
         id: "primary-desktop".to_string(),
         name: "Primary".to_string(),
         provider: kind,
@@ -2837,16 +2846,11 @@ fn desktop_llm_pool(
         api_key: api_key.filter(|k| !k.trim().is_empty()),
         enabled: true,
         priority: 0,
-    }];
-    if let Ok(Some(raw_pool)) = state.store.get_kv("llm_pool_profiles_json")
-        && let Ok(saved) = serde_json::from_str::<Vec<LlmPoolEntry>>(&raw_pool)
-    {
-        for mut entry in saved {
-            entry.priority = entry.priority.saturating_add(1);
-            pool_entries.push(entry);
-        }
-    }
-    LlmPool::new(pool_entries, state.llm_breakers.clone())
+    };
+    LlmPool::new(
+        agent_settings::llm_pool_entries(state, primary),
+        state.llm_breakers.clone(),
+    )
 }
 
 fn desktop_autonomous_config(state: &DesktopState, session_id: String) -> AutonomousConfig {
@@ -3371,57 +3375,7 @@ fn evaluate_terminal_command(
     state: tauri::State<'_, Arc<DesktopState>>,
     command: String,
 ) -> PolicyDecision {
-    let risk = score_command_risk(&command);
-    let base = evaluate_shell_command(&command);
-    let final_decision = if matches!(base, PolicyDecision::Deny { .. }) {
-        base
-    } else {
-        let persisted = state.store.list_approval_rules().unwrap_or_default();
-        let rules: Vec<ApprovalRule> = persisted
-            .into_iter()
-            .map(|r| ApprovalRule {
-                id: r.id,
-                name: r.name,
-                enabled: r.enabled,
-                match_kind: match r.match_kind.as_str() {
-                    "regex" => ApprovalMatchKind::Regex,
-                    "argv_prefix" => ApprovalMatchKind::ArgvPrefix,
-                    _ => ApprovalMatchKind::String,
-                },
-                pattern: r.pattern,
-                action: match r.action.as_str() {
-                    "allow" => ApprovalRuleAction::Allow,
-                    "deny" => ApprovalRuleAction::Deny,
-                    _ => ApprovalRuleAction::Ask,
-                },
-            })
-            .collect();
-        if let Some(m) = evaluate_approval_rules(&command, &rules) {
-            match m.action {
-                ApprovalRuleAction::Deny => PolicyDecision::Deny { reason: m.reason },
-                ApprovalRuleAction::Ask => PolicyDecision::RequireApproval { reason: m.reason },
-                ApprovalRuleAction::Allow => PolicyDecision::Allow,
-            }
-        } else {
-            base
-        }
-    };
-
-    let dec_label = match &final_decision {
-        PolicyDecision::Allow => "allow",
-        PolicyDecision::RequireApproval { .. } => "ask",
-        PolicyDecision::Deny { .. } => "deny",
-    };
-    let _ = state.store.record_command_audit(&CommandAuditRecord {
-        id: 0,
-        timestamp_ms: now_ms(),
-        command,
-        risk_score: risk.score,
-        risk_reasons: risk.reasons,
-        decision: dec_label.to_string(),
-        actor: "operator".to_string(),
-    });
-    final_decision
+    approval_gate::gate_command(&state.store, &command, "operator")
 }
 
 #[tauri::command]
@@ -3673,23 +3627,15 @@ fn upsert_approval_rule(
     pattern: String,
     action: String,
 ) -> Result<ApprovalRuleRecord, String> {
-    if action == "allow" && match_kind == "argv_prefix" {
-        validate_always_allow_prefix(&pattern).map_err(|e| e.to_string())?;
-    }
-    let rec = ApprovalRuleRecord {
+    approval_gate::save_rule(
+        &state.store,
         id,
         name,
         enabled,
-        match_kind,
+        &match_kind,
         pattern,
-        action,
-        created_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_approval_rule(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+        &action,
+    )
 }
 
 #[tauri::command]
@@ -3748,6 +3694,37 @@ fn list_coverage_entries(
         .map_err(|e| e.to_string())
 }
 
+/// The coverage row the operator submitted, refused when the surface is empty or the outcome is
+/// not one of the five ledger outcomes (ARTEX `coverage_ledger` CHECK); a typo would otherwise be
+/// stored and counted as `needs_followup` by the compliance matrix.
+fn coverage_entry_from_input(
+    id: String,
+    surface: String,
+    risk_area: String,
+    outcome: &str,
+    evidence: String,
+    reason: String,
+) -> Result<CoverageEntryRecord, String> {
+    let Some(outcome) = CoverageOutcome::parse(outcome) else {
+        return Err(format!(
+            "unknown coverage outcome '{outcome}': expected one of {}",
+            CANONICAL_COVERAGE_OUTCOMES.join(", ")
+        ));
+    };
+    if surface.trim().is_empty() {
+        return Err("coverage surface must not be empty".to_owned());
+    }
+    Ok(CoverageEntryRecord {
+        id,
+        surface,
+        risk_area,
+        outcome: outcome.as_str().to_owned(),
+        evidence,
+        reason,
+        updated_at_ms: now_ms(),
+    })
+}
+
 #[tauri::command]
 fn upsert_coverage_entry(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -3758,15 +3735,7 @@ fn upsert_coverage_entry(
     evidence: String,
     reason: String,
 ) -> Result<CoverageEntryRecord, String> {
-    let rec = CoverageEntryRecord {
-        id,
-        surface,
-        risk_area,
-        outcome,
-        evidence,
-        reason,
-        updated_at_ms: now_ms(),
-    };
+    let rec = coverage_entry_from_input(id, surface, risk_area, &outcome, evidence, reason)?;
     state
         .store
         .upsert_coverage_entry(&rec)
@@ -3903,16 +3872,25 @@ fn save_playbook_skill_cmd(
     save_playbook_skill(&state.workspace_dir, &id, &markdown)
 }
 
+/// A `/btw` question with the earlier answered exchanges it follows up on.
+#[derive(Debug, Deserialize)]
+struct SideQuestionAsk {
+    question: String,
+    #[serde(default)]
+    history: Vec<SideQuestionExchange>,
+}
+
 #[tauri::command]
 async fn ask_side_question_cmd(
     app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
-    question: String,
+    ask: SideQuestionAsk,
     provider: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<SideQuestionResponse, String> {
+    let SideQuestionAsk { question, history } = ask;
     let run_id = format!("side-question-{}", now_ms());
     let provider_label = provider.clone();
     let scope = state.scope.lock().await.clone();
@@ -3947,7 +3925,8 @@ async fn ask_side_question_cmd(
             provider: provider_label.clone(),
         },
     );
-    let response = answer_side_question(&question, &state.store, &scope, profile, api_key).await;
+    let response =
+        answer_side_question(&question, &history, &state.store, &scope, profile, api_key).await;
     emit_agent_stream(
         &app,
         &AgentStreamPayload {
@@ -3972,33 +3951,6 @@ async fn ask_side_question_cmd(
         emit_agent_stream(&app, &payload);
     }
     Ok(response)
-}
-
-#[tauri::command]
-fn list_llm_pool_profiles(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<LlmPoolEntry>, String> {
-    let raw = state
-        .store
-        .get_kv("llm_pool_profiles_json")
-        .map_err(|e| e.to_string())?;
-    match raw {
-        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
-        None => Ok(Vec::new()),
-    }
-}
-
-#[tauri::command]
-fn save_llm_pool_profiles(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    profiles: Vec<LlmPoolEntry>,
-) -> Result<Vec<LlmPoolEntry>, String> {
-    let json_str = serde_json::to_string(&profiles).map_err(|e| e.to_string())?;
-    state
-        .store
-        .set_kv("llm_pool_profiles_json", &json_str, now_ms())
-        .map_err(|e| e.to_string())?;
-    Ok(profiles)
 }
 
 #[tauri::command]
@@ -4254,6 +4206,7 @@ fn upsert_luau_hook_versioned(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
+    proxy_pipeline::validate_luau_hook(&phase, &script)?;
     let existing_version = store
         .list_luau_hooks()
         .map_err(|e| e.to_string())?
@@ -4275,7 +4228,7 @@ fn upsert_luau_hook_versioned(
 }
 
 #[tauri::command]
-fn upsert_luau_hook_cmd(
+async fn upsert_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
     name: String,
@@ -4283,15 +4236,22 @@ fn upsert_luau_hook_cmd(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
-    upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)
+    let rec = upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(rec)
 }
 
 #[tauri::command]
-fn delete_luau_hook_cmd(
+async fn delete_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state.store.delete_luau_hook(&id).map_err(|e| e.to_string())
+    let removed = state
+        .store
+        .delete_luau_hook(&id)
+        .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -4316,7 +4276,7 @@ fn list_asset_intercept_rules_cmd(
 }
 
 #[tauri::command]
-fn upsert_asset_intercept_rule_cmd(
+async fn upsert_asset_intercept_rule_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
     name: String,
@@ -4338,18 +4298,21 @@ fn upsert_asset_intercept_rule_cmd(
         .store
         .upsert_asset_intercept_rule(&rec)
         .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
     Ok(rec)
 }
 
 #[tauri::command]
-fn delete_asset_intercept_rule_cmd(
+async fn delete_asset_intercept_rule_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state
+    let removed = state
         .store
         .delete_asset_intercept_rule(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -5048,41 +5011,6 @@ fn list_recent_events_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Vec<Wor
 }
 
 #[tauri::command]
-fn list_traffic_annotations_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<TrafficAnnotationRecord>, String> {
-    let map = state
-        .store
-        .list_traffic_annotations()
-        .map_err(|e| e.to_string())?;
-    Ok(map.into_values().collect())
-}
-
-#[tauri::command]
-fn upsert_traffic_annotation_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    traffic_id: i64,
-    color: String,
-    bookmarked: bool,
-    tags: Vec<String>,
-    note: String,
-) -> Result<TrafficAnnotationRecord, String> {
-    let rec = TrafficAnnotationRecord {
-        traffic_id,
-        color,
-        bookmarked,
-        tags,
-        note,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_traffic_annotation(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
-#[tauri::command]
 fn analyze_token_entropy_cmd(samples: Vec<String>) -> EntropyReport {
     analyze_token_samples(&samples)
 }
@@ -5198,6 +5126,7 @@ fn upsert_session_cookie_cmd(
         .store
         .upsert_session_cookie(&rec)
         .map_err(|e| e.to_string())?;
+    state.session_jar.upsert(rec.clone());
     Ok(rec)
 }
 
@@ -5206,10 +5135,12 @@ fn delete_session_cookie_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state
+    let removed = state
         .store
         .delete_session_cookie(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.session_jar.remove(&id);
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -5355,12 +5286,34 @@ async fn dry_run_custom_tool_cmd(
     Ok(dry_run_custom_tool(&kind, &template, &params, &scope))
 }
 
+/// What running a saved custom tool needs: Allow runs at once, RequireApproval needs the
+/// operator's confirmation (`approved` on Execute), Deny never runs.
+#[tauri::command]
+async fn check_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    tool_name: String,
+    arguments: Option<Value>,
+) -> Result<PolicyDecision, String> {
+    let scope = state.scope.lock().await.clone();
+    let args = arguments.unwrap_or_else(|| json!({}));
+    validate_custom_tool_execution(
+        &state.workspace_dir,
+        &state.store,
+        &scope,
+        &tool_name,
+        &args,
+        None,
+    )
+    .map(|validated| validated.decision)
+}
+
 #[tauri::command]
 async fn execute_custom_tool_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     tool_name: String,
     arguments: Option<Value>,
     workspace_path: Option<String>,
+    approved: Option<bool>,
 ) -> Result<CustomToolExecutionResult, String> {
     let scope = state.scope.lock().await.clone();
     let pacer = state.pacer.lock().await.clone();
@@ -5380,7 +5333,14 @@ async fn execute_custom_tool_cmd(
         proxy_url: proxy_url.as_deref(),
     };
     let args = arguments.unwrap_or_else(|| json!({}));
-    execute_custom_tool_in_workspace(&ctx, &tool_name, &args, workspace_path.as_deref()).await
+    execute_custom_tool_in_workspace(
+        &ctx,
+        &tool_name,
+        &args,
+        workspace_path.as_deref(),
+        approved.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -5406,26 +5366,20 @@ fn restore_workspace_archive_cmd(
 fn get_assessment_identity_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<AssessmentIdentity, String> {
-    match state
-        .store
-        .get_kv("assessment_identity_json")
-        .map_err(|e| e.to_string())?
-    {
-        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
-        None => Ok(AssessmentIdentity::default()),
-    }
+    proxy_pipeline::load_assessment_identity(&state.store)
 }
 
 #[tauri::command]
-fn save_assessment_identity_cmd(
+async fn save_assessment_identity_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     identity: AssessmentIdentity,
 ) -> Result<AssessmentIdentity, String> {
     let raw = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
     state
         .store
-        .set_kv("assessment_identity_json", &raw, now_ms())
+        .set_kv(proxy_pipeline::ASSESSMENT_IDENTITY_KV, &raw, now_ms())
         .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
     Ok(identity)
 }
 
@@ -5665,6 +5619,7 @@ pub fn run() {
         .map(|s| NoiseProfile::from_str_lossy(&s))
         .unwrap_or(NoiseProfile::Balanced);
     let init_scope = load_desktop_scope(&workspace_dir, &store);
+    let session_jar = proxy_pipeline::load_session_jar(&store);
     let state = Arc::new(DesktopState {
         folder,
         workspace_dir,
@@ -5683,6 +5638,7 @@ pub fn run() {
         active_oast_dns: Mutex::new(None),
         llm_breakers,
         pacer: Mutex::new(EgressPacer::from_profile(init_noise)),
+        session_jar,
         pty_sessions: Mutex::new(BTreeMap::new()),
         intruder_attacks: std::sync::Mutex::new(BTreeMap::new()),
         next_attack_id: std::sync::atomic::AtomicU64::new(0),
@@ -5699,6 +5655,7 @@ pub fn run() {
                 .build(),
         )
         .manage(state)
+        .manage(acp_cmds::AcpBridge::default())
         .setup(move |app| {
             authz_cmds::spawn_live_checker(app.handle().clone(), live_state);
             let handle = app.handle().clone();
@@ -5739,7 +5696,19 @@ pub fn run() {
             run_tier0_probe,
             start_lab_session,
             start_proxy_session,
-            open_testing_browser,
+            testing_browser::open_testing_browser,
+            testing_browser::list_testing_browsers,
+            testing_browser::save_testing_browser_prefs,
+            agent_settings::get_agent_settings,
+            agent_settings::save_agent_settings,
+            agent_settings::get_default_llm_config,
+            acp_cmds::acp_start,
+            acp_cmds::acp_prompt,
+            acp_cmds::acp_cancel,
+            acp_cmds::acp_respond_permission,
+            acp_cmds::acp_set_model,
+            acp_cmds::acp_stop,
+            acp_cmds::acp_probe_agent,
             proxy_cmds::get_proxy_ca,
             proxy_cmds::export_proxy_ca,
             proxy_cmds::regenerate_proxy_ca,
@@ -5851,8 +5820,6 @@ pub fn run() {
             list_playbook_skills_cmd,
             save_playbook_skill_cmd,
             ask_side_question_cmd,
-            list_llm_pool_profiles,
-            save_llm_pool_profiles,
             list_llm_breaker_status,
             reset_llm_breaker,
             enrich_asset_host_cmd,
@@ -5965,8 +5932,7 @@ pub fn run() {
             list_rsi_lessons_cmd,
             upsert_rsi_lesson_cmd,
             list_recent_events_cmd,
-            list_traffic_annotations_cmd,
-            upsert_traffic_annotation_cmd,
+            history_cmds::patch_traffic_annotations_cmd,
             analyze_token_entropy_cmd,
             generate_request_snippet_cmd,
             get_sample_audit_template_cmd,
@@ -5986,6 +5952,7 @@ pub fn run() {
             delete_custom_tool_cmd,
             dry_run_custom_tool_cmd,
             execute_custom_tool_cmd,
+            check_custom_tool_cmd,
             export_workspace_archive_cmd,
             restore_workspace_archive_cmd,
             get_assessment_identity_cmd,
@@ -6017,10 +5984,11 @@ mod tests {
         TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
         build_fallback_registry, build_retest_evidence_blob, build_workspace_analytics,
         cap_output_utf8, chunk_agent_stream_tokens, clamp_ipc_limit, classify_retest_status,
-        delete_workspace_user_file, dispatch_alerts_for_findings, execute_custom_tool_in_workspace,
-        export_workspace_archive, filter_alert_channels_for_scope, honeytoken_record_to_row,
-        honeytoken_row_to_record, inject_retest_vault_role_header, list_domain_suites_cmd,
-        list_workspace_files_in_dir, load_finding_original_request, load_startup_scope_policy,
+        coverage_entry_from_input, delete_workspace_user_file, dispatch_alerts_for_findings,
+        execute_custom_tool_in_workspace, export_workspace_archive,
+        filter_alert_channels_for_scope, honeytoken_record_to_row, honeytoken_row_to_record,
+        inject_retest_vault_role_header, list_domain_suites_cmd, list_workspace_files_in_dir,
+        load_finding_original_request, load_startup_scope_policy,
         prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
         rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
         resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
@@ -6562,6 +6530,8 @@ mod tests {
                 endpoint_url: "https://hooks.slack.com/services/T/B/X".to_string(),
                 min_severity: "high".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
             AlertChannelConfig {
                 id: "denied".to_string(),
@@ -6570,6 +6540,8 @@ mod tests {
                 endpoint_url: "https://ops.internal.corp/hook".to_string(),
                 min_severity: "low".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
         ];
         let filtered = filter_alert_channels_for_scope(&channels, &scope);
@@ -6687,14 +6659,34 @@ mod tests {
         assert!(updated.allow_loopback_lab());
         assert!(updated.passive_only_lock());
 
-        // start_lab_session preserves deny_hosts and passive_only_lock fail-closed
-        let lab_scope = scope_for_lab_session(&locked, "127.0.0.1:41234".to_string());
-        assert_eq!(lab_scope.allow_hosts(), &["127.0.0.1:41234"]);
+        // start_lab_session adds the lab host and keeps the operator's hosts, deny_hosts,
+        // passive_only_lock and loopback guard
+        let lab_scope = scope_for_lab_session(&locked, "127.0.0.1:41234".to_string(), None);
+        let mut expected_allow = locked.allow_hosts().to_vec();
+        expected_allow.push("127.0.0.1:41234".to_string());
+        assert_eq!(lab_scope.allow_hosts(), expected_allow.as_slice());
         assert_eq!(lab_scope.deny_hosts(), &["safety-plc.ot.local"]);
-        assert!(lab_scope.allow_loopback_lab());
+        assert!(!locked.allow_loopback_lab());
+        assert!(!lab_scope.allow_loopback_lab());
         assert!(lab_scope.passive_only_lock());
 
-        // Operator exclude rules survive into the lab session; include rules do not widen it.
+        // With nothing else in scope the lab is dialable, as a lab-only session always was.
+        let lab_only =
+            scope_for_lab_session(&ScopePolicy::default(), "127.0.0.1:41234".to_string(), None);
+        assert_eq!(lab_only.allow_hosts(), &["127.0.0.1:41234"]);
+        assert!(lab_only.allow_loopback_lab());
+
+        // A restarted lab replaces the old lab host instead of piling up beside it.
+        let restarted = scope_for_lab_session(
+            &lab_scope,
+            "127.0.0.1:41235".to_string(),
+            Some("127.0.0.1:41234"),
+        );
+        expected_allow.pop();
+        expected_allow.push("127.0.0.1:41235".to_string());
+        assert_eq!(restarted.allow_hosts(), expected_allow.as_slice());
+
+        // The operator's target stays in scope beside the lab, and their rules still apply.
         let rule = |kind, host: &str, path: &str| {
             penta_policy::ScopeRule::try_from(penta_policy::ScopeRuleSpec {
                 kind,
@@ -6707,14 +6699,31 @@ mod tests {
             })
             .expect("valid rule")
         };
-        let with_rules = locked.clone().with_rules(vec![
-            rule(penta_policy::ScopeRuleKind::Include, "other.test", ""),
-            rule(penta_policy::ScopeRuleKind::Exclude, "127.0.0.1", "/logout"),
-        ]);
-        let lab_scope = scope_for_lab_session(&with_rules, "127.0.0.1:41234".to_string());
+        let operator = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], Vec::new(), true)
+            .with_rules(vec![
+                rule(penta_policy::ScopeRuleKind::Include, "other.test", ""),
+                rule(penta_policy::ScopeRuleKind::Exclude, "127.0.0.1", "/logout"),
+            ]);
+        // An include rule alone is operator scope too: the loopback guard stays off.
+        let rules_only = ScopePolicy::default().with_rules(vec![rule(
+            penta_policy::ScopeRuleKind::Include,
+            "other.test",
+            "",
+        )]);
+        assert!(
+            !scope_for_lab_session(&rules_only, "127.0.0.1:41234".to_string(), None)
+                .allow_loopback_lab()
+        );
+        assert!(!operator.url_in_scope("http://127.0.0.1:41234/shop"));
+        let lab_scope = scope_for_lab_session(&operator, "127.0.0.1:41234".to_string(), None);
         assert!(lab_scope.url_in_scope("http://127.0.0.1:41234/shop"));
+        assert!(lab_scope.url_in_scope("http://127.0.0.1:3000/rest/products/search?q=a"));
         assert!(!lab_scope.url_in_scope("http://127.0.0.1:41234/logout"));
-        assert!(!lab_scope.url_in_scope("https://other.test/"));
+        assert_eq!(
+            lab_scope.url_in_scope("https://other.test/"),
+            operator.url_in_scope("https://other.test/")
+        );
+        assert!(!lab_scope.url_in_scope("https://unlisted.test/"));
 
         let _ = std::fs::remove_dir_all(&empty_ws);
     }
@@ -7309,6 +7318,8 @@ mod tests {
                 endpoint_url: format!("http://{addr}/hook"),
                 min_severity: "medium".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
             AlertChannelConfig {
                 id: "ch-denied".to_string(),
@@ -7317,6 +7328,8 @@ mod tests {
                 endpoint_url: "https://ops.internal.corp/hook".to_string(),
                 min_severity: "low".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
         ];
         store
@@ -7681,6 +7694,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
+    /// What the Custom Tools Execute button runs: a saved HTTP tool by id, against a real
+    /// local server, with the approval rules matching the tool name or its rendered URL.
+    #[tokio::test]
+    async fn execute_saved_http_custom_tool_by_id_against_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream = listener.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+                    line.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let dir = unique_test_dir("custom-tool-http");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let blobs = BlobStore::open(dir.join("blobs")).expect("open blobs");
+        let bus = EventBus::new();
+        let scope = ScopePolicy::new(vec![upstream.to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+        store
+            .upsert_custom_tool(&CustomToolRecord {
+                id: "ct-1700000000000".to_string(),
+                name: "Check Invoice API".to_string(),
+                description: "http template".to_string(),
+                kind: "http".to_string(),
+                schema_json: "{}".to_string(),
+                template_json: serde_json::json!({
+                    "method": "GET",
+                    "target": format!("http://{upstream}/api/invoices/{{{{id}}}}"),
+                    "body": ""
+                })
+                .to_string(),
+                enabled: true,
+                updated_at_ms: 1,
+            })
+            .expect("save http tool");
+        let ctx = CustomToolExecContext {
+            workspace_dir: &dir,
+            store: &store,
+            blobs: &blobs,
+            bus: &bus,
+            scope: &scope,
+            pacer: &pacer,
+            proxy_url: None,
+        };
+        let args = serde_json::json!({ "id": "101" });
+        let result = execute_custom_tool_in_workspace(&ctx, "ct-1700000000000", &args, None, false)
+            .await
+            .expect("run saved http tool");
+        assert!(result.stdout.starts_with("HTTP 200"), "{}", result.stdout);
+        assert!(
+            result.stdout.contains("GET /api/invoices/101 HTTP/1.1"),
+            "{}",
+            result.stdout
+        );
+
+        store
+            .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+                id: "invoices".to_string(),
+                name: "invoices".to_string(),
+                enabled: true,
+                match_kind: "regex".to_string(),
+                pattern: r"/api/invoices/\d+".to_string(),
+                action: "ask".to_string(),
+                created_at_ms: 1,
+            })
+            .expect("save rule");
+        let asked = execute_custom_tool_in_workspace(&ctx, "ct-1700000000000", &args, None, false)
+            .await
+            .expect_err("ask rule holds the run");
+        assert!(asked.contains("needs your approval"), "{asked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn execute_custom_tool_runs_sandboxed_command_and_caps_output() {
         let dir = unique_test_dir("custom-tool-exec");
@@ -7728,6 +7828,7 @@ mod tests {
             "echo_check",
             &serde_json::json!({ "msg": "ok" }),
             None,
+            false,
         )
         .await
         .expect("execute safe custom command tool");
@@ -7735,6 +7836,47 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert!(result.stdout.contains("penta-ok"));
         assert!(!result.truncated);
+
+        // Saved approval rules gate the run: Ask needs the operator's approval, Deny never runs.
+        let save_rule = |action: &str| {
+            store
+                .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+                    id: "echo-rule".to_string(),
+                    name: "echo rule".to_string(),
+                    enabled: true,
+                    match_kind: "argv_prefix".to_string(),
+                    pattern: "echo".to_string(),
+                    action: action.to_string(),
+                    created_at_ms: 1,
+                })
+                .expect("save approval rule");
+        };
+        let msg_args = serde_json::json!({ "msg": "ok" });
+        let run = |approved: bool| {
+            execute_custom_tool_in_workspace(&ctx, "echo_check", &msg_args, None, approved)
+        };
+        save_rule("ask");
+        let asked = run(false).await.expect_err("ask rule holds the run");
+        assert!(asked.contains("needs your approval"), "{asked}");
+        assert!(
+            run(true)
+                .await
+                .expect("approved run")
+                .stdout
+                .contains("penta-ok")
+        );
+        save_rule("deny");
+        let denied = run(true)
+            .await
+            .expect_err("deny rule blocks even approved runs");
+        assert!(denied.contains("deny"), "{denied}");
+        let audits = store.list_command_audits(10).expect("command audits");
+        let decisions: Vec<&str> = audits
+            .iter()
+            .filter(|a| a.actor == "custom_tool")
+            .map(|a| a.decision.as_str())
+            .collect();
+        assert_eq!(decisions, ["deny", "allow", "ask", "allow"]);
 
         // Output capping strictly bounds to <= 256 KiB on UTF-8 char boundary
         let oversized = "🦀".repeat(70_000);
@@ -7902,5 +8044,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_entry_rejects_typo_outcomes_and_empty_surfaces() {
+        let entry = |surface: &str, outcome: &str| {
+            coverage_entry_from_input(
+                "c1".into(),
+                surface.into(),
+                "IDOR".into(),
+                outcome,
+                String::new(),
+                String::new(),
+            )
+        };
+        let err = entry("/api/users", "no-issue").expect_err("typo outcome");
+        assert!(err.contains("no_issue_found"), "{err}");
+        assert!(entry("  ", "ruled_out").is_err());
+        let ok = entry("/api/users", " Ruled_Out ").expect("canonical outcome");
+        assert_eq!(ok.outcome, "ruled_out");
     }
 }

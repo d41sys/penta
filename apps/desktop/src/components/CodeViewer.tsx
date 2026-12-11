@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { CheckIcon, CodeSquareIcon, CopyIcon } from "./PentaIcons";
+import { Button } from "./ui";
 
 interface CodeViewerProps {
   code: string;
@@ -295,19 +296,15 @@ export function CodeViewer({
         <div className="pro-code-bar">
           <span className="pro-code-lang">{label ?? language}</span>
           <div className="wb-toolbar-group">
-            <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={handleCopy}>
+            <Button size="sm" variant="ghost" onClick={handleCopy}>
               {copied ? <CheckIcon size={12} /> : <CopyIcon size={13} />}
               {copied ? "Copied" : "Copy"}
-            </button>
+            </Button>
             {onPasteToTerminal && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                onClick={() => onPasteToTerminal(code)}
-              >
+              <Button size="sm" onClick={() => onPasteToTerminal(code)}>
                 <CodeSquareIcon size={13} />
                 Paste to terminal
-              </button>
+              </Button>
             )}
           </div>
         </div>

@@ -4,10 +4,11 @@ import type { LuauHookItem } from "../../lib/types";
 import { CodeViewer } from "../CodeViewer";
 import { AddIcon, PlayIcon, TrashBinMinimalisticIcon } from "../PentaIcons";
 import { RuneBadge } from "../RunePrimitives";
-import { runPaneLoad, type ShowNotice, type TrafficNotice } from "./trafficShared";
+import { Button, Field, TextArea, TextInput } from "../ui";
+import { runPaneLoad, type ShowNotice } from "./trafficShared";
 
 /** Hook editor state, owned by InterceptPane; saved hooks reload each time the tab opens. */
-export function useLuauHooks(open: boolean, setNotice: (notice: TrafficNotice) => void) {
+export function useLuauHooks(open: boolean, showNotice: ShowNotice) {
   const [luauScript, setLuauScript] = useState(
     `function on_request(req)\n  req.headers = req.headers or {}\n  req.headers["X-Penta-Hook"] = "active"\n  req.headers["X-Penta-Sig"] = penta.hmac_sha256("lab-key", req.body or "")\n  return req\nend`,
   );
@@ -32,8 +33,8 @@ export function useLuauHooks(open: boolean, setNotice: (notice: TrafficNotice) =
       if (isActive() && res) {
         setSavedLuauHooks(res);
       }
-    }, setNotice);
-  }, [open, setNotice]);
+    }, showNotice);
+  }, [open, showNotice]);
 
   return {
     luauScript,
@@ -84,17 +85,14 @@ export function LuauHooksTab({
           </span>
         </div>
         <div className="wb-toolbar-group">
-          <input
+          <TextInput
             aria-label="Luau hook name"
-            className="wb-input"
             style={{ width: 170 }}
             value={luauHookName}
             onChange={(e) => setLuauHookName(e.target.value)}
             placeholder="Hook name"
           />
-          <button
-            type="button"
-            className="wb-btn"
+          <Button
             onClick={async () => {
               const id = `luau-${Date.now()}`;
               const draft: LuauHookItem = {
@@ -123,10 +121,9 @@ export function LuauHooksTab({
           >
             <AddIcon size={13} />
             Save Hook
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+          </Button>
+          <Button
+            variant="primary"
             disabled={luauBusy}
             onClick={async () => {
               setLuauBusy(true);
@@ -156,7 +153,7 @@ export function LuauHooksTab({
           >
             <PlayIcon size={13} />
             {luauBusy ? "Running..." : "Test Hook"}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -176,19 +173,19 @@ export function LuauHooksTab({
               <RuneBadge variant={hk.enabled ? "ok" : "subtle"} mono>
                 v{hk.version}
               </RuneBadge>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => {
                   setLuauHookName(hk.name);
                   setLuauScript(hk.script);
                 }}
               >
                 {hk.name}
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
                 aria-label={`Delete Luau hook ${hk.name}`}
                 onClick={async () => {
                   try {
@@ -200,7 +197,7 @@ export function LuauHooksTab({
                 }}
               >
                 <TrashBinMinimalisticIcon size={12} />
-              </button>
+              </Button>
             </div>
           ))}
         </div>
@@ -213,30 +210,30 @@ export function LuauHooksTab({
           gap: "var(--space-sm)",
         }}
       >
-        <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-            Luau script (on_request)
-          </span>
-          <textarea
-            aria-label="Luau rewrite hook script"
-            className="wb-textarea mono"
-            rows={10}
-            value={luauScript}
-            onChange={(e) => setLuauScript(e.target.value)}
-          />
-        </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
-            Sample JSON request payload
-          </span>
-          <textarea
-            aria-label="Sample JSON request payload"
-            className="wb-textarea mono"
-            rows={10}
-            value={luauSamplePayload}
-            onChange={(e) => setLuauSamplePayload(e.target.value)}
-          />
-        </label>
+        <Field label="Luau script (on_request)">
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              aria-label="Luau rewrite hook script"
+              rows={10}
+              value={luauScript}
+              onChange={(e) => setLuauScript(e.target.value)}
+            />
+          )}
+        </Field>
+        <Field label="Sample JSON request payload">
+          {(control) => (
+            <TextArea
+              {...control}
+              className="mono"
+              aria-label="Sample JSON request payload"
+              rows={10}
+              value={luauSamplePayload}
+              onChange={(e) => setLuauSamplePayload(e.target.value)}
+            />
+          )}
+        </Field>
       </div>
 
       {luauOutput && (

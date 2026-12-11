@@ -12,6 +12,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { Pressable } from "../../components/ui";
 import { TspDocument } from "../document";
 import type { TspMenuEntry, TspPropNode, TspWireNode } from "../protocol";
 import { SurfaceContext, type SurfaceContextValue } from "./context";
@@ -189,9 +190,8 @@ function MenuList({
         const disabled = entry.disabled === true || typeof entry.disabled === "string";
         const sub = entry.items && entry.items.length > 0 ? entry.items : null;
         return (
-          <button
+          <Pressable
             key={key}
-            type="button"
             {...menuRole(entry)}
             className={cx(
               "sf-menu-entry",
@@ -217,7 +217,7 @@ function MenuList({
               <kbd className="sf-menu-keys">{entry.keys.join(" ")}</kbd>
             ) : null}
             {sub ? <span className="sf-menu-more">›</span> : null}
-          </button>
+          </Pressable>
         );
       })}
       {open?.entry.items ? (

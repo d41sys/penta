@@ -3,6 +3,7 @@ import type { EndpointFinding } from "../../lib/scanTasks";
 import { useMessageActions } from "../MessageContextMenu";
 import { RuneBadge } from "../RunePrimitives";
 import { HttpMessageView } from "../traffic/HttpMessageView";
+import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "../ui";
 import { SEVERITY_VARIANT, useProofExchange } from "./shared";
 
 const CELL_CLIP = {
@@ -39,42 +40,42 @@ export function EndpointFindingList({
   return (
     <div className="wb-split-v" style={{ gridTemplateRows: "minmax(120px, 40%) minmax(0, 1fr)" }}>
       <div className="wb-scroll">
-        <table className="wb-table">
-          <thead>
-            <tr>
-              <th>Severity</th>
-              <th>Category</th>
-              <th>Finding</th>
-              <th>Request</th>
-              <th>Evidence</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Severity</TableHeaderCell>
+              <TableHeaderCell>Category</TableHeaderCell>
+              <TableHeaderCell>Finding</TableHeaderCell>
+              <TableHeaderCell>Request</TableHeaderCell>
+              <TableHeaderCell>Evidence</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {findings.map((item, index) => (
-              <tr
+              <TableRow
                 key={`${item.ruleId}|${item.method}|${item.url}|${item.evidence}`}
                 className={index === selected ? "selected" : undefined}
                 aria-selected={index === selected}
                 onClick={() => onSelect(index)}
                 {...bind(item.trafficId !== null ? trafficMessage(item.trafficId) : null)}
               >
-                <td>
+                <TableCell>
                   <RuneBadge variant={SEVERITY_VARIANT[item.severity] ?? "subtle"}>
                     {item.severity}
                   </RuneBadge>
-                </td>
-                <td className="mono">{item.category}</td>
-                <td>{item.title}</td>
-                <td className="mono" title={item.url} style={CELL_CLIP}>
+                </TableCell>
+                <TableCell className="mono">{item.category}</TableCell>
+                <TableCell>{item.title}</TableCell>
+                <TableCell className="mono" title={item.url} style={CELL_CLIP}>
                   {item.method} {item.url}
-                </td>
-                <td className="mono" title={item.evidence} style={CELL_CLIP}>
+                </TableCell>
+                <TableCell className="mono" title={item.evidence} style={CELL_CLIP}>
                   {item.evidence}
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
       {finding ? (
         <div className="wb-split-v" style={{ gridTemplateRows: "auto minmax(0, 1fr)" }}>

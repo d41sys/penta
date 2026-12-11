@@ -9,6 +9,7 @@ import {
   textToBytes,
 } from "../lib/bytes";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type {
   DecoderBytesItem,
   DecoderPipelineItem,
@@ -22,6 +23,7 @@ import { AddIcon, CopyIcon, MagnifierIcon, PlayIcon, TrashBinMinimalisticIcon } 
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import { Button, Pressable, TextArea, TextInput } from "./ui";
 
 interface Props {
   seedText?: string | null;
@@ -149,16 +151,15 @@ function ViewToggle({
   return (
     <SlidingSeg activeKey={value}>
       {(["text", "hex"] as const).map((v) => (
-        <button
+        <Pressable
           key={v}
-          type="button"
           aria-label={`${label}: show as ${v}`}
           aria-pressed={value === v}
           className={`wb-seg-btn ${value === v ? "active" : ""}`}
           onClick={() => onChange(v)}
         >
           {v === "text" ? "Text" : "Hex"}
-        </button>
+        </Pressable>
       ))}
     </SlidingSeg>
   );
@@ -173,8 +174,6 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
   const [hmacSecret, setHmacSecret] = useState("lab-secret");
   const [result, setResult] = useState<DecoderPipelineItem | null>(null);
   const [views, setViews] = useState<Record<string, ByteView>>({});
-  const [pipelineError, setPipelineError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -218,7 +217,7 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
       const bytes = inputView === "hex" ? hexToBytes(input) : textToBytes(input);
       return { b64: bytesToBase64(bytes) };
     } catch (err) {
-      setPipelineError(String(err instanceof Error ? err.message : err));
+      notify(String(err instanceof Error ? err.message : err), "error");
       return null;
     }
   };
@@ -233,19 +232,17 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
     try {
       const bytes = hexToBytes(input);
       if (!isPrintableText(bytes)) {
-        setNotice("These bytes are not printable text, so the input stays in hex.");
+        notify("These bytes are not printable text, so the input stays in hex.");
         return;
       }
       setInput(bytesToText(bytes));
       setInputView("text");
     } catch (err) {
-      setPipelineError(String(err instanceof Error ? err.message : err));
+      notify(String(err instanceof Error ? err.message : err), "error");
     }
   };
 
   const handleRunPipeline = async () => {
-    setPipelineError(null);
-    setNotice(null);
     const payload = readInput();
     if (!payload) return;
     try {
@@ -254,35 +251,33 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
         steps,
       });
       if (!res) {
-        setNotice(NATIVE_ONLY);
+        notify(NATIVE_ONLY);
         return;
       }
       setViews({});
       setResult(res);
     } catch (err) {
-      setPipelineError(`Decoder pipeline failed: ${String(err)}`);
+      notify(`Decoder pipeline failed: ${String(err)}`, "error");
     }
   };
 
   const handleSmartDecode = async () => {
-    setPipelineError(null);
-    setNotice(null);
     const payload = readInput();
     if (!payload) return;
     try {
       const res = await invokeNative<SmartDecodeItem>("smart_decode_cmd", { input: payload });
       if (!res) {
-        setNotice(NATIVE_ONLY);
+        notify(NATIVE_ONLY);
         return;
       }
       setViews({});
       setSteps(res.detected);
       setResult(res.pipeline);
       if (res.detected.length === 0) {
-        setNotice("No recognised encoding layer was found.");
+        notify("No recognised encoding layer was found.");
       }
     } catch (err) {
-      setPipelineError(`Smart decode failed: ${String(err)}`);
+      notify(`Smart decode failed: ${String(err)}`, "error");
     }
   };
 
@@ -320,20 +315,18 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={view}>
-          <button
-            type="button"
+          <Pressable
             className={`wb-seg-btn ${view === "pipeline" ? "active" : ""}`}
             onClick={() => setView("pipeline")}
           >
             Transform Pipeline
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${view === "jwt" ? "active" : ""}`}
             onClick={() => setView("jwt")}
           >
             JWT Inspector
-          </button>
+          </Pressable>
         </SlidingSeg>
 
         {view === "pipeline" ? (
@@ -345,18 +338,16 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
               onChange={(v) => setNextOp(v as DecoderStepSpec["op"])}
             />
             {nextOp === "hmac_sha256" && (
-              <input
+              <TextInput
                 aria-label="HMAC secret"
-                className="wb-input mono"
+                mono
                 style={{ width: 130 }}
                 value={hmacSecret}
                 onChange={(e) => setHmacSecret(e.target.value)}
                 placeholder="HMAC secret"
               />
             )}
-            <button
-              type="button"
-              className="wb-btn"
+            <Button
               onClick={() =>
                 setSteps((prev) => [
                   ...prev,
@@ -366,30 +357,22 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             >
               <AddIcon size={14} />
               Add step
-            </button>
-            <button type="button" className="wb-btn" onClick={() => void handleSmartDecode()}>
+            </Button>
+            <Button onClick={() => void handleSmartDecode()}>
               <MagnifierIcon size={13} />
               Smart decode
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
-              onClick={() => void handleRunPipeline()}
-            >
+            </Button>
+            <Button variant="primary" onClick={() => void handleRunPipeline()}>
               <PlayIcon size={13} />
               Run chain
-            </button>
+            </Button>
           </div>
         ) : (
           <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
-              onClick={() => void handleInspectJwt()}
-            >
+            <Button variant="primary" onClick={() => void handleInspectJwt()}>
               <PlayIcon size={13} />
               Inspect JWT
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -404,16 +387,6 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
             gap: "var(--space-sm)",
           }}
         >
-          {pipelineError && (
-            <RuneCallout
-              tone="danger"
-              description={pipelineError}
-              onDismiss={() => setPipelineError(null)}
-            />
-          )}
-          {notice && (
-            <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
-          )}
           <div
             style={{
               display: "grid",
@@ -431,9 +404,9 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                 </span>
                 <ViewToggle value={inputView} onChange={switchInputView} label="Input" />
               </div>
-              <textarea
+              <TextArea
                 aria-label="Decoder input payload"
-                className="wb-textarea mono"
+                className="mono"
                 rows={6}
                 value={input}
                 placeholder={inputView === "hex" ? "48 65 6c 6c 6f" : "Paste text to transform"}
@@ -456,16 +429,11 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                       onChange={(v) => setViews((prev) => ({ ...prev, final: v }))}
                       label="Final output"
                     />
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
-                      onClick={() => loadAsInput(result.final_output)}
-                    >
+                    <Button size="sm" onClick={() => loadAsInput(result.final_output)}>
                       Use as input
-                    </button>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
+                    </Button>
+                    <Button
+                      size="sm"
                       onClick={() => {
                         if (typeof navigator === "undefined" || !navigator.clipboard) {
                           return;
@@ -489,13 +457,13 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                     >
                       <CopyIcon size={12} />
                       {copied ? "Copied" : "Copy"}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
-              <textarea
+              <TextArea
                 aria-label="Decoder final output"
-                className="wb-textarea mono"
+                className="mono"
                 rows={6}
                 readOnly
                 value={finalText}
@@ -523,14 +491,14 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                 <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
                   {STEP_OPTIONS.find((o) => o.value === s.op)?.label ?? s.op}
                 </span>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs wb-btn-ghost"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   aria-label={`Remove step ${idx + 1}`}
                   onClick={() => setSteps((prev) => prev.filter((_, i) => i !== idx))}
                 >
                   <TrashBinMinimalisticIcon size={12} />
-                </button>
+                </Button>
               </div>
             ))}
           </div>
@@ -565,13 +533,9 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
                               onChange={(v) => setViews((prev) => ({ ...prev, [key]: v }))}
                               label={`Step ${st.step_index + 1}`}
                             />
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => loadAsInput(st.output)}
-                            >
+                            <Button size="sm" onClick={() => loadAsInput(st.output)}>
                               Use as input
-                            </button>
+                            </Button>
                           </>
                         )}
                       </div>
@@ -605,18 +569,18 @@ export function DecoderPane({ seedText, onConsumeSeed }: Props) {
           gap: "var(--space-sm)",
         }}
       >
-        <label style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
           <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
             JWT token (raw or Bearer prefix)
           </span>
-          <textarea
+          <TextArea
             aria-label="JWT token input"
-            className="wb-textarea mono"
+            className="mono"
             rows={3}
             value={jwtInput}
             onChange={(e) => setJwtInput(e.target.value)}
           />
-        </label>
+        </div>
 
         {jwtError && (
           <RuneCallout tone="danger" description={jwtError} onDismiss={() => setJwtError(null)} />

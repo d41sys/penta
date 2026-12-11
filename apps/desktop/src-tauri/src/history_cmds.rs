@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort};
+use penta_core::store::{
+    TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
+};
 
 use crate::DesktopState;
 
@@ -28,6 +30,24 @@ pub(crate) async fn query_traffic_cmd(
             store.query_traffic_where(&filter, sort, page, Some(&keep))
         }
         None => store.query_traffic(&filter, sort, page),
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Set the highlight colour, note and/or bookmark of exchanges (History and Logger rows),
+/// keeping the fields the patch leaves out.
+#[tauri::command]
+pub(crate) async fn patch_traffic_annotations_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    traffic_ids: Vec<i64>,
+    patch: TrafficAnnotationPatch,
+) -> Result<(), String> {
+    let store = state.store.clone();
+    let now = crate::now_ms();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.patch_traffic_annotations(&traffic_ids, &patch, now)
     })
     .await
     .map_err(|e| e.to_string())?

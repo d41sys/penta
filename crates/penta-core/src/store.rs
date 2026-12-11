@@ -2409,6 +2409,17 @@ impl WorkspaceStore {
             ));
         }
         let incoming_status = rec.status.trim().to_ascii_lowercase();
+        // An unrecognised status is neither open nor closed, so it would slip past both the
+        // close-reason and the reopen-evidence rules below.
+        if !is_hypothesis_closed_status(&incoming_status)
+            && !is_hypothesis_open_status(&incoming_status)
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown hypothesis status '{}': expected open, active, investigating, reopened, \
+                 closed, refuted, or confirmed",
+                rec.status
+            )));
+        }
         if is_hypothesis_closed_status(&incoming_status) && rec.close_reason.trim().is_empty() {
             return Err(StoreError::InvalidHypothesisTransition(
                 "transitioning a hypothesis to a closed state requires a non-empty close_reason"
@@ -3247,6 +3258,91 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Apply `patch` to the annotation of every exchange in `traffic_ids`, keeping the fields it
+    /// leaves out. An annotation left with no colour, note, tags or bookmark is removed. All or
+    /// nothing: an unknown exchange id fails the whole call.
+    pub fn patch_traffic_annotations(
+        &self,
+        traffic_ids: &[i64],
+        patch: &TrafficAnnotationPatch,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        for &traffic_id in traffic_ids {
+            let parent_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM traffic_exchanges WHERE id = ?1 LIMIT 1",
+                    params![traffic_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if parent_exists.is_none() {
+                return Err(StoreError::TrafficNotFound(traffic_id));
+            }
+            let existing: Option<(String, bool, String, String)> = tx
+                .query_row(
+                    "SELECT color, bookmarked, tags_json, note FROM traffic_annotations WHERE traffic_id = ?1",
+                    params![traffic_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, i32>(1)? != 0,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let (color, bookmarked, tags_json, note) =
+                existing.unwrap_or_else(|| (String::new(), false, "[]".to_string(), String::new()));
+            let color = patch.color.clone().unwrap_or(color);
+            let note = patch.note.as_deref().map_or(note, |n| n.trim().to_string());
+            let bookmarked = patch.bookmarked.unwrap_or(bookmarked);
+            let tags_json = match &patch.tags {
+                Some(tags) => serde_json::to_string(
+                    &tags
+                        .iter()
+                        .map(|t| t.trim())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>(),
+                )?,
+                None => tags_json,
+            };
+            let has_tags = !matches!(tags_json.trim(), "" | "[]");
+            if color.is_empty() && note.is_empty() && !bookmarked && !has_tags {
+                tx.execute(
+                    "DELETE FROM traffic_annotations WHERE traffic_id = ?1",
+                    params![traffic_id],
+                )?;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO traffic_annotations (traffic_id, color, bookmarked, tags_json, note, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(traffic_id) DO UPDATE SET
+                   color = excluded.color,
+                   bookmarked = excluded.bookmarked,
+                   tags_json = excluded.tags_json,
+                   note = excluded.note,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    traffic_id,
+                    color,
+                    i32::from(bookmarked),
+                    tags_json,
+                    note,
+                    updated_at_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_traffic_annotations(
         &self,
     ) -> Result<HashMap<i64, TrafficAnnotationRecord>, StoreError> {
@@ -3740,6 +3836,17 @@ pub struct TrafficAnnotationRecord {
     pub tags: Vec<String>,
     pub note: String,
     pub updated_at_ms: i64,
+}
+
+/// Annotation fields to change on exchanges; `None` keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficAnnotationPatch {
+    pub color: Option<String>,
+    pub note: Option<String>,
+    pub bookmarked: Option<bool>,
+    /// Replaces the tag list; entries are trimmed and empty ones dropped.
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

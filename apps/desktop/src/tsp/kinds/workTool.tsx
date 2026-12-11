@@ -9,6 +9,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { Pressable } from "../../components/ui";
 import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import type { TspSpan } from "../protocol";
@@ -341,8 +342,7 @@ function AskButton({
   onClick: () => void;
 }): ReactNode {
   return (
-    <button
-      type="button"
+    <Pressable
       className="sf-button sf-tool-ask-btn"
       data-variant={variant}
       tabIndex={-1}
@@ -357,7 +357,7 @@ function AskButton({
           <span className="kbd">⏎</span>
         </span>
       ) : null}
-    </button>
+    </Pressable>
   );
 }
 
@@ -419,9 +419,8 @@ function AskPanel({
       {look === "scopes" ? (
         <div className="sf-tool-scopes">
           {scopes.map((entry) => (
-            <button
+            <Pressable
               key={entry.id}
-              type="button"
               tabIndex={-1}
               className={cx("sf-tool-scope", entry.id === scope && "on")}
               aria-pressed={entry.id === scope}
@@ -434,7 +433,7 @@ function AskPanel({
             >
               <i className="radio" />
               <span className="label">{entry.label ?? entry.id}</span>
-            </button>
+            </Pressable>
           ))}
         </div>
       ) : null}
@@ -562,8 +561,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
   const fold = collapsible ? { folded, expand: () => flip(false) } : null;
   const moreButton =
     clamp && folded ? (
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className="sf-tool-more"
         onClick={(event) => {
@@ -575,7 +573,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
           {clamp.hidden} {tail ? "earlier" : "more"} {clamp.hidden === 1 ? "line" : "lines"}
         </span>
         <span className="dot">·</span>Show all<span className="kbd">⌃O</span>
-      </button>
+      </Pressable>
     ) : null;
 
   const body =
@@ -672,8 +670,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
             <IconGlyph name="chev" />
           </span>
         ) : null}
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className={cx("sf-tool-copy", !command && "sf-hidden")}
           title="Copy command"
@@ -686,13 +683,12 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
           }}
         >
           <IconGlyph name="copy" />
-        </button>
+        </Pressable>
         {actions.length > 0 ? (
           <span className="sf-tool-acts">
             {actions.map((action) => (
-              <button
+              <Pressable
                 key={action.id}
-                type="button"
                 tabIndex={-1}
                 className="sf-tool-act"
                 onClick={(event) => {
@@ -709,7 +705,7 @@ export function ToolView({ node, root }: KindViewProps): ReactNode {
                       .join("")}
                   </span>
                 ) : null}
-              </button>
+              </Pressable>
             ))}
           </span>
         ) : null}

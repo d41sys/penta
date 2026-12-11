@@ -4,12 +4,24 @@ import { bytesToHex, hexDumpRows, textToBytes } from "../lib/bytes";
 import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import { type MessageSelection, trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import type { ByteDiffItem, DiffResultItem, TrafficExchangeItem, WordDiffItem } from "../lib/types";
 import { useMessageActions } from "./MessageContextMenu";
 import { PlayIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+} from "./ui";
 
 export type DiffLayout = "unified" | "side_by_side";
 export type DiffMode = "line" | "word" | "byte";
@@ -284,29 +296,29 @@ function ByteDiffView({
           }}
         />
       )}
-      <table className="wb-table" aria-label="Changed byte ranges">
-        <thead>
-          <tr>
-            <th>Op</th>
-            <th>{tr(locale, "comparer.leftColumn")} offset</th>
-            <th>{tr(locale, "comparer.rightColumn")} offset</th>
-            <th>Length</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table aria-label="Changed byte ranges">
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>Op</TableHeaderCell>
+            <TableHeaderCell>{tr(locale, "comparer.leftColumn")} offset</TableHeaderCell>
+            <TableHeaderCell>{tr(locale, "comparer.rightColumn")} offset</TableHeaderCell>
+            <TableHeaderCell>Length</TableHeaderCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {changed.slice(0, MAX_LISTED_RANGES).map((r) => (
-            <tr
+            <TableRow
               key={`${r.op}-${r.left_offset}-${r.right_offset}`}
               style={{ background: r.op === "equal" ? undefined : CHANGE_BG[r.op] }}
             >
-              <td className="mono">{r.op === "added" ? "+" : "-"}</td>
-              <td className="mono">0x{r.left_offset.toString(16)}</td>
-              <td className="mono">0x{r.right_offset.toString(16)}</td>
-              <td className="mono">{r.len}</td>
-            </tr>
+              <TableCell className="mono">{r.op === "added" ? "+" : "-"}</TableCell>
+              <TableCell className="mono">0x{r.left_offset.toString(16)}</TableCell>
+              <TableCell className="mono">0x{r.right_offset.toString(16)}</TableCell>
+              <TableCell className="mono">{r.len}</TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </>
   );
 }
@@ -338,7 +350,6 @@ export function ComparerPane({
     left: Uint8Array;
     right: Uint8Array;
   } | null>(null);
-  const [compareError, setCompareError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!seed) {
@@ -356,7 +367,6 @@ export function ComparerPane({
   const sideBySideRows = useMemo(() => (diff ? buildSideBySideRows(diff.lines) : []), [diff]);
 
   const handleCompare = async () => {
-    setCompareError(null);
     try {
       if (mode === "word") {
         const res = await invokeNative<WordDiffItem>("compute_word_diff_cmd", {
@@ -364,7 +374,7 @@ export function ComparerPane({
           right: rightText,
           ignoreWhitespace: ignoreWs,
         });
-        if (!res) setCompareError(NATIVE_ONLY);
+        if (!res) notify(NATIVE_ONLY, "error");
         setWordDiff(res);
         return;
       }
@@ -373,7 +383,7 @@ export function ComparerPane({
           left: leftText,
           right: rightText,
         });
-        if (!res) setCompareError(NATIVE_ONLY);
+        if (!res) notify(NATIVE_ONLY, "error");
         setByteDiff(
           res && { diff: res, left: textToBytes(leftText), right: textToBytes(rightText) },
         );
@@ -386,7 +396,7 @@ export function ComparerPane({
       });
       setDiff(res ?? previewDiff(leftText, rightText, ignoreWs));
     } catch (err) {
-      setCompareError(`Diff computation failed: ${String(err)}`);
+      notify(`Diff computation failed: ${String(err)}`, "error");
     }
   };
 
@@ -431,9 +441,8 @@ export function ComparerPane({
         <div className="wb-toolbar-group">
           <SlidingSeg activeKey={mode}>
             {(["line", "word", "byte"] as const).map((m) => (
-              <button
+              <Pressable
                 key={m}
-                type="button"
                 aria-pressed={mode === m}
                 className={`wb-seg-btn ${mode === m ? "active" : ""}`}
                 onClick={() => setMode(m)}
@@ -446,27 +455,25 @@ export function ComparerPane({
                       ? "comparer.modeWord"
                       : "comparer.modeByte",
                 )}
-              </button>
+              </Pressable>
             ))}
           </SlidingSeg>
           {mode === "line" && (
             <SlidingSeg activeKey={diffLayout}>
-              <button
-                type="button"
+              <Pressable
                 aria-pressed={diffLayout === "unified"}
                 className={`wb-seg-btn ${diffLayout === "unified" ? "active" : ""}`}
                 onClick={() => setDiffLayout("unified")}
               >
                 {tr(locale, "comparer.layoutUnified")}
-              </button>
-              <button
-                type="button"
+              </Pressable>
+              <Pressable
                 aria-pressed={diffLayout === "side_by_side"}
                 className={`wb-seg-btn ${diffLayout === "side_by_side" ? "active" : ""}`}
                 onClick={() => setDiffLayout("side_by_side")}
               >
                 {tr(locale, "comparer.layoutSideBySide")}
-              </button>
+              </Pressable>
             </SlidingSeg>
           )}
           {mode !== "byte" && (
@@ -481,26 +488,12 @@ export function ComparerPane({
               />
             </>
           )}
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
-            onClick={() => void handleCompare()}
-          >
+          <Button variant="primary" onClick={() => void handleCompare()}>
             <PlayIcon size={13} />
             {tr(locale, "action.compare")}
-          </button>
+          </Button>
         </div>
       </div>
-
-      {compareError && (
-        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="danger"
-            description={compareError}
-            onDismiss={() => setCompareError(null)}
-          />
-        </div>
-      )}
 
       <div
         style={{
@@ -511,17 +504,17 @@ export function ComparerPane({
           gap: "var(--space-sm)",
         }}
       >
-        <textarea
+        <TextArea
           aria-label="Comparer left input"
-          className="wb-textarea mono"
+          className="mono"
           rows={5}
           value={leftText}
           {...bind(left.selection ?? null)}
           onChange={(e) => setLeft({ text: e.target.value })}
         />
-        <textarea
+        <TextArea
           aria-label="Comparer right input"
-          className="wb-textarea mono"
+          className="mono"
           rows={5}
           value={rightText}
           {...bind(right.selection ?? null)}
@@ -632,19 +625,23 @@ export function ComparerPane({
           </div>
           <div className="wb-scroll">
             {diffLayout === "side_by_side" ? (
-              <table className="wb-table" aria-label="Side-by-side diff view">
-                <thead>
-                  <tr>
-                    <th style={{ width: 44 }}>L</th>
-                    <th style={{ width: "45%" }}>{tr(locale, "comparer.leftColumn")}</th>
-                    <th style={{ width: 44 }}>R</th>
-                    <th style={{ width: "45%" }}>{tr(locale, "comparer.rightColumn")}</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table aria-label="Side-by-side diff view">
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell style={{ width: 44 }}>L</TableHeaderCell>
+                    <TableHeaderCell style={{ width: "45%" }}>
+                      {tr(locale, "comparer.leftColumn")}
+                    </TableHeaderCell>
+                    <TableHeaderCell style={{ width: 44 }}>R</TableHeaderCell>
+                    <TableHeaderCell style={{ width: "45%" }}>
+                      {tr(locale, "comparer.rightColumn")}
+                    </TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {sideBySideRows.map((row) => (
-                    <tr key={row.id}>
-                      <td
+                    <TableRow key={row.id}>
+                      <TableCell
                         className="mono"
                         style={{
                           color: "var(--ink-muted)",
@@ -653,8 +650,8 @@ export function ComparerPane({
                         }}
                       >
                         {row.leftLine ?? ""}
-                      </td>
-                      <td
+                      </TableCell>
+                      <TableCell
                         className="mono"
                         style={{
                           whiteSpace: "pre-wrap",
@@ -665,8 +662,8 @@ export function ComparerPane({
                         }}
                       >
                         {row.leftText}
-                      </td>
-                      <td
+                      </TableCell>
+                      <TableCell
                         className="mono"
                         style={{
                           color: "var(--ink-muted)",
@@ -675,8 +672,8 @@ export function ComparerPane({
                         }}
                       >
                         {row.rightLine ?? ""}
-                      </td>
-                      <td
+                      </TableCell>
+                      <TableCell
                         className="mono"
                         style={{
                           whiteSpace: "pre-wrap",
@@ -686,24 +683,24 @@ export function ComparerPane({
                         }}
                       >
                         {row.rightText}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             ) : (
-              <table className="wb-table" aria-label="Unified diff view">
-                <thead>
-                  <tr>
-                    <th style={{ width: 48 }}>L</th>
-                    <th style={{ width: 48 }}>R</th>
-                    <th style={{ width: 32 }}>Op</th>
-                    <th>Content</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table aria-label="Unified diff view">
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell style={{ width: 48 }}>L</TableHeaderCell>
+                    <TableHeaderCell style={{ width: 48 }}>R</TableHeaderCell>
+                    <TableHeaderCell style={{ width: 32 }}>Op</TableHeaderCell>
+                    <TableHeaderCell>Content</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {diff.lines.map((ln) => (
-                    <tr
+                    <TableRow
                       key={`${ln.op}-${ln.left_line ?? "n"}-${ln.right_line ?? "n"}`}
                       style={{
                         background:
@@ -714,25 +711,25 @@ export function ComparerPane({
                               : "transparent",
                       }}
                     >
-                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                      <TableCell className="mono" style={{ color: "var(--ink-muted)" }}>
                         {ln.left_line ?? ""}
-                      </td>
-                      <td className="mono" style={{ color: "var(--ink-muted)" }}>
+                      </TableCell>
+                      <TableCell className="mono" style={{ color: "var(--ink-muted)" }}>
                         {ln.right_line ?? ""}
-                      </td>
-                      <td className="mono" style={{ fontWeight: 700 }}>
+                      </TableCell>
+                      <TableCell className="mono" style={{ fontWeight: 700 }}>
                         {ln.op === "added" ? "+" : ln.op === "removed" ? "-" : " "}
-                      </td>
-                      <td
+                      </TableCell>
+                      <TableCell
                         className="mono"
                         style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}
                       >
                         {ln.text}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         </div>

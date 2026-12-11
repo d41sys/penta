@@ -24,6 +24,7 @@ import { attachTerminalFieldInput } from "../../lib/terminalPool";
 import type { TspDocument, TspNodeRecord } from "../document";
 import type { TspText } from "../protocol";
 import "../styles/input.css";
+import { Pressable } from "../../components/ui";
 import {
   type SurfaceContextValue,
   useFocused,
@@ -297,8 +298,7 @@ function FieldButtonView({
   };
   if (variant === "default" && !inEditor) {
     return (
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className={cx(
           "sf-in-seg sf-in-act",
@@ -315,12 +315,11 @@ function FieldButtonView({
       >
         {icon}
         {label ? <span className="sf-btn-label">{label}</span> : null}
-      </button>
+      </Pressable>
     );
   }
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className={cx(
         "sf-button sf-in-btn sf-in-act",
@@ -341,7 +340,7 @@ function FieldButtonView({
       {icon ? <span className="sf-btn-ic">{icon}</span> : null}
       {label ? <span className="sf-btn-label">{label}</span> : null}
       {keys.length > 0 ? <KeyCaps keys={keys} /> : null}
-    </button>
+    </Pressable>
   );
 }
 
@@ -990,8 +989,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
       </div>
       {single && typeof p.unit === "string" ? <span className="sf-in-unit">{p.unit}</span> : null}
       {clear ? (
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="sf-in-x sf-in-act"
           data-act="clear"
@@ -1004,7 +1002,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
           }}
         >
           <IconGlyph name="x" />
-        </button>
+        </Pressable>
       ) : null}
       {single && keys !== undefined && !focused && empty ? (
         <KeyCaps keys={typeof keys === "string" ? [keys] : keys} className="sf-in-keys" />
@@ -1021,8 +1019,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
             <span className="sf-in-suf sf-in-well">{p.suffix}</span>
           ) : null}
           {secret ? (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               className={cx("sf-in-seg sf-in-act sf-in-eye only-ic", revealed && "on")}
               aria-label={revealed ? "Hide" : "Show"}
@@ -1035,7 +1032,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
               }}
             >
               <IconGlyph name={revealed ? "eye-off" : "eye"} />
-            </button>
+            </Pressable>
           ) : null}
           {buttons.map((button) => (
             <FieldButtonView
@@ -1048,9 +1045,8 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
           {p.stepper === true ? (
             <fieldset className={cx("sf-in-step", readonly && "disabled")}>
               {(["inc", "dec"] as const).map((step) => (
-                <button
+                <Pressable
                   key={step}
-                  type="button"
                   tabIndex={-1}
                   className="sf-in-stepb sf-in-act"
                   data-act={step}
@@ -1063,7 +1059,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
                   }}
                 >
                   <IconGlyph name={step === "inc" ? "chev-up" : "chev"} />
-                </button>
+                </Pressable>
               ))}
             </fieldset>
           ) : null}
@@ -1080,8 +1076,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
             />
           ))}
           {ownSend ? (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               className={cx("sf-button sf-in-btn sf-ed-send only-ic", empty && "disabled")}
               data-variant="primary"
@@ -1098,7 +1093,7 @@ function FieldView({ node, root }: KindViewProps): ReactNode {
               <span className="sf-btn-ic">
                 <IconGlyph name="send" />
               </span>
-            </button>
+            </Pressable>
           ) : null}
         </span>
       ) : null}
@@ -1131,9 +1126,8 @@ function ButtonView({ node, root }: KindViewProps): ReactNode {
   const click = (p.actions as { click?: unknown } | undefined)?.click;
   const act = typeof click === "string" && click !== "" ? click : "click";
   return (
-    <button
+    <Pressable
       {...root}
-      type="button"
       tabIndex={-1}
       className={cx(
         root.className.replace(" sf-act", ""),
@@ -1166,7 +1160,7 @@ function ButtonView({ node, root }: KindViewProps): ReactNode {
       ) : null}
       {label ? <span className="sf-btn-label">{label}</span> : null}
       {keys.length > 0 ? <KeyCaps keys={keys} /> : null}
-    </button>
+    </Pressable>
   );
 }
 

@@ -405,6 +405,8 @@ mod tests {
             endpoint_url: "http://169.254.169.254/hook".to_string(),
             min_severity: "low".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let blocked = dispatch_alert_channel(&bad, &alert, false, &store).await;
         assert_eq!(blocked.status, "failed");
@@ -431,6 +433,8 @@ mod tests {
             endpoint_url: format!("http://{addr}/hook"),
             min_severity: "high".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let sent = dispatch_alert_channel(&good, &alert, true, &store).await;
         assert_eq!(sent.status, "sent");
@@ -453,6 +457,8 @@ mod tests {
             endpoint_url: "file:///etc/passwd".to_string(),
             min_severity: "low".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let scheme_res = dispatch_alert_channel(&file_chan, &alert, true, &store).await;
         assert_eq!(scheme_res.status, "failed");
@@ -479,6 +485,8 @@ mod tests {
             endpoint_url: format!("http://{redir_addr}/services/T00/B00/SECRET_REDIR_TOK"),
             min_severity: "low".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let redir_res = dispatch_alert_channel(&redir_chan, &alert, true, &store).await;
         assert_eq!(redir_res.status, "failed");
@@ -499,6 +507,8 @@ mod tests {
             ),
             min_severity: "low".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         let fail_res = dispatch_alert_channel(&secret_chan, &alert, true, &store).await;
         assert_eq!(fail_res.status, "failed");
@@ -540,6 +550,8 @@ mod tests {
                 endpoint_url: format!("http://{v6_addr}/hook"),
                 min_severity: "low".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             };
             let v6_blocked = dispatch_alert_channel(&v6_chan, &alert, false, &store).await;
             assert_eq!(v6_blocked.status, "failed");

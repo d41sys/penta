@@ -6,6 +6,7 @@
  */
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Pressable } from "../../components/ui";
 import { useSurface, useSurfaceMeta, useViewState } from "../view/context";
 import { cx, type KindViewProps, str } from "../view/node";
 import { IconGlyph, keyCap } from "./icons";
@@ -166,9 +167,8 @@ function MenuPop(props: MenuPopProps): ReactNode {
             </i>
           ));
         const button = (
-          <button
+          <Pressable
             key={entry.key}
-            type="button"
             tabIndex={-1}
             className={cx(
               "sf-menu-item",
@@ -218,7 +218,7 @@ function MenuPop(props: MenuPopProps): ReactNode {
                 <IconGlyph name="chev-r" />
               </span>
             ) : null}
-          </button>
+          </Pressable>
         );
         return isOpen && row.items ? (
           <div key={entry.key} className="sf-menu-subwrap">
@@ -317,8 +317,7 @@ export function MenuView({ node, root }: KindViewProps): ReactNode {
       className={cx(root.className, open && "open")}
       title={undefined}
     >
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className={cx("sf-menu-trigger sf-button", !text && !icon && "square")}
         data-variant={variant}
@@ -344,7 +343,7 @@ export function MenuView({ node, root }: KindViewProps): ReactNode {
             <IconGlyph name="chev" />
           </span>
         ) : null}
-      </button>
+      </Pressable>
       {open ? (
         <MenuPop
           entries={entries}

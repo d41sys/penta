@@ -1,6 +1,7 @@
 import { useEffect, useId } from "react";
 import type { PaneKind } from "../lib/types";
 import { CloseIcon, InfoCircleIcon } from "./PentaIcons";
+import { Button, IconButton } from "./ui";
 
 const SEEN_KEY = "penta-discover-seen-v1";
 
@@ -146,14 +147,11 @@ export function DiscoverGuide({
               Discover Penta
             </h2>
           </div>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
             aria-label="Close guide"
             onClick={close}
-          >
-            <CloseIcon size={14} aria-hidden="true" />
-          </button>
+            icon={<CloseIcon size={14} aria-hidden="true" />}
+          />
         </div>
         <div className="rune-dialog-body wb-scroll" style={{ gap: "var(--space-sm)" }}>
           <ol
@@ -176,15 +174,15 @@ export function DiscoverGuide({
                 </p>
                 <div className="wb-row-wrap" style={{ gap: 6 }}>
                   {step.actions.map((action) => (
-                    <button
+                    <Button
                       key={action.label}
-                      type="button"
-                      className={`wb-btn wb-btn-xs ${action.primary ? "wb-btn-primary" : ""}`}
+                      size="sm"
+                      variant={action.primary ? "primary" : "secondary"}
                       disabled={action.disabled}
                       onClick={action.run}
                     >
                       {action.label}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </li>
@@ -192,13 +190,11 @@ export function DiscoverGuide({
           </ol>
         </div>
         <div className="rune-dialog-footer" style={{ justifyContent: "space-between" }}>
-          <button type="button" className="wb-btn wb-btn-ghost" onClick={go(onOpenShortcuts)}>
+          <Button variant="ghost" onClick={go(onOpenShortcuts)}>
             Keyboard shortcuts
-          </button>
+          </Button>
           <span className="wb-muted">Reopen this guide from the command palette (Cmd/Ctrl+K).</span>
-          <button type="button" className="wb-btn" onClick={close}>
-            Done
-          </button>
+          <Button onClick={close}>Done</Button>
         </div>
       </div>
     </div>

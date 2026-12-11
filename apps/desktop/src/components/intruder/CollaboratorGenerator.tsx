@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   type CollaboratorPayloadFormat,
   type CollaboratorStatus,
@@ -7,6 +7,8 @@ import {
   MAX_REMEMBERED_PAYLOADS,
 } from "../../lib/collaborator";
 import { invokeNative } from "../../lib/ipc";
+import { notify } from "../../lib/notify";
+import { Button, RadioGroup } from "../ui";
 import { NumField, TextField } from "./fields";
 
 /**
@@ -14,14 +16,12 @@ import { NumField, TextField } from "./fields";
  * own identifier and out-of-band hits map back to it. Desktop app only.
  */
 export function CollaboratorGenerator({ onAdd }: { onAdd: (lines: string[]) => void }) {
-  const radioName = useId();
   const [status, setStatus] = useState<CollaboratorStatus | null>(null);
   const [count, setCount] = useState(10);
   const [format, setFormat] = useState<CollaboratorPayloadFormat>("url");
   const [prefix, setPrefix] = useState("");
   const [suffix, setSuffix] = useState("");
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -30,7 +30,7 @@ export function CollaboratorGenerator({ onAdd }: { onAdd: (lines: string[]) => v
         if (active && next) setStatus(next);
       })
       .catch((err) => {
-        if (active) setMessage(`Collaborator status failed: ${String(err)}`);
+        if (active) notify(`Collaborator status failed: ${String(err)}`, "error");
       });
     return () => {
       active = false;
@@ -50,22 +50,21 @@ export function CollaboratorGenerator({ onAdd }: { onAdd: (lines: string[]) => v
 
   const generate = async () => {
     setBusy(true);
-    setMessage(null);
     try {
       const payloads = await generatePayloadBatches(count);
       if (!payloads) {
-        setMessage("Collaborator payloads need the desktop app.");
+        notify("Collaborator payloads need the desktop app.", "error");
         return;
       }
       const lines = collaboratorPayloadLines(payloads, effectiveFormat, prefix, suffix);
       if (lines.length === 0) {
-        setMessage("No DNS hosts: configure a zone in Collaborator first.");
+        notify("No DNS hosts: configure a zone in Collaborator first.", "error");
         return;
       }
       onAdd(lines);
-      setMessage(`Added ${lines.length} payload(s)`);
+      notify(`Added ${lines.length} payload(s)`);
     } catch (err) {
-      setMessage(`Could not generate payloads: ${String(err)}`);
+      notify(`Could not generate payloads: ${String(err)}`, "error");
     } finally {
       setBusy(false);
     }
@@ -84,32 +83,28 @@ export function CollaboratorGenerator({ onAdd }: { onAdd: (lines: string[]) => v
           }
         />
         <div className="wb-field">
-          Format
-          <div className="wb-row-wrap" role="radiogroup" aria-label="Collaborator payload format">
-            <label className="wb-row-wrap" style={{ fontSize: "var(--text-xs)" }}>
-              <input
-                type="radio"
-                name={radioName}
-                checked={effectiveFormat === "url"}
-                onChange={() => setFormat("url")}
-              />
-              URL
-            </label>
-            <label
-              className="wb-row-wrap"
-              style={{ fontSize: "var(--text-xs)" }}
-              title={zone ? `<identifier>.${zone}` : "Configure a DNS zone in Collaborator first"}
-            >
-              <input
-                type="radio"
-                name={radioName}
-                disabled={!zone}
-                checked={effectiveFormat === "dns"}
-                onChange={() => setFormat("dns")}
-              />
-              DNS host
-            </label>
-          </div>
+          <span className="wb-field-label">Format</span>
+          <RadioGroup
+            label="Collaborator payload format"
+            value={effectiveFormat}
+            options={[
+              { value: "url", label: "URL" },
+              {
+                value: "dns",
+                label: (
+                  <span
+                    title={
+                      zone ? `<identifier>.${zone}` : "Configure a DNS zone in Collaborator first"
+                    }
+                  >
+                    DNS host
+                  </span>
+                ),
+                disabled: !zone,
+              },
+            ]}
+            onChange={setFormat}
+          />
         </div>
         <TextField
           label="Prefix"
@@ -119,18 +114,12 @@ export function CollaboratorGenerator({ onAdd }: { onAdd: (lines: string[]) => v
           onChange={setPrefix}
         />
         <TextField label="Suffix" value={suffix} width={90} onChange={setSuffix} />
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
-          disabled={busy}
-          onClick={() => void generate()}
-        >
+        <Button size="sm" disabled={busy} onClick={() => void generate()}>
           Generate
-        </button>
+        </Button>
       </div>
       <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-        {message ??
-          catcherHint ??
+        {catcherHint ??
           (zone
             ? "Each request gets its own identifier; the OAST column in Results counts its hits."
             : "DNS hosts need a zone configured in Collaborator's DNS catcher.")}

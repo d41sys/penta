@@ -377,6 +377,18 @@ fn upsert_hypothesis_enforces_close_and_reopen_invariants() -> Result<(), Box<dy
     // State remains refuted after rejected reopen attempts.
     assert_eq!(store.list_hypotheses()?[0].status, "refuted");
 
+    // A typo'd status is neither open nor closed: it must not slip past the reopen rule.
+    let typo_status = HypothesisRecord {
+        status: "opne".to_string(),
+        updated_at_ms: 1_350,
+        ..closed_hyp.clone()
+    };
+    assert!(matches!(
+        store.upsert_hypothesis(&typo_status),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert_eq!(store.list_hypotheses()?[0].status, "refuted");
+
     // 5. Reopening succeeds when BOTH non-empty new_evidence and reopen_reason are provided.
     let reopened_hyp = HypothesisRecord {
         status: "reopened".to_string(),

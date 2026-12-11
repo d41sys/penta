@@ -19,6 +19,7 @@ import type {
   Text,
 } from "mdast";
 import { type MouseEvent, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Table as UiTable } from "../../components/ui";
 import { safeHref } from "../../lib/externalLinks";
 import type { TspSpan } from "../protocol";
 import { useSurface, useTspSettings, useViewState } from "../view/context";
@@ -94,8 +95,7 @@ function FleetChip({ mark, id, r }: { mark: TspSpan; id: string; r: Render }): R
   const status = mark.status && STATUS_GLYPHS[mark.status] ? mark.status : undefined;
   const hovercard = mark.hovercard;
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className="sf-fleet"
       data-status={status}
@@ -110,7 +110,7 @@ function FleetChip({ mark, id, r }: { mark: TspSpan; id: string; r: Render }): R
     >
       {status ? <span className="st">{STATUS_GLYPHS[status]}</span> : null}
       {mark.t}
-    </button>
+    </Pressable>
   );
 }
 
@@ -440,15 +440,14 @@ function CodeFence({
     >
       <div className="code-head">
         <span>{label}</span>
-        <button
-          type="button"
+        <Pressable
           className={cx("btn sm quiet code-copy", r.icons && "code-icon", copied && "copied")}
           title={r.icons ? copyLabel : undefined}
           aria-label={copyLabel}
           onClick={copy}
         >
           {r.icons ? copied ? <CheckIcon /> : <CopyIcon /> : copyLabel}
-        </button>
+        </Pressable>
       </div>
       <pre>
         <code>{fenceLines(lines)}</code>
@@ -558,13 +557,10 @@ function Item({ node, r, tight }: { node: ListItem; r: Render; tight: boolean })
   }
   return (
     <li className={cx("task", checked && "done")}>
-      <input
-        type="checkbox"
+      <span
+        role="img"
         className={cx("cb", checked && "on")}
-        checked={checked}
-        readOnly
-        disabled
-        tabIndex={-1}
+        aria-label={checked ? "Done" : "Not done"}
       />
       <div className="task-body">{content}</div>
     </li>
@@ -611,7 +607,7 @@ function TableBlock({ node, r }: { node: Table; r: Render }): ReactNode {
     });
   return (
     <div className="tbl">
-      <table>
+      <UiTable bare>
         {head ? (
           <thead>
             <tr>{cells(head, "th")}</tr>
@@ -622,7 +618,7 @@ function TableBlock({ node, r }: { node: Table; r: Render }): ReactNode {
             <tr key={`r@${row.position?.start.offset ?? ""}`}>{cells(row, "td")}</tr>
           ))}
         </tbody>
-      </table>
+      </UiTable>
     </div>
   );
 }
@@ -953,8 +949,7 @@ function ThoughtRail({
         return (
           <div key={step.key} className={cx("sf-step", open && "sf-step-open")}>
             {step.head ? (
-              <button
-                type="button"
+              <Pressable
                 className="sf-step-head"
                 tabIndex={-1}
                 aria-expanded={open}
@@ -966,7 +961,7 @@ function ThoughtRail({
                     {step.repeats}
                   </span>
                 ) : null}
-              </button>
+              </Pressable>
             ) : null}
             {step.body.length > 0 ? (
               <div className="sf-step-body">

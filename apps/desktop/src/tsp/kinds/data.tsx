@@ -12,6 +12,7 @@ import { IconGlyph, iconGlyph, keyCap } from "./icons";
 import { positionalKeys } from "./keys";
 import { truncateMiddle } from "./tableLayout";
 import "../styles/data.css";
+import { Pressable } from "../../components/ui";
 
 type Obj = Record<string, unknown>;
 
@@ -110,8 +111,7 @@ function TreeRows({
       >
         <div className={cx("sf-tree-row", !parent && "leaf")}>
           {parent ? (
-            <button
-              type="button"
+            <Pressable
               className="sf-tree-tw"
               data-key={item.id}
               title={open ? "Collapse" : "Expand"}
@@ -123,7 +123,7 @@ function TreeRows({
               }}
             >
               <IconGlyph name="chev-r" className="sf-tree-chev" />
-            </button>
+            </Pressable>
           ) : (
             <span className="sf-tree-tw" aria-hidden="true" />
           )}
@@ -316,8 +316,7 @@ function JsonEntries({
         className={cx("sf-json-entry", !expanded && "shut")}
         style={{ "--d": depth } as CSSProperties}
       >
-        <button
-          type="button"
+        <Pressable
           className="sf-json-row sf-json-fold"
           aria-expanded={expanded}
           onClick={(event) => {
@@ -332,7 +331,7 @@ function JsonEntries({
           <span className="sf-json-preview">
             {expanded ? (Array.isArray(entry) ? `Array(${entry.length})` : "") : preview(entry)}
           </span>
-        </button>
+        </Pressable>
         {expanded && (
           <div className="sf-json-kids">
             <JsonEntries
@@ -702,9 +701,8 @@ function AttachmentView({ node, root }: KindViewProps): ReactNode {
     ctx.emit({ ev: "action", id: node.id, act });
   };
   const actionButton = (action: AttachmentAction, className?: string) => (
-    <button
+    <Pressable
       key={action.act}
-      type="button"
       className={cx("att-act", className)}
       data-act={action.act}
       title={action.title}
@@ -712,7 +710,7 @@ function AttachmentView({ node, root }: KindViewProps): ReactNode {
       onClick={(event) => onAction(event, action.act)}
     >
       <IconGlyph name={action.icon} />
-    </button>
+    </Pressable>
   );
 
   const thumb = blob && (

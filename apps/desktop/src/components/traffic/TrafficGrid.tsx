@@ -1,5 +1,15 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { UiLocale } from "../../lib/appearance";
 import {
   appendPage,
   formatBytes,
@@ -11,17 +21,23 @@ import {
   type TrafficQueryRow,
   type TrafficSort,
 } from "../../lib/historyFilter";
+import { tr } from "../../lib/i18n";
 import { invokeNative, listenNative } from "../../lib/ipc";
 import { trafficMessage } from "../../lib/messageActions";
+import { notify } from "../../lib/notify";
 import { buildTrafficUrl } from "../../lib/rawHttp";
 import type { TrafficExchangeItem } from "../../lib/types";
 import { useFlipIndicator } from "../../lib/useFlipSlide";
+import type { ContextMenuEntry } from "../ContextMenu";
 import { useMessageActions } from "../MessageContextMenu";
 import { PentaSpinner } from "../PentaSpinner";
-import { RuneBadge } from "../RunePrimitives";
+import { Pressable, TextInput } from "../ui";
 import {
   exchangeDuration,
   exchangeStatus,
+  gridNavIndex,
+  HIGHLIGHT_COLORS,
+  highlightOf,
   type LoadedRows,
   mergeTail,
   newestLoadedId,
@@ -38,6 +54,27 @@ const LIVE_COALESCE_MS = 300;
 /** Rows per round when a non-id sort re-reads the loaded window (the store caps a page at 10k). */
 const WINDOW_CHUNK = 5000;
 const ID_ASCENDING: TrafficSort = { column: "id", descending: false };
+/** Window event every traffic grid listens to: these exchanges' annotations changed. */
+const ANNOTATIONS_CHANGED_EVENT = "penta:traffic-annotations-changed";
+
+/** Annotation fields to change; a missing field keeps its stored value. */
+interface AnnotationPatch {
+  color?: string;
+  note?: string;
+  bookmarked?: boolean;
+  /** Replaces the whole list; an empty list removes every tag. */
+  tags?: string[];
+}
+
+/** Save `patch` on exchanges `ids`; every grid showing them re-reads those rows. */
+async function patchAnnotations(ids: number[], patch: AnnotationPatch): Promise<void> {
+  try {
+    await invokeNative<null>("patch_traffic_annotations_cmd", { trafficIds: ids, patch });
+    window.dispatchEvent(new CustomEvent<number[]>(ANNOTATIONS_CHANGED_EVENT, { detail: ids }));
+  } catch (err) {
+    notify(`Could not save the annotation on #${ids.join(", #")}: ${String(err)}`, "error");
+  }
+}
 
 export interface NativeTrafficQuery {
   filter: NativeTrafficQueryFilter;
@@ -82,6 +119,8 @@ export function exchangeToRow(e: TrafficExchangeItem): TrafficQueryRow {
     has_params: e.path.includes("?"),
     color: "",
     note: "",
+    bookmarked: false,
+    tags: [],
   };
 }
 
@@ -291,10 +330,19 @@ export function useTrafficQuery(
     [commit, enqueue, fetchQuery],
   );
 
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      const ids = (event as CustomEvent<number[]>).detail;
+      if (Array.isArray(ids)) void refreshRows(ids);
+    };
+    window.addEventListener(ANNOTATIONS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(ANNOTATIONS_CHANGED_EVENT, onChanged);
+  }, [refreshRows]);
+
   /** Start over from the first page (after a purge). */
   const refresh = useCallback(() => reload(requestRef.current), [reload]);
 
-  return { rows: view.rows, total: view.total, error, loadMore, refresh, refreshRows };
+  return { rows: view.rows, total: view.total, error, loadMore, refresh };
 }
 
 function statusClass(code: number): string {
@@ -324,15 +372,6 @@ function StatusCell({ record }: { record: TrafficQueryRow["record"] }) {
   }
   return <span className={statusClass(record.status_code)}>{status.text}</span>;
 }
-
-type BadgeColor = "accent" | "danger" | "warn" | "ok" | "info";
-const ANNOTATION_BADGE: Record<string, BadgeColor> = {
-  accent: "accent",
-  danger: "danger",
-  warn: "warn",
-  ok: "ok",
-  info: "info",
-};
 
 function renderCell(column: SortColumn, row: TrafficQueryRow, nowMs: number) {
   const r = row.record;
@@ -371,15 +410,25 @@ function renderCell(column: SortColumn, row: TrafficQueryRow, nowMs: number) {
       );
     case "duration":
       return <span className="mono">{exchangeDuration(row, nowMs)}</span>;
-    case "color":
-      return ANNOTATION_BADGE[row.color] ? (
-        <RuneBadge variant={ANNOTATION_BADGE[row.color]}>{row.color}</RuneBadge>
+    case "color": {
+      const highlight = highlightOf(row.color);
+      return highlight ? (
+        <span className="wb-swatch" data-highlight={highlight} title={highlight} />
       ) : null;
+    }
     case "note":
-      return row.note;
+      return row.tags.length > 0 ? (
+        <>
+          <span className="wb-muted">{row.tags.map((tag) => `#${tag}`).join(" ")}</span>
+          {row.note && ` ${row.note}`}
+        </>
+      ) : (
+        row.note
+      );
   }
 }
 
+const ROW_HEIGHT = 30;
 const CLIP_STYLE = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
 
 interface TrafficGridProps {
@@ -391,11 +440,32 @@ interface TrafficGridProps {
   selectedId: number | null;
   onSelect: (id: number) => void;
   onNearEnd: () => void;
-  isTabActive: boolean;
   ariaLabel: string;
+  locale?: UiLocale;
+  /** Show a hidden column (the Note column, when a note is being written). */
+  onRevealColumn?: (column: SortColumn) => void;
 }
 
-/** Sortable, virtualized traffic table with message actions on every row. */
+/** A note or tag list being typed in the inline row editor. */
+interface AnnotationEdit {
+  id: number;
+  field: "note" | "tags";
+  text: string;
+}
+
+/** "authz, idor ,, x" -> ["authz", "idor", "x"] */
+function parseTags(text: string): string[] {
+  return text
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter((tag) => tag !== "");
+}
+
+/**
+ * Sortable, virtualized traffic table. Rows carry message actions plus Burp-style highlights,
+ * notes and bookmarks on right-click; a highlighted row is tinted whole. Clicking a row focuses
+ * the grid, where the arrows, Page Up/Down and Home/End move the selection.
+ */
 export function TrafficGrid({
   rows,
   total,
@@ -405,11 +475,21 @@ export function TrafficGrid({
   selectedId,
   onSelect,
   onNearEnd,
-  isTabActive,
   ariaLabel,
+  locale = "en",
+  onRevealColumn,
 }: TrafficGridProps) {
   const { bind, openMenu } = useMessageActions();
   const [hoveredId, setHoveredId] = useState<number | null>(null);
+  const [annotationEdit, setAnnotationEdit] = useState<AnnotationEdit | null>(null);
+  const annotationEditRef = useRef<AnnotationEdit | null>(null);
+  annotationEditRef.current = annotationEdit;
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const editingId = annotationEdit?.id ?? null;
+  useEffect(() => {
+    if (editingId !== null) noteInputRef.current?.focus();
+  }, [editingId]);
+  const rowIdPrefix = useId();
   // Pending rows show their time so far; tick only while there are some.
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hasPending = useMemo(() => rows.some((r) => r.record.state === "pending"), [rows]);
@@ -427,17 +507,12 @@ export function TrafficGrid({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 30,
+    estimateSize: () => ROW_HEIGHT,
     overscan: 8,
   });
-  const template = useMemo(
-    () =>
-      HISTORY_COLUMNS.filter((c) => columns.includes(c.id))
-        .map((c) => c.width)
-        .join(" "),
-    [columns],
-  );
   const visibleColumns = HISTORY_COLUMNS.filter((c) => columns.includes(c.id));
+  const template = visibleColumns.map((c) => c.width).join(" ");
+  const noteColumn = visibleColumns.findIndex((c) => c.id === "note");
 
   useFlipIndicator(innerRef, sliderRef, {
     activeKey: selectedId,
@@ -456,115 +531,260 @@ export function TrafficGrid({
     if (rows.length < total && lastIndex >= rows.length - 20) onNearEnd();
   }, [lastIndex, rows.length, total, onNearEnd]);
 
-  useEffect(() => {
-    if (!isTabActive) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || rows.length === 0) return;
-      const target = e.target as HTMLElement | null;
-      // Only steer when focus is in this grid or nowhere in particular.
-      if (target && target !== document.body && !parentRef.current?.contains(target)) return;
-      const step =
-        e.key === "j" || e.key === "ArrowDown" ? 1 : e.key === "k" || e.key === "ArrowUp" ? -1 : 0;
-      if (step === 0) return;
-      e.preventDefault();
-      const idx = rows.findIndex((r) => r.record.id === selectedId);
-      const nextIdx = Math.min(rows.length - 1, Math.max(0, idx + step));
-      const next = rows[nextIdx];
-      if (!next) return;
-      onSelect(next.record.id);
-      virtualizer.scrollToIndex(nextIdx);
-      rowRefs.current.get(next.record.id)?.focus({ preventScroll: true });
+  const focusGrid = () => innerRef.current?.focus({ preventScroll: true });
+
+  /** Close the note/tags editor, saving its text unless `save` is false or nothing changed. */
+  const closeAnnotationEdit = (save: boolean) => {
+    const edit = annotationEditRef.current;
+    if (!edit) return;
+    annotationEditRef.current = null;
+    setAnnotationEdit(null);
+    focusGrid();
+    if (!save) return;
+    const row = rows.find((r) => r.record.id === edit.id);
+    if (edit.field === "note") {
+      if (edit.text.trim() !== (row?.note ?? ""))
+        void patchAnnotations([edit.id], { note: edit.text });
+      return;
+    }
+    const tags = parseTags(edit.text);
+    if (tags.join(",") !== (row?.tags ?? []).join(",")) void patchAnnotations([edit.id], { tags });
+  };
+
+  const annotationEntries = (row: TrafficQueryRow): ContextMenuEntry[] => {
+    const id = row.record.id;
+    const current = highlightOf(row.color);
+    const patch = (fields: AnnotationPatch) => {
+      focusGrid();
+      void patchAnnotations([id], fields);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isTabActive, rows, selectedId, onSelect, virtualizer]);
+    return [
+      {
+        type: "submenu",
+        id: "highlight",
+        label: tr(locale, "traffic.highlight"),
+        icon: current ? <span className="wb-swatch" data-highlight={current} /> : undefined,
+        entries: [
+          ...HIGHLIGHT_COLORS.map((color) => ({
+            type: "item" as const,
+            id: `highlight-${color}`,
+            label: tr(locale, `traffic.color.${color}`),
+            icon: <span className="wb-swatch" data-highlight={color} />,
+            disabled: current === color,
+            onSelect: () => patch({ color }),
+          })),
+          { type: "sep", id: "highlight-sep" },
+          {
+            type: "item",
+            id: "highlight-clear",
+            label: tr(locale, "traffic.clearHighlight"),
+            disabled: row.color === "",
+            onSelect: () => patch({ color: "" }),
+          },
+        ],
+      },
+      { type: "sep", id: "annotation-note" },
+      {
+        type: "item",
+        id: "note-edit",
+        label: tr(locale, row.note ? "traffic.editNote" : "traffic.addNote"),
+        onSelect: () => {
+          onRevealColumn?.("note");
+          setAnnotationEdit({ id, field: "note", text: row.note });
+        },
+      },
+      {
+        type: "item",
+        id: "tags-edit",
+        label: tr(locale, row.tags.length > 0 ? "traffic.editTags" : "traffic.addTags"),
+        onSelect: () => {
+          onRevealColumn?.("note");
+          setAnnotationEdit({ id, field: "tags", text: row.tags.join(", ") });
+        },
+      },
+      ...(row.note
+        ? [
+            {
+              type: "item",
+              id: "note-clear",
+              label: tr(locale, "traffic.clearNote"),
+              onSelect: () => patch({ note: "" }),
+            } satisfies ContextMenuEntry,
+          ]
+        : []),
+      {
+        type: "item",
+        id: "bookmark",
+        label: tr(locale, row.bookmarked ? "traffic.removeBookmark" : "traffic.bookmark"),
+        onSelect: () => patch({ bookmarked: !row.bookmarked }),
+      },
+    ];
+  };
+
+  const selectedIndex = rows.findIndex((r) => r.record.id === selectedId);
+  const selectedRow = rows[selectedIndex];
+  const selectedKeys = bind(selectedRow ? trafficMessage(selectedRow.record.id) : null);
+
+  const onGridKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Keys typed in the note editor stay there.
+    if (event.target !== event.currentTarget || event.defaultPrevented) return;
+    if (selectedRow && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+      openMenu(event, trafficMessage(selectedRow.record.id), annotationEntries(selectedRow));
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      selectedKeys.onKeyDown(event);
+      return;
+    }
+    const pageRows = Math.floor((parentRef.current?.clientHeight ?? 0) / ROW_HEIGHT) - 1;
+    const nextIdx = gridNavIndex(event.key, selectedIndex, rows.length, pageRows);
+    const next = nextIdx === null ? undefined : rows[nextIdx];
+    if (nextIdx === null || !next) return;
+    event.preventDefault();
+    onSelect(next.record.id);
+    virtualizer.scrollToIndex(nextIdx, { align: "auto" });
+  };
+
+  const onRowContextMenu = (event: MouseEvent<HTMLButtonElement>, row: TrafficQueryRow) => {
+    onSelect(row.record.id);
+    focusGrid();
+    openMenu(event, trafficMessage(row.record.id), annotationEntries(row));
+  };
+
+  const editItem = annotationEdit
+    ? virtualItems.find((v) => rows[v.index]?.record.id === annotationEdit.id)
+    : undefined;
 
   return (
-    <>
-      <div className="wb-http-head" style={{ gridTemplateColumns: template }}>
-        {visibleColumns.map((c) => {
-          const active = sort.column === c.id;
-          return (
-            <button
-              key={c.id}
-              type="button"
-              className="wb-http-sort"
-              aria-pressed={active}
-              title={
-                active
-                  ? `Sorted by ${c.label} ${sort.descending ? "descending" : "ascending"}`
-                  : `Sort by ${c.label}`
-              }
-              style={{
-                ...CLIP_STYLE,
-                background: "none",
-                border: "none",
-                padding: 0,
-                color: "inherit",
-                font: "inherit",
-                textAlign: "left",
-                cursor: "pointer",
-                fontWeight: active ? 600 : undefined,
-              }}
-              onClick={() => onSortChange(nextSort(sort, c.id))}
-            >
-              {c.label}
-              {active ? (sort.descending ? " ↓" : " ↑") : ""}
-            </button>
-          );
-        })}
-      </div>
-      <div ref={parentRef} className="wb-scroll">
-        <div
-          ref={innerRef}
-          role="listbox"
-          aria-label={ariaLabel}
-          className="tern-table-wrap"
-          style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}
-          onMouseLeave={() => setHoveredId(null)}
-        >
-          <span ref={hoverRef} aria-hidden="true" className="tern-row-hover-slider" />
-          <span ref={sliderRef} aria-hidden="true" className="tern-row-slider" />
-          {virtualItems.map((v) => {
-            const row = rows[v.index];
-            if (!row) return null;
-            const id = row.record.id;
-            const selection = trafficMessage(id);
+    <div className="wb-http-table">
+      <div className="wb-http-table-inner">
+        <div className="wb-http-head" style={{ gridTemplateColumns: template }}>
+          {visibleColumns.map((c) => {
+            const active = sort.column === c.id;
             return (
-              <button
-                key={id}
-                ref={(node) => {
-                  if (node) rowRefs.current.set(id, node);
-                  else rowRefs.current.delete(id);
-                }}
-                type="button"
-                role="option"
-                aria-selected={id === selectedId}
-                className={`wb-http-row ${id === selectedId ? "selected" : ""}`}
+              <Pressable
+                key={c.id}
+                className="wb-http-sort"
+                aria-pressed={active}
+                title={
+                  active
+                    ? `Sorted by ${c.label} ${sort.descending ? "descending" : "ascending"}`
+                    : `Sort by ${c.label}`
+                }
                 style={{
-                  height: `${v.size}px`,
-                  transform: `translateY(${v.start}px)`,
-                  gridTemplateColumns: template,
+                  ...CLIP_STYLE,
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: "inherit",
+                  font: "inherit",
+                  textAlign: "left",
+                  cursor: "pointer",
+                  fontWeight: active ? 600 : undefined,
                 }}
-                onMouseEnter={() => setHoveredId(id)}
-                {...bind(selection)}
-                onFocus={() => onSelect(id)}
-                onClick={() => onSelect(id)}
-                onContextMenu={(event) => {
-                  event.currentTarget.focus({ preventScroll: true });
-                  openMenu(event, selection);
-                }}
+                onClick={() => onSortChange(nextSort(sort, c.id))}
               >
-                {visibleColumns.map((c) => (
-                  <span key={c.id} style={CLIP_STYLE}>
-                    {renderCell(c.id, row, nowMs)}
-                  </span>
-                ))}
-              </button>
+                {c.label}
+                {active ? (sort.descending ? " ↓" : " ↑") : ""}
+              </Pressable>
             );
           })}
         </div>
+        <div ref={parentRef} className="wb-scroll">
+          <div
+            ref={innerRef}
+            role="listbox"
+            tabIndex={0}
+            aria-label={ariaLabel}
+            aria-activedescendant={
+              selectedRow ? `${rowIdPrefix}-${selectedRow.record.id}` : undefined
+            }
+            className="tern-table-wrap wb-http-grid"
+            style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}
+            onMouseLeave={() => setHoveredId(null)}
+            onKeyDown={onGridKeyDown}
+          >
+            <span ref={hoverRef} aria-hidden="true" className="tern-row-hover-slider" />
+            <span ref={sliderRef} aria-hidden="true" className="tern-row-slider" />
+            {virtualItems.map((v) => {
+              const row = rows[v.index];
+              if (!row) return null;
+              const id = row.record.id;
+              return (
+                <Pressable
+                  key={id}
+                  id={`${rowIdPrefix}-${id}`}
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(id, node);
+                    else rowRefs.current.delete(id);
+                  }}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={id === selectedId}
+                  data-highlight={highlightOf(row.color) ?? undefined}
+                  className={`wb-http-row ${id === selectedId ? "selected" : ""}`}
+                  style={{
+                    height: `${v.size}px`,
+                    transform: `translateY(${v.start}px)`,
+                    gridTemplateColumns: template,
+                  }}
+                  onMouseEnter={() => setHoveredId(id)}
+                  // The grid, not the row, holds focus so the arrows keep working.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    onSelect(id);
+                    focusGrid();
+                  }}
+                  onContextMenu={(event) => onRowContextMenu(event, row)}
+                >
+                  {visibleColumns.map((c) => (
+                    <span key={c.id} style={CLIP_STYLE}>
+                      {renderCell(c.id, row, nowMs)}
+                    </span>
+                  ))}
+                </Pressable>
+              );
+            })}
+            {annotationEdit && editItem && (
+              <div
+                className="wb-http-note-editor"
+                style={{
+                  height: `${editItem.size}px`,
+                  transform: `translateY(${editItem.start}px)`,
+                  gridTemplateColumns: template,
+                }}
+              >
+                <TextInput
+                  aria-label={`${annotationEdit.field === "note" ? "Note" : "Tags"} for exchange #${annotationEdit.id}`}
+                  placeholder={tr(
+                    locale,
+                    annotationEdit.field === "note"
+                      ? "traffic.notePlaceholder"
+                      : "traffic.tagsPlaceholder",
+                  )}
+                  style={{ gridColumn: noteColumn >= 0 ? noteColumn + 1 : "1 / -1" }}
+                  ref={noteInputRef}
+                  value={annotationEdit.text}
+                  onChange={(event) =>
+                    setAnnotationEdit({ ...annotationEdit, text: event.target.value })
+                  }
+                  onBlur={() => closeAnnotationEdit(true)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      closeAnnotationEdit(true);
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      closeAnnotationEdit(false);
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-    </>
+    </div>
   );
 }

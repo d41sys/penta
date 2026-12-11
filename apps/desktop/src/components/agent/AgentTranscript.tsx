@@ -7,6 +7,7 @@ import {
   type ToolCallStatus,
 } from "../../lib/agentTasks";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
+import { Button, TextInput } from "../ui";
 
 type ToolEntry = Extract<AgentEntry, { kind: "tool" }>;
 
@@ -170,35 +171,24 @@ function ToolCard({
             }}
           >
             <div className="wb-row-wrap">
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-primary"
-                disabled={busy}
-                onClick={() => void resolve("approve")}
-              >
+              <Button variant="primary" disabled={busy} onClick={() => void resolve("approve")}>
                 Approve
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                disabled={busy}
-                onClick={() => void resolve("approve_always")}
-              >
+              </Button>
+              <Button disabled={busy} onClick={() => void resolve("approve_always")}>
                 Always allow {entry.name}
-              </button>
+              </Button>
             </div>
             <div className="wb-row-wrap">
-              <input
+              <TextInput
                 aria-label="Redirect message"
-                className="wb-input"
                 style={{ flex: 1, minWidth: 160 }}
                 placeholder="Tell the agent what to do instead (optional)"
                 value={redirect}
                 onChange={(e) => setRedirect(e.target.value)}
               />
-              <button type="submit" className="wb-btn wb-btn-xs wb-btn-danger" disabled={busy}>
+              <Button variant="danger" type="submit" disabled={busy}>
                 Reject
-              </button>
+              </Button>
             </div>
           </form>
         )}

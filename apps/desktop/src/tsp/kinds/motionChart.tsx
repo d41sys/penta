@@ -1,6 +1,7 @@
 /** The `chart` kind: https://docs.stencil.so/tern/elements/motion.html#chart */
 
 import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspNodeRecord } from "../document";
 import { useSurface } from "../view/context";
 import { cx, type KindViewProps, num, str } from "../view/node";
@@ -796,9 +797,8 @@ function Scatter({ node, size }: { node: TspNodeRecord; size: string }): ReactNo
                 // Dots are kept by index, as the spec moves them in place. A dot with an id is a
                 // pointer target only: the program owns the keys, so it never takes focus.
                 return pick ? (
-                  <button
+                  <Pressable
                     key={slotKey("p", i)}
-                    type="button"
                     tabIndex={-1}
                     data-item={pick}
                     aria-label={title}

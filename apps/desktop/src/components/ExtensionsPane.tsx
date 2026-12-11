@@ -30,6 +30,19 @@ import type { AuditTemplateItem } from "../lib/types";
 import { ActiveCheckBench } from "./checks/ActiveCheckBench";
 import { MessageMenuButton } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
+import {
+  Button,
+  Checkbox,
+  Field,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 interface Props {
   onNotify: (text: string, tone?: "info" | "error") => void;
@@ -50,16 +63,16 @@ export function ExtensionsPane({ onNotify, onOpenHistory }: Props) {
               ["checks", "Custom checks"],
             ] as const
           ).map(([id, label]) => (
-            <button
+            <Button
+              size="sm"
               key={id}
-              type="button"
               role="tab"
               aria-selected={tab === id}
-              className={`wb-btn wb-btn-xs ${tab === id ? "wb-btn-primary" : "wb-btn-ghost"}`}
+              variant={tab === id ? "primary" : "ghost"}
               onClick={() => setTab(id)}
             >
               {label}
-            </button>
+            </Button>
           ))}
         </div>
         {!isTauriRuntime() && (
@@ -162,9 +175,9 @@ function ScriptsTab({ onNotify }: Pick<Props, "onNotify">) {
     <div className="wb-split-h" style={{ flex: 1, minHeight: 0 }}>
       <div className="wb-stack" style={{ width: 220, flexShrink: 0, minHeight: 0 }}>
         <div className="wb-toolbar">
-          <button type="button" className="wb-btn wb-btn-xs" onClick={() => select(null)}>
+          <Button size="sm" onClick={() => select(null)}>
             New script
-          </button>
+          </Button>
         </div>
         <div className="wb-scroll" style={{ flex: 1 }}>
           {scripts.length === 0 ? (
@@ -173,15 +186,14 @@ function ScriptsTab({ onNotify }: Pick<Props, "onNotify">) {
             <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
               {scripts.map((script) => (
                 <li key={script.id}>
-                  <button
-                    type="button"
-                    className={`wb-btn wb-btn-ghost ${script.id === selectedId ? "wb-btn-primary" : ""}`}
+                  <Button
+                    variant={script.id === selectedId ? "primary" : "ghost"}
                     style={{ width: "100%", justifyContent: "flex-start" }}
                     aria-current={script.id === selectedId}
                     onClick={() => select(script)}
                   >
                     {script.name}
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
@@ -191,41 +203,24 @@ function ScriptsTab({ onNotify }: Pick<Props, "onNotify">) {
       <div className="wb-stack" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         <div className="wb-toolbar">
           <div className="wb-toolbar-group" style={{ flex: 1 }}>
-            <input
-              className="wb-input"
+            <TextInput
               aria-label="Script name"
               value={name}
               onChange={(e) => setName(e.target.value)}
               style={{ flex: 1, minWidth: 120 }}
             />
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-primary"
-              disabled={!dirty || !name.trim()}
-              onClick={() => void save()}
-            >
+            <Button variant="primary" disabled={!dirty || !name.trim()} onClick={() => void save()}>
               Save
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              disabled={!selected}
-              onClick={() => void save(true)}
-            >
+            </Button>
+            <Button disabled={!selected} onClick={() => void save(true)}>
               Duplicate
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-danger"
-              disabled={!selected}
-              onClick={() => void remove()}
-            >
+            </Button>
+            <Button variant="danger" disabled={!selected} onClick={() => void remove()}>
               Delete
-            </button>
+            </Button>
           </div>
         </div>
-        <textarea
-          className="wb-input mono"
+        <TextArea
           aria-label="Luau source"
           spellCheck={false}
           value={source}
@@ -247,14 +242,14 @@ function ScriptsTab({ onNotify }: Pick<Props, "onNotify">) {
                 : "None. Right-click a request in History or Repeater and choose Run script…"}
             </span>
           </div>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
+          <Button
+            variant="primary"
+            size="sm"
             disabled={!target || running}
             onClick={() => void run()}
           >
             {running ? "Running…" : "Run"}
-          </button>
+          </Button>
         </div>
         <pre
           className="wb-scroll mono"
@@ -383,36 +378,44 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
 
   return (
     <div className="wb-split-h" style={{ flex: 1, minHeight: 0 }}>
-      <div className="wb-stack wb-scroll" style={{ width: 300, flexShrink: 0, minHeight: 0 }}>
-        <fieldset className="wb-field" style={{ border: 0, margin: 0 }}>
+      <div
+        className="wb-stack wb-scroll"
+        style={{
+          width: 320,
+          flexShrink: 0,
+          minHeight: 0,
+          padding: "var(--space-sm) var(--space-md)",
+        }}
+      >
+        <fieldset className="wb-field">
           <legend>Checks</legend>
           {templates.length === 0 && <div className="wb-muted">No YAML checks saved yet.</div>}
           {templates.map((tpl) => (
             <div key={tpl.id} className="wb-row-wrap" style={{ alignItems: "center" }}>
-              <label style={{ display: "flex", gap: 6, flex: 1, minWidth: 0 }}>
-                <input
-                  type="checkbox"
+              <div style={{ display: "flex", flex: 1, minWidth: 0 }}>
+                <Checkbox
                   checked={chosen.has(tpl.id)}
                   onChange={() => setChosen((prev) => toggle(prev, tpl.id))}
-                />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{tpl.name}</span>
-              </label>
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{tpl.name}</span>
+                </Checkbox>
+              </div>
               {activeIds.has(tpl.id) && (
                 <RuneBadge variant="accent" mono>
                   Active
                 </RuneBadge>
               )}
               <RuneBadge>{tpl.severity}</RuneBadge>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => setEditing({ yaml: tpl.yaml_text, id: tpl.id })}
               >
                 Edit
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 aria-label={`Delete ${tpl.name}`}
                 onClick={() =>
                   void invokeNative("delete_audit_template_cmd", { id: tpl.id }).then(
@@ -421,13 +424,12 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
                 }
               >
                 ×
-              </button>
+              </Button>
             </div>
           ))}
           <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              size="sm"
               onClick={() =>
                 void invokeNative<string>("get_sample_audit_template_cmd").then((yaml) =>
                   setEditing({ yaml: yaml ?? "", id: null }),
@@ -435,10 +437,9 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
               }
             >
               New check
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            </Button>
+            <Button
+              size="sm"
               onClick={() =>
                 void getSampleActiveCheck().then(
                   (yaml) => setEditing({ yaml, id: null }),
@@ -447,51 +448,46 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
               }
             >
               Insert active sample
-            </button>
+            </Button>
           </div>
         </fieldset>
-        <fieldset className="wb-field" style={{ border: 0, margin: 0 }}>
+        <fieldset className="wb-field">
           <legend>Hosts (none selected = all)</legend>
           {hosts.length === 0 && <div className="wb-muted">No saved traffic.</div>}
           {hosts.map((host) => (
-            <label key={host} style={{ display: "flex", gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={chosenHosts.has(host)}
-                onChange={() => setChosenHosts((prev) => toggle(prev, host))}
-              />
+            <Checkbox
+              key={host}
+              checked={chosenHosts.has(host)}
+              onChange={() => setChosenHosts((prev) => toggle(prev, host))}
+            >
               <span className="mono">{host}</span>
-            </label>
+            </Checkbox>
           ))}
         </fieldset>
-        <label className="wb-field">
-          <span>Newest exchanges to check</span>
-          <input
-            type="number"
-            className="wb-input"
-            min={1}
-            max={20000}
-            value={limit}
-            onChange={(e) => setLimit(Math.max(1, Math.min(20000, Number(e.target.value) || 1)))}
-          />
-        </label>
+        <Field label="Newest exchanges to check">
+          {(control) => (
+            <TextInput
+              {...control}
+              type="number"
+              min={1}
+              max={20000}
+              value={limit}
+              onChange={(e) => setLimit(Math.max(1, Math.min(20000, Number(e.target.value) || 1)))}
+            />
+          )}
+        </Field>
         <div className="wb-toolbar-group">
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+          <Button
+            variant="primary"
             disabled={chosen.size === 0 || Boolean(running)}
             onClick={() => void start()}
           >
             Run over history
-          </button>
+          </Button>
           {running && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-danger"
-              onClick={() => void stopCheckRun(running.id)}
-            >
+            <Button variant="danger" onClick={() => void stopCheckRun(running.id)}>
               Stop
-            </button>
+            </Button>
           )}
         </div>
         <p className="wb-muted">
@@ -507,8 +503,7 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
       <div className="wb-stack" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         {editing ? (
           <>
-            <textarea
-              className="wb-input mono"
+            <TextArea
               aria-label="Check YAML"
               spellCheck={false}
               value={editing.yaml}
@@ -521,20 +516,12 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
               </div>
             )}
             <div className="wb-toolbar">
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-primary"
-                onClick={() => void saveTemplate()}
-              >
+              <Button variant="primary" size="sm" onClick={() => void saveTemplate()}>
                 Save check
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
-                onClick={() => setEditing(null)}
-              >
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setEditing(null)}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </>
         ) : (
@@ -551,63 +538,63 @@ function ChecksTab({ onNotify, onOpenHistory }: Props) {
                   </span>
                 ))}
               </div>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-danger"
+              <Button
+                variant="danger"
+                size="sm"
                 disabled={results.length === 0}
                 onClick={() => void clear(null)}
               >
                 Clear results
-              </button>
+              </Button>
             </div>
             <div className="wb-scroll" style={{ flex: 1 }}>
               {results.length === 0 ? (
                 <div className="wb-empty">Run checks to list matching exchanges here.</div>
               ) : (
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>#</th>
-                      <th>Check</th>
-                      <th>Severity</th>
-                      <th>Request</th>
-                      <th>Status</th>
-                      <th>Evidence</th>
-                      <th aria-label="Actions" />
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>#</TableHeaderCell>
+                      <TableHeaderCell>Check</TableHeaderCell>
+                      <TableHeaderCell>Severity</TableHeaderCell>
+                      <TableHeaderCell>Request</TableHeaderCell>
+                      <TableHeaderCell>Status</TableHeaderCell>
+                      <TableHeaderCell>Evidence</TableHeaderCell>
+                      <TableHeaderCell aria-label="Actions" />
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {results.map((m) => (
-                      <tr key={`${m.runId}-${m.templateId}-${m.trafficId}`}>
-                        <td className="mono">
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs wb-btn-ghost"
+                      <TableRow key={`${m.runId}-${m.templateId}-${m.trafficId}`}>
+                        <TableCell className="mono">
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             title="Show in HTTP History"
                             onClick={() =>
                               onOpenHistory(historyQueryForNode({ hostPort: m.host, path: m.path }))
                             }
                           >
                             {m.trafficId}
-                          </button>
-                        </td>
-                        <td>{templateName.get(m.templateId) ?? m.templateName}</td>
-                        <td>
+                          </Button>
+                        </TableCell>
+                        <TableCell>{templateName.get(m.templateId) ?? m.templateName}</TableCell>
+                        <TableCell>
                           <RuneBadge>{m.severity}</RuneBadge>
-                        </td>
-                        <td className="mono">
+                        </TableCell>
+                        <TableCell className="mono">
                           {m.method} {m.host}
                           {m.path}
-                        </td>
-                        <td className="mono">{m.statusCode}</td>
-                        <td>{m.evidence}</td>
-                        <td>
+                        </TableCell>
+                        <TableCell className="mono">{m.statusCode}</TableCell>
+                        <TableCell>{m.evidence}</TableCell>
+                        <TableCell>
                           <MessageMenuButton selection={trafficMessage(m.trafficId, "response")} />
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               )}
             </div>
           </>

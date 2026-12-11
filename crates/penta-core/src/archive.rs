@@ -194,31 +194,43 @@ pub fn export_workspace_archive(
         fs::create_dir_all(parent)?;
     }
 
-    // Pass 2: write manifest.json, then stream each file directly into the tar.gz archive while
-    // re-checking symlink status, byte length, and BLAKE3 digest so concurrent mutations fail closed.
-    let out_file = File::create(output_tar_gz)?;
-    let encoder = GzBuilder::new()
-        .mtime(0)
-        .operating_system(255)
-        .write(out_file, Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-
-    append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
-    for (rel, (disk_path, expected_size)) in &entries {
-        let expected_digest = manifest
-            .file_digests
-            .get(rel)
-            .ok_or_else(|| ArchiveError::MissingEntry(rel.clone()))?;
-        append_file_streaming(
-            &mut builder,
-            rel,
-            disk_path,
-            *expected_size,
-            expected_digest,
-        )?;
+    // Pass 2: write manifest.json, then stream each file into a private (0600) sibling temp file
+    // while re-checking symlink status, byte length, and BLAKE3 digest so concurrent mutations fail
+    // closed. Only a complete archive is renamed over `output_tar_gz`; a failed export removes the
+    // temp file and leaves any previous archive at that path untouched (ARTEX `archivestore`
+    // `Download`: exclusive 0600 create, removed on error).
+    let mut tmp_os = output_tar_gz.as_os_str().to_os_string();
+    tmp_os.push(format!(".partial-{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let _ = fs::remove_file(&tmp_path);
+    let written = create_private_file(&tmp_path).and_then(|out_file| {
+        let encoder = GzBuilder::new()
+            .mtime(0)
+            .operating_system(255)
+            .write(out_file, Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
+        for (rel, (disk_path, expected_size)) in &entries {
+            let expected_digest = manifest
+                .file_digests
+                .get(rel)
+                .ok_or_else(|| ArchiveError::MissingEntry(rel.clone()))?;
+            append_file_streaming(
+                &mut builder,
+                rel,
+                disk_path,
+                *expected_size,
+                expected_digest,
+            )?;
+        }
+        builder.into_inner()?.finish()?.sync_all()?;
+        fs::rename(&tmp_path, output_tar_gz)?;
+        Ok(())
+    });
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    let gz = builder.into_inner()?;
-    gz.finish()?;
 
     let (total_bytes, archive_blake3) = hash_file_streaming(output_tar_gz)?;
 
@@ -762,6 +774,19 @@ fn restore_workspace_archive_with_limits(
     })
 }
 
+/// Create `path` exclusively, readable only by the owner on unix: an archive carries the whole
+/// workspace database, which Penta itself keeps at 0600.
+fn create_private_file(path: &Path) -> Result<File, ArchiveError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
 fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.file_type().is_file())
@@ -1080,6 +1105,41 @@ mod tests {
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn export_is_private_and_a_failed_export_leaves_no_partial_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = unique_tmp("priv-src");
+        let out_dir = unique_tmp("priv-out");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&out_dir)?;
+        fs::write(src.join("notes.md"), b"# Notes\n")?;
+
+        let tar_path = out_dir.join("ws.tar.gz");
+        fs::write(&tar_path, b"older archive")?;
+        export_workspace_archive(&src, &tar_path, 1)?;
+        assert_eq!(verify_workspace_archive(&tar_path)?.file_count, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&tar_path)?.permissions().mode() & 0o777, 0o600);
+        }
+
+        // The destination cannot be replaced (a non-empty directory): the export fails and the
+        // temp file it wrote is gone.
+        let blocked = out_dir.join("blocked.tar.gz");
+        fs::create_dir_all(blocked.join("keep"))?;
+        assert!(export_workspace_archive(&src, &blocked, 2).is_err());
+        let mut names: Vec<String> = fs::read_dir(&out_dir)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        assert_eq!(names, ["blocked.tar.gz", "ws.tar.gz"]);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&out_dir);
         Ok(())
     }
 

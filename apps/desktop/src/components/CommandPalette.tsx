@@ -7,15 +7,19 @@ import {
   useRef,
   useState,
 } from "react";
+import { groupContiguous, rankPalette } from "../lib/paletteSearch";
 import { useFlipIndicator } from "../lib/useFlipSlide";
 import { InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
 import { RuneKeybind } from "./RunePrimitives";
+import { Pressable, TextInput } from "./ui";
 
 export interface PaletteAction {
   id: string;
   label: string;
   group: string;
   keywords?: string;
+  /** Wins ties in search (the open-a-pane commands). */
+  primary?: boolean;
   icon?: ReactNode;
   shortcut?: string;
   run: () => void;
@@ -78,31 +82,6 @@ interface Props {
   initialQuery?: string;
 }
 
-function fuzzyScore(query: string, text: string): number {
-  const q = query.toLowerCase();
-  const t = text.toLowerCase();
-  if (!q) {
-    return 1;
-  }
-  const exactIdx = t.indexOf(q);
-  if (exactIdx !== -1) {
-    return 100 - exactIdx;
-  }
-  let qi = 0;
-  let score = 0;
-  let streak = 0;
-  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-    if (t[ti] === q[qi]) {
-      qi++;
-      streak++;
-      score += 10 + streak * 3;
-    } else {
-      streak = 0;
-    }
-  }
-  return qi === q.length ? score : -1;
-}
-
 function renderHighlighted(label: string, query: string): ReactNode {
   const q = query.trim().toLowerCase();
   if (!q) {
@@ -119,20 +98,26 @@ function renderHighlighted(label: string, query: string): ReactNode {
       </>
     );
   }
+  // Several query words: mark each where it starts a label word, in order (`ui font`).
   const out: ReactNode[] = [];
-  let qi = 0;
-  for (let i = 0; i < label.length; i++) {
-    if (qi < q.length && lower[i] === q[qi]) {
-      out.push(
-        <mark key={`${i}-${label[i]}`} className="wb-palette-match">
-          {label[i]}
-        </mark>,
-      );
-      qi++;
-    } else {
-      out.push(label[i]);
+  let from = 0;
+  for (const word of q.split(/\s+/)) {
+    const at = lower
+      .slice(from)
+      .search(new RegExp(`(^|[^a-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    if (at === -1) {
+      continue;
     }
+    const start = from + at + (/[a-z0-9]/.test(lower[from + at] ?? "") ? 0 : 1);
+    out.push(label.slice(from, start));
+    out.push(
+      <mark key={start} className="wb-palette-match">
+        {label.slice(start, start + word.length)}
+      </mark>,
+    );
+    from = start + word.length;
   }
+  out.push(label.slice(from));
   return out;
 }
 
@@ -252,18 +237,7 @@ export function CommandPalette({
       if (!hasExistingBtw) {
         shortcutActions.push(btwBaseAction);
       }
-      const otherMatches = actions
-        .map((a) => ({
-          action: a,
-          score: Math.max(
-            fuzzyScore(q, a.label),
-            fuzzyScore(q, `${a.group} ${a.label} ${a.keywords ?? ""}`) - 12,
-          ),
-        }))
-        .filter((entry) => entry.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .map((entry) => entry.action);
-      return [...shortcutActions, ...otherMatches];
+      return groupContiguous([...shortcutActions, ...rankPalette(actions, q)]);
     }
 
     const hasExistingShortcuts = actions.some((a) => a.id === SHOW_KEYBOARD_SHORTCUTS_ACTION_ID);
@@ -274,20 +248,7 @@ export function CommandPalette({
     if (onOpenShortcuts && !hasExistingShortcuts) {
       pool.push(createShowKeyboardShortcutsAction(onOpenShortcuts));
     }
-    if (!q) {
-      return pool;
-    }
-    return pool
-      .map((a) => ({
-        action: a,
-        score: Math.max(
-          fuzzyScore(q, a.label),
-          fuzzyScore(q, `${a.group} ${a.label} ${a.keywords ?? ""}`) - 12,
-        ),
-      }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map((entry) => entry.action);
+    return rankPalette(pool, q);
   }, [actions, btwShortcut, onOpenSideQuestion, onOpenShortcuts, query]);
 
   const grouped = useMemo(() => {
@@ -342,7 +303,8 @@ export function CommandPalette({
       <div ref={dialogRef} className="wb-palette">
         <div className="wb-palette-input-row">
           <MagnifierIcon size={15} style={{ color: "var(--ink-muted)" }} aria-hidden="true" />
-          <input
+          <TextInput
+            bare
             ref={inputRef}
             role="combobox"
             aria-label="Command palette search"
@@ -382,14 +344,13 @@ export function CommandPalette({
           <span className="wb-palette-count" aria-live="polite">
             {filtered.length}
           </span>
-          <button
-            type="button"
+          <Pressable
             className="wb-palette-esc"
             aria-label="Close command palette"
             onClick={onClose}
           >
             Esc
-          </button>
+          </Pressable>
         </div>
 
         <div
@@ -411,7 +372,7 @@ export function CommandPalette({
               <div key={groupName}>
                 <div className="wb-palette-section">{groupName}</div>
                 {entries.map(({ action, flatIndex }) => (
-                  <button
+                  <Pressable
                     key={action.id}
                     id={`${baseId}-opt-${action.id}`}
                     ref={(node) => {
@@ -421,7 +382,6 @@ export function CommandPalette({
                         itemRefs.current.delete(flatIndex);
                       }
                     }}
-                    type="button"
                     role="option"
                     aria-selected={flatIndex === clampedCursor}
                     tabIndex={-1}
@@ -430,7 +390,9 @@ export function CommandPalette({
                     onClick={() => execute(action)}
                   >
                     <span className="wb-palette-item-main">
-                      {action.icon && <span className="wb-palette-icon">{action.icon}</span>}
+                      <span className="wb-palette-icon" aria-hidden="true">
+                        {action.icon}
+                      </span>
                       <span className="wb-palette-label">
                         {renderHighlighted(
                           action.label,
@@ -443,7 +405,7 @@ export function CommandPalette({
                       </span>
                     </span>
                     {action.shortcut && <RuneKeybind shortcut={action.shortcut} />}
-                  </button>
+                  </Pressable>
                 ))}
               </div>
             ))

@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Pressable, TextArea } from "../../components/ui";
 import { useSurface } from "../view/context";
 import { cx, type KindViewProps, num, str } from "../view/node";
 import { MdBody } from "./markdown";
@@ -250,7 +251,8 @@ function CommentField({
     ref.current?.focus();
   }, []);
   return (
-    <textarea
+    <TextArea
+      bare
       ref={ref}
       className="sf-doc-field"
       aria-label="Comment"
@@ -636,7 +638,8 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
       <div className="sf-doc-scroll" ref={scrollRef}>
         {editing ? (
           <div className="sf-doc-text sf-md" role="document" aria-label={label}>
-            <textarea
+            <TextArea
+              bare
               ref={fieldRef}
               className="sf-doc-editor"
               aria-label={label}
@@ -717,8 +720,7 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
                     }}
                   />
                 ) : (
-                  <button
-                    type="button"
+                  <Pressable
                     className="sf-doc-note"
                     title="Edit comment"
                     onClick={(event) => {
@@ -728,10 +730,9 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
                     }}
                   >
                     {comment.note}
-                  </button>
+                  </Pressable>
                 )}
-                <button
-                  type="button"
+                <Pressable
                   className="sf-doc-del"
                   aria-label="Delete comment"
                   title="Delete comment"
@@ -741,7 +742,7 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
                   }}
                 >
                   ×
-                </button>
+                </Pressable>
               </div>
             ))}
             {draft ? (
@@ -791,8 +792,7 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
           className={cx("sf-doc-bubble", bubble && "on")}
           style={bubble ? { left: bubble.x, top: bubble.y } : undefined}
         >
-          <button
-            type="button"
+          <Pressable
             className="sf-doc-bubble-comment"
             onMouseDown={(event) => event.preventDefault()}
             onClick={(event) => {
@@ -801,7 +801,7 @@ export function DocView({ node, root }: KindViewProps): ReactNode {
             }}
           >
             Comment
-          </button>
+          </Pressable>
         </div>
       ) : null}
     </div>

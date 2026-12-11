@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { normalizeFontFamily } from "../lib/appearance";
 import { ensureTerminalFont, listInstalledTerminalFonts } from "../lib/terminalFonts";
 import { ProSelect } from "./ProSelect";
+import { TextInput } from "./ui";
 
 const BUILT_IN = "";
 const OTHER = "__other__";
@@ -80,8 +81,7 @@ export function TerminalFontSetting({ value, onChange }: Props) {
           }}
         />
         {otherOpen && (
-          <input
-            className="wb-input"
+          <TextInput
             aria-label="Terminal font name"
             placeholder="Font name, e.g. MesloLGS NF"
             value={draftText}

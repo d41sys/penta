@@ -113,4 +113,56 @@ describe("MarkdownView", () => {
     expect(unclosed).toContain("echo");
     expect(unclosed).toContain("hi");
   });
+
+  it("renders a GFM table with inline code in cells", () => {
+    const html = renderToStaticMarkup(
+      <MarkdownView
+        markdown={[
+          "## Common Flags",
+          "| Flag | Meaning |",
+          "|---|---|",
+          "| `-u <url>` | Target URL to probe |",
+          "| `-title` | Extract the HTML `<title>` tag |",
+          "| `a|b` | Pipe \\| inside |",
+          "",
+          "After.",
+        ].join("\n")}
+      />,
+    );
+    expect(html).toContain(
+      '<th scope="col"><span>Flag</span></th><th scope="col"><span>Meaning</span></th>',
+    );
+    expect(html).toContain(
+      "<td><code>-u &lt;url&gt;</code></td><td><span>Target URL to probe</span></td>",
+    );
+    expect(html).toContain(
+      "<td><span>Extract the HTML </span><code>&lt;title&gt;</code><span> tag</span></td>",
+    );
+    expect(html).toContain("<td><code>a|b</code></td><td><span>Pipe | inside</span></td>");
+    expect(html).toContain("<p><span>After.</span></p>");
+    expect(html).not.toContain("|---|");
+  });
+
+  it("keeps pipe lines without a matching delimiter row as paragraphs", () => {
+    const html = renderToStaticMarkup(<MarkdownView markdown={"a | b\n---"} />);
+    expect(html).not.toContain("<table");
+    expect(html).toContain("a | b");
+  });
+
+  it("renders single-asterisk and underscore emphasis as italics", () => {
+    const html = renderToStaticMarkup(
+      <MarkdownView
+        markdown={
+          "*Tip: route via the `proxy` in Penta's terminal.* and _soft_ but **bold**, 2 * 3 * 4, snake_case_name"
+        }
+      />,
+    );
+    expect(html).toContain(
+      "<em><span>Tip: route via the </span><code>proxy</code><span> in Penta&#x27;s terminal.</span></em>",
+    );
+    expect(html).toContain("<em><span>soft</span></em>");
+    expect(html).toContain("<strong>bold</strong>");
+    expect(html).toContain("2 * 3 * 4, snake_case_name");
+    expect(html).not.toContain("*Tip");
+  });
 });

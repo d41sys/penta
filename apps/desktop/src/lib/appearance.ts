@@ -276,7 +276,7 @@ export const DEFAULT_APPEARANCE: AppearanceConfig = {
   optionAsMeta: "off",
   scrollSpeed: 100,
   smoothScroll: true,
-  scrollbar: "scrolling",
+  scrollbar: "never",
   visualBell: true,
   pasteConfirm: true,
   spinnerStyle: "orbit",

@@ -4,7 +4,6 @@ import {
   type TrafficQueryRow,
   type TrafficSort,
 } from "../../lib/historyFilter";
-import type { TrafficAnnotationItem } from "../../lib/types";
 
 /** The rows a History grid holds and the server-side count of rows matching its query. */
 export interface LoadedRows {
@@ -175,53 +174,55 @@ export function responseBadge(
   return { variant, label: `HTTP ${status}` };
 }
 
-/** Annotation fields as the operator is typing them, bound to one exchange. */
-export interface AnnotationDraft {
-  trafficId: number;
-  color: string;
-  tagsText: string;
-  noteText: string;
-}
+/** Burp-style row highlights. Stored as these names; each maps to a theme token in CSS. */
+export const HIGHLIGHT_COLORS = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "cyan",
+  "blue",
+  "magenta",
+  "gray",
+] as const;
 
-const DEFAULT_ANNOTATION_COLOR = "accent";
+export type HighlightColor = (typeof HIGHLIGHT_COLORS)[number];
 
-export function draftFromAnnotation(
-  trafficId: number,
-  existing: TrafficAnnotationItem | undefined,
-): AnnotationDraft {
-  return {
-    trafficId,
-    color: existing?.color || DEFAULT_ANNOTATION_COLOR,
-    tagsText: existing ? existing.tags.join(", ") : "",
-    noteText: existing?.note ?? "",
-  };
-}
-
-export function parseTags(text: string): string[] {
-  return text
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+/** The highlight a stored annotation colour names, or null for none or an unknown name. */
+export function highlightOf(color: string): HighlightColor | null {
+  return (HIGHLIGHT_COLORS as readonly string[]).includes(color) ? (color as HighlightColor) : null;
 }
 
 /**
- * The annotation fields to save for a draft, or null when the draft says nothing new: it matches
- * the stored annotation, or it is empty and none is stored.
+ * Row index a navigation key moves the grid selection to, or null when the key does not
+ * navigate. `current` is -1 with nothing selected; `pageRows` is how many rows fit on screen.
  */
-export function annotationChanges(
-  draft: AnnotationDraft,
-  existing: TrafficAnnotationItem | undefined,
-): { color: string; tags: string[]; note: string } | null {
-  const next = { color: draft.color, tags: parseTags(draft.tagsText), note: draft.noteText.trim() };
-  const base = {
-    color: existing?.color || DEFAULT_ANNOTATION_COLOR,
-    tags: existing?.tags ?? [],
-    note: existing?.note ?? "",
-  };
-  const same =
-    next.color === base.color &&
-    next.note === base.note &&
-    next.tags.length === base.tags.length &&
-    next.tags.every((t, i) => t === base.tags[i]);
-  return same ? null : next;
+export function gridNavIndex(
+  key: string,
+  current: number,
+  count: number,
+  pageRows: number,
+): number | null {
+  if (count === 0) return null;
+  const last = count - 1;
+  const clamp = (i: number) => Math.min(last, Math.max(0, i));
+  const step = (delta: number) => (current < 0 ? 0 : clamp(current + delta));
+  switch (key) {
+    case "ArrowDown":
+    case "j":
+      return step(1);
+    case "ArrowUp":
+    case "k":
+      return step(-1);
+    case "PageDown":
+      return step(Math.max(1, pageRows));
+    case "PageUp":
+      return step(-Math.max(1, pageRows));
+    case "Home":
+      return 0;
+    case "End":
+      return last;
+    default:
+      return null;
+  }
 }

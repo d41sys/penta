@@ -6,6 +6,7 @@ import type { LlmConfig, SideQuestionAnswer } from "../lib/types";
 import { ArrowUpIcon, CloseIcon, InfoCircleIcon } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
 import { RuneBadge } from "./RunePrimitives";
+import { Button, IconButton, Pressable, TextInput } from "./ui";
 
 interface Props {
   open: boolean;
@@ -13,6 +14,10 @@ interface Props {
   spinnerStyle: LoaderStyle;
   onClose: () => void;
   onSendToTerminal: (cmd: string) => void;
+  /** Asked as soon as the drawer opens with it (`/btw <question>` from the command palette). */
+  initialQuestion?: string;
+  /** Overlay the window's right edge instead of sitting beside the Mentor conversation. */
+  floating?: boolean;
 }
 
 interface SideExchange {
@@ -32,6 +37,8 @@ export function SideQuestionDrawer({
   spinnerStyle,
   onClose,
   onSendToTerminal,
+  initialQuestion,
+  floating = false,
 }: Props) {
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
@@ -52,12 +59,8 @@ export function SideQuestionDrawer({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, onClose]);
 
-  if (!open) {
-    return null;
-  }
-
-  const handleAsk = async () => {
-    const q = question.trim();
+  const ask = async (raw: string) => {
+    const q = raw.trim();
     if (!q || busy) {
       return;
     }
@@ -65,7 +68,13 @@ export function SideQuestionDrawer({
     setQuestion("");
     try {
       const res = await invokeNative<SideQuestionAnswer>("ask_side_question_cmd", {
-        question: q,
+        ask: {
+          question: q,
+          // Earlier model answers, so follow-ups ("and the second one?") keep their meaning.
+          history: items
+            .filter((item) => item.usedLlm)
+            .map(({ question: prior, answer }) => ({ question: prior, answer })),
+        },
         provider: llmConfig.provider,
         baseUrl: llmConfig.baseUrl,
         model: llmConfig.model,
@@ -105,8 +114,26 @@ export function SideQuestionDrawer({
     }
   };
 
+  const askRef = useRef(ask);
+  askRef.current = ask;
+  // StrictMode runs effects twice; the palette's question must still be asked once.
+  const askedInitialRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (open && initialQuestion && askedInitialRef.current !== initialQuestion) {
+      askedInitialRef.current = initialQuestion;
+      void askRef.current(initialQuestion);
+    }
+  }, [open, initialQuestion]);
+
+  if (!open) {
+    return null;
+  }
+
   return (
-    <aside className="codex-btw-drawer" aria-label="Read-only side question drawer">
+    <aside
+      className={floating ? "codex-btw-drawer codex-btw-floating" : "codex-btw-drawer"}
+      aria-label="Read-only side question drawer"
+    >
       <div className="wb-pane-header">
         <div className="wb-toolbar-group">
           <InfoCircleIcon size={14} className="tern-pane-icon" />
@@ -117,22 +144,15 @@ export function SideQuestionDrawer({
         </div>
         <div className="wb-toolbar-group">
           {items.length > 0 && (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
-              onClick={() => setItems([])}
-            >
+            <Button variant="ghost" size="sm" onClick={() => setItems([])}>
               Clear
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
+            icon={<CloseIcon size={13} />}
             aria-label="Close side question drawer"
             onClick={onClose}
-          >
-            <CloseIcon size={13} />
-          </button>
+          />
         </div>
       </div>
 
@@ -164,29 +184,27 @@ export function SideQuestionDrawer({
       </div>
 
       <div className="codex-btw-input-wrap">
-        <input
+        <TextInput
           aria-label="Side question input"
-          className="wb-input"
           style={{ flex: 1 }}
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !busy) {
               e.preventDefault();
-              void handleAsk();
+              void ask(question);
             }
           }}
           placeholder="Ask /btw about findings, scope, or CWE…"
         />
-        <button
-          type="button"
+        <Pressable
           className="codex-send-btn"
           aria-label="Send side question"
           disabled={busy || !question.trim()}
-          onClick={() => void handleAsk()}
+          onClick={() => void ask(question)}
         >
           {busy ? <PentaSpinner variant={spinnerStyle} size={13} /> : <ArrowUpIcon size={14} />}
-        </button>
+        </Pressable>
       </div>
     </aside>
   );

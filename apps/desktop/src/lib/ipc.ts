@@ -125,6 +125,7 @@ export async function executeCustomTool(
   const args: Record<string, unknown> = {
     toolName: request.tool_name,
     arguments: request.arguments ?? {},
+    approved: request.approved ?? false,
   };
   if (request.workspace_path) {
     args.workspacePath = request.workspace_path;

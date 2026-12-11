@@ -137,6 +137,90 @@ pub struct ApprovalRuleMatch {
     pub reason: String,
 }
 
+/// Why a rule the operator tried to save was refused (ARTEX `validateInterceptRuleReq`).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ApprovalRuleError {
+    #[error("unknown match kind '{0}': expected 'string', 'regex', or 'argv_prefix'")]
+    UnknownMatchKind(String),
+    #[error("unknown action '{0}': expected 'allow', 'ask', or 'deny'")]
+    UnknownAction(String),
+    #[error("rule name cannot be empty")]
+    EmptyName,
+    #[error("pattern cannot be empty")]
+    EmptyPattern,
+    #[error("pattern is not a valid regular expression: {0}")]
+    InvalidRegex(String),
+    #[error(transparent)]
+    AlwaysAllow(#[from] AlwaysAllowError),
+}
+
+impl std::str::FromStr for ApprovalMatchKind {
+    type Err = ApprovalRuleError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "string" => Ok(Self::String),
+            "regex" => Ok(Self::Regex),
+            "argv_prefix" => Ok(Self::ArgvPrefix),
+            other => Err(ApprovalRuleError::UnknownMatchKind(other.to_string())),
+        }
+    }
+}
+
+impl std::str::FromStr for ApprovalRuleAction {
+    type Err = ApprovalRuleError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "deny" => Ok(Self::Deny),
+            other => Err(ApprovalRuleError::UnknownAction(other.to_string())),
+        }
+    }
+}
+
+/// Parse a rule as the operator submitted it, refusing anything the evaluator would silently
+/// skip: an unknown kind or action, an empty name or pattern, a regex that does not compile, or an
+/// argv-prefix allow that `validate_always_allow_prefix` rejects.
+pub fn parse_approval_rule(
+    id: String,
+    name: String,
+    enabled: bool,
+    match_kind: &str,
+    pattern: String,
+    action: &str,
+) -> Result<ApprovalRule, ApprovalRuleError> {
+    let match_kind: ApprovalMatchKind = match_kind.parse()?;
+    let action: ApprovalRuleAction = action.parse()?;
+    if name.trim().is_empty() {
+        return Err(ApprovalRuleError::EmptyName);
+    }
+    if pattern.trim().is_empty() {
+        return Err(ApprovalRuleError::EmptyPattern);
+    }
+    match match_kind {
+        ApprovalMatchKind::Regex => {
+            RegexBuilder::new(&pattern)
+                .size_limit(REGEX_SIZE_LIMIT_BYTES)
+                .build()
+                .map_err(|e| ApprovalRuleError::InvalidRegex(e.to_string()))?;
+        }
+        ApprovalMatchKind::ArgvPrefix if action == ApprovalRuleAction::Allow => {
+            validate_always_allow_prefix(&pattern)?;
+        }
+        ApprovalMatchKind::ArgvPrefix | ApprovalMatchKind::String => {}
+    }
+    Ok(ApprovalRule {
+        id,
+        name,
+        enabled,
+        match_kind,
+        pattern,
+        action,
+    })
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AlwaysAllowError {
     #[error("command is empty")]
@@ -266,39 +350,81 @@ pub fn evaluate_approval_rules(
                         .map(|re| re.is_match(command_line))
                         .unwrap_or(false)
             }
-            ApprovalMatchKind::ArgvPrefix => {
-                if is_compound || !matches!(simple_check, SimpleCommandCheck::PlainSingle) {
-                    false
-                } else if let Some(cmds) = &parsed_cmds {
+            ApprovalMatchKind::ArgvPrefix => parsed_cmds.as_ref().is_some_and(|cmds| {
+                if rule.action == ApprovalRuleAction::Allow {
+                    // Allow already required a single plain command above.
                     cmds.len() == 1
                         && matches_argv_prefix(&cmds[0].program, &cmds[0].args, &rule.pattern)
                 } else {
-                    false
+                    // Deny and Ask meet every call of a compound command (ARTEX argv_compound.go).
+                    cmds.iter()
+                        .any(|c| matches_argv_prefix(&c.program, &c.args, &rule.pattern))
                 }
-            }
+            }),
         };
 
         if !matched {
             continue;
         }
-
-        let candidate = ApprovalRuleMatch {
-            rule_id: rule.id.clone(),
-            rule_name: rule.name.clone(),
-            action: rule.action,
-            reason: format!("matched {:?} rule '{}'", rule.match_kind, rule.name),
-        };
-
-        match (&best, candidate.action) {
-            (_, ApprovalRuleAction::Deny) => return Some(candidate),
-            (None, _) => best = Some(candidate),
-            (Some(prev), ApprovalRuleAction::Ask) if prev.action == ApprovalRuleAction::Allow => {
-                best = Some(candidate);
-            }
-            _ => {}
+        if let Some(decided) = rank_match(&mut best, rule) {
+            return Some(decided);
         }
     }
 
+    best
+}
+
+/// Keep the strongest match so far (`Deny` > `Ask` > `Allow`); a `Deny` decides at once.
+fn rank_match(
+    best: &mut Option<ApprovalRuleMatch>,
+    rule: &ApprovalRule,
+) -> Option<ApprovalRuleMatch> {
+    let candidate = ApprovalRuleMatch {
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        action: rule.action,
+        reason: format!("matched {:?} rule '{}'", rule.match_kind, rule.name),
+    };
+    match (&*best, candidate.action) {
+        (_, ApprovalRuleAction::Deny) => return Some(candidate),
+        (None, _) => *best = Some(candidate),
+        (Some(prev), ApprovalRuleAction::Ask) if prev.action == ApprovalRuleAction::Allow => {
+            *best = Some(candidate);
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Evaluate persisted approval rules against a non-shell tool call (agent tool, ACP permission).
+/// `String` and `Regex` rules match the tool name or its JSON input text, as ARTEX rules with
+/// `match_target` `tool_name` / `tool_input` do; `ArgvPrefix` rules describe shell commands and
+/// never match a tool call. Priority: `Deny` > `Ask` > `Allow`.
+#[must_use]
+pub fn evaluate_tool_call_rules(
+    tool_name: &str,
+    input: &str,
+    rules: &[ApprovalRule],
+) -> Option<ApprovalRuleMatch> {
+    let mut best: Option<ApprovalRuleMatch> = None;
+    for rule in rules.iter().filter(|r| r.enabled && !r.pattern.is_empty()) {
+        let matched = match rule.match_kind {
+            ApprovalMatchKind::String => {
+                tool_name.contains(&rule.pattern) || input.contains(&rule.pattern)
+            }
+            ApprovalMatchKind::Regex => RegexBuilder::new(&rule.pattern)
+                .size_limit(REGEX_SIZE_LIMIT_BYTES)
+                .build()
+                .is_ok_and(|re| re.is_match(tool_name) || re.is_match(input)),
+            ApprovalMatchKind::ArgvPrefix => false,
+        };
+        if !matched {
+            continue;
+        }
+        if let Some(decided) = rank_match(&mut best, rule) {
+            return Some(decided);
+        }
+    }
     best
 }
 
@@ -658,5 +784,84 @@ mod tests {
                 .map(|m| m.action),
             Some(ApprovalRuleAction::Deny)
         );
+    }
+
+    fn rule(kind: ApprovalMatchKind, pattern: &str, action: ApprovalRuleAction) -> ApprovalRule {
+        ApprovalRule {
+            id: pattern.to_string(),
+            name: pattern.to_string(),
+            enabled: true,
+            match_kind: kind,
+            pattern: pattern.to_string(),
+            action,
+        }
+    }
+
+    #[test]
+    fn argv_deny_and_ask_rules_meet_every_call_of_a_compound_command() {
+        let deny_rm = vec![rule(
+            ApprovalMatchKind::ArgvPrefix,
+            "rm -rf",
+            ApprovalRuleAction::Deny,
+        )];
+        assert_eq!(
+            evaluate_approval_rules("ls -la; rm -rf /tmp/x", &deny_rm).map(|m| m.action),
+            Some(ApprovalRuleAction::Deny)
+        );
+        assert_eq!(
+            evaluate_approval_rules("echo ok && bash -c 'rm -rf /'", &deny_rm).map(|m| m.action),
+            Some(ApprovalRuleAction::Deny)
+        );
+        assert!(evaluate_approval_rules("ls -la", &deny_rm).is_none());
+        // Allow stays limited to one plain command.
+        let allow_ls = vec![rule(
+            ApprovalMatchKind::ArgvPrefix,
+            "ls",
+            ApprovalRuleAction::Allow,
+        )];
+        assert!(evaluate_approval_rules("ls; id", &allow_ls).is_none());
+    }
+
+    #[test]
+    fn tool_call_rules_match_tool_name_or_input_and_rank_deny_first() {
+        let rules = vec![
+            rule(
+                ApprovalMatchKind::String,
+                "http_request",
+                ApprovalRuleAction::Allow,
+            ),
+            rule(
+                ApprovalMatchKind::Regex,
+                r"/admin\b",
+                ApprovalRuleAction::Ask,
+            ),
+            rule(
+                ApprovalMatchKind::String,
+                "prod.internal",
+                ApprovalRuleAction::Deny,
+            ),
+            rule(
+                ApprovalMatchKind::ArgvPrefix,
+                "list_assets",
+                ApprovalRuleAction::Deny,
+            ),
+        ];
+        let action = |name: &str, input: &str| {
+            evaluate_tool_call_rules(name, input, &rules).map(|m| m.action)
+        };
+        assert_eq!(
+            action("http_request", r#"{"url":"http://127.0.0.1:3000/"}"#),
+            Some(ApprovalRuleAction::Allow)
+        );
+        assert_eq!(
+            action("http_request", r#"{"url":"http://127.0.0.1:3000/admin"}"#),
+            Some(ApprovalRuleAction::Ask)
+        );
+        assert_eq!(
+            action("http_request", r#"{"url":"https://prod.internal/admin"}"#),
+            Some(ApprovalRuleAction::Deny)
+        );
+        // argv_prefix rules are for shell commands only.
+        assert_eq!(action("list_assets", "{}"), None);
     }
 }

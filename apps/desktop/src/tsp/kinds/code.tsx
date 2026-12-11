@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspNodeRecord } from "../document";
 import type { TspPropNode } from "../protocol";
 import { useSurface, useTspSettings, useViewState } from "../view/context";
@@ -187,8 +188,7 @@ function FoldRow({
   const label = open ? span : (fold.label ?? `… [${span}]`);
   const hovercard = fold.hovercard as TspPropNode | undefined;
   return (
-    <button
-      type="button"
+    <Pressable
       className={cx("sf-fold", open && "open")}
       data-tone={fold.tone}
       tabIndex={-1}
@@ -215,7 +215,7 @@ function FoldRow({
           </span>
         ) : null}
       </span>
-    </button>
+    </Pressable>
   );
 }
 
@@ -507,8 +507,7 @@ export function CodeView({ node, root }: KindViewProps): ReactNode {
       >
         <div className="sf-code-lines">{rows}</div>
       </div>
-      <button
-        type="button"
+      <Pressable
         className={cx("sf-code-more", !showMore && "sf-hidden", showMore && expanded && "open")}
         title={expanded ? "Show fewer lines" : "Show all lines"}
         aria-expanded={showMore && expanded}
@@ -523,7 +522,7 @@ export function CodeView({ node, root }: KindViewProps): ReactNode {
             ? "Show less"
             : `${clamp?.more ?? 0} more line${clamp?.more === 1 ? "" : "s"}`}
         <Chevron />
-      </button>
+      </Pressable>
     </div>
   );
 }

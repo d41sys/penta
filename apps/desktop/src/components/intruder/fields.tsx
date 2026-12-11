@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Checkbox, Field, TextArea, TextInput } from "../ui";
 
 export function NumField({
   label,
@@ -16,18 +17,20 @@ export function NumField({
   width?: number;
 }) {
   return (
-    <label className="wb-field">
-      {label}
-      <input
-        type="number"
-        className="wb-input mono"
-        style={{ width }}
-        min={min}
-        max={max}
-        value={Number.isFinite(value) ? value : ""}
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
-    </label>
+    <Field label={label}>
+      {(control) => (
+        <TextInput
+          {...control}
+          mono
+          type="number"
+          style={{ width }}
+          min={min}
+          max={max}
+          value={Number.isFinite(value) ? value : ""}
+          onChange={(e) => onChange(Number(e.target.value))}
+        />
+      )}
+    </Field>
   );
 }
 
@@ -45,16 +48,18 @@ export function TextField({
   width?: number;
 }) {
   return (
-    <label className="wb-field" style={width ? undefined : { flex: 1, minWidth: 140 }}>
-      {label}
-      <input
-        className="wb-input mono"
-        style={width ? { width } : undefined}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </label>
+    <Field label={label} style={width ? undefined : { flex: 1, minWidth: 140 }}>
+      {(control) => (
+        <TextInput
+          {...control}
+          mono
+          style={width ? { width } : undefined}
+          value={value}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </Field>
   );
 }
 
@@ -68,10 +73,9 @@ export function Check({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="wb-row-wrap" style={{ fontSize: "var(--text-xs)" }}>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+    <Checkbox checked={checked} onChange={onChange}>
       {label}
-    </label>
+    </Checkbox>
   );
 }
 
@@ -87,14 +91,16 @@ export function LinesField({
   rows?: number;
 }) {
   return (
-    <label className="wb-field" style={{ flex: 1 }}>
-      {label}
-      <textarea
-        className="wb-textarea mono"
-        rows={rows}
-        value={lines.join("\n")}
-        onChange={(e) => onChange(e.target.value === "" ? [] : e.target.value.split(/\r?\n/))}
-      />
-    </label>
+    <Field label={label} style={{ flex: 1 }}>
+      {(control) => (
+        <TextArea
+          {...control}
+          className="mono"
+          rows={rows}
+          value={lines.join("\n")}
+          onChange={(e) => onChange(e.target.value === "" ? [] : e.target.value.split(/\r?\n/))}
+        />
+      )}
+    </Field>
   );
 }

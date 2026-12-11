@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../../lib/ipc";
 import type { SseEventItem, WsFrameItem } from "../../lib/types";
-import { runPaneLoad, type TrafficNotice } from "./trafficShared";
+import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "../ui";
+import { runPaneLoad, type ShowNotice } from "./trafficShared";
 
 /** SSE events, owned by InterceptPane and reloaded each time the tab opens. */
-export function useSseEvents(open: boolean, setNotice: (notice: TrafficNotice) => void) {
+export function useSseEvents(open: boolean, showNotice: ShowNotice) {
   const [sseEvents, setSseEvents] = useState<SseEventItem[]>([]);
 
   useEffect(() => {
@@ -16,8 +17,8 @@ export function useSseEvents(open: boolean, setNotice: (notice: TrafficNotice) =
       if (isActive() && res) {
         setSseEvents(res);
       }
-    }, setNotice);
-  }, [open, setNotice]);
+    }, showNotice);
+  }, [open, showNotice]);
 
   return sseEvents;
 }
@@ -53,44 +54,44 @@ export function WebSocketsTab({
         </p>
       )}
       {wsFrames.length > 0 && (
-        <table className="wb-table">
-          <thead>
-            <tr>
-              <th>Direction</th>
-              <th>Opcode</th>
-              <th>WebSocket Payload</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Direction</TableHeaderCell>
+              <TableHeaderCell>Opcode</TableHeaderCell>
+              <TableHeaderCell>WebSocket Payload</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {wsFrames.map((f) => (
-              <tr key={f.id}>
-                <td>{f.direction}</td>
-                <td className="mono">{f.opcode}</td>
-                <td className="mono">{f.payload_preview}</td>
-              </tr>
+              <TableRow key={f.id}>
+                <TableCell>{f.direction}</TableCell>
+                <TableCell className="mono">{f.opcode}</TableCell>
+                <TableCell className="mono">{f.payload_preview}</TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       )}
       {sseEvents.length > 0 && (
-        <table className="wb-table" style={{ marginTop: "var(--space-sm)" }}>
-          <thead>
-            <tr>
-              <th>SSE Event</th>
-              <th>ID</th>
-              <th>Data</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table style={{ marginTop: "var(--space-sm)" }}>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>SSE Event</TableHeaderCell>
+              <TableHeaderCell>ID</TableHeaderCell>
+              <TableHeaderCell>Data</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {sseEvents.map((ev) => (
-              <tr key={ev.id}>
-                <td className="mono">{ev.event_type}</td>
-                <td className="mono">{ev.event_id}</td>
-                <td className="mono">{ev.data_preview}</td>
-              </tr>
+              <TableRow key={ev.id}>
+                <TableCell className="mono">{ev.event_type}</TableCell>
+                <TableCell className="mono">{ev.event_id}</TableCell>
+                <TableCell className="mono">{ev.data_preview}</TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       )}
     </div>
   );

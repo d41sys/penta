@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type {
   CommandAuditItem,
   LlmTelemetryItem,
@@ -9,8 +10,19 @@ import type {
 } from "../lib/types";
 import { AddIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
-import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { RuneBadge } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "./ui";
 
 interface EventItem {
   id: number;
@@ -45,7 +57,6 @@ export function DashboardPane() {
   const [lessonTitle, setLessonTitle] = useState("");
   const [lessonBody, setLessonBody] = useState("");
   const [lessonMode, setLessonMode] = useState<"off" | "shadow" | "inject">("inject");
-  const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const nextIdSeqRef = useRef(1);
 
   const nextLocalId = (prefix: string) => `${prefix}-${Date.now()}-${nextIdSeqRef.current++}`;
@@ -102,7 +113,7 @@ export function DashboardPane() {
     } else {
       failures.push(`lessons (${String(lsnsRes.reason)})`);
     }
-    setErrorNotice(failures.length > 0 ? `Partial refresh failure: ${failures.join("; ")}` : null);
+    if (failures.length > 0) notify(`Partial refresh failure: ${failures.join("; ")}`, "error");
   }, []);
 
   useEffect(() => {
@@ -114,7 +125,6 @@ export function DashboardPane() {
     if (!title) {
       return;
     }
-    setErrorNotice(null);
     const id = nextLocalId("goal");
     const draft: TaskGoalItem = {
       id,
@@ -138,12 +148,11 @@ export function DashboardPane() {
       setGoalTitle("");
       setGoalConstraint("");
     } catch (err) {
-      setErrorNotice(`Failed to save task goal: ${String(err)}`);
+      notify(`Failed to save task goal: ${String(err)}`, "error");
     }
   };
 
   const handleProveGoal = async (g: TaskGoalItem) => {
-    setErrorNotice(null);
     const next: TaskGoalItem = {
       ...g,
       status: g.status === "proven" ? "open" : "proven",
@@ -161,7 +170,7 @@ export function DashboardPane() {
       });
       setGoals((prev) => prev.map((x) => (x.id === g.id ? (saved ?? next) : x)));
     } catch (err) {
-      setErrorNotice(`Failed to update goal status: ${String(err)}`);
+      notify(`Failed to update goal status: ${String(err)}`, "error");
     }
   };
 
@@ -171,7 +180,6 @@ export function DashboardPane() {
     if (!title || !lesson) {
       return;
     }
-    setErrorNotice(null);
     const draft: RsiLessonItem = {
       id: nextLocalId("rsi"),
       title,
@@ -195,7 +203,7 @@ export function DashboardPane() {
       setLessonTitle("");
       setLessonBody("");
     } catch (err) {
-      setErrorNotice(`Failed to save RSI lesson: ${String(err)}`);
+      notify(`Failed to save RSI lesson: ${String(err)}`, "error");
     }
   };
 
@@ -203,43 +211,30 @@ export function DashboardPane() {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={tab}>
-          <button
-            type="button"
+          <Pressable
             className={`wb-seg-btn ${tab === "overview" ? "active" : ""}`}
             onClick={() => setTab("overview")}
           >
             Telemetry
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "logs" ? "active" : ""}`}
             onClick={() => setTab("logs")}
           >
             Audit &amp; Event Logs
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "goals" ? "active" : ""}`}
             onClick={() => setTab("goals")}
           >
             Goals &amp; RSI Lessons
-          </button>
+          </Pressable>
         </SlidingSeg>
-        <button type="button" className="wb-btn" onClick={() => void refresh()}>
+        <Button onClick={() => void refresh()}>
           <RefreshIcon size={14} />
           Refresh
-        </button>
+        </Button>
       </div>
-
-      {errorNotice && (
-        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="warn"
-            description={errorNotice}
-            onDismiss={() => setErrorNotice(null)}
-          />
-        </div>
-      )}
 
       {tab === "overview" && (
         <div
@@ -297,30 +292,30 @@ export function DashboardPane() {
                 and token counts here.
               </div>
             ) : (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Session</th>
-                    <th>Turn</th>
-                    <th>Provider</th>
-                    <th>Model</th>
-                    <th>Prompt</th>
-                    <th>Completion</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Session</TableHeaderCell>
+                    <TableHeaderCell>Turn</TableHeaderCell>
+                    <TableHeaderCell>Provider</TableHeaderCell>
+                    <TableHeaderCell>Model</TableHeaderCell>
+                    <TableHeaderCell>Prompt</TableHeaderCell>
+                    <TableHeaderCell>Completion</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {telemetry.map((t) => (
-                    <tr key={t.id}>
-                      <td className="mono">{t.session_id}</td>
-                      <td className="mono">#{t.turn_index + 1}</td>
-                      <td>{t.provider}</td>
-                      <td className="mono">{t.model}</td>
-                      <td className="mono">{t.prompt_tokens ?? 0}</td>
-                      <td className="mono">{t.completion_tokens ?? 0}</td>
-                    </tr>
+                    <TableRow key={t.id}>
+                      <TableCell className="mono">{t.session_id}</TableCell>
+                      <TableCell className="mono">#{t.turn_index + 1}</TableCell>
+                      <TableCell>{t.provider}</TableCell>
+                      <TableCell className="mono">{t.model}</TableCell>
+                      <TableCell className="mono">{t.prompt_tokens ?? 0}</TableCell>
+                      <TableCell className="mono">{t.completion_tokens ?? 0}</TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         </div>
@@ -348,19 +343,19 @@ export function DashboardPane() {
                 Commands evaluated by the Shell AST policy and 0-100 risk scorer appear here.
               </div>
             ) : (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Risk</th>
-                    <th>Decision</th>
-                    <th>Command</th>
-                    <th>Reasons</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Risk</TableHeaderCell>
+                    <TableHeaderCell>Decision</TableHeaderCell>
+                    <TableHeaderCell>Command</TableHeaderCell>
+                    <TableHeaderCell>Reasons</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {audits.map((a) => (
-                    <tr key={a.id}>
-                      <td>
+                    <TableRow key={a.id}>
+                      <TableCell>
                         <RuneBadge
                           variant={
                             a.risk_score >= 75 ? "danger" : a.risk_score >= 40 ? "warn" : "ok"
@@ -369,16 +364,18 @@ export function DashboardPane() {
                         >
                           {a.risk_score}/100
                         </RuneBadge>
-                      </td>
-                      <td className="mono">{a.decision}</td>
-                      <td className="mono">{a.command}</td>
-                      <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                      </TableCell>
+                      <TableCell className="mono">{a.decision}</TableCell>
+                      <TableCell className="mono">{a.command}</TableCell>
+                      <TableCell
+                        style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                      >
                         {a.risk_reasons.join("; ")}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
 
@@ -394,26 +391,26 @@ export function DashboardPane() {
                 No workspace events emitted yet.
               </div>
             ) : (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Actor</th>
-                    <th>Kind</th>
-                    <th>Summary</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>#</TableHeaderCell>
+                    <TableHeaderCell>Actor</TableHeaderCell>
+                    <TableHeaderCell>Kind</TableHeaderCell>
+                    <TableHeaderCell>Summary</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {events.slice(0, 60).map((ev) => (
-                    <tr key={ev.id}>
-                      <td className="mono">{ev.id}</td>
-                      <td>{ev.actor}</td>
-                      <td className="mono">{ev.kind}</td>
-                      <td>{ev.summary}</td>
-                    </tr>
+                    <TableRow key={ev.id}>
+                      <TableCell className="mono">{ev.id}</TableCell>
+                      <TableCell>{ev.actor}</TableCell>
+                      <TableCell className="mono">{ev.kind}</TableCell>
+                      <TableCell>{ev.summary}</TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         </div>
@@ -440,64 +437,56 @@ export function DashboardPane() {
                 gap: "var(--space-xs)",
               }}
             >
-              <input
+              <TextInput
                 aria-label="Goal title"
-                className="wb-input"
                 value={goalTitle}
                 onChange={(e) => setGoalTitle(e.target.value)}
                 placeholder="Goal (e.g., Verify multi-tenant invoice isolation)"
               />
-              <input
+              <TextInput
                 aria-label="Operational constraint"
-                className="wb-input"
                 value={goalConstraint}
                 onChange={(e) => setGoalConstraint(e.target.value)}
                 placeholder="Constraint (e.g., Read-only probes on billing endpoints)"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
-                onClick={() => void handleAddGoal()}
-              >
+              <Button variant="primary" onClick={() => void handleAddGoal()}>
                 <AddIcon size={14} />
                 Add goal
-              </button>
+              </Button>
             </div>
             {goals.length > 0 && (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Status</th>
-                    <th>Goal</th>
-                    <th>Constraint</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Status</TableHeaderCell>
+                    <TableHeaderCell>Goal</TableHeaderCell>
+                    <TableHeaderCell>Constraint</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {goals.map((g) => (
-                    <tr key={g.id}>
-                      <td>
+                    <TableRow key={g.id}>
+                      <TableCell>
                         <RuneBadge variant={g.status === "proven" ? "ok" : "accent"} mono>
                           {g.status}
                         </RuneBadge>
-                      </td>
-                      <td style={{ fontWeight: 500 }}>{g.title}</td>
-                      <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                      </TableCell>
+                      <TableCell style={{ fontWeight: 500 }}>{g.title}</TableCell>
+                      <TableCell
+                        style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                      >
                         {g.constraint_rule}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          onClick={() => void handleProveGoal(g)}
-                        >
+                      </TableCell>
+                      <TableCell>
+                        <Button size="sm" onClick={() => void handleProveGoal(g)}>
                           {g.status === "proven" ? "Reopen" : "Mark proven"}
-                        </button>
-                      </td>
-                    </tr>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
 
@@ -512,16 +501,14 @@ export function DashboardPane() {
                 gap: "var(--space-xs)",
               }}
             >
-              <input
+              <TextInput
                 aria-label="RSI lesson title"
-                className="wb-input"
                 value={lessonTitle}
                 onChange={(e) => setLessonTitle(e.target.value)}
                 placeholder="Lesson title"
               />
-              <input
+              <TextInput
                 aria-label="RSI lesson guidance"
-                className="wb-input"
                 value={lessonBody}
                 onChange={(e) => setLessonBody(e.target.value)}
                 placeholder="Reusable lesson injected into autonomous prompts"
@@ -536,40 +523,38 @@ export function DashboardPane() {
                 ]}
                 onChange={(v) => setLessonMode(v as "off" | "shadow" | "inject")}
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
-                onClick={() => void handleAddLesson()}
-              >
+              <Button variant="primary" onClick={() => void handleAddLesson()}>
                 <AddIcon size={14} />
                 Save
-              </button>
+              </Button>
             </div>
             {lessons.length > 0 && (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Mode</th>
-                    <th>Title</th>
-                    <th>Lesson</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Mode</TableHeaderCell>
+                    <TableHeaderCell>Title</TableHeaderCell>
+                    <TableHeaderCell>Lesson</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {lessons.map((l) => (
-                    <tr key={l.id}>
-                      <td>
+                    <TableRow key={l.id}>
+                      <TableCell>
                         <RuneBadge variant={l.mode === "inject" ? "accent" : "neutral"} mono>
                           {l.mode}
                         </RuneBadge>
-                      </td>
-                      <td style={{ fontWeight: 500 }}>{l.title}</td>
-                      <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                      </TableCell>
+                      <TableCell style={{ fontWeight: 500 }}>{l.title}</TableCell>
+                      <TableCell
+                        style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                      >
                         {l.lesson}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         </div>

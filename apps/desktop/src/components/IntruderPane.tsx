@@ -24,6 +24,7 @@ import {
   parseDraft,
 } from "../lib/intruder";
 import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type { RawRequest } from "../lib/rawHttp";
 import { Check, LinesField, NumField, TextField } from "./intruder/fields";
 import { IntruderResults } from "./intruder/IntruderResults";
@@ -31,6 +32,7 @@ import { PayloadSetEditor } from "./intruder/PayloadSetEditor";
 import { PlayIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import { Button, FilePicker, Pressable, TextArea, TextInput } from "./ui";
 
 export type { IntruderAttackMode } from "../lib/intruder";
 
@@ -96,7 +98,6 @@ export function IntruderPane({
   const [activeSet, setActiveSet] = useState(0);
   const [presets, setPresets] = useState<Record<string, string[]>>({});
   const [preview, setPreview] = useState<IntruderPreview | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [attackId, setAttackId] = useState<number | null>(null);
   const [status, setStatus] = useState<IntruderAttackStatus | null>(null);
   const [rows, setRows] = useState<IntruderRow[]>([]);
@@ -118,7 +119,7 @@ export function IntruderPane({
         if (active && loaded) setPresets(loaded);
       })
       .catch((err: unknown) => {
-        if (active) setNotice(`Failed to load payload presets: ${String(err)}`);
+        if (active) notify(`Failed to load payload presets: ${String(err)}`, "error");
       });
     return () => {
       active = false;
@@ -208,14 +209,13 @@ export function IntruderPane({
 
   const start = async () => {
     if (!built.attack) {
-      setNotice(built.error);
+      notify(built.error, "error");
       return;
     }
     if (!isTauriRuntime()) {
-      setNotice("Attacks run in the Penta desktop app; this preview cannot send requests.");
+      notify("Attacks run in the Penta desktop app; this preview cannot send requests.", "error");
       return;
     }
-    setNotice(null);
     setRows([]);
     setResultGrep(built.attack.grep);
     try {
@@ -236,7 +236,7 @@ export function IntruderPane({
         }
       }
     } catch (err) {
-      setNotice(`Attack failed to start: ${String(err)}`);
+      notify(`Attack failed to start: ${String(err)}`, "error");
     }
   };
 
@@ -249,7 +249,7 @@ export function IntruderPane({
       });
       if (next) setStatus(next);
     } catch (err) {
-      setNotice(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -275,7 +275,7 @@ export function IntruderPane({
       setDraft(parseDraft(await file.text()));
       setActiveSet(0);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      notify(err instanceof Error ? err.message : String(err), "error");
     }
   };
 
@@ -297,9 +297,9 @@ export function IntruderPane({
         }}
       >
         <div className="wb-toolbar-group" style={{ flex: 1, flexWrap: "wrap", rowGap: 6 }}>
-          <input
+          <TextInput
             aria-label="Intruder target"
-            className="wb-input mono"
+            mono
             style={{ width: 240 }}
             value={draft.target}
             onChange={(e) => update({ target: e.target.value })}
@@ -307,9 +307,8 @@ export function IntruderPane({
           />
           <SlidingSeg activeKey={draft.mode}>
             {INTRUDER_MODES.map((m) => (
-              <button
+              <Pressable
                 key={m.value}
-                type="button"
                 data-mode={m.value}
                 aria-pressed={draft.mode === m.value}
                 className={`wb-seg-btn ${draft.mode === m.value ? "active" : ""}`}
@@ -317,56 +316,40 @@ export function IntruderPane({
                 onClick={() => update({ mode: m.value })}
               >
                 {tr(locale, m.labelKey)}
-              </button>
+              </Pressable>
             ))}
           </SlidingSeg>
           {running ? (
             <>
               {status === "paused" ? (
-                <button type="button" className="wb-btn" onClick={() => void control("resume")}>
-                  Resume
-                </button>
+                <Button onClick={() => void control("resume")}>Resume</Button>
               ) : (
-                <button type="button" className="wb-btn" onClick={() => void control("pause")}>
-                  Pause
-                </button>
+                <Button onClick={() => void control("pause")}>Pause</Button>
               )}
-              <button
-                type="button"
-                className="wb-btn wb-btn-danger"
-                onClick={() => void control("stop")}
-              >
+              <Button variant="danger" onClick={() => void control("stop")}>
                 Stop
-              </button>
+              </Button>
             </>
           ) : (
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button
+              variant="primary"
               disabled={!built.attack}
               title={built.error ?? undefined}
               onClick={() => void start()}
             >
               <PlayIcon size={13} />
               {tr(locale, "intruder.run")}
-            </button>
+            </Button>
           )}
-          <button type="button" className="wb-btn wb-btn-xs" onClick={saveConfig}>
-            Save config
-          </button>
-          <label className="wb-btn wb-btn-xs">
+          <Button onClick={saveConfig}>Save config</Button>
+          <FilePicker
+            accept=".json,application/json"
+            onFiles={([file]) => {
+              if (file) void loadConfig(file);
+            }}
+          >
             Load config…
-            <input
-              type="file"
-              accept=".json,application/json"
-              hidden
-              onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
-                event.currentTarget.value = "";
-                if (file) void loadConfig(file);
-              }}
-            />
-          </label>
+          </FilePicker>
         </div>
       </div>
 
@@ -382,16 +365,15 @@ export function IntruderPane({
       >
         <SlidingSeg activeKey={tab}>
           {TABS.map((t) => (
-            <button
+            <Pressable
               key={t.key}
-              type="button"
               aria-pressed={tab === t.key}
               className={`wb-seg-btn ${tab === t.key ? "active" : ""}`}
               onClick={() => setTab(t.key)}
             >
               {t.label}
               {t.key === "results" && rows.length > 0 ? ` (${rows.length})` : ""}
-            </button>
+            </Pressable>
           ))}
         </SlidingSeg>
         <RuneBadge variant="accent" mono>
@@ -410,13 +392,9 @@ export function IntruderPane({
         {modeMeta && <span>{tr(locale, modeMeta.descKey)}</span>}
       </div>
 
-      {(notice || built.error || preview?.error) && (
+      {(built.error || preview?.error) && (
         <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="warn"
-            description={notice ?? built.error ?? preview?.error ?? ""}
-            onDismiss={notice ? () => setNotice(null) : undefined}
-          />
+          <RuneCallout tone="warn" description={built.error ?? preview?.error ?? ""} />
         </div>
       )}
 
@@ -426,32 +404,24 @@ export function IntruderPane({
           style={{ flex: 1, minHeight: 0, padding: "var(--space-sm) var(--space-md)" }}
         >
           <div className="wb-row-wrap">
-            <button type="button" className="wb-btn wb-btn-xs" onClick={markSelection}>
+            <Button size="sm" onClick={markSelection}>
               Add §
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              onClick={() => update({ raw: clearMarkers(draft.raw) })}
-            >
+            </Button>
+            <Button size="sm" onClick={() => update({ raw: clearMarkers(draft.raw) })}>
               Clear §
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              onClick={() => update({ raw: autoMarkers(draft.raw) })}
-            >
+            </Button>
+            <Button size="sm" onClick={() => update({ raw: autoMarkers(draft.raw) })}>
               Auto §
-            </button>
+            </Button>
             <span className="wb-muted">
               Select text and press Add § to mark a position. Content-Length and Host are set per
               request.
             </span>
           </div>
-          <textarea
+          <TextArea
             ref={editorRef}
             aria-label="Intruder request template"
-            className="wb-textarea mono"
+            className="mono"
             style={{ flex: 1, minHeight: 200, resize: "none" }}
             spellCheck={false}
             value={draft.raw}
@@ -474,17 +444,17 @@ export function IntruderPane({
         <div className="wb-scroll" style={{ padding: "var(--space-sm) var(--space-md)" }}>
           <div className="wb-row-wrap" style={{ marginBottom: "var(--space-xs)" }}>
             {Array.from({ length: setCount }, (_, i) => (
-              <button
+              <Button
+                size="sm"
                 // biome-ignore lint/suspicious/noArrayIndexKey: payload sets are ordinal
                 key={i}
-                type="button"
                 aria-pressed={Math.min(activeSet, setCount - 1) === i}
-                className={`wb-btn wb-btn-xs ${Math.min(activeSet, setCount - 1) === i ? "wb-btn-primary" : ""}`}
+                variant={Math.min(activeSet, setCount - 1) === i ? "primary" : "secondary"}
                 onClick={() => setActiveSet(i)}
               >
                 Set {i + 1}
                 {preview?.payload_counts[i] !== undefined ? ` · ${preview.payload_counts[i]}` : ""}
-              </button>
+              </Button>
             ))}
             <span className="wb-muted">
               {setCount === 1
@@ -644,9 +614,9 @@ export function IntruderPane({
                   })
                 }
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-danger"
+              <Button
+                variant="danger"
+                size="sm"
                 aria-label="Remove extract rule"
                 onClick={() =>
                   update({
@@ -658,13 +628,12 @@ export function IntruderPane({
                 }
               >
                 ×
-              </button>
+              </Button>
             </div>
           ))}
           <div className="wb-row-wrap">
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              size="sm"
               onClick={() =>
                 update({
                   grep: {
@@ -675,7 +644,7 @@ export function IntruderPane({
               }
             >
               Add extract column
-            </button>
+            </Button>
           </div>
 
           <div className="wb-card-title">Grep – payloads</div>

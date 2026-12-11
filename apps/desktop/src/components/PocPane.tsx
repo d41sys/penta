@@ -21,6 +21,7 @@ import {
 } from "../lib/rawHttp";
 import { Check, NumField, TextField } from "./intruder/fields";
 import { RuneBadge } from "./RunePrimitives";
+import { Button, Field, Select, Slider, TextArea } from "./ui";
 
 const TECHNIQUES: Array<{ id: CsrfTechnique; label: string }> = [
   { id: "auto", label: "Auto" },
@@ -131,67 +132,66 @@ export function PocPane({ onNotify }: { onNotify: (message: string) => void }) {
               ["clickjack", "Clickjacking"],
             ] as const
           ).map(([id, label]) => (
-            <button
+            <Button
+              size="sm"
               key={id}
-              type="button"
               role="tab"
               aria-selected={tab === id}
-              className={`wb-btn wb-btn-xs ${tab === id ? "wb-btn-primary" : "wb-btn-ghost"}`}
+              variant={tab === id ? "primary" : "ghost"}
               onClick={() => {
                 setTab(id);
                 setEditedHtml(null);
               }}
             >
               {label}
-            </button>
+            </Button>
           ))}
         </div>
       </div>
       <div className="wb-split-h">
-        <div className="wb-scroll wb-stack" style={{ padding: 8 }}>
+        <div className="wb-scroll wb-stack" style={{ padding: "var(--space-sm) var(--space-md)" }}>
           {tab === "csrf" ? (
             <>
-              <label className="wb-field" style={{ flex: 1 }}>
-                Request
-                <textarea
-                  className="wb-textarea mono"
-                  rows={14}
-                  value={rawText}
-                  placeholder={
-                    "POST /account/email HTTP/1.1\nHost: app.example.test\n\nemail=a@b.test"
-                  }
-                  onChange={(e) => {
-                    setRawText(e.target.value);
-                    setEditedHtml(null);
-                  }}
-                />
-              </label>
-              <div className="wb-row-wrap">
-                <label className="wb-field">
-                  Technique
-                  <select
-                    className="wb-input"
-                    value={technique}
+              <Field label="Request" style={{ flex: "1 0 auto" }}>
+                {(control) => (
+                  <TextArea
+                    {...control}
+                    className="mono"
+                    style={{ flex: 1, minHeight: "12lh", resize: "none" }}
+                    value={rawText}
+                    placeholder={
+                      "POST /account/email HTTP/1.1\nHost: app.example.test\n\nemail=a@b.test"
+                    }
                     onChange={(e) => {
-                      setTechnique(e.target.value as CsrfTechnique);
+                      setRawText(e.target.value);
                       setEditedHtml(null);
                     }}
-                  >
-                    {TECHNIQUES.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <Check
-                  label="Submit automatically on load"
-                  checked={autoSubmit}
-                  onChange={(on) => {
-                    setAutoSubmit(on);
-                    setEditedHtml(null);
-                  }}
-                />
+                  />
+                )}
+              </Field>
+              <div className="wb-row-wrap" style={{ alignItems: "flex-end" }}>
+                <div className="wb-field">
+                  <span>Technique</span>
+                  <Select<CsrfTechnique>
+                    label="Technique"
+                    value={technique}
+                    options={TECHNIQUES.map((t) => ({ value: t.id, label: t.label }))}
+                    onChange={(next) => {
+                      setTechnique(next);
+                      setEditedHtml(null);
+                    }}
+                  />
+                </div>
+                <span className="wb-row-wrap" style={{ minHeight: "var(--control-h)" }}>
+                  <Check
+                    label="Submit automatically on load"
+                    checked={autoSubmit}
+                    onChange={(on) => {
+                      setAutoSubmit(on);
+                      setEditedHtml(null);
+                    }}
+                  />
+                </span>
               </div>
               {csrf && "error" in csrf && (
                 <div role="alert">
@@ -224,20 +224,21 @@ export function PocPane({ onNotify }: { onNotify: (message: string) => void }) {
                   to prove the page can be framed.
                 </div>
               )}
-              <label className="wb-field">
-                Overlay opacity {clickjack.opacity.toFixed(2)}
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={clickjack.opacity}
-                  onChange={(e) => {
-                    setClickjack({ ...clickjack, opacity: Number(e.target.value) });
-                    setEditedHtml(null);
-                  }}
-                />
-              </label>
+              <Field label={`Overlay opacity ${clickjack.opacity.toFixed(2)}`}>
+                {(control) => (
+                  <Slider
+                    {...control}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={clickjack.opacity}
+                    onChange={(e) => {
+                      setClickjack({ ...clickjack, opacity: Number(e.target.value) });
+                      setEditedHtml(null);
+                    }}
+                  />
+                )}
+              </Field>
               <div className="wb-row-wrap">
                 {(
                   [
@@ -274,56 +275,55 @@ export function PocPane({ onNotify }: { onNotify: (message: string) => void }) {
         <div className="wb-pane">
           <div className="wb-toolbar">
             <div className="wb-toolbar-group">
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
+              <Button
+                size="sm"
                 disabled={!html}
                 onClick={() =>
                   void navigator.clipboard.writeText(html).then(() => onNotify("PoC copied"))
                 }
               >
                 Copy
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                disabled={!html}
-                onClick={() => download(`${tab}-poc.html`, html)}
-              >
+              </Button>
+              <Button size="sm" disabled={!html} onClick={() => download(`${tab}-poc.html`, html)}>
                 Save HTML
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-primary"
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={!html}
                 title="Served from a separate loopback origin, opened through the proxy"
                 onClick={() => void openInBrowser()}
               >
                 Test in browser
-              </button>
+              </Button>
               {editedHtml !== null && (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs wb-btn-ghost"
-                  onClick={() => setEditedHtml(null)}
-                >
+                <Button variant="ghost" size="sm" onClick={() => setEditedHtml(null)}>
                   Regenerate
-                </button>
+                </Button>
               )}
             </div>
           </div>
-          <textarea
-            aria-label="Generated PoC HTML"
-            className="wb-textarea mono"
-            style={{ flex: 1, resize: "none" }}
-            value={html}
-            placeholder={
-              tab === "csrf"
-                ? "Paste a request or use Generate CSRF PoC from any request's menu."
-                : "Enter a target URL."
-            }
-            onChange={(e) => setEditedHtml(e.target.value)}
-          />
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              display: "flex",
+              padding: "var(--space-sm) var(--space-md)",
+            }}
+          >
+            <TextArea
+              aria-label="Generated PoC HTML"
+              className="mono"
+              style={{ flex: 1, resize: "none" }}
+              value={html}
+              placeholder={
+                tab === "csrf"
+                  ? "Paste a request or use Generate CSRF PoC from any request's menu."
+                  : "Enter a target URL."
+              }
+              onChange={(e) => setEditedHtml(e.target.value)}
+            />
+          </div>
         </div>
       </div>
     </div>

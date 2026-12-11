@@ -28,11 +28,25 @@ import {
 } from "../lib/authz";
 import { findTraffic, invokeNative, listenNative } from "../lib/ipc";
 import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import type { TrafficEntry, VaultRoleItem } from "../lib/types";
 import { Check, NumField } from "./intruder/fields";
 import { useMessageActions } from "./MessageContextMenu";
 import { RuneBadge } from "./RunePrimitives";
 import { HttpMessageView } from "./traffic/HttpMessageView";
+import {
+  Button,
+  Field,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 const VERDICT_LABEL: Record<AuthzVerdict, string> = {
   bypassed: "Bypassed",
@@ -64,7 +78,6 @@ export function AuthzPane() {
   const [filterText, setFilterText] = useState("");
   const [sort, setSort] = useState<AuthzSort>("newest");
   const [selected, setSelected] = useState<{ result: AuthzResult; identity: string } | null>(null);
-  const [message, setMessage] = useState<{ text: string; tone: "danger" | "ok" } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -127,25 +140,24 @@ export function AuthzPane() {
   const save = async () => {
     const { settings, errors } = settingsFromForm(form);
     if (errors.length > 0) {
-      setMessage({ text: errors.join(" "), tone: "danger" });
+      notify(errors.join(" "), "error");
       return;
     }
     try {
       const stored = await saveAuthzSettings(settings);
       if (stored === null) {
-        setMessage({ text: "Authorization checks run in the desktop app.", tone: "danger" });
+        notify("Authorization checks run in the desktop app.", "error");
         return;
       }
       setSaved(stored);
       setForm(formFromSettings(stored));
-      setMessage({ text: "Settings saved.", tone: "ok" });
+      notify("Settings saved.");
     } catch (err) {
-      setMessage({ text: String(err), tone: "danger" });
+      notify(String(err), "error");
     }
   };
 
   const checkHistory = async () => {
-    setMessage(null);
     try {
       const runId = await startAuthzRun({
         trafficIds: [],
@@ -155,10 +167,9 @@ export function AuthzPane() {
           .filter(Boolean),
         limit,
       });
-      if (runId === null)
-        setMessage({ text: "Authorization checks run in the desktop app.", tone: "danger" });
+      if (runId === null) notify("Authorization checks run in the desktop app.", "error");
     } catch (err) {
-      setMessage({ text: String(err), tone: "danger" });
+      notify(String(err), "error");
     }
   };
 
@@ -168,36 +179,37 @@ export function AuthzPane() {
       setResults([]);
       setSelected(null);
     } catch (err) {
-      setMessage({ text: String(err), tone: "danger" });
+      notify(String(err), "error");
     }
   };
 
   return (
     <div className="wb-pane">
-      <div className="wb-toolbar">
-        <div className="wb-toolbar-group">
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+      <div className="wb-toolbar" style={{ alignItems: "flex-end" }}>
+        <div className="wb-toolbar-group" style={{ alignItems: "flex-end" }}>
+          <Button
+            variant="primary"
             disabled={!configured}
             title={configured ? undefined : "Save at least one identity first."}
             onClick={() => void checkHistory()}
           >
             Check history
-          </button>
+          </Button>
           <NumField label="Newest" value={limit} min={1} max={5000} onChange={setLimit} />
-          <label className="wb-field">
-            Hosts
-            <input
-              className="wb-input mono"
-              style={{ width: 160 }}
-              placeholder="All in scope"
-              value={hostsText}
-              onChange={(e) => setHostsText(e.target.value)}
-            />
-          </label>
+          <Field label="Hosts">
+            {(control) => (
+              <TextInput
+                {...control}
+                mono
+                style={{ width: 160 }}
+                placeholder="All in scope"
+                value={hostsText}
+                onChange={(e) => setHostsText(e.target.value)}
+              />
+            )}
+          </Field>
           {running.map((run) => (
-            <span key={run.id} className="wb-row-wrap">
+            <span key={run.id} className="wb-row-wrap" style={{ minHeight: "var(--control-h)" }}>
               <progress
                 max={Math.max(run.total, 1)}
                 value={run.done}
@@ -207,83 +219,60 @@ export function AuthzPane() {
               <span className="mono">
                 {run.done}/{run.total}
               </span>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-danger"
-                onClick={() => void stopAuthzRun(run.id)}
-              >
+              <Button variant="danger" size="sm" onClick={() => void stopAuthzRun(run.id)}>
                 Stop
-              </button>
+              </Button>
             </span>
           ))}
-          {running.length === 0 && latestRun && (
-            <span className="wb-row-wrap">
-              <RuneBadge variant={RUN_VARIANT[latestRun.state]}>{latestRun.state}</RuneBadge>
-              <span className="wb-muted">
-                {latestRun.tested} of {latestRun.total} replayed
-              </span>
-            </span>
-          )}
-          <RuneBadge variant={saved.live ? "accent" : "subtle"}>
-            Live {saved.live ? "on" : "off"}
-          </RuneBadge>
+          <span className="wb-row-wrap" style={{ minHeight: "var(--control-h)" }}>
+            {running.length === 0 && latestRun && (
+              <>
+                <RuneBadge variant={RUN_VARIANT[latestRun.state]}>{latestRun.state}</RuneBadge>
+                <span className="wb-muted">
+                  {latestRun.tested} of {latestRun.total} replayed
+                </span>
+              </>
+            )}
+            <RuneBadge variant={saved.live ? "accent" : "subtle"}>
+              Live {saved.live ? "on" : "off"}
+            </RuneBadge>
+          </span>
         </div>
         <div className="wb-toolbar-group" style={{ flex: 1 }}>
-          <input
+          <TextInput
             aria-label="Filter results"
-            className="wb-input"
             style={{ flex: 1, minWidth: 140 }}
             placeholder="Filter by method, URL or identity…"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
           />
-          <select
-            aria-label="Verdict filter"
-            className="wb-input"
+          <Select<AuthzVerdict | "all">
+            label="Verdict filter"
             value={verdict}
-            onChange={(e) => setVerdict(e.target.value as typeof verdict)}
-          >
-            <option value="all">All verdicts</option>
-            {VERDICTS.map((v) => (
-              <option key={v} value={v}>
-                {VERDICT_LABEL[v]} ({counts[v]})
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Sort results"
-            className="wb-input"
+            options={[
+              { value: "all", label: "All verdicts" },
+              ...VERDICTS.map((v) => ({ value: v, label: `${VERDICT_LABEL[v]} (${counts[v]})` })),
+            ]}
+            onChange={setVerdict}
+          />
+          <Select<AuthzSort>
+            label="Sort results"
             value={sort}
-            onChange={(e) => setSort(e.target.value as AuthzSort)}
-          >
-            <option value="newest">Newest</option>
-            <option value="verdict">Most serious</option>
-            <option value="host">Host</option>
-          </select>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
-            disabled={results.length === 0}
-            onClick={() => void clear()}
-          >
+            options={[
+              { value: "newest", label: "Newest" },
+              { value: "verdict", label: "Most serious" },
+              { value: "host", label: "Host" },
+            ]}
+            onChange={setSort}
+          />
+          <Button disabled={results.length === 0} onClick={() => void clear()}>
             Clear results
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
-            aria-pressed={showSettings}
-            onClick={() => setShowSettings((on) => !on)}
-          >
+          </Button>
+          <Button aria-pressed={showSettings} onClick={() => setShowSettings((on) => !on)}>
             {showSettings ? "Hide settings" : "Settings"}
-          </button>
+          </Button>
         </div>
       </div>
-      {message && (
-        <div className="wb-row-wrap" role="alert" style={{ padding: "4px 8px" }}>
-          <RuneBadge variant={message.tone}>{message.tone === "ok" ? "saved" : "error"}</RuneBadge>
-          <span>{message.text}</span>
-        </div>
-      )}
       <div
         className="wb-split-h"
         style={{
@@ -352,7 +341,7 @@ function SettingsForm({
   return (
     <form
       className="wb-scroll wb-stack wb-pane-right-border"
-      style={{ padding: 12 }}
+      style={{ padding: "var(--space-sm) var(--space-md)" }}
       onSubmit={(e) => {
         e.preventDefault();
         onSave();
@@ -366,48 +355,50 @@ function SettingsForm({
       {form.identities.map((identity, index) => (
         // Identities are edited in place and have no stable id; the position is the identity.
         // biome-ignore lint/suspicious/noArrayIndexKey: see above
-        <fieldset key={index} className="wb-stack" style={{ padding: 8 }}>
+        <fieldset key={index} className="pro-card wb-stack" style={{ padding: "var(--space-sm)" }}>
           <div className="wb-row-wrap">
-            <label className="wb-field" style={{ flex: 1 }}>
-              Name
-              <input
-                className="wb-input"
-                value={identity.name}
-                placeholder="Low-privilege user"
-                onChange={(e) => setIdentity(index, { name: e.target.value })}
-              />
-            </label>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
+            <Field label="Name" style={{ flex: 1 }}>
+              {(control) => (
+                <TextInput
+                  {...control}
+                  value={identity.name}
+                  placeholder="Low-privilege user"
+                  onChange={(e) => setIdentity(index, { name: e.target.value })}
+                />
+              )}
+            </Field>
+            <Button
+              variant="ghost"
+              size="sm"
               aria-label={`Remove ${identity.name || "identity"}`}
               onClick={() => set({ identities: form.identities.filter((_, at) => at !== index) })}
             >
               Remove
-            </button>
+            </Button>
           </div>
-          <label className="wb-field">
-            Headers
-            <textarea
-              className="wb-textarea mono"
-              rows={3}
-              value={identity.headersText}
-              placeholder={"Cookie: sid=...\nAuthorization: Bearer ..."}
-              onChange={(e) => setIdentity(index, { headersText: e.target.value })}
-            />
-          </label>
+          <Field label="Headers">
+            {(control) => (
+              <TextArea
+                {...control}
+                className="mono"
+                rows={3}
+                value={identity.headersText}
+                placeholder={"Cookie: sid=...\nAuthorization: Bearer ..."}
+                onChange={(e) => setIdentity(index, { headersText: e.target.value })}
+              />
+            )}
+          </Field>
         </fieldset>
       ))}
       <div>
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
+        <Button
+          size="sm"
           onClick={() => set({ identities: [...form.identities, { name: "", headersText: "" }] })}
         >
           Add identity
-        </button>
+        </Button>
       </div>
-      <fieldset className="wb-stack" style={{ border: 0, padding: 0, gap: 2 }}>
+      <fieldset className="wb-stack" style={{ gap: 2 }}>
         <legend className="wb-muted">Vault roles (secrets stay in the Vault)</legend>
         {VAULT_ROLES.map((role) => {
           const stored = storedRoles.includes(role);
@@ -415,10 +406,10 @@ function SettingsForm({
             <Check
               key={role}
               label={
-                <>
+                <span className="wb-row-wrap">
                   <span className="mono">{role}</span>
                   {!stored && <span className="wb-muted">no secret stored</span>}
-                </>
+                </span>
               }
               checked={form.vaultRoles.includes(role)}
               onChange={(on) =>
@@ -437,46 +428,56 @@ function SettingsForm({
         checked={form.testUnauthenticated}
         onChange={(testUnauthenticated) => set({ testUnauthenticated })}
       />
-      <label className="wb-field">
-        Session headers to replace (one per line)
-        <textarea
-          className="wb-textarea mono"
-          rows={2}
-          value={form.sessionHeadersText}
-          placeholder={DEFAULT_SESSION_HEADERS.join("\n")}
-          onChange={(e) => set({ sessionHeadersText: e.target.value })}
-        />
-      </label>
-      <label className="wb-field">
-        Text that means access was refused (one per line)
-        <textarea
-          className="wb-textarea mono"
-          rows={3}
-          value={form.markersText}
-          placeholder={"Access denied\n/login"}
-          onChange={(e) => set({ markersText: e.target.value })}
-        />
-        <span className="wb-muted">
-          {parseLines(form.markersText).length} marker(s) · matched in the response body or redirect
-          location, ignoring case
-        </span>
-      </label>
-      <label className="wb-field">
-        Similarity threshold
-        <input
-          type="number"
-          className="wb-input mono"
-          style={{ width: 80 }}
-          min={0}
-          max={1}
-          step={0.05}
-          value={Number.isFinite(form.similarityThreshold) ? form.similarityThreshold : ""}
-          onChange={(e) => set({ similarityThreshold: Number(e.target.value) })}
-        />
-        <span className="wb-muted">
-          A replay at least this similar to the original response counts as Bypassed.
-        </span>
-      </label>
+      <Field label="Session headers to replace (one per line)">
+        {(control) => (
+          <TextArea
+            {...control}
+            className="mono"
+            rows={2}
+            value={form.sessionHeadersText}
+            placeholder={DEFAULT_SESSION_HEADERS.join("\n")}
+            onChange={(e) => set({ sessionHeadersText: e.target.value })}
+          />
+        )}
+      </Field>
+      <Field
+        label="Text that means access was refused (one per line)"
+        hint={
+          <>
+            {parseLines(form.markersText).length} marker(s) · matched in the response body or
+            redirect location, ignoring case
+          </>
+        }
+      >
+        {(control) => (
+          <TextArea
+            {...control}
+            className="mono"
+            rows={3}
+            value={form.markersText}
+            placeholder={"Access denied\n/login"}
+            onChange={(e) => set({ markersText: e.target.value })}
+          />
+        )}
+      </Field>
+      <Field
+        label="Similarity threshold"
+        hint="A replay at least this similar to the original response counts as Bypassed."
+      >
+        {(control) => (
+          <TextInput
+            {...control}
+            type="number"
+            mono
+            style={{ width: 80 }}
+            min={0}
+            max={1}
+            step={0.05}
+            value={Number.isFinite(form.similarityThreshold) ? form.similarityThreshold : ""}
+            onChange={(e) => set({ similarityThreshold: Number(e.target.value) })}
+          />
+        )}
+      </Field>
       <Check
         label="Replay POST, PUT, PATCH and DELETE requests too"
         checked={form.includeUnsafeMethods}
@@ -497,9 +498,9 @@ function SettingsForm({
         onChange={(live) => set({ live })}
       />
       <div className="wb-row-wrap">
-        <button type="submit" className="wb-btn wb-btn-primary" disabled={!dirty}>
+        <Button variant="primary" type="submit" disabled={!dirty}>
           Save settings
-        </button>
+        </Button>
         {dirty && <span className="wb-muted">Unsaved changes</span>}
       </div>
     </form>
@@ -540,25 +541,24 @@ function ResultsTable({
   }
   return (
     <div className="wb-scroll">
-      <table className="wb-table">
-        <thead>
-          <tr>
-            <th>Method</th>
-            <th>URL</th>
-            <th>Original</th>
+      <Table>
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>Method</TableHeaderCell>
+            <TableHeaderCell>URL</TableHeaderCell>
+            <TableHeaderCell>Original</TableHeaderCell>
             {columns.map((name) => (
-              <th key={name}>{name}</th>
+              <TableHeaderCell key={name}>{name}</TableHeaderCell>
             ))}
-          </tr>
-        </thead>
-        <tbody>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {results.map((result) => {
             const isSelected = selected?.result === result;
             return (
-              <tr
+              <TableRow
                 key={`${result.checkedAtMs}:${result.originalTrafficId}:${result.url}`}
-                className={isSelected ? "selected" : undefined}
-                aria-selected={isSelected}
+                selected={isSelected}
                 onClick={() =>
                   onSelect(
                     result,
@@ -573,26 +573,27 @@ function ResultsTable({
                     : null,
                 )}
               >
-                <td className="mono">{result.method}</td>
-                <td className="mono" title={result.url}>
+                <TableCell className="mono">{result.method}</TableCell>
+                <TableCell className="mono" title={result.url}>
                   {result.url}
-                </td>
-                <td className="mono">
+                </TableCell>
+                <TableCell className="mono">
                   {result.originalStatus} · {result.originalLength} B
-                </td>
+                </TableCell>
                 {columns.map((name) => {
                   const variant = result.variants.find(({ identity }) => identity === name);
                   if (!variant)
                     return (
-                      <td key={name} className="wb-muted">
+                      <TableCell key={name} className="wb-muted">
                         –
-                      </td>
+                      </TableCell>
                     );
                   return (
-                    <td key={name}>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-ghost wb-row-wrap"
+                    <TableCell key={name}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="wb-row-wrap"
                         title={`Compare the original with the ${name} replay`}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -606,15 +607,15 @@ function ResultsTable({
                           {variant.status} · {variant.length} B ·{" "}
                           {Math.round(variant.similarity * 100)}%
                         </span>
-                      </button>
-                    </td>
+                      </Button>
+                    </TableCell>
                   );
                 })}
-              </tr>
+              </TableRow>
             );
           })}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </div>
   );
 }
@@ -653,15 +654,15 @@ function ResultDetail({
       <div className="wb-row-wrap" style={{ padding: "4px 8px" }}>
         <span className="wb-muted">Compare original with</span>
         {result.variants.map((v) => (
-          <button
+          <Button
+            size="sm"
             key={v.identity}
-            type="button"
-            className={`wb-btn wb-btn-xs${v.identity === identity ? " wb-btn-primary" : ""}`}
+            variant={v.identity === identity ? "primary" : "secondary"}
             aria-pressed={v.identity === identity}
             onClick={() => onIdentity(v.identity)}
           >
             {v.identity}
-          </button>
+          </Button>
         ))}
         {variant && (
           <RuneBadge variant={VERDICT_VARIANT[variant.verdict]}>

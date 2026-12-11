@@ -1,19 +1,10 @@
 /** Slices of workspace state the App keeps loaded and refreshes as the backend reports changes. */
-export type LiveTarget =
-  | "info"
-  | "traffic"
-  | "findings"
-  | "intercepts"
-  | "graphs"
-  | "mentor"
-  | "rules"
-  | "ws";
+export type LiveTarget = "info" | "traffic" | "findings" | "graphs" | "mentor" | "rules" | "ws";
 
 export const ALL_LIVE_TARGETS: ReadonlySet<LiveTarget> = new Set<LiveTarget>([
   "info",
   "traffic",
   "findings",
-  "intercepts",
   "graphs",
   "mentor",
   "rules",
@@ -31,8 +22,6 @@ const TARGETS_BY_KIND: Record<string, readonly LiveTarget[]> = {
   // Started exchanges are pending rows: History grids tail them on their own, and the App cache
   // takes them once they finish.
   traffic_exchange_failed: ["traffic"],
-  traffic_intercept_paused: ["intercepts"],
-  traffic_intercept_resolved: ["intercepts"],
   web_socket_frame_captured: ["ws"],
   asset_discovered: ["graphs"],
   asset_updated: ["graphs"],

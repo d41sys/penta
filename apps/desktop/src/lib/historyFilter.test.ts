@@ -56,6 +56,8 @@ function row(id: number): TrafficQueryRow {
     has_params: false,
     color: "",
     note: "",
+    bookmarked: false,
+    tags: [],
   };
 }
 

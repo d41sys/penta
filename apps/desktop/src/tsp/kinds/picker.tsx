@@ -18,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspDocument } from "../document";
 import type { TspMenuEntry } from "../protocol";
 import { useSurface } from "../view/context";
@@ -499,8 +500,7 @@ function PickerList(props: ListProps): ReactNode {
               <span className="pk-ct">
                 <Spans text={confirmText} />
               </span>
-              <button
-                type="button"
+              <Pressable
                 tabIndex={-1}
                 className="pk-btn danger"
                 onClick={(event) => {
@@ -509,9 +509,8 @@ function PickerList(props: ListProps): ReactNode {
                 }}
               >
                 {str(confirm.label) ?? "Delete"}
-              </button>
-              <button
-                type="button"
+              </Pressable>
+              <Pressable
                 tabIndex={-1}
                 className="pk-btn"
                 onClick={(event) => {
@@ -520,7 +519,7 @@ function PickerList(props: ListProps): ReactNode {
                 }}
               >
                 Keep
-              </button>
+              </Pressable>
             </div>
           ) : null}
         </div>
@@ -565,8 +564,7 @@ function Tiles({
           const facts = fields(item.facts) ?? {};
           const icon = str(item.icon);
           return (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               key={item.id}
               className={cx(
@@ -594,7 +592,7 @@ function Tiles({
                   <span key={column.id}>{plainText(facts[column.id])}</span>
                 ))}
               </span>
-            </button>
+            </Pressable>
           );
         })}
       </div>
@@ -734,15 +732,14 @@ function ScopeBar({
   return (
     <div ref={ref} className={cx("pk-sbar", active && "scoped")} data-icon={active?.icon}>
       <div className="pk-sb-pill">
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="pk-sb-lead"
           disabled={!active}
           onClick={() => active && act("scope", active.id)}
         >
           {active ? <ScopeLead scope={active} /> : <IconGlyph name="search" />}
-        </button>
+        </Pressable>
         <span className="pk-sb-q">
           {query ? <span className="q">{query}</span> : <span className="ph">{placeholder}</span>}
           {held ? <span className="caret" /> : null}
@@ -753,9 +750,8 @@ function ScopeBar({
         ) : null}
       </div>
       {buttons.map((entry) => (
-        <button
+        <Pressable
           key={entry.id}
-          type="button"
           tabIndex={-1}
           className="pk-sb"
           data-icon={entry.icon}
@@ -764,7 +760,7 @@ function ScopeBar({
         >
           <ScopeLead scope={entry} />
           {entry.dot ? <span className="pk-dot corner" data-tone={entry.dot} /> : null}
-        </button>
+        </Pressable>
       ))}
     </div>
   );
@@ -800,8 +796,7 @@ function Scopes({
       typeof entry.disabled === "string" ? `\n${entry.disabled}` : ""
     }`;
     out.push(
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         key={entry.id}
         className={cx("pk-scope nav-row", entry.id === scope && "on", entry.disabled && "dis")}
@@ -829,7 +824,7 @@ function Scopes({
             ) : null}
           </>
         )}
-      </button>,
+      </Pressable>,
     );
   });
   return (
@@ -847,8 +842,7 @@ function ActionButton({
   act: (act: string, value?: string) => void;
 }): ReactNode {
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className={cx(
         "pk-btn",
@@ -870,7 +864,7 @@ function ActionButton({
     >
       {action.icon ? <IconGlyph name={action.icon} /> : null}
       {action.label}
-    </button>
+    </Pressable>
   );
 }
 
@@ -1173,8 +1167,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
           </div>
         ) : null}
         {scopes.length > 0 && narrow && !rail ? (
-          <button
-            type="button"
+          <Pressable
             tabIndex={-1}
             className="pk-scopebtn"
             data-pk="menu"
@@ -1195,16 +1188,15 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
             {activeScope ? <ScopeLead scope={activeScope} /> : null}
             <span>{activeScope ? plainText(activeScope.label) : "Scope"}</span>
             <IconGlyph name="chev" />
-          </button>
+          </Pressable>
         ) : null}
         {searchLine}
         <span className="pk-count">{count}</span>
         {headActions.length > 0 ? (
           <span className="pk-hacts">
             {headActions.map((action) => (
-              <button
+              <Pressable
                 key={action.id}
-                type="button"
                 tabIndex={-1}
                 className={cx("pk-hact", action.on && "on", action.disabled && "off")}
                 data-pk="act"
@@ -1221,13 +1213,12 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                 ) : (
                   action.label.charAt(0).toUpperCase()
                 )}
-              </button>
+              </Pressable>
             ))}
           </span>
         ) : null}
         {showEsc ? (
-          <button
-            type="button"
+          <Pressable
             tabIndex={-1}
             className="pk-esc"
             data-pk="act"
@@ -1239,7 +1230,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
             }}
           >
             <span className="kbd">esc</span>
-          </button>
+          </Pressable>
         ) : null}
       </div>
     );
@@ -1274,8 +1265,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
               <span>
                 No {noun} match “{query}”
               </span>
-              <button
-                type="button"
+              <Pressable
                 tabIndex={-1}
                 className="pk-btn"
                 onClick={(event) => {
@@ -1284,7 +1274,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                 }}
               >
                 Clear search
-              </button>
+              </Pressable>
             </>
           ) : (
             <>
@@ -1423,9 +1413,8 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                   <div className={cx("pk-tabs", tabs.length <= 4 ? "seg" : "chips")}>
                     <div className="pk-tabs-in" role="tablist">
                       {tabs.map((tab) => (
-                        <button
+                        <Pressable
                           key={String(tab.id)}
-                          type="button"
                           tabIndex={-1}
                           role="tab"
                           aria-selected={tab.id === p.tab}
@@ -1441,7 +1430,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                           {num(tab.count) !== undefined ? (
                             <span className="n">{thousands(num(tab.count) ?? 0)}</span>
                           ) : null}
-                        </button>
+                        </Pressable>
                       ))}
                     </div>
                   </div>
@@ -1460,10 +1449,9 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                 </span>
               ) : null}
               {stripItems.map((chip) => (
-                <button
+                <Pressable
                   key={String(chip.id)}
                   data-v={String(chip.id)}
-                  type="button"
                   tabIndex={-1}
                   className={cx(
                     "pk-schip",
@@ -1479,7 +1467,7 @@ export function PickerView({ node, root }: KindViewProps): ReactNode {
                   {chip.on === true ? <IconGlyph name="check" /> : null}
                   {typeof chip.dot === "string" ? <ChipDot token={chip.dot} /> : null}
                   <Spans text={chip.label} />
-                </button>
+                </Pressable>
               ))}
             </div>
           ) : null}

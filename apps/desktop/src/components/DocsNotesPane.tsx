@@ -3,12 +3,26 @@ import type { UiLocale } from "../lib/appearance";
 import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
 import { MarkdownView } from "../lib/markdown";
+import { notify } from "../lib/notify";
 import type { KnowledgeEntryItem, PlaybookSkillItem, WorkspaceFileItem } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { AddIcon, DisketteIcon, MagnifierIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
-import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { RuneBadge } from "./RunePrimitives";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Chip,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 export type NotesTab = "edit" | "split" | "preview" | "files" | "skills" | "knowledge";
 
@@ -109,10 +123,6 @@ export function DocsNotesPane({
   const [skillDraft, setSkillDraft] = useState<string>(FALLBACK_SKILLS[0]?.markdown ?? "");
   const [skillEditorView, setSkillEditorView] = useState<PlaybookEditorView>("split");
   const [skillSaving, setSkillSaving] = useState(false);
-  const [skillNotice, setSkillNotice] = useState<{
-    tone: "ok" | "info" | "danger";
-    text: string;
-  } | null>(null);
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
   const [knowledgeFw, setKnowledgeFw] = useState<KnowledgeFramework>("all");
   const [knowledgeEntries, setKnowledgeEntries] =
@@ -121,7 +131,6 @@ export function DocsNotesPane({
   const [selectedFile, setSelectedFile] = useState<string>("");
   const [fileContent, setFileContent] = useState<string>("");
   const [newFileName, setNewFileName] = useState<string>("");
-  const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const skillsWrapRef = useRef<HTMLDivElement | null>(null);
@@ -168,7 +177,7 @@ export function DocsNotesPane({
         }
       } catch (err) {
         if (active) {
-          setErrorNotice(`Failed to list workspace files: ${String(err)}`);
+          notify(`Failed to list workspace files: ${String(err)}`, "error");
         }
       }
     })();
@@ -193,7 +202,7 @@ export function DocsNotesPane({
         }
       } catch (err) {
         if (active) {
-          setErrorNotice(`Failed to load playbooks: ${String(err)}`);
+          notify(`Failed to load playbooks: ${String(err)}`, "error");
         }
       }
     })();
@@ -240,7 +249,7 @@ export function DocsNotesPane({
         }
       } catch (err) {
         if (active && seq === knowledgeSeqRef.current) {
-          setErrorNotice(`Knowledge search failed: ${String(err)}`);
+          notify(`Knowledge search failed: ${String(err)}`, "error");
         }
       }
     })();
@@ -274,7 +283,6 @@ export function DocsNotesPane({
       return;
     }
     setSkillSaving(true);
-    setSkillNotice(null);
     try {
       const saved = await invokeNative<PlaybookSkillItem>("save_playbook_skill_cmd", {
         id: activeSkill.id,
@@ -282,24 +290,17 @@ export function DocsNotesPane({
       });
       if (saved) {
         setSkills((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
-        setSkillNotice({
-          tone: "ok",
-          text: `Saved playbook "${saved.name}" to workspace SKILL.md.`,
-        });
+        notify(`Saved playbook "${saved.name}" to workspace SKILL.md.`);
       } else {
         setSkills((prev) =>
           prev.map((s) => (s.id === activeSkill.id ? { ...s, markdown: skillDraft } : s)),
         );
-        setSkillNotice({
-          tone: "info",
-          text: `Updated "${activeSkill.name}" locally (desktop runtime persists SKILL.md to workspace).`,
-        });
+        notify(
+          `Updated "${activeSkill.name}" locally (desktop runtime persists SKILL.md to workspace).`,
+        );
       }
     } catch (err) {
-      setSkillNotice({
-        tone: "danger",
-        text: `Failed to save playbook "${activeSkill.name}": ${String(err)}`,
-      });
+      notify(`Failed to save playbook "${activeSkill.name}": ${String(err)}`, "error");
     } finally {
       setSkillSaving(false);
     }
@@ -319,23 +320,21 @@ export function DocsNotesPane({
               { id: "knowledge", label: tr(locale, "docs.knowledge") },
             ] as const
           ).map((m) => (
-            <button
+            <Pressable
               key={m.id}
-              type="button"
               className={`wb-seg-btn ${viewMode === m.id ? "active" : ""}`}
               onClick={() => setViewMode(m.id)}
             >
               {m.label}
-            </button>
+            </Pressable>
           ))}
         </SlidingSeg>
 
         {viewMode === "knowledge" ? (
           <div className="wb-toolbar-group" style={{ flex: 1, justifyContent: "flex-end" }}>
             <MagnifierIcon size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-            <input
+            <TextInput
               aria-label="Search offline CWE WSTG ATT&CK pack"
-              className="wb-input"
               style={{ maxWidth: 240, flex: 1 }}
               value={knowledgeQuery}
               onChange={(e) => setKnowledgeQuery(e.target.value)}
@@ -343,36 +342,28 @@ export function DocsNotesPane({
             />
             <SlidingChips activeKey={knowledgeFw}>
               {(["all", "CWE", "WSTG", "ATT&CK"] as const).map((fw) => (
-                <button
-                  key={fw}
-                  type="button"
-                  className={`pro-chip ${knowledgeFw === fw ? "active" : ""}`}
-                  onClick={() => setKnowledgeFw(fw)}
-                >
+                <Chip key={fw} pressed={knowledgeFw === fw} onClick={() => setKnowledgeFw(fw)}>
                   {fw === "all" ? "All" : fw}
-                </button>
+                </Chip>
               ))}
             </SlidingChips>
           </div>
         ) : viewMode === "files" ? (
           <div className="wb-toolbar-group">
-            <input
+            <TextInput
               aria-label="New workspace file path"
-              className="wb-input mono"
+              mono
               style={{ width: 170 }}
               value={newFileName}
               onChange={(e) => setNewFileName(e.target.value)}
               placeholder="scope-notes.txt"
             />
-            <button
-              type="button"
-              className="wb-btn"
+            <Button
               onClick={async () => {
                 const name = newFileName.trim();
                 if (!name) {
                   return;
                 }
-                setErrorNotice(null);
                 try {
                   await invokeNative("write_workspace_file_cmd", { relPath: name, content: "" });
                   setWsFiles((prev) =>
@@ -384,13 +375,13 @@ export function DocsNotesPane({
                   setFileContent("");
                   setNewFileName("");
                 } catch (err) {
-                  setErrorNotice(`Failed to create file "${name}": ${String(err)}`);
+                  notify(`Failed to create file "${name}": ${String(err)}`, "error");
                 }
               }}
             >
               <AddIcon size={13} />
               New file
-            </button>
+            </Button>
           </div>
         ) : viewMode === "skills" ? (
           <RuneBadge variant="subtle" mono>
@@ -401,34 +392,24 @@ export function DocsNotesPane({
             <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
               {notesSavedLabel}
             </span>
-            <button type="button" className="wb-btn wb-btn-primary" onClick={onSaveNotes}>
+            <Button variant="primary" onClick={onSaveNotes}>
               <DisketteIcon size={14} />
               {tr(locale, "action.save")}
-            </button>
+            </Button>
           </div>
         )}
       </div>
-
-      {errorNotice && (
-        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="danger"
-            description={errorNotice}
-            onDismiss={() => setErrorNotice(null)}
-          />
-        </div>
-      )}
 
       <div ref={notesBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {viewMode === "split" ? (
           <div className="wb-split-h">
             <div className="wb-pane wb-pane-right-border">
-              <textarea
+              <TextArea
                 aria-label="Engagement notes markdown"
                 value={notes}
                 onChange={(e) => onChangeNotes(e.target.value)}
                 onKeyDown={handleEditorKeyDown}
-                className="wb-textarea pro-editor-flush"
+                className="pro-editor-flush"
               />
             </div>
             <div className="wb-pane">
@@ -438,12 +419,12 @@ export function DocsNotesPane({
             </div>
           </div>
         ) : viewMode === "edit" ? (
-          <textarea
+          <TextArea
             aria-label="Engagement notes markdown"
             value={notes}
             onChange={(e) => onChangeNotes(e.target.value)}
             onKeyDown={handleEditorKeyDown}
-            className="wb-textarea pro-editor-flush"
+            className="pro-editor-flush"
           />
         ) : viewMode === "preview" ? (
           <div className="wb-scroll" style={{ padding: "var(--space-md) var(--space-lg)" }}>
@@ -453,23 +434,22 @@ export function DocsNotesPane({
           <div className="wb-split-h">
             <div className="wb-pane wb-pane-right-border" style={{ maxWidth: 260 }}>
               <div className="wb-scroll">
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Workspace Files</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Workspace Files</TableHeaderCell>
+                      <TableHeaderCell />
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {wsFiles.map((f) => (
-                      <tr
+                      <TableRow
                         key={f.path}
                         className={selectedFile === f.path ? "selected" : ""}
                         onClick={async () => {
                           if (f.is_dir) {
                             return;
                           }
-                          setErrorNotice(null);
                           setSelectedFile(f.path);
                           const seq = ++fileReadSeqRef.current;
                           try {
@@ -482,21 +462,20 @@ export function DocsNotesPane({
                             setFileContent(txt ?? (f.path === "notes.md" ? notesRef.current : ""));
                           } catch (err) {
                             if (seq === fileReadSeqRef.current) {
-                              setErrorNotice(`Failed to read "${f.path}": ${String(err)}`);
+                              notify(`Failed to read "${f.path}": ${String(err)}`, "error");
                             }
                           }
                         }}
                       >
-                        <td className="mono">{f.path}</td>
-                        <td>
+                        <TableCell className="mono">{f.path}</TableCell>
+                        <TableCell>
                           {!f.is_dir && (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs wb-btn-ghost"
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               aria-label={`Delete ${f.path}`}
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                setErrorNotice(null);
                                 try {
                                   await invokeNative("delete_workspace_file_cmd", {
                                     relPath: f.path,
@@ -507,18 +486,18 @@ export function DocsNotesPane({
                                     setFileContent("");
                                   }
                                 } catch (err) {
-                                  setErrorNotice(`Failed to delete "${f.path}": ${String(err)}`);
+                                  notify(`Failed to delete "${f.path}": ${String(err)}`, "error");
                                 }
                               }}
                             >
                               <TrashBinMinimalisticIcon size={12} />
-                            </button>
+                            </Button>
                           )}
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             </div>
             <div className="wb-pane" style={{ flex: 1, padding: "var(--space-sm)" }}>
@@ -535,11 +514,10 @@ export function DocsNotesPane({
                     <span className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
                       {selectedFile}
                     </span>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-primary wb-btn-xs"
+                    <Button
+                      variant="primary"
+                      size="sm"
                       onClick={async () => {
-                        setErrorNotice(null);
                         try {
                           await invokeNative("write_workspace_file_cmd", {
                             relPath: selectedFile,
@@ -552,17 +530,17 @@ export function DocsNotesPane({
                             ),
                           );
                         } catch (err) {
-                          setErrorNotice(`Failed to save "${selectedFile}": ${String(err)}`);
+                          notify(`Failed to save "${selectedFile}": ${String(err)}`, "error");
                         }
                       }}
                     >
                       <DisketteIcon size={12} />
                       Save file
-                    </button>
+                    </Button>
                   </div>
-                  <textarea
+                  <TextArea
                     aria-label="Workspace file content editor"
-                    className="wb-textarea mono"
+                    className="mono"
                     style={{ flex: 1, minHeight: 260 }}
                     value={fileContent}
                     onChange={(e) => setFileContent(e.target.value)}
@@ -581,41 +559,40 @@ export function DocsNotesPane({
             <div className="wb-pane wb-pane-right-border">
               <div ref={skillsWrapRef} className="wb-scroll tern-table-wrap">
                 <span ref={skillSliderRef} aria-hidden="true" className="tern-row-slider" />
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Playbook</th>
-                      <th>Category</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Playbook</TableHeaderCell>
+                      <TableHeaderCell>Category</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {skills.map((skill) => (
-                      <tr
+                      <TableRow
                         key={skill.id}
                         className={activeSkill?.id === skill.id ? "selected" : ""}
                         onClick={() => {
                           setSelectedSkillId(skill.id);
                           setSkillDraft(skill.markdown);
-                          setSkillNotice(null);
                         }}
                       >
-                        <td>
+                        <TableCell>
                           <div style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
                             {skill.name}
                           </div>
                           <div style={{ fontSize: "var(--text-2xs)", color: "var(--ink-muted)" }}>
                             {skill.summary}
                           </div>
-                        </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        </TableCell>
+                        <TableCell style={{ whiteSpace: "nowrap" }}>
                           <RuneBadge variant={skill.builtin ? "subtle" : "accent"}>
                             {skill.category}
                           </RuneBadge>
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             </div>
             <div className="wb-pane" style={{ flex: 1 }}>
@@ -637,19 +614,18 @@ export function DocsNotesPane({
                         { id: "preview", label: tr(locale, "docs.preview") },
                       ] as const
                     ).map((m) => (
-                      <button
+                      <Pressable
                         key={m.id}
-                        type="button"
                         className={`wb-seg-btn ${skillEditorView === m.id ? "active" : ""}`}
                         onClick={() => setSkillEditorView(m.id)}
                       >
                         {m.label}
-                      </button>
+                      </Pressable>
                     ))}
                   </SlidingSeg>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-primary wb-btn-xs"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     disabled={!activeSkill || skillSaving}
                     onClick={() => void handleSavePlaybook()}
                   >
@@ -657,26 +633,16 @@ export function DocsNotesPane({
                     {skillSaving
                       ? tr(locale, "docs.savingPlaybook")
                       : tr(locale, "docs.savePlaybook")}
-                  </button>
+                  </Button>
                 </div>
               </div>
-
-              {skillNotice && (
-                <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-                  <RuneCallout
-                    tone={skillNotice.tone}
-                    description={skillNotice.text}
-                    onDismiss={() => setSkillNotice(null)}
-                  />
-                </div>
-              )}
 
               {skillEditorView === "split" ? (
                 <div className="wb-split-h" style={{ flex: 1 }}>
                   <div className="wb-pane wb-pane-right-border">
-                    <textarea
+                    <TextArea
                       aria-label={tr(locale, "docs.playbookEditorLabel")}
-                      className="wb-textarea mono pro-editor-flush"
+                      className="mono pro-editor-flush"
                       value={skillDraft}
                       onChange={(e) => setSkillDraft(e.target.value)}
                       onKeyDown={(e) => {
@@ -700,9 +666,9 @@ export function DocsNotesPane({
                   </div>
                 </div>
               ) : skillEditorView === "edit" ? (
-                <textarea
+                <TextArea
                   aria-label={tr(locale, "docs.playbookEditorLabel")}
-                  className="wb-textarea mono pro-editor-flush"
+                  className="mono pro-editor-flush"
                   value={skillDraft}
                   onChange={(e) => setSkillDraft(e.target.value)}
                   onKeyDown={(e) => {

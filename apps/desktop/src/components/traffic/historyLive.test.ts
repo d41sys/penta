@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { TrafficQueryRow, TrafficSort } from "../../lib/historyFilter";
-import type { TrafficAnnotationItem } from "../../lib/types";
 import {
-  annotationChanges,
   appendNewerById,
-  draftFromAnnotation,
   exchangeDuration,
   exchangeStatus,
+  gridNavIndex,
+  highlightOf,
   mergeTail,
   newestLoadedId,
   responseBadge,
@@ -42,6 +41,8 @@ function row(id: number, note = ""): TrafficQueryRow {
     has_params: false,
     color: "",
     note,
+    bookmarked: false,
+    tags: [],
   };
 }
 
@@ -243,40 +244,40 @@ describe("responseBadge", () => {
   });
 });
 
-describe("annotation drafts", () => {
-  const stored: TrafficAnnotationItem = {
-    traffic_id: 7,
-    color: "danger",
-    bookmarked: true,
-    tags: ["authz", "idor"],
-    note: "check owner",
-    updated_at_ms: 1,
-  };
+describe("highlightOf", () => {
+  it("accepts the Burp highlight names and nothing else", () => {
+    expect(highlightOf("red")).toBe("red");
+    expect(highlightOf("magenta")).toBe("magenta");
+    expect(highlightOf("")).toBeNull();
+    expect(highlightOf("danger")).toBeNull();
+  });
+});
 
-  it("has nothing to save for an untouched draft", () => {
-    expect(annotationChanges(draftFromAnnotation(7, stored), stored)).toBeNull();
-    expect(annotationChanges(draftFromAnnotation(8, undefined), undefined)).toBeNull();
+describe("gridNavIndex", () => {
+  it("steps one row with the arrows (and j/k), clamped to the ends", () => {
+    expect(gridNavIndex("ArrowDown", 3, 10, 5)).toBe(4);
+    expect(gridNavIndex("ArrowUp", 3, 10, 5)).toBe(2);
+    expect(gridNavIndex("j", 9, 10, 5)).toBe(9);
+    expect(gridNavIndex("k", 0, 10, 5)).toBe(0);
   });
 
-  it("saves typed tags and note, trimmed", () => {
-    const draft = {
-      ...draftFromAnnotation(7, stored),
-      tagsText: " authz , ,sqli ",
-      noteText: " x ",
-    };
-    expect(annotationChanges(draft, stored)).toEqual({
-      color: "danger",
-      tags: ["authz", "sqli"],
-      note: "x",
-    });
+  it("starts at the first row when nothing is selected", () => {
+    expect(gridNavIndex("ArrowDown", -1, 10, 5)).toBe(0);
+    expect(gridNavIndex("ArrowUp", -1, 10, 5)).toBe(0);
+    expect(gridNavIndex("PageDown", -1, 10, 5)).toBe(0);
   });
 
-  it("saves a note typed on an exchange with no annotation yet", () => {
-    const draft = { ...draftFromAnnotation(8, undefined), noteText: "login form" };
-    expect(annotationChanges(draft, undefined)).toEqual({
-      color: "accent",
-      tags: [],
-      note: "login form",
-    });
+  it("pages by the visible row count and jumps with Home/End", () => {
+    expect(gridNavIndex("PageDown", 2, 10, 5)).toBe(7);
+    expect(gridNavIndex("PageDown", 7, 10, 5)).toBe(9);
+    expect(gridNavIndex("PageUp", 7, 10, 5)).toBe(2);
+    expect(gridNavIndex("PageUp", 7, 10, 0)).toBe(6);
+    expect(gridNavIndex("Home", 7, 10, 5)).toBe(0);
+    expect(gridNavIndex("End", 2, 10, 5)).toBe(9);
+  });
+
+  it("ignores other keys and empty grids", () => {
+    expect(gridNavIndex("Enter", 2, 10, 5)).toBeNull();
+    expect(gridNavIndex("ArrowDown", -1, 0, 5)).toBeNull();
   });
 });

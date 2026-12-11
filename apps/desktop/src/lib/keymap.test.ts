@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   bindChord,
+  commandForKey,
   eventChord,
   formatChord,
   isCommandChanged,
@@ -247,5 +248,73 @@ describe("toAccelerator", () => {
     expect(toAccelerator("f5")).toBeNull();
     expect(toAccelerator("shift+k")).toBeNull();
     expect(toAccelerator("mod++")).toBeNull();
+  });
+});
+
+describe("commandForKey", () => {
+  const keymap = resolveKeymap({});
+  const free = { typing: false, recording: false };
+  const typing = { typing: true, recording: false };
+  const press = (over: Partial<KeyEventLike>, target = free, mac = true) =>
+    commandForKey(key(over), keymap, target, mac);
+
+  it.each([
+    [{ key: "k", code: "KeyK", metaKey: true }, "palette.toggle"],
+    [{ key: ",", code: "Comma", metaKey: true }, "open.settings"],
+    [{ key: "/", code: "Slash", metaKey: true }, "shortcuts.toggle"],
+    [{ key: "I", code: "KeyI", metaKey: true, shiftKey: true }, "intercept.toggle"],
+    [{ key: "F", code: "KeyF", metaKey: true, shiftKey: true }, "intercept.forward"],
+    [{ key: "X", code: "KeyX", metaKey: true, shiftKey: true }, "intercept.drop"],
+    [{ key: "1", code: "Digit1", metaKey: true }, "open.history"],
+    [{ key: "2", code: "Digit2", metaKey: true }, "open.intercept"],
+    [{ key: "3", code: "Digit3", metaKey: true }, "open.repeater"],
+    [{ key: "4", code: "Digit4", metaKey: true }, "open.findings"],
+    [{ key: "5", code: "Digit5", metaKey: true }, "open.graph"],
+    [{ key: "6", code: "Digit6", metaKey: true }, "open.agent"],
+    [{ key: "7", code: "Digit7", metaKey: true }, "open.tools"],
+    [{ key: "8", code: "Digit8", metaKey: true }, "open.notes"],
+    [{ key: "t", code: "KeyT", metaKey: true }, "open.terminal"],
+    [{ key: "w", code: "KeyW", metaKey: true }, "pane.close"],
+    [{ key: "d", code: "KeyD", metaKey: true }, "split.right"],
+    [{ key: "D", code: "KeyD", metaKey: true, shiftKey: true }, "split.down"],
+    [{ key: "ArrowLeft", code: "ArrowLeft", metaKey: true, altKey: true }, "pane.focus.left"],
+    [{ key: "=", code: "Equal", metaKey: true }, "font.bigger"],
+    [{ key: "-", code: "Minus", metaKey: true }, "font.smaller"],
+    [{ key: "0", code: "Digit0", metaKey: true }, "font.reset"],
+  ] as const)("runs its command from inside an editor too: %o → %s", (event, id) => {
+    expect(press(event)).toBe(id);
+    expect(press(event, typing)).toBe(id);
+  });
+
+  it("reads the physical key when a layout or Option types another character", () => {
+    expect(press({ key: "л", code: "KeyK", metaKey: true })).toBe("palette.toggle");
+    expect(press({ key: "¡", code: "Digit1", metaKey: true })).toBe("open.history");
+  });
+
+  it("uses Ctrl as the primary modifier off macOS", () => {
+    expect(press({ key: "k", code: "KeyK", ctrlKey: true }, free, false)).toBe("palette.toggle");
+    expect(press({ key: "k", code: "KeyK", metaKey: true }, free, false)).toBeUndefined();
+  });
+
+  it("leaves unmodified keys to text fields and terminals", () => {
+    expect(press({ key: "?", code: "Slash", shiftKey: true })).toBe("shortcuts.toggle");
+    expect(press({ key: "?", code: "Slash", shiftKey: true }, typing)).toBeUndefined();
+  });
+
+  it("leaves every key to the Settings recorder", () => {
+    expect(
+      press({ key: "k", code: "KeyK", metaKey: true }, { typing: false, recording: true }),
+    ).toBeUndefined();
+  });
+
+  it("follows the user's bindings and ignores unbound chords", () => {
+    const custom = resolveKeymap({ "palette.toggle": ["mod+p"] }, true);
+    expect(commandForKey(key({ key: "p", code: "KeyP", metaKey: true }), custom, free, true)).toBe(
+      "palette.toggle",
+    );
+    expect(
+      commandForKey(key({ key: "k", code: "KeyK", metaKey: true }), custom, free, true),
+    ).toBeUndefined();
+    expect(press({ key: "r", code: "KeyR", metaKey: true })).toBeUndefined();
   });
 });

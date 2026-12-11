@@ -200,6 +200,9 @@ impl BreakerRegistry {
             let cooldown = COOLDOWN_LADDER_MS[idx];
             rec.trip_count = rec.trip_count.saturating_add(1);
             rec.open_until_ms = now_ms.saturating_add(cooldown);
+            // Counted into this trip: the half-open probe after the cooldown starts fresh, so
+            // one blip after recovery does not bench the profile again (ARTEX `Trip`).
+            rec.consecutive_failures = 0;
         }
     }
 
@@ -918,6 +921,35 @@ impl LlmPool {
             .clone()
     }
 
+    /// ARTEX `RecordCall`: how one failed attempt moves a profile's health. Content refusals
+    /// are neutral, a stream that already delivered output leaves the state alone, and a
+    /// request-scoped client error clears an atomic call's failure run instead of counting.
+    fn record_failed_attempt(&self, profile_id: &str, err: &LlmError, committed: bool) {
+        let err_str = err.to_string();
+        if committed || is_content_policy_refusal(&err_str) {
+            return;
+        }
+        if is_request_scoped_client_error(err) {
+            self.breakers.record_success(profile_id);
+            return;
+        }
+        match classify_llm_error(err) {
+            FailureClass::AuthOrQuota => {
+                self.breakers
+                    .record_failure(profile_id, &err_str, true, now_ms());
+            }
+            FailureClass::RateLimited => {
+                self.breakers
+                    .record_rate_limit(profile_id, &err_str, None, now_ms());
+            }
+            FailureClass::Transient => {
+                let immediate = is_immediate_trip_error(err);
+                self.breakers
+                    .record_failure(profile_id, &err_str, immediate, now_ms());
+            }
+        }
+    }
+
     fn record_telemetry(&self, telemetry: PoolTurnTelemetry) {
         let mut guard = self
             .last_telemetry
@@ -1014,22 +1046,7 @@ impl LlmPool {
                     return Ok((resp, telemetry));
                 }
                 Err(err) => {
-                    let err_str = err.to_string();
-                    match classify_llm_error(&err) {
-                        FailureClass::AuthOrQuota => {
-                            self.breakers
-                                .record_failure(&entry.id, &err_str, true, now_ms());
-                        }
-                        FailureClass::RateLimited => {
-                            self.breakers
-                                .record_rate_limit(&entry.id, &err_str, None, now_ms());
-                        }
-                        FailureClass::Transient => {
-                            let immediate = is_immediate_trip_error(&err);
-                            self.breakers
-                                .record_failure(&entry.id, &err_str, immediate, now_ms());
-                        }
-                    }
+                    self.record_failed_attempt(&entry.id, &err, false);
 
                     if !is_retryable_failover_error(&err) {
                         let telemetry = PoolTurnTelemetry {
@@ -1147,10 +1164,7 @@ impl LlmPool {
                     return Ok((resp, telemetry));
                 }
                 Err(StreamAttemptError { error, emitted_any }) => {
-                    let err_str = error.to_string();
-                    let immediate = is_immediate_trip_error(&error);
-                    self.breakers
-                        .record_failure(&entry.id, &err_str, immediate, now_ms());
+                    self.record_failed_attempt(&entry.id, &error, emitted_any);
 
                     if emitted_any {
                         // Safe window closed: at least one token chunk was already emitted.
@@ -1270,6 +1284,29 @@ fn is_immediate_trip_error(err: &LlmError) -> bool {
         || err_str.to_ascii_lowercase().contains("unauthorized")
 }
 
+/// Content/safety refusals (ARTEX `isContentPolicyRefusal`): the model's policy, not an outage,
+/// so they route to the next profile without moving this profile's health.
+fn is_content_policy_refusal(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    [
+        "cyber_policy",
+        "content_policy_violation",
+        "invalid_prompt",
+        "content_filter",
+    ]
+    .iter()
+    .any(|code| lower.contains(code))
+}
+
+/// A deterministic client error caused by this request (bad payload, unknown model route), not
+/// by the profile's health (ARTEX: non-failover failures clear the state on atomic calls).
+fn is_request_scoped_client_error(err: &LlmError) -> bool {
+    matches!(
+        err,
+        LlmError::Http(e) if e.status().is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 413 | 422))
+    )
+}
+
 fn is_retryable_failover_error(err: &LlmError) -> bool {
     match err {
         LlmError::Http(http_err) => match http_err.status() {
@@ -1300,6 +1337,23 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn half_open_probe_starts_fresh_and_content_refusals_are_recognised() {
+        let reg = BreakerRegistry::new();
+        for t in 0..3 {
+            reg.record_failure("p1", "timeout", false, 1_000 + t);
+        }
+        assert!(reg.is_open_at("p1", 2_000));
+        // After the 1m cooldown, one more transient blip must not re-open the breaker.
+        reg.record_failure("p1", "timeout", false, 62_000);
+        assert!(!reg.is_open_at("p1", 62_001));
+
+        assert!(is_content_policy_refusal(
+            "HTTP 400: {\"error\":{\"code\":\"content_policy_violation\"}}"
+        ));
+        assert!(!is_content_policy_refusal("HTTP 503 Service Unavailable"));
+    }
 
     #[test]
     fn circuit_breaker_applies_cooldown_ladder_and_resets() {

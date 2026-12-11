@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useState } from "react";
 import {
   exampleSnapshot,
   MAX_SNAPSHOT_BYTES,
@@ -6,21 +6,37 @@ import {
   reviewSnapshot,
 } from "../lib/postureReview";
 import { RuneBadge } from "./RunePrimitives";
+import { Button, Chip, Field, FilePicker, TextArea } from "./ui";
 
 const PAGE_SIZE = 30;
 
+const OUTCOMES = [
+  { value: "all", label: "All" },
+  { value: "fail", label: "Failed" },
+  { value: "pass", label: "Passed" },
+  { value: "not assessed", label: "Not assessed" },
+] satisfies ReadonlyArray<{ value: "all" | ReportRow["status"]; label: string }>;
+
+type Outcome = (typeof OUTCOMES)[number]["value"];
+
 export function PostureReviewPane() {
-  const inputId = useId();
   const [text, setText] = useState("");
   const [rows, setRows] = useState<ReportRow[] | null>(null);
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const [page, setPage] = useState(0);
+  const [outcome, setOutcome] = useState<Outcome>("all");
+  const counts = { all: rows?.length ?? 0, fail: 0, pass: 0, "not assessed": 0 };
+  if (rows) {
+    for (const row of rows) counts[row.status]++;
+  }
+  const visibleRows = outcome === "all" ? rows : rows?.filter((row) => row.status === outcome);
 
   function replace(value: string) {
     setText(value);
     setRows(null);
     setError("");
+    setOutcome("all");
     setPage(0);
   }
 
@@ -43,6 +59,7 @@ export function PostureReviewPane() {
   function assess() {
     setError("");
     setRows(null);
+    setOutcome("all");
     setPage(0);
     try {
       setRows(reviewSnapshot(text));
@@ -60,68 +77,66 @@ export function PostureReviewPane() {
         bodies. Nothing is sent to a target or saved. Missing evidence is not a pass.
       </p>
       <div className="wb-row-wrap">
-        <label>
-          Import JSON (up to 256 KiB){" "}
-          <input
-            type="file"
-            accept=".json,application/json"
-            disabled={reading}
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              event.currentTarget.value = "";
-              if (file) void load(file);
-            }}
-          />
-        </label>
-        <button
-          type="button"
-          className="wb-btn"
+        <FilePicker
+          accept=".json,application/json"
           disabled={reading}
-          onClick={() => replace(exampleSnapshot())}
+          onFiles={([file]) => {
+            if (file) void load(file);
+          }}
         >
+          Import JSON (up to 256 KiB)
+        </FilePicker>
+        <Button disabled={reading} onClick={() => replace(exampleSnapshot())}>
           Load example
-        </button>
+        </Button>
       </div>
-      <label htmlFor={inputId}>Snapshot JSON</label>
-      <textarea
-        id={inputId}
-        className="wb-input mono"
-        rows={8}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoComplete="off"
-        disabled={reading}
-        placeholder="Paste your snapshot, import a file, or load the example to see the format."
-        value={text}
-        onChange={(event) => replace(event.target.value)}
-      />
+      <Field label="Snapshot JSON">
+        {(control) => (
+          <TextArea
+            {...control}
+            rows={8}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoComplete="off"
+            disabled={reading}
+            placeholder="Paste your snapshot, import a file, or load the example to see the format."
+            value={text}
+            onChange={(event) => replace(event.target.value)}
+          />
+        )}
+      </Field>
       <div className="wb-row-wrap">
-        <button
-          className="wb-btn wb-btn-primary"
-          type="button"
-          disabled={reading || !text.trim()}
-          onClick={assess}
-        >
+        <Button variant="primary" disabled={reading || !text.trim()} onClick={assess}>
           Review snapshot
-        </button>
-        <button
-          className="wb-btn"
-          type="button"
-          disabled={reading || (!text && !error)}
-          onClick={() => replace("")}
-        >
+        </Button>
+        <Button disabled={reading || (!text && !error)} onClick={() => replace("")}>
           Clear
-        </button>
+        </Button>
       </div>
       {error && <p role="alert">{error}</p>}
-      {rows && (
-        <div className="wb-stack">
-          <p role="status">
-            {rows.filter((row) => row.status === "fail").length} failed ·{" "}
-            {rows.filter((row) => row.status === "pass").length} passed ·{" "}
-            {rows.filter((row) => row.status === "not assessed").length} not assessed
+      {visibleRows && (
+        <section className="wb-stack" aria-label="Snapshot results">
+          <fieldset className="wb-chip-bar" aria-label="Filter by outcome">
+            {OUTCOMES.map(({ value, label }) => (
+              <Chip
+                key={value}
+                variant="pill"
+                pressed={outcome === value}
+                onClick={() => {
+                  setOutcome(value);
+                  setPage(0);
+                }}
+              >
+                {label} ({counts[value]})
+              </Chip>
+            ))}
+          </fieldset>
+          <p className="wb-subtext" role="status">
+            {visibleRows.length === 0
+              ? "No checks with this outcome."
+              : `Showing ${page * PAGE_SIZE + 1}–${Math.min((page + 1) * PAGE_SIZE, visibleRows.length)} of ${visibleRows.length} checks.`}
           </p>
-          {rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map((row) => (
+          {visibleRows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map((row) => (
             <div className="pro-card wb-card-pad" key={row.id}>
               <div className="wb-row-wrap">
                 <RuneBadge
@@ -138,30 +153,23 @@ export function PostureReviewPane() {
               </p>
             </div>
           ))}
-          {rows.length > PAGE_SIZE && (
+          {visibleRows.length > PAGE_SIZE && (
             <div className="wb-row-wrap">
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={page === 0}
-                onClick={() => setPage(page - 1)}
-              >
+              <Button disabled={page === 0} onClick={() => setPage(page - 1)}>
                 Previous
-              </button>
+              </Button>
               <span>
-                Page {page + 1} of {Math.ceil(rows.length / PAGE_SIZE)}
+                Page {page + 1} of {Math.ceil(visibleRows.length / PAGE_SIZE)}
               </span>
-              <button
-                type="button"
-                className="wb-btn"
-                disabled={(page + 1) * PAGE_SIZE >= rows.length}
+              <Button
+                disabled={(page + 1) * PAGE_SIZE >= visibleRows.length}
                 onClick={() => setPage(page + 1)}
               >
                 Next
-              </button>
+              </Button>
             </div>
           )}
-        </div>
+        </section>
       )}
     </section>
   );

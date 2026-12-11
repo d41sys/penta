@@ -1,37 +1,34 @@
 import { useEffect, useRef, useState } from "react";
 import type { LoaderStyle, UiLocale } from "../lib/appearance";
 import { t } from "../lib/i18n";
-import { invokeNative, listenNative } from "../lib/ipc";
-import { MarkdownView } from "../lib/markdown";
+import { listenNative } from "../lib/ipc";
 import type {
-  AcpProvider,
-  AgentToolTrace,
   ApprovalRecord,
   LlmConfig,
   MentorCardItem,
   OperatingMode,
+  PendingApproval,
 } from "../lib/types";
 import { useDirectionalSlide } from "../lib/useFlipSlide";
+import { AcpBridgePanel } from "./agent/AcpBridgePanel";
 import { AgentTasksPanel } from "./agent/AgentTasksPanel";
 import { CodeViewer } from "./CodeViewer";
-import {
-  AddIcon,
-  AltArrowDownIcon,
-  ArrowUpIcon,
-  BoltIcon,
-  BotIcon,
-  CheckIcon,
-  CloseIcon,
-  CopyIcon,
-  InfoCircleIcon,
-  ShieldWarningIcon,
-} from "./PentaIcons";
+import { BoltIcon, CheckIcon, CloseIcon, InfoCircleIcon, ShieldWarningIcon } from "./PentaIcons";
 import { PentaSpinner } from "./PentaSpinner";
-import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
 import { SlidingChips } from "./SlidingChips";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from "./ui";
 
 export interface AgentStreamEvent {
   run_id?: string;
@@ -291,56 +288,22 @@ export function attachAgentStreamSubscription(
 
 interface Props {
   mode: OperatingMode;
-  acpProvider: AcpProvider;
   llmConfig: LlmConfig;
   spinnerStyle: LoaderStyle;
   cards: MentorCardItem[];
   approvalRecords: ApprovalRecord[];
-  toolTraces: AgentToolTrace[];
   onChangeMode: (m: OperatingMode) => void;
-  onChangeAcpProvider: (p: AcpProvider) => void;
   onSendToTerminal: (cmd: string) => void;
   onClearApprovals: () => void;
-  onRefreshWorkspace: () => void;
+  /** Log an ACP Bridge tool call the operator allowed or denied. */
+  onRecordApproval: (item: PendingApproval, decision: "approved" | "denied") => void;
   locale?: UiLocale;
   subscribeAgentStream?: AgentStreamSubscriber;
   initialStreamState?: AgentStreamState;
 }
 
-interface AgentLogEntry {
-  id: number;
-  role: "user" | "agent" | "system";
-  text: string;
-  timestamp: number;
-  tools?: AgentToolTrace[];
-}
-
 type AgentSubTab = "mentor" | "autonomous" | "acp_agent" | "approvals";
 type ApprovalFilter = "all" | "approved" | "denied";
-
-const ACP_STARTER_PROMPTS: Array<{ label: string; prompt: string }> = [
-  {
-    label: "Run scoped recon plan",
-    prompt:
-      "Draft and execute a passive reconnaissance plan against the allowed scope and log verified observations.",
-  },
-  {
-    label: "Verify latest finding",
-    prompt:
-      "Reproduce the highest-severity candidate finding with a minimal curl PoC and confirm impact.",
-  },
-  {
-    label: "Summarize engagement",
-    prompt:
-      "Synthesize captured traffic, graph assets, and verified findings into a concise triage brief.",
-  },
-];
-
-const ACP_LABELS: Record<AcpProvider, string> = {
-  claude_code: "Claude Code",
-  codex: "Codex",
-  github_copilot: "GitHub Copilot",
-};
 
 function formatClock(ts: number): string {
   try {
@@ -356,17 +319,14 @@ function formatClock(ts: number): string {
 
 export function MentorPane({
   mode,
-  acpProvider,
   llmConfig,
   spinnerStyle,
   cards,
   approvalRecords,
-  toolTraces,
   onChangeMode,
-  onChangeAcpProvider,
   onSendToTerminal,
   onClearApprovals,
-  onRefreshWorkspace,
+  onRecordApproval,
   locale = "en",
   subscribeAgentStream = defaultSubscribeAgentStream,
   initialStreamState = INITIAL_AGENT_STREAM_STATE,
@@ -375,24 +335,9 @@ export function MentorPane({
     mode === "autonomous" ? "autonomous" : mode === "acp_agent" ? "acp_agent" : "mentor",
   );
   const [approvalFilter, setApprovalFilter] = useState<ApprovalFilter>("all");
-  const [objective, setObjective] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [logs, setLogs] = useState<AgentLogEntry[]>([]);
   const [streamState, setStreamState] = useState<AgentStreamState>(initialStreamState);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<number | null>(null);
   const [btwOpen, setBtwOpen] = useState(false);
   const subBodyRef = useRef<HTMLDivElement | null>(null);
-  const threadScrollRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const toolTracesRef = useRef<AgentToolTrace[]>(toolTraces);
-  const copyTimerRef = useRef<number | null>(null);
-  const nextLogIdRef = useRef(1);
-
-  useEffect(() => {
-    toolTracesRef.current = toolTraces;
-  }, [toolTraces]);
 
   useEffect(
     () =>
@@ -401,15 +346,6 @@ export function MentorPane({
       }),
     [subscribeAgentStream],
   );
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
   const activeTab: AgentSubTab =
     subTab === "approvals"
       ? "approvals"
@@ -426,43 +362,6 @@ export function MentorPane({
     32,
     250,
   );
-
-  // Elapsed timer while agent is reasoning
-  useEffect(() => {
-    if (!busy) {
-      setElapsedSec(0);
-      return;
-    }
-    const started = Date.now();
-    const timer = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - started) / 1000));
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [busy]);
-
-  const streamDraftLength = streamState.draftText.length;
-  const streamToolCount = streamState.tools.length;
-  const hasLiveStream = streamState.active || streamDraftLength > 0 || streamToolCount > 0;
-
-  // Auto-scroll conversation thread when new messages or live stream deltas arrive
-  useEffect(() => {
-    const el = threadScrollRef.current;
-    if (el && (logs.length > 0 || busy || streamDraftLength > 0 || streamToolCount > 0)) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [logs.length, busy, streamDraftLength, streamToolCount]);
-
-  // Auto-resize multi-line composer textarea cleanly up to 160px
-  // biome-ignore lint/correctness/useExhaustiveDependencies: resize textarea whenever objective text updates
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) {
-      return;
-    }
-    el.style.height = "auto";
-    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
-  }, [objective]);
-
   const handleSelectTab = (next: AgentSubTab) => {
     setSubTab(next);
     if (next === "mentor") {
@@ -473,101 +372,13 @@ export function MentorPane({
       onChangeMode("acp_agent");
     }
   };
-
-  const handleRunAgent = async (overridePrompt?: string) => {
-    const prompt = (overridePrompt ?? objective).trim();
-    if (!prompt || busy) {
-      return;
-    }
-    const startTs = Date.now();
-    const userMsgId = nextLogIdRef.current++;
-    setBusy(true);
-    setObjective("");
-    setLogs((prev) => [...prev, { id: userMsgId, role: "user", text: prompt, timestamp: startTs }]);
-    try {
-      const res = await invokeNative<{
-        turns_executed: number;
-        tool_calls_executed: number;
-        final_answer: string;
-        verified_findings: unknown[];
-      }>("run_autonomous_agent", {
-        objective: prompt,
-        provider: llmConfig.provider,
-        baseUrl: llmConfig.baseUrl,
-        model: llmConfig.model,
-        apiKey: llmConfig.apiKey || null,
-      });
-      const relatedTools = toolTracesRef.current.filter((t) => t.timestamp >= startTs);
-      const doneTs = Date.now();
-      const replyId = nextLogIdRef.current++;
-      if (res) {
-        setLogs((prev) => [
-          ...prev,
-          {
-            id: replyId,
-            role: "agent",
-            timestamp: doneTs,
-            text: `Completed ${res.turns_executed} turns, ${res.tool_calls_executed} tool calls, ${res.verified_findings.length} verified findings\n\n${res.final_answer}`,
-            tools: relatedTools,
-          },
-        ]);
-        onRefreshWorkspace();
-      } else {
-        setLogs((prev) => [
-          ...prev,
-          {
-            id: replyId,
-            role: "system",
-            timestamp: doneTs,
-            text: `Autonomous tool loop runs inside Penta.app (${llmConfig.provider} / ${llmConfig.model}).`,
-          },
-        ]);
-      }
-    } catch (err) {
-      const errTs = Date.now();
-      const errId = nextLogIdRef.current++;
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: errId,
-          role: "system",
-          timestamp: errTs,
-          text: `Agent error: ${String(err)}`,
-        },
-      ]);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCopyMessage = (entry: AgentLogEntry) => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) {
-      return;
-    }
-    void navigator.clipboard
-      .writeText(entry.text)
-      .then(() => {
-        setCopiedId(entry.id);
-        if (copyTimerRef.current !== null) {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          setCopiedId((prev) => (prev === entry.id ? null : prev));
-          copyTimerRef.current = null;
-        }, 1500);
-      })
-      .catch(() => {
-        setCopiedId((prev) => (prev === entry.id ? null : prev));
-      });
-  };
-
   const filteredApprovals = approvalRecords.filter((rec) =>
     approvalFilter === "all" ? true : rec.decision === approvalFilter,
   );
 
   const isChatTab = activeTab === "acp_agent";
-  const isChatEmpty = logs.length === 0 && !busy && !hasLiveStream && !streamState.error;
-  const agentDisplayName = ACP_LABELS[acpProvider];
+  const hasLiveStream =
+    streamState.active || streamState.draftText.length > 0 || streamState.tools.length > 0;
 
   const liveStreamSection =
     hasLiveStream || streamState.error ? (
@@ -670,14 +481,14 @@ export function MentorPane({
                     </RuneBadge>
                   )}
                 </div>
-                <button
+                <Pressable
                   type="button"
                   className="wb-term-icon-btn"
                   aria-label={t(locale, "mentor.stream.dismissError")}
                   onClick={() => setStreamState((prev) => ({ ...prev, error: null }))}
                 >
                   <CloseIcon size={13} />
-                </button>
+                </Pressable>
               </div>
               <div className="rune-callout-desc">{streamState.error}</div>
             </div>
@@ -685,143 +496,68 @@ export function MentorPane({
         )}
       </div>
     ) : null;
-
-  const composerCard = (
-    <div className="codex-composer">
-      <textarea
-        ref={textareaRef}
-        rows={2}
-        aria-label="ACP agent objective"
-        className="codex-textarea"
-        value={objective}
-        onChange={(e) => setObjective(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !busy) {
-            e.preventDefault();
-            void handleRunAgent();
-          }
-        }}
-        placeholder={`Ask ${ACP_LABELS[acpProvider]} to run scoped checks…`}
-      />
-      <div className="codex-composer-bar">
-        <div className="codex-composer-meta">
-          <ProSelect
-            ariaLabel="ACP Provider"
-            value={acpProvider}
-            options={[
-              { value: "claude_code", label: "Claude Code" },
-              { value: "codex", label: "Codex" },
-              { value: "github_copilot", label: "GitHub Copilot" },
-            ]}
-            onChange={onChangeAcpProvider}
-          />
-          <span className="codex-scope-hint">Scope-gated</span>
-        </div>
-
-        <div className="codex-composer-actions">
-          <span className="codex-key-hint">Shift+↵ newline</span>
-          <button
-            type="button"
-            aria-label={busy ? "Agent running" : "Send message"}
-            title="Send (Enter)"
-            className={`codex-send-btn ${busy ? "busy" : ""}`}
-            aria-busy={busy}
-            disabled={busy || !objective.trim()}
-            onClick={() => void handleRunAgent()}
-          >
-            {busy ? (
-              <PentaSpinner variant={spinnerStyle} size={14} label="Running agent" />
-            ) : (
-              <ArrowUpIcon size={15} />
-            )}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-
   return (
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={activeTab}>
-          <button
+          <Pressable
             type="button"
             className={`wb-seg-btn ${activeTab === "mentor" ? "active" : ""}`}
             onClick={() => handleSelectTab("mentor")}
           >
             Mentor
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             className={`wb-seg-btn ${activeTab === "autonomous" ? "active" : ""}`}
             onClick={() => handleSelectTab("autonomous")}
           >
             Autonomous
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             className={`wb-seg-btn ${activeTab === "acp_agent" ? "active" : ""}`}
             onClick={() => handleSelectTab("acp_agent")}
           >
             ACP Bridge
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             className={`wb-seg-btn ${activeTab === "approvals" ? "active" : ""}`}
             onClick={() => handleSelectTab("approvals")}
           >
             Approvals{approvalRecords.length > 0 ? ` (${approvalRecords.length})` : ""}
-          </button>
+          </Pressable>
         </SlidingSeg>
 
         {isChatTab ? (
-          <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className={`wb-btn wb-btn-xs ${btwOpen ? "wb-btn-primary" : "wb-btn-ghost"}`}
-              title="Open read-only context-isolated /btw side question drawer"
-              onClick={() => setBtwOpen((v) => !v)}
-            >
-              <InfoCircleIcon size={13} />
-              /btw
-            </button>
-            {logs.length > 0 && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
-                disabled={busy}
-                onClick={() => setLogs([])}
-              >
-                <AddIcon size={13} />
-                New thread
-              </button>
-            )}
-            <RuneBadge variant="subtle" mono>
-              {ACP_LABELS[acpProvider]}
-            </RuneBadge>
-          </div>
+          <Button
+            size="sm"
+            variant={btwOpen ? "primary" : "ghost"}
+            title="Ask a read-only side question without touching the agent's context"
+            icon={<InfoCircleIcon size={13} />}
+            onClick={() => setBtwOpen((v) => !v)}
+          >
+            /btw
+          </Button>
         ) : activeTab === "approvals" ? (
           <div className="wb-toolbar-group">
             <SlidingChips activeKey={approvalFilter}>
               {(["all", "approved", "denied"] as const).map((chip) => (
-                <button
+                <Pressable
                   key={chip}
                   type="button"
                   className={`pro-chip ${approvalFilter === chip ? "active" : ""}`}
                   onClick={() => setApprovalFilter(chip)}
                 >
                   {chip === "all" ? "All" : chip === "approved" ? "Approved" : "Denied"}
-                </button>
+                </Pressable>
               ))}
             </SlidingChips>
             {approvalRecords.length > 0 && (
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-ghost"
-                onClick={onClearApprovals}
-              >
+              <Button variant="ghost" size="sm" onClick={onClearApprovals}>
                 Clear
-              </button>
+              </Button>
             )}
           </div>
         ) : (
@@ -895,163 +631,20 @@ export function MentorPane({
 
         {activeTab === "autonomous" && <AgentTasksPanel llmConfig={llmConfig} />}
 
-        {isChatTab && (
-          <div className="codex-chat-workspace">
-            <div className="codex-chat-shell">
-              {isChatEmpty ? (
-                <div className="codex-hero-wrap">
-                  <div className="codex-hero">
-                    <div className="codex-hero-head">
-                      <span className="codex-hero-badge" aria-hidden="true">
-                        <BotIcon size={18} />
-                      </span>
-                      <h2 className="codex-hero-title">{`${ACP_LABELS[acpProvider]} bridge`}</h2>
-                      <p className="codex-hero-sub">
-                        Delegate scoped tasks to your local ACP adapter with redaction and approval
-                        gates.
-                      </p>
-                    </div>
-
-                    {composerCard}
-
-                    <div className="codex-starters">
-                      {ACP_STARTER_PROMPTS.map((item) => (
-                        <button
-                          key={item.label}
-                          type="button"
-                          className="codex-starter-btn"
-                          onClick={() => {
-                            setObjective(item.prompt);
-                            textareaRef.current?.focus();
-                          }}
-                        >
-                          <BoltIcon size={13} className="tern-pane-icon" />
-                          <span>{item.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div ref={threadScrollRef} className="wb-scroll codex-thread-scroll">
-                    <div className="codex-thread-inner">
-                      {logs.map((entry) => {
-                        if (entry.role === "user") {
-                          return (
-                            <div key={entry.id} className="codex-turn codex-turn-user">
-                              <div className="codex-user-bubble">{entry.text}</div>
-                            </div>
-                          );
-                        }
-                        if (entry.role === "system") {
-                          return (
-                            <div key={entry.id} className="codex-turn codex-turn-system">
-                              <span>{entry.text}</span>
-                            </div>
-                          );
-                        }
-                        return (
-                          <article key={entry.id} className="codex-turn codex-turn-agent">
-                            <div className="codex-agent-head">
-                              <span className="codex-agent-id">
-                                <BotIcon size={14} className="tern-pane-icon" />
-                                <span>{agentDisplayName}</span>
-                                <span className="codex-turn-time">
-                                  {formatClock(entry.timestamp)}
-                                </span>
-                              </span>
-                              <button
-                                type="button"
-                                className="wb-term-icon-btn"
-                                aria-label="Copy response"
-                                title="Copy response"
-                                onClick={() => handleCopyMessage(entry)}
-                              >
-                                {copiedId === entry.id ? (
-                                  <CheckIcon size={13} />
-                                ) : (
-                                  <CopyIcon size={13} />
-                                )}
-                              </button>
-                            </div>
-
-                            {entry.tools && entry.tools.length > 0 && (
-                              <div className="codex-tool-stack">
-                                {entry.tools.map((trace) => {
-                                  const open = Boolean(expandedTools[trace.id]);
-                                  return (
-                                    <div key={trace.id} className="pro-tool-card">
-                                      <button
-                                        type="button"
-                                        className="pro-tool-head"
-                                        onClick={() =>
-                                          setExpandedTools((prev) => ({
-                                            ...prev,
-                                            [trace.id]: !open,
-                                          }))
-                                        }
-                                      >
-                                        <span className="wb-toolbar-group">
-                                          <BoltIcon size={13} className="tern-pane-icon" />
-                                          <span className="mono">{trace.kind}</span>
-                                          <span style={{ color: "var(--ink-secondary)" }}>
-                                            {trace.summary}
-                                          </span>
-                                        </span>
-                                        <AltArrowDownIcon size={12} />
-                                      </button>
-                                      {open && trace.detail && (
-                                        <div className="pro-tool-body">{trace.detail}</div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            <div className="codex-agent-body">
-                              <MarkdownView markdown={entry.text} onPasteCode={onSendToTerminal} />
-                            </div>
-                          </article>
-                        );
-                      })}
-
-                      {liveStreamSection}
-
-                      {busy && (
-                        <div className="codex-turn codex-turn-thinking">
-                          <PentaSpinner
-                            variant={
-                              spinnerStyle === "neural" || spinnerStyle === "matrix"
-                                ? spinnerStyle
-                                : "neural"
-                            }
-                            size={16}
-                            label="Agent reasoning"
-                          />
-                          <span className="codex-thinking-label">
-                            Thinking{elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}
-                          </span>
-                          <span className="codex-thinking-sub">Planning scoped tool calls…</span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="codex-composer-dock">{composerCard}</div>
-                </>
-              )}
-            </div>
-            <SideQuestionDrawer
-              open={btwOpen}
-              llmConfig={llmConfig}
-              spinnerStyle={spinnerStyle}
-              onClose={() => setBtwOpen(false)}
-              onSendToTerminal={onSendToTerminal}
-            />
-          </div>
-        )}
+        <AcpBridgePanel
+          active={isChatTab}
+          spinnerStyle={spinnerStyle}
+          onSendToTerminal={onSendToTerminal}
+          onRecordApproval={onRecordApproval}
+        >
+          <SideQuestionDrawer
+            open={btwOpen && isChatTab}
+            llmConfig={llmConfig}
+            spinnerStyle={spinnerStyle}
+            onClose={() => setBtwOpen(false)}
+            onSendToTerminal={onSendToTerminal}
+          />
+        </AcpBridgePanel>
 
         {activeTab === "approvals" &&
           (filteredApprovals.length === 0 ? (
@@ -1064,35 +657,35 @@ export function MentorPane({
             </div>
           ) : (
             <div className="wb-scroll">
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Decision</th>
-                    <th>Risk</th>
-                    <th>Action &amp; Command</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Time</TableHeaderCell>
+                    <TableHeaderCell>Decision</TableHeaderCell>
+                    <TableHeaderCell>Risk</TableHeaderCell>
+                    <TableHeaderCell>Action &amp; Command</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {filteredApprovals.map((rec) => (
-                    <tr key={rec.id}>
-                      <td
+                    <TableRow key={rec.id}>
+                      <TableCell
                         className="mono"
                         style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}
                       >
                         {formatClock(rec.timestamp)}
-                      </td>
-                      <td style={{ whiteSpace: "nowrap" }}>
+                      </TableCell>
+                      <TableCell style={{ whiteSpace: "nowrap" }}>
                         <RuneBadge variant={rec.decision === "approved" ? "ok" : "danger"}>
                           {rec.decision}
                         </RuneBadge>
-                      </td>
-                      <td style={{ whiteSpace: "nowrap" }}>
+                      </TableCell>
+                      <TableCell style={{ whiteSpace: "nowrap" }}>
                         <RuneBadge variant={rec.risk === "intrusive" ? "danger" : "warn"}>
                           {rec.risk}
                         </RuneBadge>
-                      </td>
-                      <td>
+                      </TableCell>
+                      <TableCell>
                         <div style={{ fontWeight: 500, color: "var(--ink-bright)" }}>
                           {rec.actionSummary}
                         </div>
@@ -1102,11 +695,11 @@ export function MentorPane({
                         >
                           {rec.commandPreview}
                         </div>
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           ))}
       </div>

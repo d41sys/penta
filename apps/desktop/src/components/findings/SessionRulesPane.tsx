@@ -1,6 +1,21 @@
 import { useEffect, useState } from "react";
 import { invokeNative, isTauriRuntime } from "../../lib/ipc";
-import { RuneBadge, RuneCallout } from "../RunePrimitives";
+import { notify } from "../../lib/notify";
+import { RuneBadge } from "../RunePrimitives";
+import {
+  Button,
+  Checkbox,
+  Field,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "../ui";
 
 /** Mirrors `penta_proxy::session_rules` (serde shapes). */
 type SessionRuleTool = "scanner" | "intruder" | "repeater" | "sequencer";
@@ -107,17 +122,17 @@ function TextField({
   mono?: boolean;
 }) {
   return (
-    <label className="wb-field" style={{ flex: 1, minWidth: 140 }}>
-      <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-        {label}
-      </span>
-      <input
-        className={`wb-input ${mono ? "mono" : ""}`}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </label>
+    <Field label={label} style={{ flex: 1, minWidth: 140 }}>
+      {(control) => (
+        <TextInput
+          {...control}
+          mono={mono}
+          value={value}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </Field>
   );
 }
 
@@ -132,15 +147,17 @@ function ExtractorEditor({
   const prefix = value.kind === "set_cookie_only" ? "Bearer " : value.value_prefix;
   return (
     <div className="wb-row-wrap" style={{ gap: "var(--space-xs)", alignItems: "flex-end" }}>
-      <label className="wb-field">
-        <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-          Token from response
-        </span>
-        <select
-          className="wb-input"
+      <div className="wb-field">
+        <span className="wb-field-label">Token from response</span>
+        <Select
+          label="Token from response"
           value={value.kind}
-          onChange={(e) => {
-            const kind = e.target.value as TokenExtractor["kind"];
+          options={[
+            { value: "set_cookie_only", label: "Cookies only (Set-Cookie)" },
+            { value: "json_pointer", label: "JSON pointer" },
+            { value: "prefix_suffix", label: "Text between delimiters" },
+          ]}
+          onChange={(kind) => {
             onChange(
               kind === "set_cookie_only"
                 ? { kind }
@@ -149,12 +166,8 @@ function ExtractorEditor({
                   : { kind, prefix: "", suffix: "", header_name: header, value_prefix: prefix },
             );
           }}
-        >
-          <option value="set_cookie_only">Cookies only (Set-Cookie)</option>
-          <option value="json_pointer">JSON pointer</option>
-          <option value="prefix_suffix">Text between delimiters</option>
-        </select>
-      </label>
+        />
+      </div>
       {value.kind === "json_pointer" && (
         <TextField
           label="JSON pointer"
@@ -272,56 +285,57 @@ function ActionEditor({
                   style={{ gap: "var(--space-xs)", alignItems: "flex-end" }}
                 >
                   <strong style={{ fontSize: "var(--text-xs)" }}>Step {idx + 1}</strong>
-                  <label className="wb-field" style={{ width: 90 }}>
-                    <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-                      Method
-                    </span>
-                    <input
-                      className="wb-input mono"
-                      value={step.method}
-                      onChange={(e) => setStep({ method: e.target.value })}
-                    />
-                  </label>
+                  <Field
+                    label={`<span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}> Method </span>`}
+                    style={{ width: 90 }}
+                  >
+                    {(control) => (
+                      <TextInput
+                        {...control}
+                        mono
+                        value={step.method}
+                        onChange={(e) => setStep({ method: e.target.value })}
+                      />
+                    )}
+                  </Field>
                   <TextField
                     label="URL"
                     value={step.url}
                     placeholder="https://app.example/login"
                     onChange={(url) => setStep({ url })}
                   />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     disabled={action.steps.length === 1}
                     onClick={() =>
                       onChange({ ...action, steps: action.steps.filter((_, i) => i !== idx) })
                     }
                   >
                     Remove step
-                  </button>
+                  </Button>
                 </div>
                 <div className="wb-row-wrap" style={{ gap: "var(--space-xs)" }}>
-                  <label className="wb-field" style={{ flex: 1 }}>
-                    <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-                      Headers (one "Name: value" per line)
-                    </span>
-                    <textarea
-                      className="wb-input mono"
-                      rows={2}
-                      defaultValue={headersToText(step.headers)}
-                      onBlur={(e) => setStep({ headers: textToHeaders(e.target.value) })}
-                    />
-                  </label>
-                  <label className="wb-field" style={{ flex: 1 }}>
-                    <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
-                      Body
-                    </span>
-                    <textarea
-                      className="wb-input mono"
-                      rows={2}
-                      value={step.body}
-                      onChange={(e) => setStep({ body: e.target.value })}
-                    />
-                  </label>
+                  <Field label='Headers (one "Name: value" per line)' style={{ flex: 1 }}>
+                    {(control) => (
+                      <TextArea
+                        {...control}
+                        rows={2}
+                        defaultValue={headersToText(step.headers)}
+                        onBlur={(e) => setStep({ headers: textToHeaders(e.target.value) })}
+                      />
+                    )}
+                  </Field>
+                  <Field label="Body" style={{ flex: 1 }}>
+                    {(control) => (
+                      <TextArea
+                        {...control}
+                        rows={2}
+                        value={step.body}
+                        onChange={(e) => setStep({ body: e.target.value })}
+                      />
+                    )}
+                  </Field>
                 </div>
                 <ExtractorEditor
                   value={step.extractor}
@@ -331,14 +345,13 @@ function ActionEditor({
             );
           })}
           <div>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              size="sm"
               disabled={action.steps.length >= 8}
               onClick={() => onChange({ ...action, steps: [...action.steps, newStep()] })}
             >
               Add step
-            </button>
+            </Button>
           </div>
         </div>
       );
@@ -351,7 +364,6 @@ export function SessionRulesPane() {
   const [rules, setRules] = useState<SessionRule[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [notice, setNotice] = useState<{ tone: "ok" | "danger"; text: string } | null>(null);
 
   useEffect(() => {
     void invokeNative<SessionRule[]>("list_session_rules")
@@ -361,7 +373,7 @@ export function SessionRulesPane() {
           setSelectedId(loaded[0]?.id ?? null);
         }
       })
-      .catch((err) => setNotice({ tone: "danger", text: String(err) }));
+      .catch((err) => notify(String(err), "error"));
   }, []);
 
   const selected = rules.find((r) => r.id === selectedId) ?? null;
@@ -399,14 +411,14 @@ export function SessionRulesPane() {
     try {
       const saved = await invokeNative<SessionRule[]>("save_session_rules", { rules });
       if (saved === null) {
-        setNotice({ tone: "danger", text: "Session rules are stored by the desktop app." });
+        notify("Session rules are stored by the desktop app.", "error");
         return;
       }
       setRules(saved);
       setDirty(false);
-      setNotice({ tone: "ok", text: `Saved ${saved.length} session rule(s).` });
+      notify(`Saved ${saved.length} session rule(s).`, "info");
     } catch (err) {
-      setNotice({ tone: "danger", text: String(err) });
+      notify(String(err), "error");
     }
   };
 
@@ -420,28 +432,16 @@ export function SessionRulesPane() {
           </span>
         </div>
         <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn" onClick={addRule}>
-            Add rule
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+          <Button onClick={addRule}>Add rule</Button>
+          <Button
+            variant="primary"
             disabled={!dirty || !isTauriRuntime()}
             onClick={() => void save()}
           >
             Save
-          </button>
+          </Button>
         </div>
       </div>
-      {notice && (
-        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-          <RuneCallout
-            tone={notice.tone}
-            description={notice.text}
-            onDismiss={() => setNotice(null)}
-          />
-        </div>
-      )}
       {rules.length === 0 ? (
         <div className="wb-empty">
           <strong>No session handling rules</strong>
@@ -454,47 +454,42 @@ export function SessionRulesPane() {
         <div className="wb-split-master">
           <div className="wb-pane wb-pane-right-border">
             <div className="wb-scroll">
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>On</th>
-                    <th>Rule</th>
-                    <th>Tools</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>#</TableHeaderCell>
+                    <TableHeaderCell>On</TableHeaderCell>
+                    <TableHeaderCell>Rule</TableHeaderCell>
+                    <TableHeaderCell>Tools</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {rules.map((rule, idx) => (
-                    <tr
+                    <TableRow
                       key={rule.id}
                       className={rule.id === selectedId ? "selected" : ""}
                       onClick={() => setSelectedId(rule.id)}
                     >
-                      <td className="mono">{idx + 1}</td>
-                      <td>
-                        <input
-                          type="checkbox"
+                      <TableCell className="mono">{idx + 1}</TableCell>
+                      <TableCell>
+                        <Checkbox
                           aria-label={`Enable ${rule.name}`}
                           checked={rule.enabled}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            update(
-                              rules.map((r) =>
-                                r.id === rule.id ? { ...r, enabled: e.target.checked } : r,
-                              ),
-                            )
+                          isolate
+                          onChange={(enabled) =>
+                            update(rules.map((r) => (r.id === rule.id ? { ...r, enabled } : r)))
                           }
                         />
-                      </td>
-                      <td>{rule.name}</td>
-                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      </TableCell>
+                      <TableCell>{rule.name}</TableCell>
+                      <TableCell className="mono" style={{ fontSize: "var(--text-xs)" }}>
                         {rule.tools.join(", ")}
-                      </td>
-                      <td style={{ whiteSpace: "nowrap" }}>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs wb-btn-ghost"
+                      </TableCell>
+                      <TableCell style={{ whiteSpace: "nowrap" }}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
                           aria-label="Move up"
                           disabled={idx === 0}
                           onClick={(e) => {
@@ -503,10 +498,10 @@ export function SessionRulesPane() {
                           }}
                         >
                           ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs wb-btn-ghost"
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
                           aria-label="Move down"
                           disabled={idx === rules.length - 1}
                           onClick={(e) => {
@@ -515,12 +510,12 @@ export function SessionRulesPane() {
                           }}
                         >
                           ↓
-                        </button>
-                      </td>
-                    </tr>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           </div>
           <div className="wb-pane">
@@ -539,36 +534,34 @@ export function SessionRulesPane() {
                     value={selected.name}
                     onChange={(name) => patchSelected({ name })}
                   />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-danger"
+                  <Button
+                    variant="danger"
                     onClick={() => {
                       update(rules.filter((r) => r.id !== selected.id));
                       setSelectedId(null);
                     }}
                   >
                     Delete rule
-                  </button>
+                  </Button>
                 </div>
                 <div className="wb-row-wrap" style={{ gap: "var(--space-sm)" }}>
                   <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
                     Tools
                   </span>
                   {TOOLS.map((tool) => (
-                    <label key={tool} style={{ fontSize: "var(--text-xs)" }}>
-                      <input
-                        type="checkbox"
-                        checked={selected.tools.includes(tool)}
-                        onChange={(e) =>
-                          patchSelected({
-                            tools: e.target.checked
-                              ? [...selected.tools, tool]
-                              : selected.tools.filter((t) => t !== tool),
-                          })
-                        }
-                      />{" "}
+                    <Checkbox
+                      key={tool}
+                      checked={selected.tools.includes(tool)}
+                      onChange={(on) =>
+                        patchSelected({
+                          tools: on
+                            ? [...selected.tools, tool]
+                            : selected.tools.filter((t) => t !== tool),
+                        })
+                      }
+                    >
                       {tool}
-                    </label>
+                    </Checkbox>
                   ))}
                 </div>
                 <TextField
@@ -587,9 +580,9 @@ export function SessionRulesPane() {
                   >
                     <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
                       <RuneBadge variant="subtle">{ACTION_LABELS[action.kind]}</RuneBadge>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-ghost"
+                      <Button
+                        size="sm"
+                        variant="ghost"
                         onClick={() =>
                           patchSelected({
                             actions: selected.actions.filter((_, i) => i !== idx),
@@ -597,7 +590,7 @@ export function SessionRulesPane() {
                         }
                       >
                         Remove
-                      </button>
+                      </Button>
                     </div>
                     <ActionEditor
                       action={action}
@@ -611,16 +604,15 @@ export function SessionRulesPane() {
                 ))}
                 <div className="wb-row-wrap" style={{ gap: "var(--space-xs)" }}>
                   {(Object.keys(ACTION_LABELS) as SessionAction["kind"][]).map((kind) => (
-                    <button
+                    <Button
+                      size="sm"
                       key={kind}
-                      type="button"
-                      className="wb-btn wb-btn-xs"
                       onClick={() =>
                         patchSelected({ actions: [...selected.actions, newAction(kind)] })
                       }
                     >
                       + {ACTION_LABELS[kind]}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </div>

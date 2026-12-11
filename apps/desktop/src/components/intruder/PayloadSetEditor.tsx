@@ -14,6 +14,7 @@ import {
 } from "../../lib/intruder";
 import { isTauriRuntime } from "../../lib/ipc";
 import { ProSelect } from "../ProSelect";
+import { Button, FilePicker } from "../ui";
 import { CollaboratorGenerator } from "./CollaboratorGenerator";
 import { Check, LinesField, NumField, TextField } from "./fields";
 
@@ -105,32 +106,30 @@ export function PayloadSetEditor({ set, onChange, presets }: Props) {
               setRules(set.processing.map((r, i) => (i === index ? { ...r, rule } : r)))
             }
           />
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
+          <Button
+            size="sm"
             aria-label="Move rule up"
             disabled={index === 0}
             onClick={() => moveRule(index, -1)}
           >
             ↑
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
+          </Button>
+          <Button
+            size="sm"
             aria-label="Move rule down"
             disabled={index === set.processing.length - 1}
             onClick={() => moveRule(index, 1)}
           >
             ↓
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-danger"
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
             aria-label="Remove rule"
             onClick={() => setRules(set.processing.filter((_, i) => i !== index))}
           >
             ×
-          </button>
+          </Button>
         </div>
       ))}
       <div className="wb-row-wrap">
@@ -154,20 +153,15 @@ export function PayloadSetEditor({ set, onChange, presets }: Props) {
           value={set.urlEncodeChars}
           onChange={(urlEncodeChars) => onChange({ ...set, urlEncodeChars })}
         />
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
+        <Button
+          size="sm"
           onClick={() => onChange({ ...set, urlEncodeChars: DEFAULT_URL_ENCODE_CHARS })}
         >
           Default
-        </button>
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs"
-          onClick={() => onChange({ ...set, urlEncodeChars: "" })}
-        >
+        </Button>
+        <Button size="sm" onClick={() => onChange({ ...set, urlEncodeChars: "" })}>
           None
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -196,33 +190,22 @@ function ListTools({
           if (preset) onChange([...items.filter((i) => i !== ""), ...preset]);
         }}
       />
-      <label className="wb-btn wb-btn-xs">
-        Load file…
-        <input
-          type="file"
-          accept=".txt,.lst,text/plain"
-          hidden
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = "";
-            if (file)
-              void file.text().then((text) => {
-                const loaded = text.split(/\r?\n/).filter((line) => line !== "");
-                onChange([...items.filter((i) => i !== ""), ...loaded]);
-              });
-          }}
-        />
-      </label>
-      <button
-        type="button"
-        className="wb-btn wb-btn-xs"
-        onClick={() => onChange([...new Set(items.filter((i) => i !== ""))])}
+      <FilePicker
+        accept=".txt,.lst,text/plain"
+        onFiles={([file]) => {
+          if (file)
+            void file.text().then((text) => {
+              const loaded = text.split(/\r?\n/).filter((line) => line !== "");
+              onChange([...items.filter((i) => i !== ""), ...loaded]);
+            });
+        }}
       >
+        Load file…
+      </FilePicker>
+      <Button onClick={() => onChange([...new Set(items.filter((i) => i !== ""))])}>
         Deduplicate
-      </button>
-      <button type="button" className="wb-btn wb-btn-xs" onClick={() => onChange([])}>
-        Clear
-      </button>
+      </Button>
+      <Button onClick={() => onChange([])}>Clear</Button>
       <span className="wb-muted">{items.filter((i) => i !== "").length} items</span>
     </div>
   );

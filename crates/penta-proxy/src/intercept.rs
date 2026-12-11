@@ -189,6 +189,27 @@ pub struct InterceptExchange<'a> {
     pub intercept_response: bool,
     /// `HTTP/1.1` or `HTTP/2`: the browser's version for a request, the upstream's for a response.
     pub http_version: &'a str,
+    /// Response phase: the request as it went upstream, shown next to the held response.
+    pub request: Option<ExchangeRequest<'a>>,
+}
+
+/// The request half of an exchange whose response is being paused.
+#[derive(Debug, Clone, Copy)]
+pub struct ExchangeRequest<'a> {
+    pub headers: &'a HeaderList,
+    pub body: &'a [u8],
+}
+
+/// The request a held response answers, exactly as it was sent upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRequest {
+    pub headers: HeaderList,
+    /// Standard base64 of the sent body.
+    pub body_b64: String,
+    /// The body as text when it is UTF-8; `None` for binary bodies.
+    pub body_text: Option<String>,
+    /// The operator held (and possibly edited) this request before it went upstream.
+    pub was_held: bool,
 }
 
 /// Snapshot of a live HTTP message paused waiting for operator decision.
@@ -210,6 +231,10 @@ pub struct PendingIntercept {
     pub body_text: Option<String>,
     /// `HTTP/1.1` or `HTTP/2`: the browser's version for a request, the upstream's for a response.
     pub http_version: String,
+    /// When the message was held, Unix milliseconds.
+    pub held_at_ms: u64,
+    /// Response phase: the request it answers. `method`, `host` and `path` are that request's.
+    pub request: Option<HeldRequest>,
 }
 
 /// Operator resolution for a paused HTTP message.
@@ -946,6 +971,7 @@ impl InterceptController {
             request_intercepted: e.request_intercepted,
             intercept_response: e.intercept_response,
             http_version: &s.http_version,
+            request: None,
         };
         let response = s.status_code.map(|st| (st, s.headers.get("content-type")));
         should_hold(set, s.phase, &ex, response)
@@ -1062,6 +1088,16 @@ impl InterceptController {
             body_b64: encode_body_b64(body),
             body_text: std::str::from_utf8(body).ok().map(str::to_string),
             http_version: exchange.http_version.to_string(),
+            held_at_ms: now_ms(),
+            request: exchange
+                .request
+                .filter(|_| phase == InterceptPhase::Response)
+                .map(|r| HeldRequest {
+                    headers: r.headers.clone(),
+                    body_b64: encode_body_b64(r.body),
+                    body_text: std::str::from_utf8(r.body).ok().map(str::to_string),
+                    was_held: exchange.request_intercepted,
+                }),
         };
         let (tx, rx) = oneshot::channel();
         let entry = PendingEntry {
@@ -1146,6 +1182,7 @@ mod tests {
             request_intercepted: false,
             intercept_response: false,
             http_version: "HTTP/1.1",
+            request: None,
         }
     }
 
@@ -1173,6 +1210,8 @@ mod tests {
             body_b64: String::new(),
             body_text: Some(String::new()),
             http_version: "HTTP/1.1".to_string(),
+            held_at_ms: 0,
+            request: None,
         }
     }
 

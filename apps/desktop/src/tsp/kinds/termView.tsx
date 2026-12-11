@@ -5,6 +5,7 @@
  */
 
 import { type CSSProperties, type MouseEvent, memo, type ReactNode, useRef } from "react";
+import { Pressable } from "../../components/ui";
 import { openExternal, safeHref } from "../../lib/externalLinks";
 import type { TspNodeRecord } from "../document";
 import { xterm256 } from "../theme/ompTheme";
@@ -260,8 +261,7 @@ export function MoreButton({
   onClick: () => void;
 }): ReactNode {
   return (
-    <button
-      type="button"
+    <Pressable
       className={cx(className, open && "open")}
       title={title}
       aria-expanded={open}
@@ -275,7 +275,7 @@ export function MoreButton({
       <svg className="ico chev" viewBox="0 0 16 16" aria-hidden="true">
         <path d="M4 6l4 4 4-4" />
       </svg>
-    </button>
+    </Pressable>
   );
 }
 

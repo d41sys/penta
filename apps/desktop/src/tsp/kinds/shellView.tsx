@@ -8,6 +8,7 @@
  */
 
 import { type CSSProperties, type MouseEvent, type ReactNode, useRef, useState } from "react";
+import { Pressable, Slider } from "../../components/ui";
 import type { TspMenuEntry } from "../protocol";
 import { type SurfaceContextValue, useSurface, useViewState } from "../view/context";
 import { cx, type KindViewProps, num } from "../view/node";
@@ -348,8 +349,7 @@ function Segment({
     return (
       <>
         {mark}
-        <button
-          type="button"
+        <Pressable
           {...common}
           aria-expanded={open}
           onMouseDown={keepTerminalFocus}
@@ -359,7 +359,7 @@ function Segment({
           }}
         >
           {open ? segment.expanded : text}
-        </button>
+        </Pressable>
       </>
     );
   }
@@ -367,8 +367,7 @@ function Segment({
     return (
       <>
         {mark}
-        <button
-          type="button"
+        <Pressable
           {...common}
           onMouseDown={keepTerminalFocus}
           onClick={(event) => {
@@ -377,7 +376,7 @@ function Segment({
           }}
         >
           {text}
-        </button>
+        </Pressable>
       </>
     );
   }
@@ -408,9 +407,8 @@ function Notes({
         const key = `${row.id}:${watch.scopeId ?? watch.scope ?? ""}:${watch.name}`;
         const shortened = watch.fullLength !== undefined && watch.fullLength > watch.value.length;
         return (
-          <button
+          <Pressable
             key={key}
-            type="button"
             className={cx("sf-shell-annotation", rc.noteOpen === key && "open")}
             title={watchDetail(watch)}
             aria-expanded={rc.noteOpen === key}
@@ -426,7 +424,7 @@ function Notes({
               {JSON.stringify(watch.value)}
               {shortened ? "…" : ""}
             </span>
-          </button>
+          </Pressable>
         );
       })}
     </span>
@@ -477,8 +475,7 @@ function Row({
         <span className="sf-shell-gutter sf-shell-playhead" title="Running" />
       ) : null}
       {rc.inspector && row.node !== undefined && pane === "visual" ? (
-        <button
-          type="button"
+        <Pressable
           className={cx(
             "sf-shell-node-select",
             rc.presentation.preferences.selectedNode === row.node && "on",
@@ -585,8 +582,7 @@ function Replay({
   const reason = empty ? "No retained history to replay" : undefined;
   const cursor = preferences.cursor ?? timeline.length;
   const button = (value: string, label: string, on = false) => (
-    <button
-      type="button"
+    <Pressable
       className={cx("sf-shell-replay-btn", on && "on")}
       disabled={empty}
       title={reason ?? label}
@@ -597,7 +593,7 @@ function Replay({
       }}
     >
       {label}
-    </button>
+    </Pressable>
   );
   return (
     <div className="sf-shell-replay">
@@ -612,8 +608,7 @@ function Replay({
           </span>
         ))}
       </span>
-      <input
-        type="range"
+      <Slider
         className="sf-shell-seek"
         data-keeps-focus
         min={0}
@@ -839,9 +834,8 @@ export function ShellView({ node, root }: KindViewProps): ReactNode {
       <div className="sf-shell-toolbar">
         <span className="sf-shell-view-toggle">
           {(["raw", "pseudo"] as const).map((view) => (
-            <button
+            <Pressable
               key={view}
-              type="button"
               className={cx(prefs.view === view && "on")}
               aria-pressed={prefs.view === view}
               onMouseDown={keepTerminalFocus}
@@ -851,11 +845,10 @@ export function ShellView({ node, root }: KindViewProps): ReactNode {
               }}
             >
               {view === "raw" ? "Raw" : "Pseudo"}
-            </button>
+            </Pressable>
           ))}
         </span>
-        <button
-          type="button"
+        <Pressable
           className="sf-shell-menu-trigger"
           aria-label="Shell view options"
           title="Shell view options"
@@ -865,7 +858,7 @@ export function ShellView({ node, root }: KindViewProps): ReactNode {
           <svg className="ico" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M3 4.5h10M3 8h10M3 11.5h10" />
           </svg>
-        </button>
+        </Pressable>
       </div>
       {inspector && presentation.message ? (
         <div className="sf-shell-message">{presentation.message}</div>

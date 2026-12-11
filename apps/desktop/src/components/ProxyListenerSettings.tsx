@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import {
   DEFAULT_LISTENER_SETTINGS,
   formatProxyEndpoint,
@@ -7,6 +8,7 @@ import {
   isLoopbackBind,
   type ListenerSettings,
   type ListenerSettingsView,
+  listenerStatus,
   moveRule,
   type ProxyCaInfo,
   parseHostList,
@@ -18,18 +20,21 @@ import {
 } from "../lib/proxyListener";
 import {
   AddIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CloseIcon,
   CopyIcon,
   DownloadMinimalisticIcon,
+  SettingsIcon,
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
-import { ProSelect } from "./ProSelect";
-import { RuneBadge, RuneCallout, RuneSwitch } from "./RunePrimitives";
-
-type Tone = "ok" | "warn" | "danger" | "info";
+import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { Button, IconButton, Select, Switch, TextArea, TextInput } from "./ui";
 
 interface Props {
   workspaceDir: string;
-  onStatus: (text: string, tone?: Tone) => void;
+  /** Address of the running proxy as the app header shows it; null while stopped. */
+  runningAddr: string | null;
 }
 
 const LOOPBACK = "127.0.0.1";
@@ -41,8 +46,19 @@ const KIND_OPTIONS: Array<{ value: UpstreamRuleKind; label: string }> = [
   { value: "socks5", label: "SOCKS5 proxy" },
 ];
 
-export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
+/** A field that failed validation: where it is shown, and why. */
+interface FormError {
+  where: "listener" | "advanced";
+  text: string;
+}
+
+/**
+ * Settings › Proxy: where the proxy listens and the CA browsers must trust. Pass-through,
+ * invisible TLS, upstream verification, upstream proxies and CA export live under Advanced.
+ */
+export function ProxyListenerSettings({ workspaceDir, runningAddr }: Props) {
   const [view, setView] = useState<ListenerSettingsView | null>(null);
+  const status = listenerStatus(view?.settings ?? null, runningAddr);
   const [draft, setDraft] = useState<ListenerSettings>(DEFAULT_LISTENER_SETTINGS);
   const [portText, setPortText] = useState(String(DEFAULT_LISTENER_SETTINGS.port));
   const [invisiblePortText, setInvisiblePortText] = useState(
@@ -53,14 +69,17 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
   const [passwords, setPasswords] = useState<Record<string, string>>({});
   const [confirmWideBind, setConfirmWideBind] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<FormError | null>(null);
   const [ca, setCa] = useState<ProxyCaInfo | null>(null);
   const [exportFormat, setExportFormat] = useState<"pem" | "der">("der");
   const [exportPath, setExportPath] = useState(`${workspaceDir}/penta-proxy-ca.der`);
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedRef = useRef<HTMLDialogElement | null>(null);
   const idSeq = useRef(1);
 
-  const applyView = (next: ListenerSettingsView) => {
+  const applyView = useCallback((next: ListenerSettingsView) => {
     setView(next);
     setDraft(next.settings);
     setPortText(String(next.settings.port));
@@ -70,17 +89,15 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
       Object.fromEntries(next.settings.upstream_rules.map((r) => [r.id, formatProxyEndpoint(r)])),
     );
     setPasswords({});
-  };
+  }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: load once per mount
   useEffect(() => {
     let active = true;
-    void (async () => {
-      try {
-        const [settings, certificate] = await Promise.all([
-          invokeNative<ListenerSettingsView>("get_proxy_listener_settings"),
-          invokeNative<ProxyCaInfo>("get_proxy_ca"),
-        ]);
+    void Promise.all([
+      invokeNative<ListenerSettingsView>("get_proxy_listener_settings"),
+      invokeNative<ProxyCaInfo>("get_proxy_ca"),
+    ])
+      .then(([settings, certificate]) => {
         if (!active) {
           return;
         }
@@ -88,16 +105,30 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
           applyView(settings);
         }
         setCa(certificate);
-      } catch (err) {
+      })
+      .catch((err: unknown) => {
         if (active) {
-          onStatus(`Proxy listener settings failed to load: ${String(err)}`, "danger");
+          notify(`Proxy listener settings failed to load: ${String(err)}`, "error");
         }
-      }
-    })();
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyView]);
+
+  useEffect(() => {
+    const dialog = advancedRef.current;
+    if (!dialog) {
+      return;
+    }
+    if (advancedOpen && !dialog.open) {
+      dialog.showModal();
+      // The dialog itself takes focus, so the close button does not open with a focus ring.
+      dialog.focus();
+    } else if (!advancedOpen && dialog.open) {
+      dialog.close();
+    }
+  }, [advancedOpen]);
 
   const updateRule = (index: number, patch: Partial<UpstreamRuleSetting>) => {
     setDraft((prev) => ({
@@ -126,32 +157,31 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
     setEndpoints((prev) => ({ ...prev, [id]: "" }));
   };
 
-  /** Build the settings to save, or report the first invalid field. */
-  const collect = (): ListenerSettings | null => {
+  /** Build the settings to save, or the first invalid field. */
+  const collect = (): ListenerSettings | FormError => {
     const port = parsePort(portText);
     if (port === null) {
-      onStatus("Port must be a number from 1 to 65535.", "danger");
-      return null;
+      return { where: "listener", text: "Port must be a number from 1 to 65535." };
     }
     const invisibleTlsPort = parsePort(invisiblePortText);
     if (invisibleTlsPort === null) {
-      onStatus("Invisible TLS target port must be a number from 1 to 65535.", "danger");
-      return null;
+      return {
+        where: "advanced",
+        text: "Invisible TLS target port must be a number from 1 to 65535.",
+      };
     }
     const tlsPassthrough = parseHostList(passthroughText);
     for (const pattern of tlsPassthrough) {
       const err = hostPatternError(pattern);
       if (err) {
-        onStatus(`TLS pass-through: ${err}`, "danger");
-        return null;
+        return { where: "advanced", text: `TLS pass-through: ${err}` };
       }
     }
     const rules: UpstreamRuleSetting[] = [];
     for (const rule of draft.upstream_rules) {
       const err = hostPatternError(rule.destination);
       if (err) {
-        onStatus(`Upstream rule: ${err}`, "danger");
-        return null;
+        return { where: "advanced", text: `Upstream rule: ${err}` };
       }
       if (rule.kind === "direct") {
         rules.push({ ...rule, proxy_host: "", proxy_port: 0, username: "" });
@@ -159,8 +189,10 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
       }
       const endpoint = parseProxyEndpoint(endpoints[rule.id] ?? "");
       if (!endpoint) {
-        onStatus(`Upstream rule for ${rule.destination}: enter the proxy as host:port.`, "danger");
-        return null;
+        return {
+          where: "advanced",
+          text: `Upstream rule for ${rule.destination}: enter the proxy as host:port.`,
+        };
       }
       rules.push({ ...rule, proxy_host: endpoint.host, proxy_port: endpoint.port });
     }
@@ -175,11 +207,14 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
 
   const save = async (confirmAllInterfaces: boolean) => {
     const settings = collect();
-    if (!settings) {
+    if ("where" in settings) {
+      setFormError(settings);
       return;
     }
+    setFormError(null);
     const alreadyExposed = view ? !isLoopbackBind(view.settings.bind_address) : false;
     if (!isLoopbackBind(settings.bind_address) && !confirmAllInterfaces && !alreadyExposed) {
+      setAdvancedOpen(false);
       setConfirmWideBind(true);
       return;
     }
@@ -193,15 +228,14 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
       });
       if (next) {
         applyView(next);
-        onStatus(
-          next.restart_required
+        notify(
+          listenerStatus(next.settings, runningAddr).restartRequired
             ? "Saved. Stop and start the proxy to listen on the new address; pass-through and upstream rules already apply."
-            : "Saved proxy listener settings.",
-          next.restart_required ? "warn" : "ok",
+            : "Saved proxy settings.",
         );
       }
     } catch (err) {
-      onStatus(`Proxy listener settings not saved: ${String(err)}`, "danger");
+      notify(`Proxy settings not saved: ${String(err)}`, "error");
     } finally {
       setSaving(false);
     }
@@ -214,13 +248,10 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
         format: exportFormat,
       });
       if (written) {
-        onStatus(
-          `Exported the CA certificate (${exportFormat.toUpperCase()}) to ${written}.`,
-          "ok",
-        );
+        notify(`Exported the CA certificate (${exportFormat.toUpperCase()}) to ${written}.`);
       }
     } catch (err) {
-      onStatus(`CA export failed: ${String(err)}`, "danger");
+      notify(`CA export failed: ${String(err)}`, "error");
     }
   };
 
@@ -228,7 +259,7 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
     try {
       await invokeNative("reveal_proxy_ca");
     } catch (err) {
-      onStatus(`Could not show the CA certificate: ${String(err)}`, "danger");
+      notify(`Could not show the CA certificate: ${String(err)}`, "error");
     }
   };
 
@@ -239,15 +270,15 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
       const result = await invokeNative<RegeneratedCa>("regenerate_proxy_ca");
       if (result) {
         setCa(result.ca);
-        onStatus(
+        notify(
           result.proxy
             ? `New CA created and the proxy restarted on ${result.proxy.listen_addr}. Import the new certificate in every browser and device, and reopen the testing browser.`
             : "New CA created. Import the new certificate in every browser and device, and reopen the testing browser.",
-          "warn",
+          "error",
         );
       }
     } catch (err) {
-      onStatus(`CA regeneration failed: ${String(err)}`, "danger");
+      notify(`CA regeneration failed: ${String(err)}`, "error");
     } finally {
       setRegenerating(false);
     }
@@ -263,19 +294,285 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
 
   return (
     <>
+      <dialog
+        ref={advancedRef}
+        tabIndex={-1}
+        className="wb-modal workspace-path-dialog"
+        style={{ width: "min(720px, 100%)", maxHeight: "86vh" }}
+        aria-labelledby="penta-proxy-advanced-title"
+        onClose={() => setAdvancedOpen(false)}
+      >
+        <div className="rune-dialog-head">
+          <h2 id="penta-proxy-advanced-title">Advanced proxy settings</h2>
+          <IconButton
+            icon={<CloseIcon size={14} />}
+            aria-label="Close advanced proxy settings"
+            onClick={() => setAdvancedOpen(false)}
+          />
+        </div>
+        <div className="rune-dialog-body wb-scroll proxy-advanced-body">
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">TLS pass-through</span>
+              <span className="pro-row-hint">
+                HTTPS to these hosts is tunneled as-is: no interception and nothing recorded. One
+                per line: host, *.domain, optionally with :port. Use it for pinned apps and hosts
+                you must not decrypt.
+              </span>
+            </div>
+            <TextArea
+              aria-label="TLS pass-through hosts"
+              rows={4}
+              value={passthroughText}
+              onChange={(e) => setPassthroughText(e.target.value)}
+              placeholder={"*.bank.example\nupdates.vendor.example:443"}
+            />
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Invisible TLS target port</span>
+              <span className="pro-row-hint">
+                A client that sends TLS straight to the listener (no CONNECT) is decrypted for the
+                host it names in SNI and forwarded to this port. Clients without SNI are refused.
+              </span>
+            </div>
+            <TextInput
+              aria-label="Invisible TLS target port"
+              mono
+              style={{ width: 90 }}
+              inputMode="numeric"
+              value={invisiblePortText}
+              onChange={(e) => setInvisiblePortText(e.target.value.trim())}
+            />
+          </div>
+
+          <div className="pro-row">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Verify upstream certificates</span>
+              <span className="pro-row-hint">
+                Off (default): self-signed, internal-CA, expired or wrong-name HTTPS targets are
+                reached anyway, and the History item is tagged tls-unverified. On: such connections
+                fail. Applies to the proxy, Repeater and the other tools.
+              </span>
+            </div>
+            <Switch
+              label="Verify upstream certificates"
+              checked={draft.verify_upstream_tls}
+              onChange={(next) => setDraft((prev) => ({ ...prev, verify_upstream_tls: next }))}
+            />
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Upstream proxy rules</span>
+              <span className="pro-row-hint">
+                Checked top to bottom; the first rule matching the destination decides. Destinations
+                no rule matches connect directly. Passwords are stored outside the workspace
+                database and archives.
+              </span>
+            </div>
+            {draft.upstream_rules.length > 0 && (
+              <div className="proxy-rules">
+                {draft.upstream_rules.map((rule, index) => (
+                  <div key={rule.id} className="proxy-rule">
+                    <Switch
+                      label={`Enable rule for ${rule.destination}`}
+                      checked={rule.enabled}
+                      onChange={(enabled) => updateRule(index, { enabled })}
+                    />
+                    <TextInput
+                      aria-label="Destination host pattern"
+                      mono
+                      value={rule.destination}
+                      onChange={(e) => updateRule(index, { destination: e.target.value })}
+                      placeholder="*.corp.example"
+                    />
+                    <Select
+                      label="Route"
+                      value={rule.kind}
+                      options={KIND_OPTIONS}
+                      onChange={(kind) => updateRule(index, { kind })}
+                    />
+                    <div className="proxy-rule-actions">
+                      <Button
+                        variant="ghost"
+                        icon={<ArrowUpIcon size={14} />}
+                        aria-label="Move rule up"
+                        disabled={index === 0}
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            upstream_rules: moveRule(prev.upstream_rules, index, -1),
+                          }))
+                        }
+                      />
+                      <Button
+                        variant="ghost"
+                        icon={<ArrowDownIcon size={14} />}
+                        aria-label="Move rule down"
+                        disabled={index === draft.upstream_rules.length - 1}
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            upstream_rules: moveRule(prev.upstream_rules, index, 1),
+                          }))
+                        }
+                      />
+                      <Button
+                        variant="ghost"
+                        icon={<TrashBinMinimalisticIcon size={14} />}
+                        aria-label={`Delete rule for ${rule.destination}`}
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            upstream_rules: prev.upstream_rules.filter((_, i) => i !== index),
+                          }))
+                        }
+                      />
+                    </div>
+                    {rule.kind !== "direct" && (
+                      <div className="proxy-rule-upstream">
+                        <TextInput
+                          aria-label="Upstream proxy host and port"
+                          mono
+                          value={endpoints[rule.id] ?? ""}
+                          onChange={(e) =>
+                            setEndpoints((prev) => ({ ...prev, [rule.id]: e.target.value }))
+                          }
+                          placeholder={
+                            rule.kind === "socks5" ? "127.0.0.1:9050" : "proxy.corp:3128"
+                          }
+                        />
+                        <TextInput
+                          aria-label="Upstream proxy username"
+                          value={rule.username}
+                          onChange={(e) => updateRule(index, { username: e.target.value })}
+                          placeholder="user (optional)"
+                        />
+                        {rule.username.trim() && (
+                          <TextInput
+                            aria-label="Upstream proxy password"
+                            type="password"
+                            value={passwords[rule.id] ?? ""}
+                            onChange={(e) =>
+                              setPasswords((prev) => ({ ...prev, [rule.id]: e.target.value }))
+                            }
+                            placeholder={
+                              view?.passwords_set.includes(rule.id)
+                                ? "saved (unchanged)"
+                                : "password"
+                            }
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="wb-toolbar-group">
+              <Button size="sm" icon={<AddIcon size={13} />} onClick={addRule}>
+                Add rule
+              </Button>
+            </div>
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Export CA certificate</span>
+              <span className="pro-row-hint">
+                Write the certificate to a file for a device or an OS trust store.
+              </span>
+            </div>
+            <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+              <TextInput
+                aria-label="CA export file path"
+                mono
+                style={{ flex: 1, minWidth: 220 }}
+                value={exportPath}
+                onChange={(e) => setExportPath(e.target.value)}
+              />
+              <Select
+                label="CA export format"
+                value={exportFormat}
+                options={[
+                  { value: "der", label: "DER (.der/.cer)" },
+                  { value: "pem", label: "PEM (.pem)" },
+                ]}
+                onChange={(v) => {
+                  setExportFormat(v);
+                  setExportPath((prev) => prev.replace(/\.(der|pem|cer|crt)$/i, `.${v}`));
+                }}
+              />
+              <Button
+                icon={<DownloadMinimalisticIcon size={14} />}
+                disabled={!exportPath.trim()}
+                onClick={() => void exportCa()}
+              >
+                Export
+              </Button>
+            </div>
+          </div>
+
+          <div className="pro-row pro-row-stack">
+            <div className="pro-row-meta">
+              <span className="pro-row-label">Regenerate CA</span>
+              <span className="pro-row-hint">
+                Replace the certificate every workspace uses, for example after it leaked.
+              </span>
+            </div>
+            <div className="wb-toolbar-group">
+              <Button
+                variant="danger"
+                busy={regenerating}
+                onClick={() => setConfirmRegenerate(true)}
+              >
+                {regenerating ? "Regenerating…" : "Regenerate CA"}
+              </Button>
+            </div>
+            {confirmRegenerate && (
+              <RuneCallout
+                tone="danger"
+                title="Replace the proxy CA?"
+                description="Every browser, OS trust store and device that trusts the current certificate will reject Penta's HTTPS interception until you import the new one. A running proxy restarts and drops queued intercepts; reopen the testing browser afterwards."
+                onDismiss={() => setConfirmRegenerate(false)}
+              >
+                <div className="wb-toolbar-group">
+                  <Button variant="danger" onClick={() => void regenerateCa()}>
+                    Regenerate
+                  </Button>
+                  <Button onClick={() => setConfirmRegenerate(false)}>Cancel</Button>
+                </div>
+              </RuneCallout>
+            )}
+          </div>
+        </div>
+        <div className="rune-dialog-footer">
+          {formError?.where === "advanced" && (
+            <span className="wb-field-error" role="alert" style={{ marginRight: "auto" }}>
+              {formError.text}
+            </span>
+          )}
+          <Button onClick={() => setAdvancedOpen(false)}>Close</Button>
+          <Button variant="primary" busy={saving} onClick={() => void save(false)}>
+            {saving ? "Saving…" : "Save"}
+          </Button>
+        </div>
+      </dialog>
       <div className="pro-row pro-row-stack">
         <div className="pro-row-meta">
-          <span className="pro-row-label">Proxy listener</span>
+          <span className="pro-row-label">Listener</span>
           <span className="pro-row-hint">
-            {view?.running_addr
-              ? `Running on ${view.running_addr}.`
-              : "Used the next time the proxy or testing browser starts."}{" "}
+            {runningAddr
+              ? `Running on ${runningAddr}.`
+              : "Not running. Used the next time the proxy or testing browser starts."}{" "}
             Keep it on loopback unless another device must send traffic through Penta.
           </span>
         </div>
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-          <ProSelect
-            ariaLabel="Proxy bind address"
+          <Select
+            label="Proxy bind address"
             value={draft.bind_address}
             options={bindOptions}
             onChange={(v) => {
@@ -283,17 +580,36 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
               setDraft((prev) => ({ ...prev, bind_address: v }));
             }}
           />
-          <input
+          <TextInput
             aria-label="Proxy port"
-            className="wb-input mono"
+            mono
             style={{ width: 90 }}
             inputMode="numeric"
             value={portText}
             onChange={(e) => setPortText(e.target.value.trim())}
           />
+          <RuneBadge variant={status.running ? "ok" : "subtle"}>
+            {status.running ? "running" : "stopped"}
+          </RuneBadge>
           {!isLoopbackBind(draft.bind_address) && <RuneBadge variant="warn">network</RuneBadge>}
-          {view?.restart_required && <RuneBadge variant="warn">restart to apply</RuneBadge>}
+          {status.restartRequired && <RuneBadge variant="warn">restart to apply</RuneBadge>}
+          <span style={{ flex: 1 }} />
+          <Button
+            variant="ghost"
+            icon={<SettingsIcon size={14} />}
+            onClick={() => setAdvancedOpen(true)}
+          >
+            Advanced…
+          </Button>
+          <Button variant="primary" busy={saving} onClick={() => void save(false)}>
+            {saving ? "Saving…" : "Save"}
+          </Button>
         </div>
+        {formError?.where === "listener" && (
+          <span className="wb-field-error" role="alert">
+            {formError.text}
+          </span>
+        )}
         {confirmWideBind && (
           <RuneCallout
             tone="warn"
@@ -302,16 +618,10 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
             onDismiss={() => setConfirmWideBind(false)}
           >
             <div className="wb-toolbar-group">
-              <button
-                type="button"
-                className="wb-btn wb-btn-danger"
-                onClick={() => void save(true)}
-              >
+              <Button variant="danger" onClick={() => void save(true)}>
                 Allow network access
-              </button>
-              <button type="button" className="wb-btn" onClick={() => setConfirmWideBind(false)}>
-                Cancel
-              </button>
+              </Button>
+              <Button onClick={() => setConfirmWideBind(false)}>Cancel</Button>
             </div>
           </RuneCallout>
         )}
@@ -319,275 +629,37 @@ export function ProxyListenerSettings({ workspaceDir, onStatus }: Props) {
 
       <div className="pro-row pro-row-stack">
         <div className="pro-row-meta">
-          <span className="pro-row-label">TLS pass-through</span>
-          <span className="pro-row-hint">
-            HTTPS to these hosts is tunneled as-is: no interception and nothing recorded. One per
-            line: host, *.domain, optionally with :port. Use it for pinned apps and hosts you must
-            not decrypt.
-          </span>
-        </div>
-        <textarea
-          aria-label="TLS pass-through hosts"
-          className="wb-input mono"
-          rows={4}
-          value={passthroughText}
-          onChange={(e) => setPassthroughText(e.target.value)}
-          placeholder={"*.bank.example\nupdates.vendor.example:443"}
-        />
-      </div>
-
-      <div className="pro-row">
-        <div className="pro-row-meta">
-          <span className="pro-row-label">Invisible TLS target port</span>
-          <span className="pro-row-hint">
-            A client that sends TLS straight to the listener (no CONNECT, e.g. DNS or a firewall
-            points it at Penta) is decrypted for the host it names in SNI and forwarded to this
-            port. Clients without SNI are refused. Applies to new connections once saved.
-          </span>
-        </div>
-        <input
-          aria-label="Invisible TLS target port"
-          className="wb-input mono"
-          style={{ width: 90 }}
-          inputMode="numeric"
-          value={invisiblePortText}
-          onChange={(e) => setInvisiblePortText(e.target.value.trim())}
-        />
-      </div>
-
-      <div className="pro-row">
-        <div className="pro-row-meta">
-          <span className="pro-row-label">Verify upstream certificates</span>
-          <span className="pro-row-hint">
-            Off (default): self-signed, internal-CA, expired or wrong-name HTTPS targets are reached
-            anyway, and the History item is tagged tls-unverified with the reason. On: such
-            connections fail. Applies to the proxy, Repeater and the other tools once saved.
-          </span>
-        </div>
-        <input
-          type="checkbox"
-          aria-label="Verify upstream certificates"
-          checked={draft.verify_upstream_tls}
-          onChange={(e) => setDraft((prev) => ({ ...prev, verify_upstream_tls: e.target.checked }))}
-        />
-      </div>
-
-      <div className="pro-row pro-row-stack">
-        <div className="pro-row-meta">
-          <span className="pro-row-label">Upstream proxy rules</span>
-          <span className="pro-row-hint">
-            Checked top to bottom; the first rule matching the destination decides. Destinations no
-            rule matches connect directly. Passwords are stored outside the workspace database and
-            archives.
-          </span>
-        </div>
-        {draft.upstream_rules.map((rule, index) => (
-          <div
-            key={rule.id}
-            className="wb-toolbar-group"
-            style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}
-          >
-            <RuneSwitch
-              checked={rule.enabled}
-              ariaLabel={`Enable rule for ${rule.destination}`}
-              onToggle={() => updateRule(index, { enabled: !rule.enabled })}
-            />
-            <input
-              aria-label="Destination host pattern"
-              className="wb-input mono"
-              style={{ width: 160 }}
-              value={rule.destination}
-              onChange={(e) => updateRule(index, { destination: e.target.value })}
-              placeholder="*.corp.example"
-            />
-            <ProSelect
-              ariaLabel="Route"
-              value={rule.kind}
-              options={KIND_OPTIONS}
-              onChange={(v) => updateRule(index, { kind: v })}
-            />
-            {rule.kind !== "direct" && (
-              <>
-                <input
-                  aria-label="Upstream proxy host and port"
-                  className="wb-input mono"
-                  style={{ width: 170 }}
-                  value={endpoints[rule.id] ?? ""}
-                  onChange={(e) => setEndpoints((prev) => ({ ...prev, [rule.id]: e.target.value }))}
-                  placeholder={rule.kind === "socks5" ? "127.0.0.1:9050" : "proxy.corp:3128"}
-                />
-                <input
-                  aria-label="Upstream proxy username"
-                  className="wb-input"
-                  style={{ width: 110 }}
-                  value={rule.username}
-                  onChange={(e) => updateRule(index, { username: e.target.value })}
-                  placeholder="user (optional)"
-                />
-                {rule.username.trim() && (
-                  <input
-                    aria-label="Upstream proxy password"
-                    className="wb-input"
-                    type="password"
-                    style={{ width: 120 }}
-                    value={passwords[rule.id] ?? ""}
-                    onChange={(e) =>
-                      setPasswords((prev) => ({ ...prev, [rule.id]: e.target.value }))
-                    }
-                    placeholder={
-                      view?.passwords_set.includes(rule.id) ? "saved (unchanged)" : "password"
-                    }
-                  />
-                )}
-              </>
-            )}
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label="Move rule up"
-              disabled={index === 0}
-              onClick={() =>
-                setDraft((prev) => ({
-                  ...prev,
-                  upstream_rules: moveRule(prev.upstream_rules, index, -1),
-                }))
-              }
-            >
-              ↑
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label="Move rule down"
-              disabled={index === draft.upstream_rules.length - 1}
-              onClick={() =>
-                setDraft((prev) => ({
-                  ...prev,
-                  upstream_rules: moveRule(prev.upstream_rules, index, 1),
-                }))
-              }
-            >
-              ↓
-            </button>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label={`Delete rule for ${rule.destination}`}
-              onClick={() =>
-                setDraft((prev) => ({
-                  ...prev,
-                  upstream_rules: prev.upstream_rules.filter((_, i) => i !== index),
-                }))
-              }
-            >
-              <TrashBinMinimalisticIcon size={13} />
-            </button>
-          </div>
-        ))}
-        <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn" onClick={addRule}>
-            <AddIcon size={13} />
-            Add rule
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={saving}
-            onClick={() => void save(false)}
-          >
-            {saving ? "Saving…" : "Save listener settings"}
-          </button>
-        </div>
-      </div>
-
-      <div className="pro-row pro-row-stack">
-        <div className="pro-row-meta">
-          <span className="pro-row-label">Proxy CA certificate</span>
+          <span className="pro-row-label">CA certificate</span>
           <span className="pro-row-hint">
             Browsers and devices must trust this certificate before Penta can intercept HTTPS. The
-            same CA is used by every workspace. Through the proxy, open{" "}
+            testing browser trusts it already. Through the proxy, open{" "}
             <code className="penta-inline-code">{ca?.download_url ?? "http://penta/"}</code> to
             download it on any device.
           </span>
         </div>
-        {ca && (
-          <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
-            <RuneBadge variant="subtle">SHA-256</RuneBadge>
-            <code className="penta-inline-code" style={{ wordBreak: "break-all" }}>
-              {ca.fingerprint_sha256}
-            </code>
-            <button
-              type="button"
-              className="wb-term-icon-btn"
-              aria-label="Copy CA fingerprint"
-              onClick={() => void navigator.clipboard?.writeText(ca.fingerprint_sha256)}
-            >
-              <CopyIcon size={13} />
-            </button>
-          </div>
-        )}
         <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-          <input
-            aria-label="CA export file path"
-            className="wb-input mono"
-            style={{ flex: 1, minWidth: 240 }}
-            value={exportPath}
-            onChange={(e) => setExportPath(e.target.value)}
-          />
-          <ProSelect
-            ariaLabel="CA export format"
-            value={exportFormat}
-            options={[
-              { value: "der", label: "DER (.der/.cer)" },
-              { value: "pem", label: "PEM (.pem)" },
-            ]}
-            onChange={(v) => {
-              setExportFormat(v);
-              setExportPath((prev) => prev.replace(/\.(der|pem|cer|crt)$/i, `.${v}`));
-            }}
-          />
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={!exportPath.trim()}
-            onClick={() => void exportCa()}
-          >
-            <DownloadMinimalisticIcon size={13} />
-            Export
-          </button>
-          <button type="button" className="wb-btn" onClick={() => void revealCa()}>
-            Reveal certificate
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-danger"
-            disabled={regenerating}
-            onClick={() => setConfirmRegenerate(true)}
-          >
-            {regenerating ? "Regenerating…" : "Regenerate CA"}
-          </button>
-        </div>
-        {confirmRegenerate && (
-          <RuneCallout
-            tone="danger"
-            title="Replace the proxy CA?"
-            description="Every browser, OS trust store and device that trusts the current certificate will reject Penta's HTTPS interception until you import the new one. A running proxy restarts and drops queued intercepts; reopen the testing browser afterwards."
-            onDismiss={() => setConfirmRegenerate(false)}
-          >
-            <div className="wb-toolbar-group">
-              <button
-                type="button"
-                className="wb-btn wb-btn-danger"
-                onClick={() => void regenerateCa()}
+          {ca && (
+            <>
+              <RuneBadge variant="subtle">SHA-256</RuneBadge>
+              <code
+                className="penta-inline-code"
+                style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+                title={ca.fingerprint_sha256}
               >
-                Regenerate
-              </button>
-              <button type="button" className="wb-btn" onClick={() => setConfirmRegenerate(false)}>
-                Cancel
-              </button>
-            </div>
-          </RuneCallout>
-        )}
+                {ca.fingerprint_sha256}
+              </code>
+              <IconButton
+                icon={<CopyIcon size={13} />}
+                aria-label="Copy CA fingerprint"
+                onClick={() => void navigator.clipboard?.writeText(ca.fingerprint_sha256)}
+              />
+            </>
+          )}
+          <span style={{ flex: 1 }} />
+          <Button icon={<DownloadMinimalisticIcon size={14} />} onClick={() => void revealCa()}>
+            Show certificate file
+          </Button>
+        </div>
       </div>
     </>
   );

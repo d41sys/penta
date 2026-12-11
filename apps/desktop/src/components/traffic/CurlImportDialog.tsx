@@ -3,6 +3,7 @@ import { type CurlImport, parseCurl } from "../../lib/curlImport";
 import type { RawRequest } from "../../lib/rawHttp";
 import { CloseIcon } from "../PentaIcons";
 import { RuneCallout } from "../RunePrimitives";
+import { Button, IconButton, TextArea } from "../ui";
 
 interface CurlImportDialogProps {
   open: boolean;
@@ -65,14 +66,11 @@ export function CurlImportDialog({ open, onClose, onImport }: CurlImportDialogPr
           <h2 id={titleId} style={{ fontSize: "var(--text-md)", fontWeight: 600, margin: 0 }}>
             New Repeater tab from cURL
           </h2>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
+            icon={<CloseIcon size={14} />}
             aria-label="Close cURL import"
             onClick={onClose}
-          >
-            <CloseIcon size={14} />
-          </button>
+          />
         </div>
         <div
           style={{
@@ -83,10 +81,9 @@ export function CurlImportDialog({ open, onClose, onImport }: CurlImportDialogPr
             overflow: "auto",
           }}
         >
-          <textarea
+          <TextArea
             ref={textareaRef}
             aria-label="cURL command"
-            className="mono"
             rows={10}
             spellCheck={false}
             placeholder={
@@ -100,7 +97,7 @@ export function CurlImportDialog({ open, onClose, onImport }: CurlImportDialogPr
                 submit();
               }
             }}
-            style={{ width: "100%", resize: "vertical", fontSize: "var(--text-xs)" }}
+            style={{ width: "100%" }}
           />
           {error && <RuneCallout tone="danger" title="Cannot import" description={error} />}
           {parsed && parsed.warnings.length > 0 && (
@@ -124,18 +121,15 @@ export function CurlImportDialog({ open, onClose, onImport }: CurlImportDialogPr
             </div>
           )}
           <div className="wb-toolbar-group" style={{ justifyContent: "flex-end" }}>
-            <button type="button" className="wb-btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button onClick={onClose}>Cancel</Button>
+            <Button
+              variant="primary"
               disabled={!parsed}
               title="Open in a new Repeater tab (Cmd+Enter)"
               onClick={submit}
             >
               Open in Repeater
-            </button>
+            </Button>
           </div>
         </div>
       </div>

@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { eventChord } from "./keymap";
 import {
   buildCurlCommand,
   type MessageSelection,
   messageActionsFor,
+  messageShortcutAction,
   registerWorkbenchMessageActions,
   runMessageAction,
 } from "./messageActions";
@@ -241,3 +243,21 @@ describe("HTTP message actions", () => {
     });
   });
 });
+
+describe("message shortcuts", () => {
+  it("maps ⌘R to Repeater and ⌘I to Intruder, and nothing else", () => {
+    mountActions();
+    expect(messageShortcutAction(eventChord(keyDown("r", "KeyR"), true) ?? "")).toBe("repeater");
+    expect(messageShortcutAction(eventChord(keyDown("i", "KeyI"), true) ?? "")).toBe("intruder");
+    expect(messageShortcutAction(eventChord(keyDown("d", "KeyD"), true) ?? "")).toBeUndefined();
+    expect(messageShortcutAction("mod+shift+r")).toBeUndefined();
+  });
+
+  it("has no shortcut before the workbench registers its actions", () => {
+    expect(messageShortcutAction("mod+r")).toBeUndefined();
+  });
+});
+
+function keyDown(key: string, code: string) {
+  return { key, code, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+}

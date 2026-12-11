@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Pressable, Table } from "../../components/ui";
 import { TSP_TONES } from "../protocol";
 import type { SurfaceContextValue } from "../view/context";
 import { useSurface } from "../view/context";
@@ -371,8 +372,7 @@ function SmallButton({
 }): ReactNode {
   const disabled = Boolean(button.disabled);
   return (
-    <button
-      type="button"
+    <Pressable
       className={cx("sf-button", className)}
       data-variant={str(button.variant) ?? "default"}
       data-size="sm"
@@ -388,7 +388,7 @@ function SmallButton({
       {typeof button.icon === "string" && <IconGlyph name={button.icon} />}
       {button.text !== undefined && <Spans text={button.text} />}
       {Array.isArray(button.keys) && button.keys.length > 0 && <KeyCaps keys={button.keys} />}
-    </button>
+    </Pressable>
   );
 }
 
@@ -744,7 +744,7 @@ export function TableView({ node, root }: KindViewProps): ReactNode {
       className={cx(root.className, selectable && "selectable", multi && "multi")}
       data-variant={multi ? variant : undefined}
     >
-      <table className="sf-tbl" aria-rowcount={rows.length + (hasHead ? 1 : 0)} style={style}>
+      <Table bare className="sf-tbl" aria-rowcount={rows.length + (hasHead ? 1 : 0)} style={style}>
         {hasHead && (
           <thead className="sf-tbl-head">
             <tr className="sf-tbl-row head" aria-rowindex={1}>
@@ -839,7 +839,7 @@ export function TableView({ node, root }: KindViewProps): ReactNode {
             <td className="sf-tbl-empty">{p.empty !== undefined && <Spans text={p.empty} />}</td>
           </tr>
         </tfoot>
-      </table>
+      </Table>
       <div ref={probe} className="sf-tbl-probe" aria-hidden="true">
         <span className="sf-tbl-h">0</span>
         <span className="sf-tbl-c">0</span>

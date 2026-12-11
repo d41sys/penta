@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../../lib/ipc";
 import { trafficMessage } from "../../lib/messageActions";
+import { notify } from "../../lib/notify";
 import {
   DIRECTION_ARROW,
   DIRECTION_LABEL,
@@ -28,7 +29,19 @@ import {
 } from "../../lib/websockets";
 import { useMessageActions } from "../MessageContextMenu";
 import { RuneBadge, RuneCallout, RuneSwitch } from "../RunePrimitives";
-import { SlidingSeg } from "../SlidingSeg";
+import {
+  Button,
+  SegmentedControl,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "../ui";
 import { appendNewerById } from "./historyLive";
 
 type WsTab = "history" | "intercept" | "rules" | "repeater";
@@ -45,6 +58,25 @@ const WS_EVENT_KINDS: Record<string, true> = {
   traffic_intercept_paused: true,
   traffic_intercept_resolved: true,
 };
+
+/**
+ * Reports a load that reruns on every WebSocket event once per failure streak: the first
+ * failure toasts, later ones stay quiet until a load succeeds again.
+ */
+export function failureStreak(report: (message: string) => void) {
+  let failing = false;
+  return {
+    ok() {
+      failing = false;
+    },
+    fail(err: unknown) {
+      if (!failing) report(String(err));
+      failing = true;
+    },
+  };
+}
+
+const useFailureStreak = () => useState(() => failureStreak((m) => notify(m, "error")))[0];
 
 /** Calls `onChange` (debounced) whenever the backend reports WebSocket activity. */
 function useWsActivity(onChange: () => void) {
@@ -100,24 +132,23 @@ function PayloadEditor({
   const textBlocked = mode === "hex" && hexToText(value) === null;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)", flex: 1 }}>
-      <SlidingSeg activeKey={mode}>
-        {(["text", "hex"] as const).map((m) => (
-          <button
-            key={m}
-            type="button"
-            aria-pressed={mode === m}
-            className={`wb-seg-btn ${mode === m ? "active" : ""}`}
-            disabled={m === "text" && textBlocked}
-            title={m === "text" && textBlocked ? "These bytes are not valid UTF-8 text" : undefined}
-            onClick={() => switchMode(m)}
-          >
-            {m === "text" ? "Text" : "Hex"}
-          </button>
-        ))}
-      </SlidingSeg>
-      <textarea
+      <SegmentedControl
+        label="Payload encoding"
+        value={mode}
+        options={[
+          {
+            value: "text",
+            label: "Text",
+            disabled: textBlocked,
+            title: textBlocked ? "These bytes are not valid UTF-8 text" : undefined,
+          },
+          { value: "hex", label: "Hex" },
+        ]}
+        onChange={switchMode}
+      />
+      <TextArea
+        className="mono"
         aria-label={label}
-        className="wb-textarea mono"
         rows={rows}
         style={{ flex: 1 }}
         value={value}
@@ -140,25 +171,27 @@ function FramesTable({
   onSelect: (id: number) => void;
 }) {
   return (
-    <table className="wb-table" aria-label="WebSocket frames">
-      <thead>
-        <tr>
-          <th style={{ width: 28 }} />
-          <th>Type</th>
-          <th>Length</th>
-          <th>Time</th>
-          <th>Payload</th>
-        </tr>
-      </thead>
-      <tbody>
+    <Table aria-label="WebSocket frames">
+      <TableHead>
+        <TableRow>
+          <TableHeaderCell style={{ width: 28 }} />
+          <TableHeaderCell>Type</TableHeaderCell>
+          <TableHeaderCell>Length</TableHeaderCell>
+          <TableHeaderCell>Time</TableHeaderCell>
+          <TableHeaderCell>Payload</TableHeaderCell>
+        </TableRow>
+      </TableHead>
+      <TableBody>
         {frames.map((f) => (
-          <tr
+          <TableRow
             key={f.id}
             className={f.id === selectedId ? "selected" : ""}
             onClick={() => onSelect(f.id)}
           >
-            <td title={DIRECTION_LABEL[f.direction]}>{DIRECTION_ARROW[f.direction]}</td>
-            <td className="mono">
+            <TableCell title={DIRECTION_LABEL[f.direction]}>
+              {DIRECTION_ARROW[f.direction]}
+            </TableCell>
+            <TableCell className="mono">
               {f.opcode}
               {f.edited && (
                 <>
@@ -166,16 +199,16 @@ function FramesTable({
                   <RuneBadge variant="warn">edited</RuneBadge>
                 </>
               )}
-            </td>
-            <td className="mono">{formatBytes(f.payload_len)}</td>
-            <td className="mono">{formatClock(f.timestamp_ms)}</td>
-            <td className="mono" style={{ whiteSpace: "nowrap", overflow: "hidden" }}>
+            </TableCell>
+            <TableCell className="mono">{formatBytes(f.payload_len)}</TableCell>
+            <TableCell className="mono">{formatClock(f.timestamp_ms)}</TableCell>
+            <TableCell className="mono" style={{ whiteSpace: "nowrap", overflow: "hidden" }}>
               {f.payload_preview}
-            </td>
-          </tr>
+            </TableCell>
+          </TableRow>
         ))}
-      </tbody>
-    </table>
+      </TableBody>
+    </Table>
   );
 }
 
@@ -215,19 +248,15 @@ function FrameDetail({ frameId }: { frameId: number | null }) {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <SlidingSeg activeKey={view}>
-            {(["text", "hex"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                aria-pressed={view === m}
-                className={`wb-seg-btn ${view === m ? "active" : ""}`}
-                onClick={() => setView(m)}
-              >
-                {m === "text" ? "Text" : "Hex"}
-              </button>
-            ))}
-          </SlidingSeg>
+          <SegmentedControl
+            label="Frame view"
+            value={view}
+            options={[
+              { value: "text", label: "Text" },
+              { value: "hex", label: "Hex" },
+            ]}
+            onChange={setView}
+          />
           <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
             {DIRECTION_LABEL[detail.frame.direction]} · {detail.frame.opcode} ·{" "}
             {formatBytes(detail.frame.payload_len)}
@@ -260,7 +289,6 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
   const [selectedConn, setSelectedConn] = useState<number | null>(null);
   const [frames, setFrames] = useState<WsFrameRecordItem[]>([]);
   const [selectedFrame, setSelectedFrame] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const connRef = useRef<number | null>(null);
   const framesRef = useRef<WsFrameRecordItem[]>([]);
   /** True once a fetch returned fewer frames than asked: new frames then arrive by tailing. */
@@ -271,50 +299,57 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
 
+  const connectionsLoad = useFailureStreak();
+  const framesLoad = useFailureStreak();
   const loadConnections = useCallback(async () => {
     try {
       const res = await invokeNative<WsConnectionItem[]>("list_ws_connections", { limit: 500 });
       if (res) setConnections(res);
+      connectionsLoad.ok();
     } catch (err) {
-      setError(String(err));
+      connectionsLoad.fail(err);
     }
-  }, []);
+  }, [connectionsLoad]);
 
   /** `page` fetches one page after the last loaded frame; `tail` drains every newer frame. */
-  const loadFrames = useCallback(async (mode: "page" | "tail") => {
-    const conn = connRef.current;
-    if (conn === null) return;
-    if (mode === "tail" && !exhaustedRef.current) return; // paging reaches them
-    if (busyRef.current === conn) {
-      if (mode === "tail") tailPendingRef.current = true;
-      return;
-    }
-    busyRef.current = conn;
-    try {
-      for (;;) {
-        const prev = framesRef.current;
-        const batch = await invokeNative<WsFrameRecordItem[]>("list_ws_connection_frames", {
-          connectionId: conn,
-          afterId: prev.at(-1)?.id ?? null,
-          limit: FRAME_PAGE,
-        });
-        if (!batch || connRef.current !== conn) return;
-        exhaustedRef.current = batch.length < FRAME_PAGE;
-        const next = appendNewerById(prev, batch);
-        framesRef.current = next;
-        setFrames(next);
-        if (mode === "page" || exhaustedRef.current) break;
+  const loadFrames = useCallback(
+    async (mode: "page" | "tail") => {
+      const conn = connRef.current;
+      if (conn === null) return;
+      if (mode === "tail" && !exhaustedRef.current) return; // paging reaches them
+      if (busyRef.current === conn) {
+        if (mode === "tail") tailPendingRef.current = true;
+        return;
       }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      if (busyRef.current === conn) busyRef.current = null;
-    }
-    if (tailPendingRef.current && connRef.current === conn) {
-      tailPendingRef.current = false;
-      void loadFrames("tail");
-    }
-  }, []);
+      busyRef.current = conn;
+      try {
+        for (;;) {
+          const prev = framesRef.current;
+          const batch = await invokeNative<WsFrameRecordItem[]>("list_ws_connection_frames", {
+            connectionId: conn,
+            afterId: prev.at(-1)?.id ?? null,
+            limit: FRAME_PAGE,
+          });
+          if (!batch || connRef.current !== conn) return;
+          exhaustedRef.current = batch.length < FRAME_PAGE;
+          const next = appendNewerById(prev, batch);
+          framesRef.current = next;
+          setFrames(next);
+          if (mode === "page" || exhaustedRef.current) break;
+        }
+        framesLoad.ok();
+      } catch (err) {
+        framesLoad.fail(err);
+      } finally {
+        if (busyRef.current === conn) busyRef.current = null;
+      }
+      if (tailPendingRef.current && connRef.current === conn) {
+        tailPendingRef.current = false;
+        void loadFrames("tail");
+      }
+    },
+    [framesLoad],
+  );
 
   useEffect(() => {
     void loadConnections();
@@ -362,9 +397,6 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
   return (
     <div className="wb-split-v">
       <div className="wb-pane">
-        {error && (
-          <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />
-        )}
         {connections.length === 0 ? (
           <div className="wb-empty">
             <strong>No WebSocket connections yet</strong>
@@ -372,31 +404,31 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
           </div>
         ) : (
           <div className="wb-scroll">
-            <table className="wb-table" aria-label="WebSocket connections">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>URL</th>
-                  <th>Source</th>
-                  <th>Opened</th>
-                  <th>Closed</th>
-                  <th title="Frames client → server">→</th>
-                  <th title="Frames server → client">←</th>
-                  <th>Handshake</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
+            <Table aria-label="WebSocket connections">
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>#</TableHeaderCell>
+                  <TableHeaderCell>URL</TableHeaderCell>
+                  <TableHeaderCell>Source</TableHeaderCell>
+                  <TableHeaderCell>Opened</TableHeaderCell>
+                  <TableHeaderCell>Closed</TableHeaderCell>
+                  <TableHeaderCell title="Frames client → server">→</TableHeaderCell>
+                  <TableHeaderCell title="Frames server → client">←</TableHeaderCell>
+                  <TableHeaderCell>Handshake</TableHeaderCell>
+                  <TableHeaderCell />
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {connections.map((c) => (
-                  <tr
+                  <TableRow
                     key={c.id}
                     className={c.id === selectedConn ? "selected" : ""}
                     onClick={() => selectConnection(c.id)}
                     {...bind(c.traffic_id !== null ? trafficMessage(c.traffic_id) : null)}
                   >
-                    <td className="mono">{c.id}</td>
-                    <td className="mono">{c.url}</td>
-                    <td>
+                    <TableCell className="mono">{c.id}</TableCell>
+                    <TableCell className="mono">{c.url}</TableCell>
+                    <TableCell>
                       {c.tool === "repeater" ? (
                         <RuneBadge variant="info">
                           Repeater{c.source_connection_id ? ` of #${c.source_connection_id}` : ""}
@@ -404,18 +436,18 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
                       ) : (
                         <RuneBadge variant="neutral">Proxy</RuneBadge>
                       )}
-                    </td>
-                    <td className="mono">{formatClock(c.opened_ms)}</td>
-                    <td className="mono">
+                    </TableCell>
+                    <TableCell className="mono">{formatClock(c.opened_ms)}</TableCell>
+                    <TableCell className="mono">
                       {c.closed_ms === null ? (
                         <RuneBadge variant="ok">open</RuneBadge>
                       ) : (
                         formatClock(c.closed_ms)
                       )}
-                    </td>
-                    <td className="mono">{c.frames_to_server}</td>
-                    <td className="mono">{c.frames_to_client}</td>
-                    <td
+                    </TableCell>
+                    <TableCell className="mono">{c.frames_to_server}</TableCell>
+                    <TableCell className="mono">{c.frames_to_client}</TableCell>
+                    <TableCell
                       className="mono"
                       title={
                         c.traffic_id !== null
@@ -424,23 +456,22 @@ function HistoryTab({ onOpenRepeater }: { onOpenRepeater: (connectionId: number)
                       }
                     >
                       {c.traffic_id !== null ? `traffic #${c.traffic_id}` : "—"}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-ghost"
+                    </TableCell>
+                    <TableCell>
+                      <Button
+                        variant="ghost"
                         onClick={(e) => {
                           e.stopPropagation();
                           onOpenRepeater(c.id);
                         }}
                       >
                         Repeater
-                      </button>
-                    </td>
-                  </tr>
+                      </Button>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
         )}
       </div>
@@ -509,21 +540,12 @@ function HeldFrameEditor({
         }}
       />
       <div className="wb-toolbar-group" style={{ marginTop: "var(--space-sm)" }}>
-        <button
-          type="button"
-          className="wb-btn wb-btn-primary"
-          disabled={invalid}
-          onClick={forward}
-        >
+        <Button variant="primary" disabled={invalid} onClick={forward}>
           Forward
-        </button>
-        <button
-          type="button"
-          className="wb-btn wb-btn-danger"
-          onClick={() => void act("drop_ws_frame", { id: frame.id })}
-        >
+        </Button>
+        <Button variant="danger" onClick={() => void act("drop_ws_frame", { id: frame.id })}>
           Drop
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -532,16 +554,17 @@ function HeldFrameEditor({
 function InterceptTab() {
   const [state, setState] = useState<WsInterceptStateItem | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
+  const stateLoad = useFailureStreak();
   const reload = useCallback(async () => {
     try {
       const res = await invokeNative<WsInterceptStateItem>("get_ws_intercept_state");
       if (res) setState(res);
+      stateLoad.ok();
     } catch (err) {
-      setError(String(err));
+      stateLoad.fail(err);
     }
-  }, []);
+  }, [stateLoad]);
   useEffect(() => {
     void reload();
   }, [reload]);
@@ -555,7 +578,7 @@ function InterceptTab() {
       });
       if (res) setState(res);
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
   const forwardAll = async () => {
@@ -563,7 +586,7 @@ function InterceptTab() {
       await invokeNative("forward_all_ws_frames");
       await reload();
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -592,17 +615,11 @@ function InterceptTab() {
           <RuneBadge variant={held.length ? "warn" : "neutral"} mono>
             {held.length} held
           </RuneBadge>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={held.length === 0}
-            onClick={() => void forwardAll()}
-          >
+          <Button disabled={held.length === 0} onClick={() => void forwardAll()}>
             Forward all
-          </button>
+          </Button>
         </div>
       </div>
-      {error && <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />}
       {state && !state.proxy_running && (
         <RuneCallout tone="info" description="Start the proxy to hold WebSocket frames." />
       )}
@@ -617,37 +634,39 @@ function InterceptTab() {
       ) : (
         <div className="wb-split-master">
           <div className="wb-scroll">
-            <table className="wb-table" aria-label="Held WebSocket frames">
-              <thead>
-                <tr>
-                  <th style={{ width: 28 }} />
-                  <th>Type</th>
-                  <th>Held</th>
-                  <th>URL</th>
-                </tr>
-              </thead>
-              <tbody>
+            <Table aria-label="Held WebSocket frames">
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell style={{ width: 28 }} />
+                  <TableHeaderCell>Type</TableHeaderCell>
+                  <TableHeaderCell>Held</TableHeaderCell>
+                  <TableHeaderCell>URL</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {held.map((f) => (
-                  <tr
+                  <TableRow
                     key={f.id}
                     className={f.id === current?.id ? "selected" : ""}
                     onClick={() => setSelected(f.id)}
                   >
-                    <td title={DIRECTION_LABEL[f.direction]}>{DIRECTION_ARROW[f.direction]}</td>
-                    <td className="mono">{f.opcode}</td>
-                    <td className="mono">{formatClock(f.held_at_ms)}</td>
-                    <td className="mono">{f.url}</td>
-                  </tr>
+                    <TableCell title={DIRECTION_LABEL[f.direction]}>
+                      {DIRECTION_ARROW[f.direction]}
+                    </TableCell>
+                    <TableCell className="mono">{f.opcode}</TableCell>
+                    <TableCell className="mono">{formatClock(f.held_at_ms)}</TableCell>
+                    <TableCell className="mono">{f.url}</TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
           {current && (
             <HeldFrameEditor
               key={current.id}
               frame={current}
               onDone={() => void reload()}
-              onError={setError}
+              onError={(message) => notify(message, "error")}
             />
           )}
         </div>
@@ -659,12 +678,11 @@ function InterceptTab() {
 function RulesTab() {
   const [rules, setRules] = useState<WsRewriteRuleItem[]>([]);
   const [dirty, setDirty] = useState(false);
-  const [notice, setNotice] = useState<{ tone: "ok" | "danger"; text: string } | null>(null);
 
   useEffect(() => {
     invokeNative<WsRewriteRuleItem[]>("get_ws_rewrite_rules")
       .then((res) => res && setRules(res))
-      .catch((err: unknown) => setNotice({ tone: "danger", text: String(err) }));
+      .catch((err: unknown) => notify(String(err), "error"));
   }, []);
 
   const edit = (next: WsRewriteRuleItem[]) => {
@@ -677,9 +695,9 @@ function RulesTab() {
     try {
       await invokeNative("set_ws_rewrite_rules", { rules });
       setDirty(false);
-      setNotice({ tone: "ok", text: "Rules saved and applied to new frames." });
+      notify("Rules saved and applied to new frames.", "info");
     } catch (err) {
-      setNotice({ tone: "danger", text: String(err) });
+      notify(String(err), "error");
     }
   };
 
@@ -692,9 +710,7 @@ function RulesTab() {
           </span>
         </div>
         <div className="wb-toolbar-group">
-          <button
-            type="button"
-            className="wb-btn"
+          <Button
             onClick={() =>
               edit([
                 ...rules,
@@ -711,24 +727,16 @@ function RulesTab() {
             }
           >
             Add rule
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+          </Button>
+          <Button
+            variant="primary"
             disabled={!dirty || !isTauriRuntime()}
             onClick={() => void save()}
           >
             Save
-          </button>
+          </Button>
         </div>
       </div>
-      {notice && (
-        <RuneCallout
-          tone={notice.tone}
-          description={notice.text}
-          onDismiss={() => setNotice(null)}
-        />
-      )}
       {rules.length === 0 ? (
         <div className="wb-empty">
           <strong>No match & replace rules</strong>
@@ -736,114 +744,104 @@ function RulesTab() {
         </div>
       ) : (
         <div className="wb-scroll">
-          <table className="wb-table" aria-label="WebSocket match and replace rules">
-            <thead>
-              <tr>
-                <th>On</th>
-                <th>Direction</th>
-                <th>Match</th>
-                <th>Pattern</th>
-                <th>Replacement</th>
-                <th>Note</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
+          <Table aria-label="WebSocket match and replace rules">
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>On</TableHeaderCell>
+                <TableHeaderCell>Direction</TableHeaderCell>
+                <TableHeaderCell>Match</TableHeaderCell>
+                <TableHeaderCell>Pattern</TableHeaderCell>
+                <TableHeaderCell>Replacement</TableHeaderCell>
+                <TableHeaderCell>Note</TableHeaderCell>
+                <TableHeaderCell />
+              </TableRow>
+            </TableHead>
+            <TableBody>
               {rules.map((rule, index) => (
-                <tr key={rule.id}>
-                  <td>
+                <TableRow key={rule.id}>
+                  <TableCell>
                     <RuneSwitch
                       checked={rule.enabled}
                       ariaLabel="Rule enabled"
                       onToggle={() => patch(index, { enabled: !rule.enabled })}
                     />
-                  </td>
-                  <td>
-                    <select
-                      aria-label="Rule direction"
-                      className="wb-input"
+                  </TableCell>
+                  <TableCell>
+                    <Select
+                      label="Rule direction"
                       value={rule.direction}
-                      onChange={(e) =>
-                        patch(index, {
-                          direction: e.target.value as WsRewriteRuleItem["direction"],
-                        })
-                      }
-                    >
-                      <option value="client_to_server">Client → server</option>
-                      <option value="server_to_client">Server → client</option>
-                      <option value="both">Both</option>
-                    </select>
-                  </td>
-                  <td>
-                    <select
-                      aria-label="Match type"
-                      className="wb-input"
+                      options={[
+                        { value: "client_to_server", label: "Client → server" },
+                        { value: "server_to_client", label: "Server → client" },
+                        { value: "both", label: "Both" },
+                      ]}
+                      onChange={(direction) => patch(index, { direction })}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <Select
+                      label="Match type"
                       value={rule.kind}
-                      onChange={(e) =>
-                        patch(index, { kind: e.target.value as WsRewriteRuleItem["kind"] })
-                      }
-                    >
-                      <option value="literal">Literal</option>
-                      <option value="regex">Regex</option>
-                    </select>
-                  </td>
-                  <td>
-                    <input
+                      options={[
+                        { value: "literal", label: "Literal" },
+                        { value: "regex", label: "Regex" },
+                      ]}
+                      onChange={(kind) => patch(index, { kind })}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <TextInput
+                      mono
                       aria-label="Pattern"
-                      className="wb-input mono"
                       value={rule.pattern}
                       onChange={(e) => patch(index, { pattern: e.target.value })}
                     />
-                  </td>
-                  <td>
-                    <input
+                  </TableCell>
+                  <TableCell>
+                    <TextInput
+                      mono
                       aria-label="Replacement"
-                      className="wb-input mono"
                       placeholder={rule.kind === "regex" ? "$1 inserts group 1" : ""}
                       value={rule.replacement}
                       onChange={(e) => patch(index, { replacement: e.target.value })}
                     />
-                  </td>
-                  <td>
-                    <input
+                  </TableCell>
+                  <TableCell>
+                    <TextInput
                       aria-label="Note"
-                      className="wb-input"
                       value={rule.comment}
                       onChange={(e) => patch(index, { comment: e.target.value })}
                     />
-                  </td>
-                  <td style={{ whiteSpace: "nowrap" }}>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-ghost"
+                  </TableCell>
+                  <TableCell style={{ whiteSpace: "nowrap" }}>
+                    <Button
+                      variant="ghost"
                       aria-label="Move rule up"
                       disabled={index === 0}
                       onClick={() => edit(moveItem(rules, index, -1))}
                     >
                       ↑
-                    </button>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-ghost"
+                    </Button>
+                    <Button
+                      variant="ghost"
                       aria-label="Move rule down"
                       disabled={index === rules.length - 1}
                       onClick={() => edit(moveItem(rules, index, 1))}
                     >
                       ↓
-                    </button>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-ghost"
+                    </Button>
+                    <Button
+                      variant="ghost"
                       aria-label="Delete rule"
                       onClick={() => edit(rules.filter((_, i) => i !== index))}
                     >
                       ✕
-                    </button>
-                  </td>
-                </tr>
+                    </Button>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>
@@ -867,7 +865,6 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
   const [selectedFrame, setSelectedFrame] = useState<number | null>(null);
   const [mode, setMode] = useState<WsPayloadMode>("text");
   const [message, setMessage] = useState("");
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!seed) return;
@@ -892,7 +889,7 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
       if (fr) setFrames(fr);
       if (openIds) setOpen(openIds.includes(session.connection_id));
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   }, [session]);
   useEffect(() => {
@@ -902,7 +899,6 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
 
   const connect = async () => {
     setBusy(true);
-    setError(null);
     try {
       if (session && open) {
         await invokeNative("close_ws_repeater_session", { connectionId: session.connection_id });
@@ -919,7 +915,7 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
         setSelectedFrame(null);
       }
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     } finally {
       setBusy(false);
     }
@@ -934,7 +930,7 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
       });
       await reload();
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
       await reload();
     }
   };
@@ -949,27 +945,22 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group" style={{ flex: 1 }}>
-          <input
+          <TextInput
+            mono
             aria-label="WebSocket URL"
-            className="wb-input mono"
             style={{ flex: 1 }}
             placeholder="wss://app.example/socket"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
           />
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
+          <Button
+            variant="primary"
             disabled={busy || !url.trim() || parsedHeaders.error !== null || !isTauriRuntime()}
             onClick={() => void connect()}
           >
             {session && open ? "Reconnect" : "Connect"}
-          </button>
-          {session && open && (
-            <button type="button" className="wb-btn" onClick={() => void close()}>
-              Close
-            </button>
-          )}
+          </Button>
+          {session && open && <Button onClick={() => void close()}>Close</Button>}
           {session && (
             <RuneBadge variant={open ? "ok" : "neutral"} mono>
               #{session.connection_id} {open ? `open (HTTP ${session.handshake_status})` : "closed"}
@@ -977,16 +968,15 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
           )}
         </div>
       </div>
-      {error && <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />}
       <div className="wb-split-h">
         <div className="wb-pane" style={{ padding: "var(--space-sm) var(--space-md)" }}>
           <span style={{ fontSize: "var(--text-xs)" }}>
             Handshake headers (Name: value). Host, key and version are set for you.
             {sourceId !== null && ` Reused from connection #${sourceId}.`}
           </span>
-          <textarea
+          <TextArea
+            className="mono"
             aria-label="Handshake headers"
-            className="wb-textarea mono"
             rows={4}
             value={headers}
             onChange={(e) => setHeaders(e.target.value)}
@@ -1008,14 +998,13 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
             }}
           />
           <div className="wb-toolbar-group" style={{ marginTop: "var(--space-sm)" }}>
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button
+              variant="primary"
               disabled={!session || !open || (mode === "hex" && hexError(message) !== null)}
               onClick={() => void send()}
             >
               Send {mode === "text" ? "text" : "binary"} message
-            </button>
+            </Button>
           </div>
         </div>
         <div className="wb-split-v">
@@ -1038,7 +1027,6 @@ function RepeaterTab({ seed }: { seed: RepeaterSeed | null }) {
 export function WebSocketsPane() {
   const [tab, setTab] = useState<WsTab>("history");
   const [repeaterSeed, setRepeaterSeed] = useState<RepeaterSeed | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   const openRepeater = async (connectionId: number) => {
     try {
@@ -1053,7 +1041,7 @@ export function WebSocketsPane() {
       });
       setTab("repeater");
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -1061,22 +1049,14 @@ export function WebSocketsPane() {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <SlidingSeg activeKey={tab}>
-            {TABS.map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                aria-pressed={tab === t.key}
-                className={`wb-seg-btn ${tab === t.key ? "active" : ""}`}
-                onClick={() => setTab(t.key)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </SlidingSeg>
+          <SegmentedControl
+            label="WebSockets view"
+            value={tab}
+            options={TABS.map((t) => ({ value: t.key, label: t.label }))}
+            onChange={setTab}
+          />
         </div>
       </div>
-      {error && <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />}
       {tab === "history" && <HistoryTab onOpenRepeater={(id) => void openRepeater(id)} />}
       {tab === "intercept" && <InterceptTab />}
       {tab === "rules" && <RulesTab />}

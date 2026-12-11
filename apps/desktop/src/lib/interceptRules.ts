@@ -235,6 +235,37 @@ export function nextSelectedId(
   return current[0] ?? null;
 }
 
+/** The held message a list key moves the selection to (Up, Down, Home, End), or null to ignore it. */
+export function steppedSelection(
+  ids: readonly number[],
+  selected: number | null,
+  key: string,
+): number | null {
+  if (ids.length === 0) return null;
+  const at = selected === null ? -1 : ids.indexOf(selected);
+  const last = ids.length - 1;
+  switch (key) {
+    case "ArrowDown":
+      return ids[at < 0 ? 0 : Math.min(at + 1, last)] ?? null;
+    case "ArrowUp":
+      return ids[at < 0 ? last : Math.max(at - 1, 0)] ?? null;
+    case "Home":
+      return ids[0] ?? null;
+    case "End":
+      return ids[last] ?? null;
+    default:
+      return null;
+  }
+}
+
+/** `HH:MM:SS` local time a message was held at. */
+export function heldClock(ms: number): string {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+
 /** `host:port` lowercased, with the scheme's default port filled in. */
 function authority(hostPort: string, scheme: string): string {
   const value = hostPort.trim().toLowerCase();

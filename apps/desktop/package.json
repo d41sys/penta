@@ -10,10 +10,11 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "typecheck": "tsc --noEmit",
-    "lint": "biome check .",
+    "lint": "biome check . && npm run lint:tags",
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm run deadcode && npm run test && npm run build",
-    "deadcode": "knip --no-progress"
+    "deadcode": "knip --no-progress",
+    "lint:tags": "node scripts/check-raw-tags.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

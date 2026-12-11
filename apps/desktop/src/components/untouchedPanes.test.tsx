@@ -204,11 +204,10 @@ describe("Untouched workbench panes SSR rendering", () => {
           denyHosts={[]}
           allowLoopbackLab={true}
           vaultRoles={[]}
-          llmConfig={llmConfig}
           workspaceDir="/tmp/penta-lab"
+          proxyAddr={null}
           onSaveScope={() => {}}
           onStoreVaultRole={() => {}}
-          onChangeLlmConfig={() => {}}
         />,
       ),
     ).toContain("Target Scope");
@@ -216,17 +215,14 @@ describe("Untouched workbench panes SSR rendering", () => {
       renderToStaticMarkup(
         <MentorPane
           mode="autonomous"
-          acpProvider="codex"
           llmConfig={llmConfig}
           spinnerStyle="orbit"
           cards={[]}
           approvalRecords={[]}
-          toolTraces={[]}
           onChangeMode={() => {}}
-          onChangeAcpProvider={() => {}}
           onSendToTerminal={() => {}}
           onClearApprovals={() => {}}
-          onRefreshWorkspace={() => {}}
+          onRecordApproval={() => {}}
         />,
       ),
     ).toContain('disabled=""');

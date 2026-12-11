@@ -11,7 +11,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,7 +50,6 @@ use crate::verifier::{FindingStage, HttpPocSpec, verify_http_poc};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
-static COVERAGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum number of remote MCP tools pinned from a single server.
 pub const MAX_REMOTE_MCP_TOOLS: usize = 128;
@@ -1225,7 +1224,7 @@ pub async fn run_autonomous_loop_with_options(
             .await;
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
-            if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args) {
+            if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args, &result_text) {
                 result_text.push_str("\n\n[GUARDRAIL] ");
                 result_text.push_str(&nudge);
             }
@@ -1550,10 +1549,12 @@ async fn execute_agent_tool(
         }
         "knowledge_lookup" => {
             let query = call.arguments["query"].as_str().unwrap_or("");
+            // ARTEX `knowledge.Search`: a missing or non-positive limit means 5, capped at 20.
             let limit = call.arguments["limit"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(5);
+                .filter(|n| *n > 0)
+                .map_or(5, |n| n.min(20));
             let hits = search_knowledge(query, None, limit);
             (
                 serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
@@ -1692,8 +1693,13 @@ async fn execute_agent_tool(
                 .unwrap_or("")
                 .to_string();
             let reason = call.arguments["reason"].as_str().unwrap_or("").to_string();
-            let seq = COVERAGE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-            let id = format!("cov-agent-{}-{seq}", now_ms());
+            // One current row per (surface, risk area), as in the ARTEX coverage ledger: a later
+            // verdict on the same pair replaces the earlier one instead of leaving it counted.
+            let id = format!(
+                "cov-agent:{}:{}",
+                surface.to_ascii_lowercase(),
+                risk_area.to_ascii_lowercase()
+            );
             let rec = CoverageEntryRecord {
                 id: id.clone(),
                 surface,
@@ -3590,6 +3596,29 @@ mod tests {
             let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None).await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
+
+        let recheck = ToolCall {
+            id: "cov_recheck".to_string(),
+            name: "record_coverage".to_string(),
+            arguments: json!({
+                "surface": "/api/ep/0",
+                "risk_area": "idor",
+                "outcome": "needs_followup",
+            }),
+        };
+        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None).await;
+        let cov = store.list_coverage_entries()?;
+        assert_eq!(
+            cov.len(),
+            5,
+            "a re-record replaces the row for the same pair"
+        );
+        let ep0: Vec<&str> = cov
+            .iter()
+            .filter(|c| c.surface == "/api/ep/0")
+            .map(|c| c.outcome.as_str())
+            .collect();
+        assert_eq!(ep0, ["needs_followup"]);
 
         let backend = HttpLlmBackend::new(
             ModelProfile {

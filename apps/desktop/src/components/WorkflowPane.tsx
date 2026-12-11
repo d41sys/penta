@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type {
   BenchmarkReportView,
   CbomReportView,
@@ -10,6 +11,7 @@ import type {
 import { PlayIcon, SendSquareIcon, ShieldCheckIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import { Button, Chip, Pressable, TextArea } from "./ui";
 
 const FALLBACK_SUITES: DomainSuiteMeta[] = [
   {
@@ -86,7 +88,6 @@ export function WorkflowPane({
   const [suites, setSuites] = useState<DomainSuiteMeta[]>(FALLBACK_SUITES);
   const [workflows, setWorkflows] = useState<WorkflowSpecView[]>([]);
   const [workflowsLoading, setWorkflowsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [bench, setBench] = useState<BenchmarkReportView | null>(null);
   const [benchRunning, setBenchRunning] = useState(false);
@@ -117,7 +118,7 @@ export function WorkflowPane({
         }
       } catch (err) {
         if (active) {
-          setErrorMessage(`Failed to load workflows or domain suites: ${String(err)}`);
+          notify(`Failed to load workflows or domain suites: ${String(err)}`, "error");
         }
       } finally {
         if (active) {
@@ -134,24 +135,22 @@ export function WorkflowPane({
     suiteFilter === "all" ? workflows : workflows.filter((w) => w.suite === suiteFilter);
 
   const runBench = async () => {
-    setErrorMessage(null);
     setBenchRunning(true);
     try {
       const res = await invokeNative<BenchmarkReportView>("run_regression_benchmark_cmd", {});
       if (res === null) {
-        setErrorMessage("penta-bench execution requires the native Penta desktop runtime.");
+        notify("penta-bench execution requires the native Penta desktop runtime.", "error");
         return;
       }
       setBench(res);
     } catch (err) {
-      setErrorMessage(`Benchmark execution failed: ${String(err)}`);
+      notify(`Benchmark execution failed: ${String(err)}`, "error");
     } finally {
       setBenchRunning(false);
     }
   };
 
   const runCbom = async () => {
-    setErrorMessage(null);
     setCbomRunning(true);
     try {
       const res = await invokeNative<CbomReportView>("analyze_cbom_text_cmd", {
@@ -159,12 +158,12 @@ export function WorkflowPane({
         location: "tls-config.conf",
       });
       if (res === null) {
-        setErrorMessage("PQC CBOM analysis requires the native Penta desktop runtime.");
+        notify("PQC CBOM analysis requires the native Penta desktop runtime.", "error");
         return;
       }
       setCbomReport(res);
     } catch (err) {
-      setErrorMessage(`PQC CBOM analysis failed: ${String(err)}`);
+      notify(`PQC CBOM analysis failed: ${String(err)}`, "error");
     } finally {
       setCbomRunning(false);
     }
@@ -181,59 +180,47 @@ export function WorkflowPane({
           <RuneBadge variant="neutral">{workflows.length || 12} Canonical</RuneBadge>
         </div>
         <SlidingSeg activeKey={tab}>
-          <button
-            type="button"
+          <Pressable
             className={`wb-seg-btn ${tab === "workflows" ? "active" : ""}`}
             onClick={() => setTab("workflows")}
           >
             DAG Workflows
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "bench" ? "active" : ""}`}
             onClick={() => setTab("bench")}
           >
             penta-bench
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "cbom" ? "active" : ""}`}
             onClick={() => setTab("cbom")}
           >
             PQC CBOM
-          </button>
+          </Pressable>
         </SlidingSeg>
       </div>
 
       <div className="wb-scroll wb-panel-body">
-        {errorMessage && (
-          <RuneCallout
-            tone="danger"
-            title="Workflow operation error"
-            description={errorMessage}
-            onDismiss={() => setErrorMessage(null)}
-          />
-        )}
-
         {tab === "workflows" && (
           <div className="wb-stack">
             <fieldset className="wb-chip-bar" aria-label="Filter workflows by domain suite">
-              <button
-                type="button"
+              <Chip
                 onClick={() => setSuiteFilter("all")}
-                className={`wb-chip ${suiteFilter === "all" ? "active" : ""}`}
+                variant="pill"
+                pressed={suiteFilter === "all"}
               >
                 All {suites.length} Suites
-              </button>
+              </Chip>
               {suites.map((suite) => (
-                <button
+                <Chip
                   key={suite.id}
-                  type="button"
                   onClick={() => setSuiteFilter(suite.id)}
-                  className={`wb-chip ${suiteFilter === suite.id ? "active" : ""}`}
+                  variant="pill"
+                  pressed={suiteFilter === suite.id}
                 >
                   {suite.name}
-                </button>
+                </Chip>
               ))}
             </fieldset>
 
@@ -283,16 +270,15 @@ export function WorkflowPane({
                         </div>
                       </div>
                       {onSendToTerminal && (
-                        <button
-                          type="button"
+                        <Button
+                          size="sm"
                           onClick={() =>
                             onSendToTerminal(buildWorkflowCliCommand(workspaceDir, wf.id))
                           }
-                          className="wb-btn wb-btn-xs"
                         >
                           <SendSquareIcon size={12} />
                           Run in Terminal
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </div>
@@ -309,15 +295,10 @@ export function WorkflowPane({
                 Deterministic guardrail, zero-leak vault, precision, and context-cap regression
                 harness.
               </div>
-              <button
-                type="button"
-                disabled={benchRunning}
-                onClick={() => void runBench()}
-                className="wb-btn wb-btn-primary"
-              >
+              <Button variant="primary" disabled={benchRunning} onClick={() => void runBench()}>
                 <PlayIcon size={14} />
                 {benchRunning ? "Running…" : "Run penta-bench"}
-              </button>
+              </Button>
             </div>
 
             {bench ? (
@@ -364,23 +345,22 @@ export function WorkflowPane({
                 CycloneDX 1.6 Cryptographic Bill of Materials — NIST FIPS 203 (ML-KEM) &amp; FIPS
                 204 (ML-DSA)
               </span>
-              <button
-                type="button"
+              <Button
+                variant="primary"
                 disabled={cbomRunning || !cbomInput.trim()}
                 onClick={() => void runCbom()}
-                className="wb-btn wb-btn-primary"
               >
                 <PlayIcon size={14} />
                 {cbomRunning ? "Analyzing…" : "Analyze PQC CBOM"}
-              </button>
+              </Button>
             </div>
 
-            <textarea
+            <TextArea
               aria-label="TLS and cryptographic configuration for CBOM analysis"
               rows={5}
               value={cbomInput}
               onChange={(e) => setCbomInput(e.target.value)}
-              className="wb-textarea mono"
+              className="mono"
             />
 
             {cbomReport ? (

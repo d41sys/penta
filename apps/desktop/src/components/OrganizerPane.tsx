@@ -38,6 +38,20 @@ import { MessageMenuButton } from "./MessageContextMenu";
 import { RefreshIcon, TrashBinMinimalisticIcon } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
 import { HttpMessageView } from "./traffic/HttpMessageView";
+import {
+  Button,
+  IconButton,
+  Pressable,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 /** Pause after typing in the search box before the item list reloads. */
 const SEARCH_DEBOUNCE_MS = 250;
@@ -237,8 +251,7 @@ export function OrganizerPane({ onNotify }: Props) {
         >
           <div className="wb-toolbar">
             <div className="wb-toolbar-group" style={{ flex: 1 }}>
-              <input
-                className="wb-input"
+              <TextInput
                 style={{ flex: 1, minWidth: 0 }}
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
@@ -248,22 +261,17 @@ export function OrganizerPane({ onNotify }: Props) {
                 placeholder="New collection"
                 aria-label="New collection name"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                disabled={!newName.trim()}
-                onClick={addCollection}
-              >
+              <Button disabled={!newName.trim()} onClick={addCollection}>
                 Add
-              </button>
+              </Button>
             </div>
           </div>
           <ul className="wb-stack" style={{ listStyle: "none", margin: 0, padding: 4 }}>
             {collections.map((collection) => (
               <li key={collection.id}>
-                <button
-                  type="button"
-                  className={`wb-btn wb-btn-ghost ${collection.id === collectionId ? "active" : ""}`}
+                <Button
+                  variant="ghost"
+                  className={`${collection.id === collectionId ? "active" : ""}`}
                   aria-current={collection.id === collectionId}
                   style={{ width: "100%", justifyContent: "space-between", display: "flex" }}
                   onClick={() => selectCollection(collection.id)}
@@ -274,32 +282,26 @@ export function OrganizerPane({ onNotify }: Props) {
                   <RuneBadge variant="subtle" mono>
                     {collection.item_count}
                   </RuneBadge>
-                </button>
+                </Button>
               </li>
             ))}
           </ul>
           {current && (
             <div className="wb-stack" style={{ padding: 8, gap: 6 }}>
               {renaming === null ? (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
-                  onClick={() => setRenaming(current.name)}
-                >
+                <Button size="sm" onClick={() => setRenaming(current.name)}>
                   Rename
-                </button>
+                </Button>
               ) : (
                 <div className="wb-row-wrap">
-                  <input
-                    className="wb-input"
+                  <TextInput
                     style={{ flex: 1, minWidth: 0 }}
                     value={renaming}
                     onChange={(e) => setRenaming(e.target.value)}
                     aria-label="Collection name"
                   />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-primary"
+                  <Button
+                    variant="primary"
                     disabled={!renaming.trim()}
                     onClick={() => {
                       run(() => renameCollection(current.id, renaming));
@@ -307,12 +309,12 @@ export function OrganizerPane({ onNotify }: Props) {
                     }}
                   >
                     Save
-                  </button>
+                  </Button>
                 </div>
               )}
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs wb-btn-danger"
+              <Button
+                variant="danger"
+                size="sm"
                 disabled={current.item_count === 0}
                 onClick={() => {
                   if (confirming !== "clear") return setConfirming("clear");
@@ -324,11 +326,11 @@ export function OrganizerPane({ onNotify }: Props) {
                 {confirming === "clear"
                   ? `Delete all ${current.item_count} items?`
                   : "Clear collection"}
-              </button>
+              </Button>
               {!isDefault && (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs wb-btn-danger"
+                <Button
+                  variant="danger"
+                  size="sm"
                   onClick={() => {
                     if (confirming !== "delete") return setConfirming("delete");
                     run(
@@ -339,7 +341,7 @@ export function OrganizerPane({ onNotify }: Props) {
                   }}
                 >
                   {confirming === "delete" ? "Confirm delete" : "Delete collection"}
-                </button>
+                </Button>
               )}
               {!isDefault && (
                 <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
@@ -353,60 +355,60 @@ export function OrganizerPane({ onNotify }: Props) {
           )}
         </nav>
 
-        <div className="wb-split-v" style={{ flex: 1, minWidth: 0, display: "flex" }}>
+        <div
+          className="wb-split-v"
+          style={{ gridTemplateRows: "auto minmax(140px, 40%) minmax(0, 1fr)" }}
+        >
           <div className="wb-toolbar">
-            <div className="wb-toolbar-group" style={{ flex: 1 }}>
-              <input
-                className="wb-input mono"
+            <div className="wb-toolbar-group" style={{ flex: "1 1 auto" }}>
+              <TextInput
+                mono
                 style={{ flex: 1, minWidth: 160 }}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search method, URL or notes"
                 aria-label="Search Organizer items"
               />
-              <select
-                className="wb-input"
+              <Select
+                label="Filter by tool"
                 value={tool}
-                onChange={(e) => setTool(e.target.value)}
-                aria-label="Filter by tool"
-              >
-                <option value="">All tools</option>
-                {ORGANIZER_TOOLS.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "", label: "All tools" },
+                  ...ORGANIZER_TOOLS.map((name) => ({ value: name, label: name })),
+                ]}
+                onChange={setTool}
+              />
             </div>
-            <fieldset className="wb-toolbar-group" aria-label="Filter by item status">
-              {ORGANIZER_STATUSES.map(({ id, label }) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`wb-seg-btn ${statuses.includes(id) ? "active" : ""}`}
-                  aria-pressed={statuses.includes(id)}
-                  onClick={() =>
-                    setStatuses((prev) =>
-                      prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id],
-                    )
-                  }
-                >
-                  {label}
-                </button>
-              ))}
-              <button
-                type="button"
-                className="wb-term-icon-btn"
+            <div className="wb-toolbar-group">
+              <fieldset className="wb-seg" aria-label="Filter by item status">
+                {ORGANIZER_STATUSES.map(({ id, label }) => (
+                  <Pressable
+                    key={id}
+                    className={`wb-seg-btn ${statuses.includes(id) ? "active" : ""}`}
+                    aria-pressed={statuses.includes(id)}
+                    onClick={() =>
+                      setStatuses((prev) =>
+                        prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id],
+                      )
+                    }
+                  >
+                    {label}
+                  </Pressable>
+                ))}
+              </fieldset>
+              <IconButton
                 aria-label="Reload Organizer"
                 title="Reload Organizer"
                 onClick={reload}
-              >
-                <RefreshIcon size={14} />
-              </button>
-            </fieldset>
+                icon={<RefreshIcon size={14} />}
+              />
+            </div>
           </div>
 
-          <div className="wb-scroll" style={{ flex: "1 1 40%", minHeight: 0, overflow: "auto" }}>
+          <div
+            className="wb-scroll wb-pane-bottom-border"
+            style={{ display: "flex", flexDirection: "column" }}
+          >
             {sorted.length === 0 ? (
               <div className="wb-empty">
                 {items.length === 0 && !query && statuses.length === 0 && !tool
@@ -414,11 +416,11 @@ export function OrganizerPane({ onNotify }: Props) {
                   : "No items match the filters."}
               </div>
             ) : (
-              <table className="wb-table" aria-label="Organizer items">
-                <thead>
-                  <tr>
+              <Table aria-label="Organizer items">
+                <TableHead>
+                  <TableRow>
                     {COLUMNS.map((column) => (
-                      <th
+                      <TableHeaderCell
                         key={column.id}
                         aria-sort={
                           sort.column === column.id
@@ -428,47 +430,46 @@ export function OrganizerPane({ onNotify }: Props) {
                             : undefined
                         }
                       >
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-ghost wb-btn-xs"
+                        <Button
+                          variant="ghost"
+                          size="sm"
                           onClick={() => setSort((prev) => nextSort(prev, column.id))}
                         >
                           {column.label}
                           {sort.column === column.id ? (sort.descending ? " ▼" : " ▲") : ""}
-                        </button>
-                      </th>
+                        </Button>
+                      </TableHeaderCell>
                     ))}
-                  </tr>
-                </thead>
-                <tbody>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {sorted.map((item) => {
                     const { host, path } = splitItemUrl(item.url);
                     return (
-                      <tr
+                      <TableRow
                         key={item.id}
                         tabIndex={0}
-                        aria-selected={item.id === selectedId}
-                        className={item.id === selectedId ? "selected" : undefined}
+                        selected={item.id === selectedId}
                         onClick={() => setSelectedId(item.id)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") setSelectedId(item.id);
                         }}
                       >
-                        <td className="mono">{formatTime(item.created_ms)}</td>
-                        <td>{item.tool}</td>
-                        <td className="mono">{item.method}</td>
-                        <td className="mono">{host}</td>
-                        <td className="mono" style={{ overflowWrap: "anywhere" }}>
+                        <TableCell className="mono">{formatTime(item.created_ms)}</TableCell>
+                        <TableCell>{item.tool}</TableCell>
+                        <TableCell className="mono">{item.method}</TableCell>
+                        <TableCell className="mono">{host}</TableCell>
+                        <TableCell className="mono" style={{ overflowWrap: "anywhere" }}>
                           {path}
-                        </td>
-                        <td className="mono">{item.status_code ?? "—"}</td>
-                        <td className="mono">{item.response_len ?? "—"}</td>
-                        <td>
+                        </TableCell>
+                        <TableCell className="mono">{item.status_code ?? "—"}</TableCell>
+                        <TableCell className="mono">{item.response_len ?? "—"}</TableCell>
+                        <TableCell>
                           <RuneBadge variant={STATUS_VARIANT[item.status]}>
                             {ORGANIZER_STATUSES.find(({ id }) => id === item.status)?.label}
                           </RuneBadge>
-                        </td>
-                        <td
+                        </TableCell>
+                        <TableCell
                           style={{
                             maxWidth: 240,
                             overflow: "hidden",
@@ -478,12 +479,12 @@ export function OrganizerPane({ onNotify }: Props) {
                           title={item.notes}
                         >
                           {item.notes}
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     );
                   })}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
 
@@ -508,7 +509,7 @@ export function OrganizerPane({ onNotify }: Props) {
               }}
             />
           ) : (
-            <div className="wb-empty" style={{ flex: "1 1 50%" }}>
+            <div className="wb-empty">
               Select an item to inspect it, edit its notes and status, or send it on.
             </div>
           )}
@@ -541,7 +542,7 @@ function OrganizerDetail({
     [detail],
   );
   return (
-    <div className="wb-pane" style={{ flex: "1 1 50%", minHeight: 0, display: "flex" }}>
+    <div className="wb-pane">
       <div className="wb-toolbar">
         <div className="wb-toolbar-group" style={{ flex: 1, minWidth: 0 }}>
           <span className="mono" style={{ overflowWrap: "anywhere" }}>
@@ -554,44 +555,31 @@ function OrganizerDetail({
           )}
         </div>
         <div className="wb-toolbar-group">
-          <select
-            className="wb-input"
+          <Select<OrganizerStatus>
+            label="Item status"
             value={item.status}
-            onChange={(e) => onStatus(e.target.value as OrganizerStatus)}
-            aria-label="Item status"
-          >
-            {ORGANIZER_STATUSES.map(({ id, label }) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <select
-            className="wb-input"
-            value={item.collection_id}
-            onChange={(e) => onMove(Number(e.target.value))}
-            aria-label="Move to collection"
-          >
-            {collections.map((collection) => (
-              <option key={collection.id} value={collection.id}>
-                {collection.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+            options={ORGANIZER_STATUSES.map(({ id, label }) => ({ value: id, label }))}
+            onChange={onStatus}
+          />
+          <Select
+            label="Move to collection"
+            value={String(item.collection_id)}
+            options={collections.map((collection) => ({
+              value: String(collection.id),
+              label: collection.name,
+            }))}
+            onChange={(id) => onMove(Number(id))}
+          />
+          <IconButton
             aria-label="Delete item"
             title="Delete item"
             onClick={onDelete}
-          >
-            <TrashBinMinimalisticIcon size={14} />
-          </button>
+            icon={<TrashBinMinimalisticIcon size={14} />}
+          />
         </div>
       </div>
       <div className="wb-field" style={{ padding: "0 var(--space-md)" }}>
-        <textarea
-          className="wb-input"
+        <TextArea
           rows={2}
           value={notes}
           onChange={(e) => setNotes(e.target.value)}

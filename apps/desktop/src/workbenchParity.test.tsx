@@ -5,11 +5,7 @@ import { buildSideBySideRows, ComparerPane, previewDiff } from "./components/Com
 import { DocsNotesPane } from "./components/DocsNotesPane";
 import { INTRUDER_MODES, IntruderPane } from "./components/IntruderPane";
 import { isFailedAlertDelivery, SettingsPane } from "./components/SettingsPane";
-import {
-  ANNOTATION_COLORS,
-  HistoryPane,
-  normalizeAnnotationColor,
-} from "./components/traffic/HistoryPane";
+import { HistoryPane } from "./components/traffic/HistoryPane";
 import { InterceptPane } from "./components/traffic/InterceptPane";
 import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import {
@@ -19,7 +15,7 @@ import {
 import { DEFAULT_APPEARANCE } from "./lib/appearance";
 import { getI18nDictionary, getSupportedI18nKeys, I18N_KEYS, tr } from "./lib/i18n";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
-import type { AlertDeliveryItem, HostPaceStatsItem, LlmConfig, PendingApproval } from "./lib/types";
+import type { AlertDeliveryItem, HostPaceStatsItem, PendingApproval } from "./lib/types";
 
 // SettingsPane's terminal preview imports xterm.js, whose bundle needs a browser global scope.
 vi.mock("@xterm/xterm", () => ({ Terminal: class {} }));
@@ -285,13 +281,6 @@ describe("DocsNotesPane editable SKILL.md playbook editor (#31)", () => {
 });
 
 describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42, #58)", () => {
-  const llmConfig: LlmConfig = {
-    provider: "ollama",
-    baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-    model: "llama3.1",
-    apiKey: "",
-  };
-
   it("identifies failed alert deliveries and renders Restore Archive, Alert Retry, and Noise Refresh controls", () => {
     expect(isFailedAlertDelivery({ status: "sent" })).toBe(false);
     expect(isFailedAlertDelivery({ status: "SENT" })).toBe(false);
@@ -339,11 +328,10 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
         denyHosts={[]}
         allowLoopbackLab={true}
         vaultRoles={[]}
-        llmConfig={llmConfig}
         workspaceDir="/tmp/penta-lab"
+        proxyAddr={null}
         onSaveScope={() => {}}
         onStoreVaultRole={() => {}}
-        onChangeLlmConfig={() => {}}
         initialAlertDeliveries={deliveries}
         initialPaceStats={paceStats}
       />,
@@ -367,11 +355,10 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
         denyHosts={[]}
         allowLoopbackLab={true}
         vaultRoles={[]}
-        llmConfig={llmConfig}
         workspaceDir="/tmp/penta-lab"
+        proxyAddr={null}
         onSaveScope={() => {}}
         onStoreVaultRole={() => {}}
-        onChangeLlmConfig={() => {}}
         initialAlertDeliveries={deliveries}
       />,
     );
@@ -458,6 +445,7 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
             ],
             body_b64: btoa("draft message"),
             body_text: "draft message",
+            held_at_ms: 0,
           },
           {
             id: 2,
@@ -473,6 +461,8 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
             ],
             body_b64: btoa("message created"),
             body_text: "message created",
+            held_at_ms: 0,
+            request: null,
           },
         ]}
       />,
@@ -484,7 +474,7 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     expect(html.match(/role="option"/g)).toHaveLength(2);
     expect(html).toContain('aria-label="Raw intercepted request 1"');
     expect(html).not.toContain('aria-label="Raw intercepted response 2"');
-    expect(html.match(/Send to Repeater/g)).toHaveLength(1);
+    expect(html.match(/>Repeater<\/button>/g)).toHaveLength(1);
   });
 
   it("opens a held response with every repeated header line, complete and editable", () => {
@@ -506,6 +496,8 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
             ],
             body_b64: btoa("message created"),
             body_text: "message created",
+            held_at_ms: 0,
+            request: null,
           },
         ]}
       />,
@@ -516,20 +508,42 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     );
   });
 
-  it("renders HTTP History Color Tag selector and Purge Host alongside Purge All", () => {
-    expect(ANNOTATION_COLORS.map((c) => c.value)).toEqual([
-      "accent",
-      "danger",
-      "warn",
-      "ok",
-      "info",
-    ]);
-    expect(normalizeAnnotationColor("danger")).toBe("danger");
-    expect(normalizeAnnotationColor("unknown")).toBe("accent");
+  it("shows a held response next to the request it answers, read-only", () => {
+    const html = renderToStaticMarkup(
+      <InterceptPane
+        {...baseProps}
+        pendingIntercepts={[
+          {
+            id: 5,
+            phase: "response",
+            method: "GET",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/rest/user/whoami",
+            status_code: 200,
+            headers: [["Content-Type", "application/json"]],
+            body_b64: btoa("{}"),
+            body_text: "{}",
+            held_at_ms: 0,
+            request: {
+              headers: [["Authorization", "Bearer abc"]],
+              body_b64: "",
+              body_text: "",
+              was_held: true,
+            },
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('aria-label="Request answered by 5"');
+    expect(html).toContain("held by you");
+    expect(html).toContain("whoami");
+    expect(html).toContain('aria-label="Raw intercepted response 5"');
+  });
 
+  it("renders HTTP History with Purge Host and Purge All and no annotation panel", () => {
     const historyHtml = renderToStaticMarkup(<HistoryPane {...baseProps} />);
-    expect(historyHtml).toContain('aria-label="Color tag"');
-    expect(historyHtml).toContain("Save tag");
+    expect(historyHtml).not.toContain('aria-label="Exchange annotation"');
     expect(historyHtml).toContain('aria-label="Host to purge (e.g. 127.0.0.1:3000)"');
     expect(historyHtml).toContain("Purge Host");
     expect(historyHtml).toContain("Purge All");
@@ -537,6 +551,5 @@ describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / P
     const viHistoryHtml = renderToStaticMarkup(<HistoryPane {...baseProps} locale="vi" />);
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeHost"));
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeAll"));
-    expect(viHistoryHtml).toContain(tr("vi", "traffic.colorTag"));
   });
 });

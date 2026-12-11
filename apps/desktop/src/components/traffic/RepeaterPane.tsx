@@ -67,6 +67,8 @@ import { ContextMenu, type ContextMenuState } from "../ContextMenu";
 import { MessageMenuButton, useMessageActions } from "../MessageContextMenu";
 import {
   AddIcon,
+  AltArrowLeftIcon,
+  AltArrowRightIcon,
   CloseCircleIcon,
   CloseIcon,
   CopyIcon,
@@ -77,7 +79,7 @@ import {
 import { PentaSpinner } from "../PentaSpinner";
 import { ProSelect } from "../ProSelect";
 import { RuneBadge, RuneCallout } from "../RunePrimitives";
-import { SlidingSeg } from "../SlidingSeg";
+import { Button, Field, IconButton, Pressable, SegmentedControl, TextArea, TextInput } from "../ui";
 import { CurlImportDialog } from "./CurlImportDialog";
 import { HttpMessageView, type InspectorMode } from "./HttpMessageView";
 import {
@@ -90,10 +92,9 @@ import {
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
   methodClass,
-  type NoticeTone,
   runPaneLoad,
-  type TrafficNotice,
-  TrafficNoticeBanner,
+  type ShowNotice,
+  toast,
 } from "./trafficShared";
 
 interface RepeaterPaneProps {
@@ -201,7 +202,7 @@ function saveWorkspaceTabs(
   json: string,
   saved: { current: string | null },
   unsaved: { current: string | null },
-  setNotice: (notice: TrafficNotice) => void,
+  showNotice: ShowNotice,
 ) {
   saved.current = json;
   if (unsaved.current === json) {
@@ -209,7 +210,7 @@ function saveWorkspaceTabs(
   }
   invokeNative("save_repeater_tabs", { tabsJson: json }).catch((err: unknown) => {
     saved.current = null;
-    setNotice({ text: `Could not save the Repeater tabs: ${String(err)}`, tone: "warn" });
+    showNotice(`Could not save the Repeater tabs: ${String(err)}`, "warn");
   });
 }
 
@@ -237,11 +238,7 @@ export function RepeaterPane({
   const [macroName, setMacroName] = useState("Refresh JWT");
   const [macroUrl, setMacroUrl] = useState(`${defaultTargetUrl}/api/login`);
   const [macroExtract, setMacroExtract] = useState("token");
-  const [notice, setNotice] = useState<TrafficNotice | null>(null);
-
-  const showNotice = (text: string, tone: NoticeTone = "info") => {
-    setNotice({ text, tone });
-  };
+  const showNotice = toast;
 
   const [repTabs, setRepTabs] = useState<RepeaterTabItem[]>(() => [
     createRepeaterTab(1, defaultTargetUrl),
@@ -523,10 +520,10 @@ export function RepeaterPane({
       .catch((err: unknown) => {
         if (active) {
           // Saving now would overwrite the tabs that failed to load.
-          setNotice({
-            text: `Could not load this workspace's Repeater tabs; edits here are not saved: ${String(err)}`,
-            tone: "warn",
-          });
+          showNotice(
+            `Could not load this workspace's Repeater tabs; edits here are not saved: ${String(err)}`,
+            "warn",
+          );
           setLoadState("failed");
         }
       });
@@ -571,7 +568,7 @@ export function RepeaterPane({
     }
     unsavedTabsJsonRef.current = json;
     const timer = window.setTimeout(() => {
-      saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, setNotice);
+      saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, showNotice);
     }, SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [repTabs, activeRepTabId, loadState]);
@@ -581,7 +578,7 @@ export function RepeaterPane({
     () => () => {
       const json = unsavedTabsJsonRef.current;
       if (json !== null) {
-        saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, setNotice);
+        saveWorkspaceTabs(json, savedTabsJsonRef, unsavedTabsJsonRef, showNotice);
       }
     },
     [],
@@ -667,9 +664,9 @@ export function RepeaterPane({
         errs.push(`macros (${String(macrosRes.reason)})`);
       }
       if (errs.length > 0) {
-        setNotice({ text: `Failed to load session data: ${errs.join("; ")}`, tone: "warn" });
+        showNotice(`Failed to load session data: ${errs.join("; ")}`, "warn");
       }
-    }, setNotice);
+    }, showNotice);
   }, [repEditTab]);
   useDirectionalSlide(
     repBodyRef,
@@ -717,7 +714,6 @@ export function RepeaterPane({
       );
     inFlightSendRef.current = requestId;
     setRepAction("send");
-    setNotice(null);
     try {
       const res = await invokeNative<RepeaterSendResultItem>("repeater_send", {
         requestId,
@@ -781,7 +777,6 @@ export function RepeaterPane({
     const count = clampRaceCount(raceCount);
     setRaceCount(count);
     setRepAction("race");
-    setNotice(null);
     try {
       const report = await invokeNative<LastByteRaceReport>("repeater_race", {
         requests: Array.from({ length: count }, () => copy),
@@ -937,12 +932,10 @@ export function RepeaterPane({
               className={`pro-rep-tab ${tab.id === activeRepTabId ? "active" : ""}`}
             >
               {renamingTabId === tab.id ? (
-                <input
+                <TextInput
                   aria-label="Tab name"
-                  className="wb-input"
                   style={{ height: 20, width: 120, fontSize: "var(--text-xs)" }}
                   defaultValue={tab.name}
-                  // biome-ignore lint/a11y/noAutofocus: the input appears only after the user asks to rename
                   autoFocus
                   onFocus={(e) => e.currentTarget.select()}
                   onBlur={(e) => commitRename(tab.id, e.currentTarget.value)}
@@ -956,8 +949,7 @@ export function RepeaterPane({
                   }}
                 />
               ) : (
-                <button
-                  type="button"
+                <Pressable
                   style={{
                     border: "none",
                     background: "transparent",
@@ -998,39 +990,34 @@ export function RepeaterPane({
                 >
                   <span className={`mono ${methodClass(method)}`}>{method}</span>
                   <span>{tab.name}</span>
-                </button>
+                </Pressable>
               )}
               {repTabs.length > 1 && (
-                <button
-                  type="button"
-                  className="wb-term-icon-btn"
+                <IconButton
+                  icon={<CloseIcon size={10} />}
                   style={{ width: 16, height: 16, minWidth: 16 }}
                   aria-label={`Close ${tab.name}`}
                   onClick={() => handleCloseRepTab(tab.id)}
-                >
-                  <CloseIcon size={10} />
-                </button>
+                />
               )}
             </div>
           );
         })}
-        <button
-          type="button"
+        <Pressable
           className="pro-rep-tab"
           aria-label="New repeater request tab"
           onClick={() => handleAddRepTab()}
         >
           <AddIcon size={12} />
           <span>New</span>
-        </button>
-        <button
-          type="button"
+        </Pressable>
+        <Pressable
           className="pro-rep-tab"
           title="Paste a curl command (bash, cmd or Firefox) into a new tab"
           onClick={() => setCurlImportOpen(true)}
         >
           <span>From cURL…</span>
-        </button>
+        </Pressable>
       </div>
       <CurlImportDialog
         open={curlImportOpen}
@@ -1042,38 +1029,28 @@ export function RepeaterPane({
       />
       <ContextMenu menu={tabMenu} onClose={() => setTabMenu(null)} />
 
-      <div
-        className="wb-toolbar"
-        style={{
-          gap: "var(--space-xs)",
-          flexWrap: "wrap",
-          height: "auto",
-          minHeight: "var(--toolbar-h)",
-          padding: "6px var(--space-md)",
-          rowGap: 6,
-        }}
-      >
-        <label
-          className="pro-request-bar"
-          title="Connection origin for requests with a relative path"
-        >
-          <span className="pro-row-hint" style={{ paddingLeft: "var(--space-sm)" }}>
-            Target
-          </span>
-          <input
-            aria-label="Replay target URL"
-            className="pro-request-input"
-            value={repTarget}
-            onChange={(e) => updateActiveRep({ target: e.target.value })}
-            onKeyDown={sendOnShortcut}
-            spellCheck={false}
-          />
-        </label>
-
-        <div className="wb-toolbar-group" style={{ flexWrap: "wrap", rowGap: 6 }}>
-          <button
-            type="button"
-            className={`wb-btn wb-btn-primary wb-btn-fixed ${repAction === "send" ? "busy" : ""}`}
+      <div className="wb-toolbar rep-toolbar">
+        <div className="rep-toolbar-primary">
+          <div
+            className="pro-request-bar"
+            title="Connection origin for requests with a relative path"
+          >
+            <span className="pro-row-hint" style={{ paddingLeft: "var(--space-sm)" }}>
+              Target
+            </span>
+            <TextInput
+              bare
+              aria-label="Replay target URL"
+              className="pro-request-input"
+              value={repTarget}
+              onChange={(e) => updateActiveRep({ target: e.target.value })}
+              onKeyDown={sendOnShortcut}
+              spellCheck={false}
+            />
+          </div>
+          <Button
+            variant="primary"
+            className={`wb-btn-fixed ${repAction === "send" ? "busy" : ""}`}
             aria-busy={repAction === "send"}
             aria-disabled={repBusy}
             title="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
@@ -1085,29 +1062,26 @@ export function RepeaterPane({
               <PlayIcon size={13} />
             )}
             <span>{tr(locale, "action.send")}</span>
-          </button>
+          </Button>
           {repAction === "send" && (
-            <button
-              type="button"
-              className="wb-btn"
+            <Button
               title="Stop waiting for this request; hops already answered stay in History"
               onClick={handleCancelSend}
             >
               <CloseCircleIcon size={13} />
               <span>Cancel</span>
-            </button>
+            </Button>
           )}
+        </div>
+        <div className="rep-toolbar-secondary">
           <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              variant="ghost"
               aria-label="Previous send"
-              title="Previous send"
+              icon={<AltArrowLeftIcon size={14} />}
               disabled={!canStepHistory(repHistory, -1)}
               onClick={() => showHistoryEntry(repHistory.cursor - 1)}
-            >
-              ‹
-            </button>
+            />
             {repHistory.entries.length > 0 && (
               <ProSelect
                 ariaLabel="Send history"
@@ -1123,16 +1097,13 @@ export function RepeaterPane({
                 onChange={(v) => showHistoryEntry(Number(v))}
               />
             )}
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
+            <Button
+              variant="ghost"
               aria-label="Next send"
-              title="Next send"
+              icon={<AltArrowRightIcon size={14} />}
               disabled={!canStepHistory(repHistory, 1)}
               onClick={() => showHistoryEntry(repHistory.cursor + 1)}
-            >
-              ›
-            </button>
+            />
           </div>
           <ProSelect
             ariaLabel="Redirect handling"
@@ -1140,18 +1111,15 @@ export function RepeaterPane({
             options={REDIRECT_OPTIONS}
             onChange={(v) => updateActiveRep({ redirectMode: v })}
           />
-          <button
-            type="button"
-            className="wb-btn"
+          <Button
             aria-pressed={activeRep?.http2 ?? false}
             title={HTTP2_TITLE}
             onClick={() => updateActiveRep({ http2: !activeRep?.http2 })}
           >
             <span>HTTP/2</span>
-          </button>
-          <button
-            type="button"
-            className={`wb-btn ${activeRep?.autoContentLength ? "active" : ""}`}
+          </Button>
+          <Button
+            className={`${activeRep?.autoContentLength ? "active" : ""}`}
             aria-pressed={activeRep?.autoContentLength ?? false}
             title={AUTO_LENGTH_TITLE}
             onClick={() =>
@@ -1163,10 +1131,9 @@ export function RepeaterPane({
             }
           >
             <span>Auto Content-Length</span>
-          </button>
-          <button
-            type="button"
-            className={`wb-btn wb-btn-fixed ${repAction === "probe" ? "busy" : ""}`}
+          </Button>
+          <Button
+            className={`wb-btn-fixed ${repAction === "probe" ? "busy" : ""}`}
             aria-busy={repAction === "probe"}
             aria-disabled={repBusy}
             title="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
@@ -1178,11 +1145,10 @@ export function RepeaterPane({
               <Radar2Icon size={14} />
             )}
             <span>{tr(locale, "traffic.probe")}</span>
-          </button>
+          </Button>
           <div className="wb-toolbar-group">
-            <button
-              type="button"
-              className={`wb-btn wb-btn-fixed ${repAction === "race" ? "busy" : ""}`}
+            <Button
+              className={`wb-btn-fixed ${repAction === "race" ? "busy" : ""}`}
               aria-busy={repAction === "race"}
               aria-disabled={repBusy}
               title="Send N copies with last-byte sync: each request is held back by its final byte, then all are released together. Always HTTP/1.1, since the sync needs a separate HTTP/1.1 connection per request."
@@ -1194,12 +1160,12 @@ export function RepeaterPane({
                 <PlayIcon size={13} />
               )}
               <span>Race</span>
-            </button>
-            <input
+            </Button>
+            <TextInput
+              mono
               type="number"
               aria-label="Race request count"
               title={`Requests to race (${RACE_MIN}–${RACE_MAX})`}
-              className="wb-input mono"
               style={{ width: 56 }}
               min={RACE_MIN}
               max={RACE_MAX}
@@ -1208,9 +1174,8 @@ export function RepeaterPane({
               onBlur={() => setRaceCount(clampRaceCount(raceCount))}
             />
           </div>
-          <button
-            type="button"
-            className={`wb-btn ${repAction === "diff" ? "busy" : ""}`}
+          <Button
+            className={`${repAction === "diff" ? "busy" : ""}`}
             aria-busy={repAction === "diff"}
             aria-disabled={repBusy}
             title="Compare UserB vs UserA Vault credentials for authorization bypass"
@@ -1222,35 +1187,29 @@ export function RepeaterPane({
               <GitDiffIcon size={14} />
             )}
             <span>{tr(locale, "traffic.roleDiff")}</span>
-          </button>
+          </Button>
           <ProSelect
             ariaLabel="Repeater code language"
             value={repSnippetLang}
             options={CODE_SNIPPET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
             onChange={(v) => setRepSnippetLang(v as SnippetLang)}
           />
-          <button type="button" className="wb-btn" onClick={() => void handleCopyRepeaterCode()}>
+          <Button onClick={() => void handleCopyRepeaterCode()}>
             <CopyIcon size={13} />
             <span>{tr(locale, "traffic.copyAsCode")}</span>
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
+          </Button>
+          <Button
             onClick={() => run("decoder", repeaterResponseSelection ?? repeaterRequestSelection)}
           >
             <span>{tr(locale, "traffic.sendToDecoder")}</span>
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
+          </Button>
+          <Button
             onClick={() => run("comparer", repeaterResponseSelection ?? repeaterRequestSelection)}
           >
             <span>{tr(locale, "traffic.sendToComparer")}</span>
-          </button>
+          </Button>
         </div>
       </div>
-
-      <TrafficNoticeBanner notice={notice} onDismiss={() => setNotice(null)} />
 
       {roleDiffResult && (
         <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
@@ -1282,63 +1241,60 @@ export function RepeaterPane({
                 </RuneBadge>
               )}
             </div>
-            <SlidingSeg activeKey={repEditTab}>
-              <button
-                type="button"
-                className={`wb-seg-btn ${repEditTab === "raw" ? "active" : ""}`}
-                onClick={() => setRepEditTab("raw")}
-              >
-                Raw HTTP
-              </button>
-              <button
-                type="button"
-                className={`wb-seg-btn ${repEditTab === "session" ? "active" : ""}`}
-                onClick={() => setRepEditTab("session")}
-              >
-                Session &amp; Macros
-              </button>
-            </SlidingSeg>
+            <SegmentedControl
+              label="Request editor view"
+              value={repEditTab}
+              options={[
+                { value: "raw", label: "Raw HTTP" },
+                { value: "session", label: "Session & Macros" },
+              ]}
+              onChange={setRepEditTab}
+            />
           </div>
 
           <div ref={repEditBodyRef} className="wb-pane" style={{ flex: 1 }}>
             {repEditTab === "session" ? (
-              <div
-                className="wb-scroll"
-                style={{
-                  padding: "var(--space-md)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "var(--space-sm)",
-                }}
-              >
-                <strong style={{ fontSize: "var(--text-xs)" }}>
+              <div className="wb-scroll rep-session">
+                <strong className="rep-session-title">
                   Session Cookie Jar ({sessionCookies.length})
                 </strong>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 6 }}>
-                  <input
-                    aria-label="Cookie domain"
-                    className="wb-input mono"
-                    value={cookieDomain}
-                    onChange={(e) => setCookieDomain(e.target.value)}
-                    placeholder="127.0.0.1"
-                  />
-                  <input
-                    aria-label="Cookie name"
-                    className="wb-input mono"
-                    value={cookieName}
-                    onChange={(e) => setCookieName(e.target.value)}
-                    placeholder="session"
-                  />
-                  <input
-                    aria-label="Cookie value"
-                    className="wb-input mono"
-                    value={cookieVal}
-                    onChange={(e) => setCookieVal(e.target.value)}
-                    placeholder="cookie value"
-                  />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs"
+                <div className="rep-session-row">
+                  <div className="rep-session-fields">
+                    <Field label="Domain">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          mono
+                          value={cookieDomain}
+                          onChange={(e) => setCookieDomain(e.target.value)}
+                          placeholder="127.0.0.1"
+                        />
+                      )}
+                    </Field>
+                    <Field label="Name">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          mono
+                          value={cookieName}
+                          onChange={(e) => setCookieName(e.target.value)}
+                          placeholder="session"
+                        />
+                      )}
+                    </Field>
+                    <Field label="Value">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          mono
+                          value={cookieVal}
+                          onChange={(e) => setCookieVal(e.target.value)}
+                          placeholder="cookie value"
+                        />
+                      )}
+                    </Field>
+                  </div>
+                  <Button
                     onClick={async () => {
                       if (!cookieName.trim()) {
                         return;
@@ -1374,10 +1330,10 @@ export function RepeaterPane({
                   >
                     <AddIcon size={12} />
                     Add
-                  </button>
+                  </Button>
                 </div>
                 {sessionCookies.length > 0 && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  <div className="rep-session-cookies">
                     {sessionCookies.map((c) => (
                       <RuneBadge key={c.id} variant="subtle" mono>
                         {c.domain} {c.name}={c.value.slice(0, 14)}
@@ -1386,36 +1342,46 @@ export function RepeaterPane({
                   </div>
                 )}
 
-                <strong style={{ fontSize: "var(--text-xs)", marginTop: 4 }}>
+                <strong className="rep-session-title">
                   Auth Refresh Macros ({authMacros.length})
                 </strong>
-                <div
-                  style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr 100px auto", gap: 6 }}
-                >
-                  <input
-                    aria-label="Auth macro name"
-                    className="wb-input"
-                    value={macroName}
-                    onChange={(e) => setMacroName(e.target.value)}
-                    placeholder="Macro name"
-                  />
-                  <input
-                    aria-label="Auth macro login URL"
-                    className="wb-input mono"
-                    value={macroUrl}
-                    onChange={(e) => setMacroUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:3000/api/login"
-                  />
-                  <input
-                    aria-label="JSON key to extract"
-                    className="wb-input mono"
-                    value={macroExtract}
-                    onChange={(e) => setMacroExtract(e.target.value)}
-                    placeholder="token"
-                  />
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-primary"
+                <div className="rep-session-row">
+                  <div className="rep-session-fields">
+                    <Field label="Macro name">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          value={macroName}
+                          onChange={(e) => setMacroName(e.target.value)}
+                          placeholder="Macro name"
+                        />
+                      )}
+                    </Field>
+                    <Field label="Login URL" className="rep-session-wide">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          mono
+                          value={macroUrl}
+                          onChange={(e) => setMacroUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:3000/api/login"
+                        />
+                      )}
+                    </Field>
+                    <Field label="Token JSON key">
+                      {(control) => (
+                        <TextInput
+                          {...control}
+                          mono
+                          value={macroExtract}
+                          onChange={(e) => setMacroExtract(e.target.value)}
+                          placeholder="token"
+                        />
+                      )}
+                    </Field>
+                  </div>
+                  <Button
+                    variant="primary"
                     onClick={async () => {
                       const id = `macro-${Date.now()}`;
                       try {
@@ -1451,20 +1417,15 @@ export function RepeaterPane({
                     }}
                   >
                     Save
-                  </button>
+                  </Button>
                 </div>
                 {authMacros.map((m) => (
-                  <div
-                    key={m.id}
-                    className="wb-toolbar-group"
-                    style={{ justifyContent: "space-between" }}
-                  >
-                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                  <div key={m.id} className="rep-session-macro">
+                    <span className="mono">
                       {m.name} ({m.login_url})
                     </span>
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
+                    <Button
+                      size="sm"
                       onClick={async () => {
                         try {
                           const request = parseRawRequest(repRaw);
@@ -1492,7 +1453,7 @@ export function RepeaterPane({
                       }}
                     >
                       Run Macro
-                    </button>
+                    </Button>
                   </div>
                 ))}
               </div>
@@ -1507,10 +1468,9 @@ export function RepeaterPane({
                   minHeight: 0,
                 }}
               >
-                <textarea
+                <TextArea
                   ref={rawEditorRef}
                   aria-label="Raw HTTP request"
-                  className="wb-textarea"
                   style={{ flex: 1 }}
                   spellCheck={false}
                   value={repRaw}
@@ -1564,22 +1524,21 @@ export function RepeaterPane({
                 <MessageMenuButton selection={repeaterResponseSelection} />
               )}
             </div>
-            <SlidingSeg activeKey={shownResMode} style={{ flexShrink: 0 }}>
-              {resModes.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`wb-seg-btn ${shownResMode === m ? "active" : ""}`}
-                  onClick={() => setRepResMode(m)}
-                >
-                  {m === "diff"
+            <SegmentedControl
+              label="Response view"
+              style={{ flexShrink: 0 }}
+              value={shownResMode}
+              options={resModes.map((m) => ({
+                value: m,
+                label:
+                  m === "diff"
                     ? "Diff"
                     : m === "render"
                       ? "Render"
-                      : tr(locale, `traffic.mode.${m}`)}
-                </button>
-              ))}
-            </SlidingSeg>
+                      : tr(locale, `traffic.mode.${m}`),
+              }))}
+              onChange={setRepResMode}
+            />
           </div>
 
           {(hops.length > 1 || chainNote) && (
@@ -1590,15 +1549,15 @@ export function RepeaterPane({
               {hops.map((h, index) => (
                 <span key={h.trafficId} style={{ display: "inline-flex", gap: 4 }}>
                   {index > 0 && <span aria-hidden="true">→</span>}
-                  <button
-                    type="button"
-                    className={`wb-btn wb-btn-xs mono ${index === shownHopIndex ? "active" : ""}`}
+                  <Button
+                    size="sm"
+                    className={`mono ${index === shownHopIndex ? "active" : ""}`}
                     aria-pressed={index === shownHopIndex}
                     title={`${h.method} ${h.url}`}
                     onClick={() => updateActiveRep({ hopIndex: index })}
                   >
                     {h.statusCode} {hopPath(h.url)}
-                  </button>
+                  </Button>
                 </span>
               ))}
               {chainNote && (

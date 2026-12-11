@@ -1,5 +1,6 @@
 import type { BrowserCrawlReport } from "../../lib/scanTasks";
 import { useMessageActions } from "../MessageContextMenu";
+import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "../ui";
 
 const CELL_CLIP = {
   maxWidth: 360,
@@ -27,81 +28,81 @@ export function BrowserCrawlReportView({ report }: { report: BrowserCrawlReport 
         </span>
       )}
       <div className="wb-card-title">Pages ({report.pages.length})</div>
-      <table className="wb-table">
-        <thead>
-          <tr>
-            <th>URL</th>
-            <th>Title</th>
-            <th>Depth</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table>
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>URL</TableHeaderCell>
+            <TableHeaderCell>Title</TableHeaderCell>
+            <TableHeaderCell>Depth</TableHeaderCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {report.pages.map((page) => (
-            <tr key={page.url}>
-              <td className="mono" style={CELL_CLIP} title={page.url}>
+            <TableRow key={page.url}>
+              <TableCell className="mono" style={CELL_CLIP} title={page.url}>
                 {page.url}
-              </td>
-              <td style={CELL_CLIP} title={page.title}>
+              </TableCell>
+              <TableCell style={CELL_CLIP} title={page.title}>
                 {page.title}
-              </td>
-              <td className="mono">{page.depth}</td>
-            </tr>
+              </TableCell>
+              <TableCell className="mono">{page.depth}</TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
       <div className="wb-card-title">XHR/fetch calls ({report.scriptRequests.length})</div>
-      <table className="wb-table">
-        <thead>
-          <tr>
-            <th>Kind</th>
-            <th>Method</th>
-            <th>URL</th>
-            <th>Page</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table>
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>Kind</TableHeaderCell>
+            <TableHeaderCell>Method</TableHeaderCell>
+            <TableHeaderCell>URL</TableHeaderCell>
+            <TableHeaderCell>Page</TableHeaderCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {report.scriptRequests.map((request, index) => (
-            <tr
+            <TableRow
               // biome-ignore lint/suspicious/noArrayIndexKey: the report is append-only and may repeat a call
               key={index}
               tabIndex={0}
               title="Right-click to send this request to Repeater or another tool"
               {...bind({ ref: { kind: "raw", request }, side: "request" })}
             >
-              <td>{request.kind}</td>
-              <td className="mono">{request.method}</td>
-              <td className="mono" style={CELL_CLIP} title={request.url}>
+              <TableCell>{request.kind}</TableCell>
+              <TableCell className="mono">{request.method}</TableCell>
+              <TableCell className="mono" style={CELL_CLIP} title={request.url}>
                 {request.url}
-              </td>
-              <td className="mono" style={CELL_CLIP} title={request.pageUrl}>
+              </TableCell>
+              <TableCell className="mono" style={CELL_CLIP} title={request.pageUrl}>
                 {request.pageUrl}
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
       <div className="wb-card-title">Forms ({report.forms.length})</div>
-      <table className="wb-table">
-        <thead>
-          <tr>
-            <th>Method</th>
-            <th>Action</th>
-            <th>Fields</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table>
+        <TableHead>
+          <TableRow>
+            <TableHeaderCell>Method</TableHeaderCell>
+            <TableHeaderCell>Action</TableHeaderCell>
+            <TableHeaderCell>Fields</TableHeaderCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
           {report.forms.map((form, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: two forms can share method and action
-            <tr key={index}>
-              <td className="mono">{form.method}</td>
-              <td className="mono" style={CELL_CLIP} title={form.action}>
+            <TableRow key={index}>
+              <TableCell className="mono">{form.method}</TableCell>
+              <TableCell className="mono" style={CELL_CLIP} title={form.action}>
                 {form.action}
-              </td>
-              <td className="mono">{form.fields.join(", ")}</td>
-            </tr>
+              </TableCell>
+              <TableCell className="mono">{form.fields.join(", ")}</TableCell>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </div>
   );
 }

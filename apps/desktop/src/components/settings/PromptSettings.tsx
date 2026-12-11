@@ -14,6 +14,7 @@ import {
 } from "../../lib/terminal/prompt/settings";
 import { ProSelect } from "../ProSelect";
 import { RuneSwitch } from "../RunePrimitives";
+import { Button, TextInput } from "../ui";
 
 interface Props {
   appearance: AppearanceConfig;
@@ -227,40 +228,36 @@ export function PromptSettings({ appearance, onChange, locale }: Props) {
             >
               {title}
             </span>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            <Button
+              variant="ghost"
               aria-label={`${t.up}: ${title}`}
               disabled={index === 0}
               onClick={() => move(side, id, index, -1)}
             >
               ↑
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            </Button>
+            <Button
+              variant="ghost"
               aria-label={`${t.down}: ${title}`}
               disabled={index === sides[side].length - 1}
               onClick={() => move(side, id, index, 1)}
             >
               ↓
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            </Button>
+            <Button
+              variant="ghost"
               aria-label={`${t.other}: ${title}`}
               onClick={() => toOther(side, id, index)}
             >
               {side === "left" ? "→" : "←"}
-            </button>
-            <button
-              type="button"
-              className="wb-btn wb-btn-ghost"
+            </Button>
+            <Button
+              variant="ghost"
               aria-label={`${t.remove}: ${title}`}
               onClick={() => remove(side, index)}
             >
               ×
-            </button>
+            </Button>
           </div>
         );
       })}
@@ -316,14 +313,13 @@ export function PromptSettings({ appearance, onChange, locale }: Props) {
           {column("right")}
         </div>
         {(prompt.left !== null || prompt.right !== null) && (
-          <button
-            type="button"
-            className="wb-btn wb-btn-ghost"
+          <Button
+            variant="ghost"
             style={{ alignSelf: "flex-start" }}
             onClick={() => set({ left: null, right: null })}
           >
             {t.reset.replace("{label}", presetLabel)}
-          </button>
+          </Button>
         )}
       </div>
       <Row label={t.blank} hint={t.blankHint}>
@@ -341,8 +337,8 @@ export function PromptSettings({ appearance, onChange, locale }: Props) {
         />
       </Row>
       <Row label={t.char} hint={t.charHint}>
-        <input
-          className="wb-input mono"
+        <TextInput
+          mono
           style={{ width: 64 }}
           aria-label={t.char}
           placeholder={PROMPT_PRESETS[prompt.style].char}

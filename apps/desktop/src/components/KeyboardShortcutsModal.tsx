@@ -8,6 +8,7 @@ import {
 } from "../lib/keymap";
 import { PANE_CATALOG } from "../lib/splitTree";
 import { CloseIcon, InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
+import { Button, IconButton, TextInput } from "./ui";
 
 export type ShortcutCategory = "workbench" | "views" | "messages" | "editors";
 
@@ -48,6 +49,13 @@ const PANE_SHORTCUTS: readonly KeyboardShortcutItem[] = [
     chords: [["Cmd/Ctrl", "R"]],
     label: "Send to Repeater",
     description: "Send the selected request from History, Intercept or a viewer to Repeater.",
+  },
+  {
+    id: "messages-send-intruder",
+    category: "messages",
+    chords: [["Cmd/Ctrl", "I"]],
+    label: "Send to Intruder",
+    description: "Send the selected request from History, Intercept or a viewer to Intruder.",
   },
   {
     id: "messages-actions-menu",
@@ -368,14 +376,11 @@ export function KeyboardShortcutsModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
             aria-label="Close keyboard shortcuts"
             onClick={onClose}
-          >
-            <CloseIcon size={14} aria-hidden="true" />
-          </button>
+            icon={<CloseIcon size={14} aria-hidden="true" />}
+          />
         </div>
 
         <div
@@ -388,11 +393,10 @@ export function KeyboardShortcutsModal({
               aria-hidden="true"
               style={{ color: "var(--ink-muted)", flexShrink: 0 }}
             />
-            <input
+            <TextInput
               ref={searchInputRef}
               type="search"
               aria-label="Filter keyboard shortcuts"
-              className="wb-input"
               style={{ flex: 1 }}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -421,9 +425,6 @@ export function KeyboardShortcutsModal({
             aria-label="Shortcut categories"
             className="wb-toolbar-group"
             style={{
-              border: 0,
-              margin: 0,
-              padding: 0,
               flexWrap: "wrap",
               gap: "var(--space-xs)",
             }}
@@ -431,15 +432,15 @@ export function KeyboardShortcutsModal({
             {categoryButtons.map((cat) => {
               const pressed = selectedCategory === cat.id;
               return (
-                <button
+                <Button
                   key={cat.id}
-                  type="button"
                   aria-pressed={pressed}
-                  className={`wb-btn wb-btn-xs ${pressed ? "wb-btn-primary" : "wb-btn-ghost"}`}
+                  size="sm"
+                  variant={pressed ? "primary" : "ghost"}
                   onClick={() => setSelectedCategory(cat.id)}
                 >
                   {cat.label}
-                </button>
+                </Button>
               );
             })}
           </fieldset>
@@ -476,16 +477,16 @@ export function KeyboardShortcutsModal({
                     : "No keyboard shortcuts are available in this category."}
                 </span>
                 {hasActiveFilter && (
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     onClick={() => {
                       setQuery("");
                       setSelectedCategory("all");
                     }}
                   >
                     Reset filters
-                  </button>
+                  </Button>
                 )}
               </div>
             ) : (
@@ -596,9 +597,9 @@ export function KeyboardShortcutsModal({
             <kbd className="rune-keycap">Esc</kbd>
             <span>to dismiss</span>
           </span>
-          <button type="button" className="wb-btn wb-btn-ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose}>
             Done
-          </button>
+          </Button>
         </div>
       </div>
     </div>

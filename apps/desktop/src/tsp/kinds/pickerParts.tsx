@@ -4,6 +4,7 @@
  */
 
 import { type CSSProperties, type MouseEvent, type ReactNode, useEffect, useState } from "react";
+import { Pressable } from "../../components/ui";
 import { TSP_TONES } from "../protocol";
 import { useBlob } from "../view/context";
 import { cx, num, str } from "../view/node";
@@ -363,8 +364,7 @@ export function PickerRow(props: RowProps): ReactNode {
   const detail = item.detail !== undefined && plainText(item.detail) !== "";
   const node = str(item.node);
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       onClick={props.onClick}
       className={cx(
@@ -447,7 +447,7 @@ export function PickerRow(props: RowProps): ReactNode {
           {props.current ? <IconGlyph name="check" /> : null}
         </span>
       ) : null}
-    </button>
+    </Pressable>
   );
 }
 

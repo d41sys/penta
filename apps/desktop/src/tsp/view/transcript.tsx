@@ -43,6 +43,7 @@ import { cx, type KindView, type KindViewProps, NodeView, num, str } from "./nod
 import { nodeText, plainText, Spans } from "./spans";
 import { TrayView } from "./tray";
 import "../styles/omp.css";
+import { Pressable } from "../../components/ui";
 
 /** A node's part in a chat transcript (`chatPart`), as Tern's chat behaviours read it. */
 export type ChatPart =
@@ -614,8 +615,7 @@ function StepLine({ step, now }: { step: WorkStep; now: boolean }): ReactNode {
   };
   return (
     <div className={cx("sf-work-step", open && "sf-work-open")}>
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className={cx("sf-deco sf-chat-btn sf-work-line", step.status && `st-${step.status}`)}
         aria-expanded={open}
@@ -636,7 +636,7 @@ function StepLine({ step, now }: { step: WorkStep; now: boolean }): ReactNode {
         <span className="sf-work-chev">
           <AltArrowRightIcon size={12} />
         </span>
-      </button>
+      </Pressable>
       {open && !step.inner ? (
         <div className="sf-work-body">
           {step.blocks.map((id) => (
@@ -677,8 +677,7 @@ function WorkRunView({ run }: { run: WorkRun }): ReactNode {
             ))}
           </div>
         ) : null}
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className={cx("sf-deco sf-chat-btn sf-work-head", failed && "failed")}
           aria-expanded={all}
@@ -708,7 +707,7 @@ function WorkRunView({ run }: { run: WorkRun }): ReactNode {
               <span>+{hidden.length}</span>
             </span>
           ) : null}
-        </button>
+        </Pressable>
         <div className="sf-work-lines">
           {shown.map((step, index) => (
             <StepLine
@@ -799,8 +798,7 @@ function thoughtText(node: TspNodeRecord, doc: TspDocument): string {
 function CopyThought({ text }: { text: () => string }): ReactNode {
   const [copied, setCopied] = useState(false);
   return (
-    <button
-      type="button"
+    <Pressable
       tabIndex={-1}
       className="sf-thought-copy"
       title="Copy thought"
@@ -815,7 +813,7 @@ function CopyThought({ text }: { text: () => string }): ReactNode {
       }}
     >
       {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-    </button>
+    </Pressable>
   );
 }
 
@@ -903,8 +901,7 @@ function ThoughtView({ node, root }: KindViewProps): ReactNode {
       {member ? null : (
         <div className="sf-section-head">
           {interactive ? (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               className="sf-chat-btn sf-thought-toggle"
               aria-expanded={!collapsed}
@@ -918,7 +915,7 @@ function ThoughtView({ node, root }: KindViewProps): ReactNode {
                 <AltArrowDownIcon size={12} />
               </span>
               {label}
-            </button>
+            </Pressable>
           ) : (
             <span className="sf-thought-toggle">
               <span className="sf-thought-mark" aria-hidden="true">

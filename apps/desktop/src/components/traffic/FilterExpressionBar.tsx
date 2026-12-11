@@ -5,7 +5,9 @@ import {
   type SavedFilterExpression,
   saveExpression,
 } from "../../lib/historyFilter";
+import { CloseIcon } from "../PentaIcons";
 import { ProSelect } from "../ProSelect";
+import { Button, Chip, TextInput } from "../ui";
 
 const FIELDS =
   "method host path url status code length mime title ext tool duration params tls color note tag tags bookmarked has_note id; req. / resp. prefixes (req.host, resp.code), req.header resp.header req.headers resp.headers req.body resp.body req resp";
@@ -50,9 +52,9 @@ function FilterLanguageHelp({ onClose }: { onClose: () => void }) {
     >
       <div style={{ display: "flex", justifyContent: "space-between" }}>
         <strong>HTTPQL</strong>
-        <button type="button" className="wb-btn wb-btn-xs wb-btn-ghost" onClick={onClose}>
+        <Button size="sm" variant="ghost" onClick={onClose}>
           ✕
-        </button>
+        </Button>
       </div>
       {row("Fields", FIELDS)}
       {row("Operators", OPERATORS)}
@@ -128,21 +130,28 @@ export function FilterExpressionBar({
       className="wb-toolbar-group"
       style={{ width: "100%", flexWrap: "wrap", gap: "var(--space-xs)", rowGap: 4 }}
     >
-      <div style={{ position: "relative", display: "flex", flex: 1, minWidth: 260, gap: 4 }}>
-        <button
-          type="button"
-          className={`pro-chip ${showHelp ? "active" : ""}`}
-          aria-pressed={showHelp}
+      <div
+        style={{
+          position: "relative",
+          display: "flex",
+          alignItems: "center",
+          flex: 1,
+          minWidth: 260,
+          gap: 4,
+        }}
+      >
+        <Chip
+          pressed={showHelp}
           aria-label="HTTPQL help"
           title="HTTPQL help"
           onClick={() => setShowHelp((v) => !v)}
         >
           HTTPQL
-        </button>
-        <input
+        </Chip>
+        <TextInput
+          mono
           aria-label="HTTPQL filter"
           aria-invalid={error !== null}
-          className="wb-input mono"
           style={{
             flex: 1,
             ...(error ? { borderColor: "var(--danger)" } : {}),
@@ -163,14 +172,12 @@ export function FilterExpressionBar({
           }}
         />
         {(draft || value) && (
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs"
+          <Button
+            variant="ghost"
+            icon={<CloseIcon size={14} />}
             aria-label="Clear filter expression"
             onClick={() => apply("")}
-          >
-            ✕
-          </button>
+          />
         )}
         {showHelp && <FilterLanguageHelp onClose={() => setShowHelp(false)} />}
       </div>
@@ -189,30 +196,19 @@ export function FilterExpressionBar({
           }
         }}
       />
-      <input
+      <TextInput
         aria-label="Saved filter name"
-        className="wb-input"
         style={{ width: 130 }}
         value={savedName}
         onChange={(e) => setSavedName(e.target.value)}
         placeholder="Filter name"
       />
-      <button
-        type="button"
-        className="wb-btn wb-btn-xs"
-        disabled={!savedName.trim() || !draft.trim()}
-        onClick={handleSave}
-      >
+      <Button disabled={!savedName.trim() || !draft.trim()} onClick={handleSave}>
         Save
-      </button>
-      <button
-        type="button"
-        className="wb-btn wb-btn-xs"
-        disabled={!saved.some((s) => s.name === savedName.trim())}
-        onClick={handleDelete}
-      >
+      </Button>
+      <Button disabled={!saved.some((s) => s.name === savedName.trim())} onClick={handleDelete}>
         Delete
-      </button>
+      </Button>
       {error && (
         <span
           role="alert"

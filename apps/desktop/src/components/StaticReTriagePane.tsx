@@ -12,6 +12,19 @@ import {
   ShieldWarningIcon,
 } from "./PentaIcons";
 import { RuneBadge } from "./RunePrimitives";
+import {
+  Button,
+  Chip,
+  Pressable,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextInput,
+} from "./ui";
 
 type BinaryFormat = "ELF" | "PE" | "Mach-O" | "Wasm" | "DEX" | "APK" | "JS";
 
@@ -488,9 +501,9 @@ export function StaticReTriagePane({
             >
               {report.sha256}
             </code>
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs wb-btn-ghost"
+            <Button
+              variant="ghost"
+              size="sm"
               aria-label={t(locale, "staticRe.copySha256")}
               onClick={() => void handleCopy("sha256", report.sha256)}
             >
@@ -503,7 +516,7 @@ export function StaticReTriagePane({
                   <CopyIcon size={12} aria-hidden="true" /> {t(locale, "action.copy")}
                 </>
               )}
-            </button>
+            </Button>
           </span>
           <RuneBadge variant="info" mono>
             <LockKeyholeIcon size={11} aria-hidden="true" /> {t(locale, "staticRe.offlineBadge")}
@@ -689,13 +702,12 @@ export function StaticReTriagePane({
       <div className="wb-toolbar" style={{ borderBottom: "1px solid var(--border-subtle)" }}>
         <div role="tablist" aria-label={t(locale, "staticRe.title")} className="wb-seg">
           {tabs.map((tab) => (
-            <button
+            <Pressable
               key={tab.id}
               ref={(el) => {
                 tabRefs.current[tab.id] = el;
               }}
               id={`static-re-tab-${tab.id}`}
-              type="button"
               role="tab"
               aria-selected={activeTab === tab.id}
               aria-controls={`static-re-panel-${tab.id}`}
@@ -713,7 +725,7 @@ export function StaticReTriagePane({
             >
               {tab.label}
               {typeof tab.count === "number" ? ` (${tab.count})` : ""}
-            </button>
+            </Pressable>
           ))}
         </div>
       </div>
@@ -729,7 +741,7 @@ export function StaticReTriagePane({
         {activeTab === "sections" && (
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
             <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-              <label
+              <div
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -738,41 +750,30 @@ export function StaticReTriagePane({
                 }}
               >
                 <MagnifierIcon size={13} aria-hidden="true" />
-                <input
+                <TextInput
                   type="search"
-                  className="wb-input"
                   aria-label={t(locale, "staticRe.sections.filterPlaceholder")}
                   placeholder={t(locale, "staticRe.sections.filterPlaceholder")}
                   value={sectionQuery}
                   onChange={(e) => setSectionQuery(e.target.value)}
                   style={{ width: "100%" }}
                 />
-              </label>
+              </div>
 
-              <select
-                className="wb-select"
-                aria-label={t(locale, "staticRe.sections.sortBy")}
+              <Select<SectionSortKey>
+                label={t(locale, "staticRe.sections.sortBy")}
                 value={sectionSort}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === "entropy" || val === "size" || val === "name") {
-                    setSectionSort(val);
-                  }
-                }}
-              >
-                <option value="entropy">{t(locale, "staticRe.sections.sortEntropy")}</option>
-                <option value="size">{t(locale, "staticRe.sections.sortSize")}</option>
-                <option value="name">{t(locale, "staticRe.sections.sortName")}</option>
-              </select>
+                options={[
+                  { value: "entropy", label: t(locale, "staticRe.sections.sortEntropy") },
+                  { value: "size", label: t(locale, "staticRe.sections.sortSize") },
+                  { value: "name", label: t(locale, "staticRe.sections.sortName") },
+                ]}
+                onChange={setSectionSort}
+              />
 
-              <button
-                type="button"
-                aria-pressed={onlyFlaggedSections}
-                className={`pro-chip ${onlyFlaggedSections ? "active" : ""}`}
-                onClick={() => setOnlyFlaggedSections((v) => !v)}
-              >
+              <Chip pressed={onlyFlaggedSections} onClick={() => setOnlyFlaggedSections((v) => !v)}>
                 {t(locale, "staticRe.sections.onlyFlagged")}
-              </button>
+              </Chip>
             </div>
 
             {visibleSections.length === 0 ? (
@@ -780,24 +781,24 @@ export function StaticReTriagePane({
                 <span>{t(locale, "staticRe.sections.empty")}</span>
               </div>
             ) : (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>{t(locale, "staticRe.sections.colName")}</th>
-                    <th>{t(locale, "staticRe.sections.colPerms")}</th>
-                    <th>{t(locale, "staticRe.sections.colSize")}</th>
-                    <th>{t(locale, "staticRe.sections.colEntropy")}</th>
-                    <th>{t(locale, "staticRe.sections.colFlags")}</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>{t(locale, "staticRe.sections.colName")}</TableHeaderCell>
+                    <TableHeaderCell>{t(locale, "staticRe.sections.colPerms")}</TableHeaderCell>
+                    <TableHeaderCell>{t(locale, "staticRe.sections.colSize")}</TableHeaderCell>
+                    <TableHeaderCell>{t(locale, "staticRe.sections.colEntropy")}</TableHeaderCell>
+                    <TableHeaderCell>{t(locale, "staticRe.sections.colFlags")}</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {visibleSections.map((sec) => {
                     const rwx = isRwxSection(sec);
                     const highEnt = isHighEntropySection(sec);
                     const entropyVal = Number(sec.entropy.toFixed(2));
                     return (
-                      <tr key={`${sec.name}-${sec.virtualAddress ?? sec.sizeBytes}`}>
-                        <td className="mono" style={{ fontWeight: 500 }}>
+                      <TableRow key={`${sec.name}-${sec.virtualAddress ?? sec.sizeBytes}`}>
+                        <TableCell className="mono" style={{ fontWeight: 500 }}>
                           {sec.name}
                           {sec.virtualAddress && (
                             <span
@@ -810,10 +811,10 @@ export function StaticReTriagePane({
                               {sec.virtualAddress}
                             </span>
                           )}
-                        </td>
-                        <td className="mono">{sec.permissions}</td>
-                        <td className="mono">{formatByteSize(sec.sizeBytes)}</td>
-                        <td style={{ minWidth: 140 }}>
+                        </TableCell>
+                        <TableCell className="mono">{sec.permissions}</TableCell>
+                        <TableCell className="mono">{formatByteSize(sec.sizeBytes)}</TableCell>
+                        <TableCell style={{ minWidth: 140 }}>
                           <div
                             style={{
                               display: "flex",
@@ -837,8 +838,8 @@ export function StaticReTriagePane({
                               {sec.entropy.toFixed(2)} / 8.00
                             </meter>
                           </div>
-                        </td>
-                        <td>
+                        </TableCell>
+                        <TableCell>
                           <div
                             style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2xs)" }}
                           >
@@ -853,12 +854,12 @@ export function StaticReTriagePane({
                               </RuneBadge>
                             )}
                           </div>
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     );
                   })}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
 
             <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2xs)" }}>
@@ -879,7 +880,7 @@ export function StaticReTriagePane({
         {activeTab === "strings" && (
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
             <div className="wb-toolbar-group" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-              <label
+              <div
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -888,25 +889,19 @@ export function StaticReTriagePane({
                 }}
               >
                 <MagnifierIcon size={13} aria-hidden="true" />
-                <input
+                <TextInput
                   type="search"
-                  className="wb-input"
                   aria-label={t(locale, "staticRe.strings.searchPlaceholder")}
                   placeholder={t(locale, "staticRe.strings.searchPlaceholder")}
                   value={stringQuery}
                   onChange={(e) => setStringQuery(e.target.value)}
                   style={{ width: "100%" }}
                 />
-              </label>
+              </div>
 
-              <button
-                type="button"
-                aria-pressed={hideChaff}
-                className={`pro-chip ${hideChaff ? "active" : ""}`}
-                onClick={() => setHideChaff((v) => !v)}
-              >
+              <Chip pressed={hideChaff} onClick={() => setHideChaff((v) => !v)}>
                 {t(locale, "staticRe.strings.hideChaff")}
-              </button>
+              </Chip>
 
               <RuneBadge variant="subtle" mono>
                 {t(locale, "staticRe.strings.showing")}: {visibleStrings.length} /{" "}
@@ -1005,9 +1000,9 @@ export function StaticReTriagePane({
               </strong>
               {report.yaraXRule && (
                 <div className="wb-toolbar-group">
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     aria-label={t(locale, "staticRe.yara.copyRule")}
                     onClick={() => void handleCopy("yara", report.yaraXRule ?? "")}
                   >
@@ -1021,7 +1016,7 @@ export function StaticReTriagePane({
                         {t(locale, "staticRe.yara.copyRule")}
                       </>
                     )}
-                  </button>
+                  </Button>
                   <span role="status" aria-live="polite" style={{ fontSize: "var(--text-2xs)" }}>
                     {copiedTarget === "yara" ? t(locale, "staticRe.copied") : ""}
                   </span>
@@ -1060,21 +1055,21 @@ export function StaticReTriagePane({
               <span>{t(locale, "staticRe.cves.empty")}</span>
             </div>
           ) : (
-            <table className="wb-table">
-              <thead>
-                <tr>
-                  <th>{t(locale, "staticRe.cves.colCve")}</th>
-                  <th>{t(locale, "staticRe.cves.colEcosystem")}</th>
-                  <th>{t(locale, "staticRe.cves.colPackage")}</th>
-                  <th>{t(locale, "staticRe.cves.colInstalled")}</th>
-                  <th>{t(locale, "staticRe.cves.colFixed")}</th>
-                  <th>{t(locale, "staticRe.cves.colVerdict")}</th>
-                </tr>
-              </thead>
-              <tbody>
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colCve")}</TableHeaderCell>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colEcosystem")}</TableHeaderCell>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colPackage")}</TableHeaderCell>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colInstalled")}</TableHeaderCell>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colFixed")}</TableHeaderCell>
+                  <TableHeaderCell>{t(locale, "staticRe.cves.colVerdict")}</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {report.cvePatchRows.map((row) => (
-                  <tr key={`${row.cveId}-${row.ecosystem}-${row.packageName}`}>
-                    <td className="mono" style={{ fontWeight: 600 }}>
+                  <TableRow key={`${row.cveId}-${row.ecosystem}-${row.packageName}`}>
+                    <TableCell className="mono" style={{ fontWeight: 600 }}>
                       {row.cveId}
                       {row.evidence && (
                         <div
@@ -1087,22 +1082,22 @@ export function StaticReTriagePane({
                           {row.evidence}
                         </div>
                       )}
-                    </td>
-                    <td>{row.ecosystem}</td>
-                    <td className="mono">{row.packageName}</td>
-                    <td className="mono">{row.installedVersion}</td>
-                    <td className="mono">{row.fixedVersion ?? "—"}</td>
-                    <td>
+                    </TableCell>
+                    <TableCell>{row.ecosystem}</TableCell>
+                    <TableCell className="mono">{row.packageName}</TableCell>
+                    <TableCell className="mono">{row.installedVersion}</TableCell>
+                    <TableCell className="mono">{row.fixedVersion ?? "—"}</TableCell>
+                    <TableCell>
                       <span data-cve-verdict={row.verdict}>
                         <RuneBadge variant={getVerdictBadgeVariant(row.verdict)} mono>
                           {t(locale, `staticRe.cves.verdict.${row.verdict}`, row.verdict)}
                         </RuneBadge>
                       </span>
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           ))}
 
         {activeTab === "llm_packet" &&
@@ -1202,9 +1197,9 @@ export function StaticReTriagePane({
                   <span style={{ fontSize: "var(--text-2xs)", color: "var(--ink-secondary)" }}>
                     {t(locale, "staticRe.llm.cacheKey")}
                   </span>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     aria-label={t(locale, "staticRe.llm.copyCacheKey")}
                     onClick={() =>
                       void handleCopy("blake3", report.llmPacketDryRun?.blake3CacheKey ?? "")
@@ -1219,7 +1214,7 @@ export function StaticReTriagePane({
                         <CopyIcon size={12} aria-hidden="true" /> {t(locale, "action.copy")}
                       </>
                     )}
-                  </button>
+                  </Button>
                 </div>
                 <code
                   className="mono"

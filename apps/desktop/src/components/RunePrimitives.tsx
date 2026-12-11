@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { CloseIcon, InfoCircleIcon, ShieldWarningIcon, VerifiedCheckIcon } from "./PentaIcons";
+import { IconButton, Pressable } from "./ui/Pressable";
 
 /**
  * Rune Keybind (`crates/rune-kit/src/containers/keybind.rs`):
@@ -76,8 +77,7 @@ export function RuneSwitch({
   onToggle: () => void;
 }) {
   return (
-    <button
-      type="button"
+    <Pressable
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
@@ -85,7 +85,7 @@ export function RuneSwitch({
       onClick={onToggle}
     >
       <span className="pro-switch-thumb" />
-    </button>
+    </Pressable>
   );
 }
 
@@ -124,14 +124,11 @@ export function RuneCallout({
             {!title && description && <span className="rune-callout-desc">{description}</span>}
           </div>
           {onDismiss && (
-            <button
-              type="button"
-              className="wb-term-icon-btn"
+            <IconButton
               aria-label="Dismiss notice"
               onClick={onDismiss}
-            >
-              <CloseIcon size={13} />
-            </button>
+              icon={<CloseIcon size={13} />}
+            />
           )}
         </div>
         {title && description && <div className="rune-callout-desc">{description}</div>}
@@ -163,14 +160,11 @@ export function RuneToast({
     >
       <Icon size={16} className="tern-toast-icon" aria-hidden="true" />
       <span className="tern-toast-text">{text}</span>
-      <button
-        type="button"
-        className="wb-term-icon-btn"
+      <IconButton
         aria-label="Close notification"
         onClick={onClose}
-      >
-        <CloseIcon size={13} />
-      </button>
+        icon={<CloseIcon size={13} />}
+      />
     </div>
   );
 }

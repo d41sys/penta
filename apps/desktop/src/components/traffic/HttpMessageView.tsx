@@ -4,6 +4,7 @@ import { tr } from "../../lib/i18n";
 import type { MessageSelection } from "../../lib/messageActions";
 import { CodeViewer, parseRawHttp } from "../CodeViewer";
 import { useMessageActions } from "../MessageContextMenu";
+import { Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "../ui";
 
 export type InspectorMode = "pretty" | "headers" | "raw" | "hex";
 
@@ -184,37 +185,37 @@ function HttpMessageContent({
     });
     return (
       <div className="wb-scroll">
-        <table className="wb-table">
-          <thead>
-            <tr>
-              <th style={{ width: "36%" }}>Header</th>
-              <th>Value</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell style={{ width: "36%" }}>Header</TableHeaderCell>
+              <TableHeaderCell>Value</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {parsed.startLine && (
-              <tr>
-                <td className="mono syn-kw">Start line</td>
-                <td className="mono">{parsed.startLine}</td>
-              </tr>
+              <TableRow>
+                <TableCell className="mono syn-kw">Start line</TableCell>
+                <TableCell className="mono">{parsed.startLine}</TableCell>
+              </TableRow>
             )}
             {keyedHeaders.map((h) => (
-              <tr key={h.key}>
-                <td className="mono syn-key">{h.name}</td>
-                <td className="mono" style={{ wordBreak: "break-all" }}>
+              <TableRow key={h.key}>
+                <TableCell className="mono syn-key">{h.name}</TableCell>
+                <TableCell className="mono" style={{ wordBreak: "break-all" }}>
                   {h.value}
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ))}
             {parsed.headers.length === 0 && (
-              <tr>
-                <td colSpan={2} style={{ color: "var(--ink-muted)" }}>
+              <TableRow>
+                <TableCell colSpan={2} style={{ color: "var(--ink-muted)" }}>
                   No headers parsed.
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             )}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
     );
   }

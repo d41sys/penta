@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { invokeNative } from "../lib/ipc";
 import { openWorkspace } from "../lib/workspace";
+import { Button, TextInput } from "./ui";
 
 interface Props {
   mode: "create" | "open";
@@ -66,28 +67,29 @@ export function WorkspacePathDialog({ mode, onClose }: Props) {
         </div>
         <div className="rune-dialog-body">
           {creating && (
-            <label className="pro-row-meta">
+            <div className="pro-row-meta">
               <span className="pro-row-label">Workspace name</span>
-              <input
-                className="wb-input"
+              <TextInput
+                aria-label="Workspace name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 readOnly={pending}
                 required
               />
-            </label>
+            </div>
           )}
-          <label className="pro-row-meta">
+          <div className="pro-row-meta">
             <span className="pro-row-label">Directory path</span>
-            <input
-              className="wb-input mono"
+            <TextInput
+              mono
+              aria-label="Directory path"
               value={createdPath ?? dir}
               onChange={(e) => setDir(e.target.value)}
               readOnly={pending || createdPath !== null}
               placeholder="/path/to/workspace"
               required
             />
-          </label>
+          </div>
           <p className="pro-row-hint">
             {creating
               ? "Enter an absolute path to a new or empty directory. "
@@ -97,21 +99,16 @@ export function WorkspacePathDialog({ mode, onClose }: Props) {
           {error && <p role="alert">{error}</p>}
         </div>
         <div className="rune-dialog-footer">
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={pending}
-            onClick={() => dialogRef.current?.close()}
-          >
+          <Button disabled={pending} onClick={() => dialogRef.current?.close()}>
             Cancel
-          </button>
-          <button
+          </Button>
+          <Button
             type="submit"
-            className="wb-btn wb-btn-primary"
+            variant="primary"
             disabled={pending || !dir.trim() || (creating && !name.trim())}
           >
             {pending ? "Opening…" : creating ? "Create and open" : "Open workspace"}
-          </button>
+          </Button>
         </div>
       </form>
     </dialog>

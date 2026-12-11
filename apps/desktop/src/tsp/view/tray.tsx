@@ -15,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { Pressable } from "../../components/ui";
 import type { TspDocument, TspNodeRecord } from "../document";
 import type { TspMenuEntry } from "../protocol";
 import { type SurfaceContextValue, useNode, useSurface } from "./context";
@@ -206,8 +207,7 @@ function TrayCard({
         <NodeView key={child} id={child} />
       ))}
       {killArmed ? (
-        <button
-          type="button"
+        <Pressable
           tabIndex={-1}
           className="sf-chat-btn sf-tray-kill"
           onMouseDown={(event) => event.preventDefault()}
@@ -217,7 +217,7 @@ function TrayCard({
           }}
         >
           Kill? Press again
-        </button>
+        </Pressable>
       ) : null}
     </div>
   );
@@ -255,8 +255,7 @@ function TrayLane({
           </span>
         ))}
       </div>
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className="sf-tray-tape"
         title="Work Tape"
@@ -267,7 +266,7 @@ function TrayLane({
         }}
       >
         Tape
-      </button>
+      </Pressable>
     </div>
   );
 }
@@ -371,8 +370,7 @@ export function TrayView({ node, root }: KindViewProps): ReactNode {
         <>
           <div className="sf-tray-cards" role="listbox" aria-label="Agents and jobs">
             {viewing ? (
-              <button
-                type="button"
+              <Pressable
                 tabIndex={-1}
                 className="sf-chat-btn sf-tray-main"
                 title="Back to the main session"
@@ -385,7 +383,7 @@ export function TrayView({ node, root }: KindViewProps): ReactNode {
                 }}
               >
                 MAIN
-              </button>
+              </Pressable>
             ) : null}
             {cards.map((card) => {
               const ref = str(card.p.ref) ?? card.id;
@@ -410,8 +408,7 @@ export function TrayView({ node, root }: KindViewProps): ReactNode {
       ) : (
         <div className="sf-deco sf-tray-dots">
           {cards.map((card) => (
-            <button
-              type="button"
+            <Pressable
               tabIndex={-1}
               key={card.id}
               className={cx("sf-chat-btn sf-tray-dot", `st-${statusOf(card)}`)}
@@ -424,12 +421,11 @@ export function TrayView({ node, root }: KindViewProps): ReactNode {
               }}
             >
               {SHAPES[statusOf(card)]}
-            </button>
+            </Pressable>
           ))}
         </div>
       )}
-      <button
-        type="button"
+      <Pressable
         tabIndex={-1}
         className="sf-tray-chip"
         title="Agents"
@@ -444,7 +440,7 @@ export function TrayView({ node, root }: KindViewProps): ReactNode {
           {agents} {agents === 1 ? "agent" : "agents"}
           {running > 0 ? ` · ${running} running` : ""}
         </span>
-      </button>
+      </Pressable>
     </div>
   );
 }

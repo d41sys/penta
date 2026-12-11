@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invokeNative, isTauriRuntime, listenNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import { buildRawRequest, parseHttpUrl, parseRawRequest, type RawRequest } from "../lib/rawHttp";
 import type { EntropyReportItem, SequencerCaptureEvent, TokenLocationSpec } from "../lib/types";
 import {
@@ -11,6 +12,19 @@ import {
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  FilePicker,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 interface Props {
   seed?: RawRequest | null;
@@ -83,9 +97,6 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
   const [samples, setSamples] = useState("");
   const [report, setReport] = useState<EntropyReportItem | null>(null);
   const [tab, setTab] = useState<ReportTab>("summary");
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
   const [analyzeWhenDone, setAnalyzeWhenDone] = useState(false);
 
   useEffect(() => {
@@ -125,10 +136,9 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
   }, []);
 
   const analyze = async (text = samples) => {
-    setError(null);
     const list = parseSamples(text);
     if (list.length < 2) {
-      setError("Add at least 2 tokens, one per line.");
+      notify("Add at least 2 tokens, one per line.", "error");
       return;
     }
     try {
@@ -136,12 +146,12 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
         samples: list,
       });
       if (!res) {
-        setNotice("Token analysis runs in the Penta desktop app; this preview cannot run it.");
+        notify("Token analysis runs in the Penta desktop app; this preview cannot run it.");
         return;
       }
       setReport(res);
     } catch (err) {
-      setError(`Analysis failed: ${String(err)}`);
+      notify(`Analysis failed: ${String(err)}`, "error");
     }
   };
 
@@ -154,25 +164,24 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
   }, [analyzeWhenDone]);
 
   const startCapture = async () => {
-    setError(null);
-    setNotice(null);
     if (!isTauriRuntime()) {
-      setNotice("Live capture sends requests from the Penta desktop app; this preview cannot.");
+      notify("Live capture sends requests from the Penta desktop app; this preview cannot.");
       return;
     }
     let request: RawRequest;
     try {
       request = buildCaptureRequest(requestText, target);
     } catch (err) {
-      setError(String(err instanceof Error ? err.message : err));
+      notify(String(err instanceof Error ? err.message : err), "error");
       return;
     }
     const value = locationValue.trim();
     if (!value) {
-      setError(
+      notify(
         locationKind === "body_regex"
           ? "Enter a regex with one capture group around the token."
           : `Enter the ${locationKind === "cookie" ? "cookie" : "header"} name that carries the token.`,
+        "error",
       );
       return;
     }
@@ -193,7 +202,7 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
       setProgress(null);
       setReport(null);
     } catch (err) {
-      setError(String(err));
+      notify(String(err), "error");
     }
   };
 
@@ -204,13 +213,12 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
   };
 
   const loadFile = async (file: File) => {
-    setError(null);
     try {
       setSamples(await file.text());
       setReport(null);
-      setNotice(`Loaded ${file.name}.`);
+      notify(`Loaded ${file.name}.`);
     } catch (err) {
-      setError(`Could not read ${file.name}: ${String(err)}`);
+      notify(`Could not read ${file.name}: ${String(err)}`, "error");
     }
   };
 
@@ -221,43 +229,36 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={source}>
-          <button
-            type="button"
+          <Pressable
             className={`wb-seg-btn ${source === "live" ? "active" : ""}`}
             onClick={() => setSource("live")}
           >
             Live capture
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${source === "manual" ? "active" : ""}`}
             onClick={() => setSource("manual")}
           >
             Manual load
-          </button>
+          </Pressable>
         </SlidingSeg>
         <div className="wb-toolbar-group">
           {source === "live" &&
             (running ? (
-              <button type="button" className="wb-btn" onClick={stopCapture}>
+              <Button onClick={stopCapture}>
                 <CloseCircleIcon size={13} />
                 Stop capture
-              </button>
+              </Button>
             ) : (
-              <button type="button" className="wb-btn" onClick={() => void startCapture()}>
+              <Button onClick={() => void startCapture()}>
                 <PlayIcon size={13} />
                 Start capture
-              </button>
+              </Button>
             ))}
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary"
-            disabled={running}
-            onClick={() => void analyze()}
-          >
+          <Button variant="primary" disabled={running} onClick={() => void analyze()}>
             <PlayIcon size={13} />
             Analyze tokens
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -270,13 +271,6 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
           gap: "var(--space-sm)",
         }}
       >
-        {error && (
-          <RuneCallout tone="danger" description={error} onDismiss={() => setError(null)} />
-        )}
-        {notice && (
-          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
-        )}
-
         {source === "live" && (
           <div className="pro-card" style={{ padding: "var(--space-sm)", display: "grid", gap: 8 }}>
             {!requestText && (
@@ -285,16 +279,16 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
                 one below.
               </span>
             )}
-            <input
+            <TextInput
               aria-label="Capture target origin"
-              className="wb-input mono"
+              mono
               placeholder="https://app.example.test"
               value={target}
               onChange={(e) => setTarget(e.target.value)}
             />
-            <textarea
+            <TextArea
               aria-label="Request to replay"
-              className="wb-textarea mono"
+              className="mono"
               rows={6}
               placeholder={"GET /login HTTP/1.1\nHost: app.example.test"}
               value={requestText}
@@ -307,9 +301,9 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
                 options={LOCATION_OPTIONS}
                 onChange={(v) => setLocationKind(v as LocationKind)}
               />
-              <input
+              <TextInput
                 aria-label="Token location name or regex"
-                className="wb-input mono"
+                mono
                 style={{ minWidth: 220 }}
                 placeholder={
                   locationKind === "cookie"
@@ -321,11 +315,11 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
                 value={locationValue}
                 onChange={(e) => setLocationValue(e.target.value)}
               />
-              <label className="wb-toolbar-group" style={{ fontSize: "var(--text-xs)" }}>
+              <div className="wb-toolbar-group" style={{ fontSize: "var(--text-xs)" }}>
                 Requests
-                <input
+                <TextInput
                   aria-label="Requests to send"
-                  className="wb-input mono"
+                  mono
                   type="number"
                   min={1}
                   max={MAX_CAPTURE_REQUESTS}
@@ -337,12 +331,12 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
                     )
                   }
                 />
-              </label>
-              <label className="wb-toolbar-group" style={{ fontSize: "var(--text-xs)" }}>
+              </div>
+              <div className="wb-toolbar-group" style={{ fontSize: "var(--text-xs)" }}>
                 Delay ms
-                <input
+                <TextInput
                   aria-label="Delay between requests in milliseconds"
-                  className="wb-input mono"
+                  mono
                   type="number"
                   min={0}
                   max={10000}
@@ -352,7 +346,7 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
                     setDelayMs(Math.min(10000, Math.max(0, Number(e.target.value) || 0)))
                   }
                 />
-              </label>
+              </div>
             </div>
             <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
               Every request goes through the workspace scope and pacing rules and is recorded in
@@ -396,29 +390,19 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
               Token samples, one per line · {sampleCount}
             </span>
             <div className="wb-toolbar-group">
-              <input
-                ref={fileRef}
-                type="file"
+              <FilePicker
+                size="sm"
                 accept=".txt,.csv,.log,text/plain"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void loadFile(file);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
                 disabled={running}
-                onClick={() => fileRef.current?.click()}
+                icon={<DownloadMinimalisticIcon size={12} />}
+                onFiles={([file]) => {
+                  if (file) void loadFile(file);
+                }}
               >
-                <DownloadMinimalisticIcon size={12} />
                 Load file
-              </button>
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
+              </FilePicker>
+              <Button
+                size="sm"
                 disabled={running || !samples}
                 onClick={() => {
                   setSamples("");
@@ -427,12 +411,12 @@ export function SequencerPane({ seed, onConsumeSeed }: Props) {
               >
                 <TrashBinMinimalisticIcon size={12} />
                 Clear
-              </button>
+              </Button>
             </div>
           </div>
-          <textarea
+          <TextArea
             aria-label="Sequencer token samples"
-            className="wb-textarea mono"
+            className="mono"
             rows={8}
             readOnly={running}
             placeholder="Paste session IDs, CSRF or reset tokens here, or load a text file."
@@ -500,14 +484,13 @@ function ReportView({
       </div>
       <SlidingSeg activeKey={tab}>
         {tabs.map(([key, label]) => (
-          <button
+          <Pressable
             key={key}
-            type="button"
             className={`wb-seg-btn ${tab === key ? "active" : ""}`}
             onClick={() => onTab(key)}
           >
             {label}
-          </button>
+          </Pressable>
         ))}
       </SlidingSeg>
 
@@ -521,21 +504,21 @@ function ReportView({
         ))}
 
       {tab === "fips" && (
-        <table className="wb-table" aria-label="FIPS 140-2 test results">
-          <thead>
-            <tr>
-              <th>Test</th>
-              <th>Result</th>
-              <th>Statistic</th>
-              <th>Accepted</th>
-              <th>Detail</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table aria-label="FIPS 140-2 test results">
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Test</TableHeaderCell>
+              <TableHeaderCell>Result</TableHeaderCell>
+              <TableHeaderCell>Statistic</TableHeaderCell>
+              <TableHeaderCell>Accepted</TableHeaderCell>
+              <TableHeaderCell>Detail</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {report.fips.map((t) => (
-              <tr key={t.test}>
-                <td>{FIPS_LABELS[t.test]}</td>
-                <td>
+              <TableRow key={t.test}>
+                <TableCell>{FIPS_LABELS[t.test]}</TableCell>
+                <TableCell>
                   <RuneBadge
                     variant={t.status === "pass" ? "ok" : t.status === "fail" ? "danger" : "subtle"}
                   >
@@ -545,41 +528,43 @@ function ReportView({
                         ? "fail"
                         : "not enough data"}
                   </RuneBadge>
-                </td>
-                <td className="mono">{t.status === "insufficient_data" ? "" : t.statistic}</td>
-                <td className="mono">{t.bounds}</td>
-                <td>{t.detail}</td>
-              </tr>
+                </TableCell>
+                <TableCell className="mono">
+                  {t.status === "insufficient_data" ? "" : t.statistic}
+                </TableCell>
+                <TableCell className="mono">{t.bounds}</TableCell>
+                <TableCell>{t.detail}</TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       )}
 
       {tab === "chars" && (
-        <table className="wb-table" aria-label="Character position analysis">
-          <thead>
-            <tr>
-              <th>Pos</th>
-              <th>Distinct</th>
-              <th>Entropy (bits)</th>
-              <th>Possible</th>
-              <th>Most common</th>
-              <th style={{ width: "30%" }}>Randomness</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table aria-label="Character position analysis">
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Pos</TableHeaderCell>
+              <TableHeaderCell>Distinct</TableHeaderCell>
+              <TableHeaderCell>Entropy (bits)</TableHeaderCell>
+              <TableHeaderCell>Possible</TableHeaderCell>
+              <TableHeaderCell>Most common</TableHeaderCell>
+              <TableHeaderCell style={{ width: "30%" }}>Randomness</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {report.char_positions.map((p) => {
               const ratio = p.max_bits > 0 ? p.entropy_bits / p.max_bits : 0;
               return (
-                <tr key={p.position}>
-                  <td className="mono">{p.position}</td>
-                  <td className="mono">{p.distinct}</td>
-                  <td className="mono">{p.entropy_bits}</td>
-                  <td className="mono">{p.max_bits}</td>
-                  <td className="mono">
+                <TableRow key={p.position}>
+                  <TableCell className="mono">{p.position}</TableCell>
+                  <TableCell className="mono">{p.distinct}</TableCell>
+                  <TableCell className="mono">{p.entropy_bits}</TableCell>
+                  <TableCell className="mono">{p.max_bits}</TableCell>
+                  <TableCell className="mono">
                     {JSON.stringify(p.top_char)} {Math.round(p.top_ratio * 100)}%
-                  </td>
-                  <td>
+                  </TableCell>
+                  <TableCell>
                     <meter
                       aria-label={`Position ${p.position} randomness`}
                       min={0}
@@ -590,44 +575,46 @@ function ReportView({
                       value={ratio}
                       style={{ width: "100%" }}
                     />
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               );
             })}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       )}
 
       {tab === "bits" && (
-        <table className="wb-table" aria-label="Bit position analysis">
-          <thead>
-            <tr>
-              <th>Bit</th>
-              <th>Char pos</th>
-              <th>Ones</th>
-              <th>Expected</th>
-              <th>Entropy</th>
-              <th>Samples</th>
-              <th>Bias</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table aria-label="Bit position analysis">
+          <TableHead>
+            <TableRow>
+              <TableHeaderCell>Bit</TableHeaderCell>
+              <TableHeaderCell>Char pos</TableHeaderCell>
+              <TableHeaderCell>Ones</TableHeaderCell>
+              <TableHeaderCell>Expected</TableHeaderCell>
+              <TableHeaderCell>Entropy</TableHeaderCell>
+              <TableHeaderCell>Samples</TableHeaderCell>
+              <TableHeaderCell>Bias</TableHeaderCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
             {report.bit_positions.map((b) => (
-              <tr
+              <TableRow
                 key={b.bit}
                 style={{ background: b.biased ? "var(--danger-tint)" : "transparent" }}
               >
-                <td className="mono">{b.bit}</td>
-                <td className="mono">{b.char_position}</td>
-                <td className="mono">{b.ones_ratio}</td>
-                <td className="mono">{b.expected_ratio}</td>
-                <td className="mono">{b.entropy_bits}</td>
-                <td className="mono">{b.observations}</td>
-                <td>{b.biased ? <RuneBadge variant="danger">biased</RuneBadge> : "—"}</td>
-              </tr>
+                <TableCell className="mono">{b.bit}</TableCell>
+                <TableCell className="mono">{b.char_position}</TableCell>
+                <TableCell className="mono">{b.ones_ratio}</TableCell>
+                <TableCell className="mono">{b.expected_ratio}</TableCell>
+                <TableCell className="mono">{b.entropy_bits}</TableCell>
+                <TableCell className="mono">{b.observations}</TableCell>
+                <TableCell>
+                  {b.biased ? <RuneBadge variant="danger">biased</RuneBadge> : "—"}
+                </TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       )}
     </>
   );
