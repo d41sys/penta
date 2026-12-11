@@ -1402,7 +1402,6 @@ body > .penta-ask {
   top: 0;
   left: 0;
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
   pointer-events: none;
   z-index: 0;
   transform-origin: top left;
@@ -1484,9 +1483,7 @@ body > .penta-ask {
   font-variant-numeric: tabular-nums;
   text-align: left;
   cursor: pointer;
-  transition:
-    background-color var(--dur-micro) var(--ease-out),
-    box-shadow var(--dur-micro) var(--ease-out);
+  transition: background-color var(--dur-micro) var(--ease-out);
 }
 
 .wb-http-row:hover {
@@ -1495,7 +1492,6 @@ body > .penta-ask {
 
 .wb-http-row.selected {
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .tern-table-wrap .wb-table {
@@ -1522,7 +1518,6 @@ body > .penta-ask {
 
 .tern-table-wrap .wb-http-row.selected {
   background: transparent;
-  box-shadow: none;
 }
 
 .m-get {
