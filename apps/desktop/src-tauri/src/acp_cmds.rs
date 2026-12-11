@@ -3,8 +3,9 @@
 //! by the scope policy and the saved approval rules, and otherwise waits for the operator.
 //!
 //! The agent runs its own tools: Penta sees only the calls it asks permission for. Its HTTP(S)
-//! goes through Penta's proxy when the proxy runs (see [`AcpLaunch::proxy_url`]); with the proxy
-//! off, the agent's network traffic is neither recorded nor scope-enforced, and the panel says so.
+//! goes through Penta's proxy when the proxy runs (see [`AcpLaunch::proxy_url`]); in-scope
+//! requests are recorded there, out-of-scope ones pass through unrecorded and unblocked. With the
+//! proxy off nothing is recorded, and the panel says so.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

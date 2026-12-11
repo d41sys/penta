@@ -1642,9 +1642,20 @@ fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePoli
     }
 }
 
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+/// Persists the operator's scope. The host of a running Practice Lab (`lab_host`) is a guest of
+/// this session only: its port is free for any local service after a restart, so it is not saved.
+fn save_desktop_scope(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    lab_host: Option<&str>,
+) -> Result<(), String> {
     let saved = StoredScope {
-        allow: scope.allow_hosts().to_vec(),
+        allow: scope
+            .allow_hosts()
+            .iter()
+            .filter(|host| Some(host.as_str()) != lab_host)
+            .cloned()
+            .collect(),
         deny: scope.deny_hosts().to_vec(),
         allow_loopback_lab: scope.allow_loopback_lab(),
         rules: scope.rules().to_vec(),
@@ -2021,7 +2032,13 @@ async fn update_scope_config(
         if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
             proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
         }
-        save_desktop_scope(&state.store, &scope_guard)?;
+        let lab_host = state
+            .active_lab
+            .lock()
+            .await
+            .as_ref()
+            .map(|lab| lab.addr.to_string());
+        save_desktop_scope(&state.store, &scope_guard, lab_host.as_deref())?;
     }
     state.bus.publish(
         Actor::Operator,
@@ -7132,6 +7149,19 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_running_labs_host_is_not_saved_with_the_scope() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let scope = ScopePolicy::new(
+            vec!["target.example".to_string(), "127.0.0.1:4010".to_string()],
+            vec![],
+            true,
+        );
+        super::save_desktop_scope(&store, &scope, Some("127.0.0.1:4010")).expect("save scope");
+        let reloaded = super::load_desktop_scope(std::path::Path::new("/nonexistent"), &store);
+        assert_eq!(reloaded.allow_hosts(), ["target.example".to_string()]);
     }
 
     #[test]

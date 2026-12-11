@@ -213,7 +213,9 @@ fn collect_option_values(options: Option<&Value>, out: &mut Vec<AcpModel>) {
 
 /// The shell command a tool call runs, if it is one: `rawInput.command` (a string or argv), else
 /// the title of an `execute` call (some agents put the command line only there), so an execute
-/// call never escapes the shell policy by leaving `rawInput.command` out.
+/// call never escapes the shell policy by leaving `rawInput.command` out. An argv is quoted back
+/// into one command line, so `["bash", "-c", "rm -rf ~"]` meets the policy as the command the
+/// shell will run, not as `bash -c rm` with stray arguments.
 #[must_use]
 pub fn tool_call_command(tool_call: &Value) -> Option<String> {
     match tool_call
@@ -221,13 +223,9 @@ pub fn tool_call_command(tool_call: &Value) -> Option<String> {
         .and_then(|input| input.get("command"))
     {
         Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Array(parts)) => Some(
-            parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+        Some(Value::Array(parts)) => {
+            Some(shell_words::join(parts.iter().filter_map(Value::as_str)))
+        }
         _ if tool_call.get("kind").and_then(Value::as_str) == Some("execute") => tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -239,16 +237,28 @@ pub fn tool_call_command(tool_call: &Value) -> Option<String> {
 }
 
 /// Gate an ACP tool call through `penta-policy`: its shell command, the URL it fetches and the
-/// risk its kind implies (reads are passive, edits and commands active).
+/// risk its kind implies (reads are passive, edits and commands active). A fetch whose target
+/// cannot be read as an http(s) URL is never decided on risk alone: the operator is asked.
 #[must_use]
 pub fn evaluate_acp_tool_call(policy: &ScopePolicy, tool_call: &Value) -> PolicyDecision {
     let command = tool_call_command(tool_call);
+    let kind = tool_call.get("kind").and_then(Value::as_str);
     let url = tool_call
         .get("rawInput")
         .and_then(|i| i.get("url"))
         .and_then(Value::as_str)
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let risk = match tool_call.get("kind").and_then(Value::as_str) {
+        .map(str::trim)
+        .filter(|u| {
+            let scheme = u.split_once("://").map(|(scheme, _)| scheme);
+            scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        });
+    if kind == Some("fetch") && url.is_none() && command.is_none() {
+        return PolicyDecision::RequireApproval {
+            reason: "fetch without a readable http(s) URL".to_string(),
+        };
+    }
+    let risk = match kind {
         Some("read" | "search" | "think" | "fetch") => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
@@ -917,6 +927,36 @@ done
         ));
         let read = json!({ "kind": "read", "title": "rm -rf /", "rawInput": {} });
         assert_eq!(tool_call_command(&read), None);
+    }
+
+    #[test]
+    fn an_argv_command_meets_the_shell_policy_as_the_line_the_shell_runs() {
+        let open = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let argv =
+            json!({ "kind": "execute", "rawInput": { "command": ["bash", "-lc", "rm -rf /"] } });
+        assert_eq!(
+            tool_call_command(&argv).as_deref(),
+            Some("bash -lc 'rm -rf /'")
+        );
+        assert!(matches!(
+            evaluate_acp_tool_call(&open, &argv),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn a_fetch_is_checked_against_scope_whatever_the_case_of_its_scheme() {
+        let scoped = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let outside = json!({ "kind": "fetch", "rawInput": { "url": " HTTPS://prod.example/ " } });
+        assert_ne!(
+            evaluate_acp_tool_call(&scoped, &outside),
+            PolicyDecision::Allow
+        );
+        let no_url = json!({ "kind": "fetch", "title": "fetch prod.example", "rawInput": {} });
+        assert!(matches!(
+            evaluate_acp_tool_call(&scoped, &no_url),
+            PolicyDecision::RequireApproval { .. }
+        ));
     }
 
     #[test]

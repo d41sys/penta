@@ -533,13 +533,16 @@ export function TrafficGrid({
 
   const focusGrid = () => innerRef.current?.focus({ preventScroll: true });
 
-  /** Close the note/tags editor, saving its text unless `save` is false or nothing changed. */
-  const closeAnnotationEdit = (save: boolean) => {
+  /**
+   * Close the note/tags editor, saving its text unless `save` is false or nothing changed.
+   * `refocus` returns focus to the grid; a blur leaves it where the operator put it.
+   */
+  const closeAnnotationEdit = (save: boolean, refocus: boolean) => {
     const edit = annotationEditRef.current;
     if (!edit) return;
     annotationEditRef.current = null;
     setAnnotationEdit(null);
-    focusGrid();
+    if (refocus) focusGrid();
     if (!save) return;
     const row = rows.find((r) => r.record.id === edit.id);
     if (edit.field === "note") {
@@ -768,15 +771,15 @@ export function TrafficGrid({
                   onChange={(event) =>
                     setAnnotationEdit({ ...annotationEdit, text: event.target.value })
                   }
-                  onBlur={() => closeAnnotationEdit(true)}
+                  onBlur={() => closeAnnotationEdit(true, false)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
                       event.preventDefault();
-                      closeAnnotationEdit(true);
+                      closeAnnotationEdit(true, true);
                     } else if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
-                      closeAnnotationEdit(false);
+                      closeAnnotationEdit(false, true);
                     }
                   }}
                 />

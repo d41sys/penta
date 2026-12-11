@@ -442,23 +442,29 @@ pub(crate) struct LlmConfigPayload {
     api_key: String,
 }
 
+/// Off the main thread: a first launch seeds the settings by starting a login shell.
 #[tauri::command]
-pub(crate) fn get_default_llm_config(
+pub(crate) async fn get_default_llm_config(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<Option<LlmConfigPayload>, String> {
-    let settings = load_settings(&state)?;
-    let Some(provider) = settings.default_llm() else {
-        return Ok(None);
-    };
-    let api_key = load_secrets(&state)?
-        .remove(&provider_key_slot(&provider.id))
-        .unwrap_or_default();
-    Ok(Some(LlmConfigPayload {
-        provider: provider.kind,
-        base_url: provider.base_url.clone(),
-        model: provider.model.clone(),
-        api_key,
-    }))
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_settings(&state)?;
+        let Some(provider) = settings.default_llm() else {
+            return Ok(None);
+        };
+        let api_key = load_secrets(&state)?
+            .remove(&provider_key_slot(&provider.id))
+            .unwrap_or_default();
+        Ok(Some(LlmConfigPayload {
+            provider: provider.kind,
+            base_url: provider.base_url.clone(),
+            model: provider.model.clone(),
+            api_key,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The pool the agents call: `primary` (named after the saved provider it matches, so its

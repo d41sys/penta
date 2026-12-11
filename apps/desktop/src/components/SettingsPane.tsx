@@ -943,6 +943,7 @@ export function SettingsPane({
             <TextInput
               mono
               id="penta-scope-allow"
+              aria-label="Allowed hosts"
               value={allowText}
               onChange={(e) => setAllowText(e.target.value)}
               placeholder="127.0.0.1:3000, *.target.local"
@@ -959,6 +960,7 @@ export function SettingsPane({
             <TextInput
               mono
               id="penta-scope-deny"
+              aria-label="Denied hosts"
               value={denyText}
               onChange={(e) => setDenyText(e.target.value)}
               placeholder="prod.example.com, billing.target.local"

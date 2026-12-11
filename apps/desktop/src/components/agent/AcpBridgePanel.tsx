@@ -228,7 +228,7 @@ export function AcpBridgePanel({
       setStatus("ready");
       if (!started.proxy_url) {
         pushNotice(
-          "Penta's proxy is off: this agent's own web traffic is not recorded or scope-checked. Start the proxy, then start the agent again.",
+          "Penta's proxy is off: this agent's own web traffic is not recorded. Start the proxy, then start the agent again.",
           "info",
         );
       }
@@ -434,7 +434,7 @@ export function AcpBridgePanel({
                 <p className="codex-hero-sub">
                   {agents.length === 0
                     ? "No ACP agent is set up. Add omp, Claude Code, Codex, Copilot or Gemini in Settings › Agent & AI."
-                    : "Runs your local ACP agent in this folder. Tool calls it asks permission for are checked against scope and your approval rules; its web traffic goes through Penta's proxy when the proxy runs."}
+                    : "Runs your local ACP agent in this folder. Tool calls it asks permission for are checked against scope and your approval rules; its web traffic goes through Penta's proxy when the proxy runs, where in-scope requests are recorded; the proxy does not block its out-of-scope requests."}
                 </p>
               </div>
               {composer}

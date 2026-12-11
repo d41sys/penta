@@ -170,9 +170,11 @@ export function AgentAiSettings() {
 
   const addProvider = () =>
     edit("providers", (prev) => {
+      // Saved ids stay taken until the save that removes them: a reused id would inherit the
+      // removed provider's stored key.
       const id = uniqueId(
         "provider",
-        prev.providers.map((p) => p.id),
+        [...prev.providers, ...(view?.settings.providers ?? [])].map((p) => p.id),
       );
       return {
         ...prev,
@@ -198,7 +200,9 @@ export function AgentAiSettings() {
       default_acp_agent: prev.default_acp_agent || agent.id,
     }));
 
-  const takenAgentIds = draft.acp_agents.map((a) => a.id);
+  const takenAgentIds = [...draft.acp_agents, ...(view?.settings.acp_agents ?? [])].map(
+    (a) => a.id,
+  );
   const configuredCommands = new Set(draft.acp_agents.map((a) => a.command));
   const suggestions = (view?.detected ?? []).filter(
     (d) =>

@@ -408,8 +408,9 @@ fn pump(app: AppHandle, state: Arc<DesktopState>, task_id: u64) {
     tauri::async_runtime::spawn(run_prompt(app, state, task_id, started.0, started.1));
 }
 
-/// Saved approval rules decide first (Deny rejects, Ask always prompts, Allow runs unprompted);
-/// calls no rule matches follow the task's approval mode.
+/// Saved approval rules can only tighten: Deny rejects and Ask always prompts. An Allow rule does
+/// not skip the task's approval mode, because the arguments it would match are written by the
+/// model and a page on the target can steer them.
 fn approver(app: AppHandle, task_id: u64) -> penta_agent::ToolApprover {
     Arc::new(move |call: ToolCall| {
         let app = app.clone();
@@ -437,9 +438,8 @@ fn approver(app: AppHandle, task_id: u64) -> penta_agent::ToolApprover {
                             )),
                         };
                     }
-                    Some(penta_policy::PolicyDecision::Allow) => false,
                     Some(penta_policy::PolicyDecision::RequireApproval { .. }) => true,
-                    None => {
+                    Some(penta_policy::PolicyDecision::Allow) | None => {
                         (match task.approval_mode {
                             ApprovalMode::Auto => false,
                             ApprovalMode::AskAll => true,

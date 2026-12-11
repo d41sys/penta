@@ -145,7 +145,13 @@ pub(crate) async fn set_scope_rules(
         if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
             proxy.update_scope(proxy_scope(&state.store, &scope_guard));
         }
-        save_desktop_scope(&state.store, &scope_guard)?;
+        let lab_host = state
+            .active_lab
+            .lock()
+            .await
+            .as_ref()
+            .map(|lab| lab.addr.to_string());
+        save_desktop_scope(&state.store, &scope_guard, lab_host.as_deref())?;
         scope_guard
             .rules()
             .iter()
