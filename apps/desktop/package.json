@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
-    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@solar-icons/react": "^2.8.0",
     "@tanstack/react-virtual": "^3.13.6",
     "@tauri-apps/api": "^2.5.0",
