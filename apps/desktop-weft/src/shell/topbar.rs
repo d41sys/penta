@@ -249,7 +249,7 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
 fn add_menu(cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut rows = col().w(POPOVER_W).child(
+    let mut rows = col().w(POPOVER_W).max_h(440.0).scroll_y().child(
         row()
             .w_full()
             .h(tk.control_h)
@@ -291,7 +291,7 @@ fn add_menu(cx: &Cx) -> El<App> {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(ui::key_hint(cx, [pane.shortcut()]));
+            .children(pane.shortcut().map(|s| ui::key_hint(cx, [s])));
         let split = |axis: Axis, glyph: Icon| {
             ui::chrome_button(
                 &format!("shell-add:{}-{id}", axis.label()),
