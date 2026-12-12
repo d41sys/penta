@@ -1,0 +1,179 @@
+generic #shell @0,0,1512,949
+ generic #shell-topbar @0,0,1512,40
+  generic #shell-left @12,0,1003.8,40
+   generic @12,20,60,0
+   generic @80,6,104.05,28
+    button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
+     image @88,12,16,16 deco
+     text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @192.05,12,1,16
+   generic #shell-tab-scroll @201.05,0,224.73,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,224.73,28 lb="Workspace tabs"
+     tab #shell-tab-1 @201.05,6,123.71,28 lb="HTTP History" tab
+      text @213.05,12,75.71,16 t="HTTP History" tip="HTTP History"
+      button #shell-tab-1-close @292.76,10,20,20 lb="Close tab HTTP History" tab
+       image @295.76,13,14,14 deco
+     tab #shell-tab-2 @326.76,6,99.02,28 lb="Repeater" tab
+      text @338.76,12,51.02,16 t="Repeater" tip="Repeater"
+      button #shell-tab-2-close @393.78,10,20,20 lb="Close tab Repeater" tab
+       image @396.78,13,14,14 deco
+   generic @433.78,6,28,28
+    button #shell-add @433.78,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @439.78,12,16,16 deco
+   generic @469.78,0,546.02,40
+  toolbar #shell-tools @1023.8,0,476.2,40
+   generic @1023.8,6,28,28
+    button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
+     image @1029.8,12,16,16 deco
+   generic @1055.8,6,28,28
+    button #shell-split-down @1055.8,6,28,28 lb="Split down" tab tip="Split down"
+     image @1061.8,12,16,16 deco
+   button #shell-search @1087.8,6,28,28 lb="Open command palette" tab tip="Command palette (⌘K)"
+    image @1093.8,12,16,16 deco
+   generic @1119.8,12,1,16
+   button #shell-proxy @1124.8,6,82.77,28 lb="Proxy off. Start it" tab tip="Start the proxy"
+    image @1130.8,12,16,16 deco
+    text @1150.8,12,50.77,16 t="Proxy off"
+   button #shell-browser @1211.57,6,111.26,28 lb="Open browser" tab tip="Open a browser that goes through the proxy and trusts its certificate"
+    image @1217.57,12,16,16 deco
+    text @1237.57,12,79.26,16 t="Open browser"
+   generic @1326.83,6,109.17,28
+    button #shell-ca @1326.83,6,109.17,28 lb="CA certificate" tab tip="The proxy's CA certificate, for browsers Penta did not open"
+     image @1332.83,12,16,16 deco
+     text @1352.83,12,77.17,16 t="CA certificate"
+   generic @1440,6,28,28
+    button #shell-bell @1440,6,28,28 lb="Notifications" tab tip="Notifications"
+     image @1446,12,16,16 deco
+   button #shell-theme @1472,6,28,28 lb="Switch to dark theme" tab tip="Switch to dark theme"
+    image @1478,12,16,16 deco
+ generic #shell-stage @0,40,1512,909
+  generic @8,40,1496,901
+   tabpanel #shell-tab-panel @8,40,1496,901 lb="Repeater"
+    group #shell-island-repeater @8,40,1496,901 lb="Repeater"
+     generic #shell-island-repeater-bar @9,41,1494,40
+      image @25,53,16,16 deco
+      text @49,52,1444,18 t="Repeater" tip="Repeater"
+     generic @9,81,1494,1
+     generic #shell-island-repeater-body @9,82,1494,858
+      generic #repeater-pane @9,82,1494,858
+       generic #repeater-tab-strip @9,82,1494,48
+        generic @25,82,1273.8,48 sc=0,0,0,0 end
+         generic @25,90,431.45,32
+          generic #repeater-tab-rep-1 @25,90,137.47,32 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
+           text @37,98,22.25,16 t="GET"
+           text @67.25,98,55.21,16 t="Request 1"
+           button #repeater-tab-rep-1-close @130.47,90,32,32 lb="Close Request 1" tab
+            image @139.47,99,14,14 deco
+          generic #repeater-tab-rep-2 @166.47,90,146.56,32 lb="Request 2" tip="Double-click to rename; right-click for tab actions"
+           text @178.47,98,29.67,16 t="POST"
+           text @216.14,98,56.89,16 t="Request 2"
+           button #repeater-tab-rep-2-close @281.03,90,32,32 lb="Close Request 2" tab
+            image @290.03,99,14,14 deco
+          generic #repeater-tab-rep-3 @317.03,90,139.42,32 lb="Request 3" tip="Double-click to rename; right-click for tab actions"
+           text @329.03,98,22.25,16 t="GET"
+           text @359.28,98,57.17,16 t="Request 3"
+           button #repeater-tab-rep-3-close @424.45,90,32,32 lb="Close Request 3" tab
+            image @433.45,99,14,14 deco
+        button #repeater-new @1306.8,90,70.91,32 lb="New" tab tip="New repeater request tab"
+         image @1318.8,99,14,14 deco
+         text @1338.8,98,26.91,16 t="New"
+        button #repeater-from-curl @1385.72,90,101.28,32 lb="From cURL…" tab tip="Paste a curl command (bash, cmd or Firefox) into a new tab"
+         text @1397.72,98,77.28,16 t="From cURL…"
+       generic #repeater-target-row @9,130,1494,48
+        text @25,146,35.92,16 t="Target"
+        generic #repeater-target @68.92,138,1335.11,32 tip="Connection origin for requests with a relative path"
+         textbox #repeater-target:input @78.92,139,1315.11,30 lb="Replay target URL" v="http://blocked.example" ph="https://example.com:8443" sel=[22,22] caret=22 tab sc=0,0,0,0 end
+        button #repeater-send @1412.02,138,74.98,32 lb="Send" tab tip="Send DNS-pinned scoped HTTP request (Cmd+Enter)"
+         image @1424.02,147,14,14 deco
+         text @1444.02,146,30.98,16 t="Send"
+       toolbar #repeater-toolbar @9,178,1494,48
+        button #repeater-back @25,186,32,32 lb="Previous send" dis
+         image @34,195,14,14 deco dis
+        generic @65,186,124.03,32
+         combobox #repeater-history @65,186,124.03,32 lb="No sends yet" tab
+          generic #repeater-history:body @79,187,74.03,30
+           text @79,194.5,74.03,15 t="No sends yet"
+          generic #repeater-history:chevron @157.03,188,28,28
+           image @164.03,195,14,14 deco
+         generic @65,218,124.03,0
+          text @79,218,74.03,16 t="No sends yet"
+        button #repeater-forward @197.03,186,32,32 lb="Next send" dis
+         image @206.03,195,14,14 deco dis
+        generic @237.03,186,168.71,32
+         combobox #repeater-redirect @237.03,186,168.71,32 lb="Redirects: never" tab
+          generic #repeater-redirect:body @251.03,187,118.71,30
+           text @251.03,194.5,118.71,15 t="Redirects: never"
+          generic #repeater-redirect:chevron @373.74,188,28,28
+           image @380.74,195,14,14 deco
+         generic @237.03,218,168.71,0
+          text @251.03,218,118.71,16 t="Redirects"
+          text @251.03,234,118.71,16 t="Redirects: never"
+          text @251.03,250,118.71,16 t="Redirects: same host"
+          text @251.03,266,118.71,16 t="Redirects: always"
+        button #repeater-http2 @413.74,186,69.1,32 lb="HTTP/2" ck=false tab tip="Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Not used for plain http through an HTTP upstream proxy, or with Auto Content-Length off (exact bytes go over HTTP/1)."
+         text @425.74,194,45.1,16 t="HTTP/2"
+        button #repeater-auto-length @490.84,186,151.73,32 lb="Auto Content-Length" ck tab tip="On: Content-Length follows the body as you edit, and framing headers are recomputed on send. Off: the request is sent byte for byte as typed (request line, header case and order, duplicate or conflicting Content-Length and Transfer-Encoding), with CRLF line breaks."
+         text @502.84,194,127.73,16 t="Auto Content-Length"
+        button #repeater-probe @650.57,186,79.73,32 lb="Probe" tab tip="Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph"
+         image @662.57,195,14,14 deco
+         text @682.57,194,35.73,16 t="Probe"
+        button #repeater-race @738.3,186,74.06,32 lb="Race" tab tip="Send N copies with last-byte sync: each request is held back by its final byte, then all are released together. Always HTTP/1.1, since the sync needs a separate HTTP/1.1 connection per request."
+         image @750.3,195,14,14 deco
+         text @770.3,194,30.06,16 t="Race"
+        generic #repeater-race-count @820.36,186,49,32 tip="Requests to race (2–32)"
+         textbox #repeater-race-count:input @830.36,187,29,30 lb="Race request count" v="10" ph="" sel=[2,2] caret=2 tab sc=0,0,0,0 end
+        generic @877.36,186,135.04,32
+         combobox #repeater-snippet @877.36,186,135.04,32 lb="cURL" tab
+          generic #repeater-snippet:body @891.36,187,85.04,30
+           text @891.36,194.5,85.04,15 t="cURL"
+          generic #repeater-snippet:chevron @980.4,188,28,28
+           image @987.4,195,14,14 deco
+         generic @877.36,218,135.04,0
+          text @891.36,218,85.04,16 t="Code language"
+          text @891.36,234,85.04,16 t="cURL"
+          text @891.36,250,85.04,16 t="Python"
+          text @891.36,266,85.04,16 t="JavaScript"
+          text @891.36,282,85.04,16 t="Go"
+          text @891.36,298,85.04,16 t="HTTPie"
+        button #repeater-copy-code @1020.4,186,128.5,32 lb="Copy as Code" tab
+         image @1032.4,195,14,14 deco
+         text @1052.4,194,84.5,16 t="Copy as Code"
+        generic @1156.9,202,330.1,0
+       generic @9,226,1494,1
+       generic #repeater-split @9,227,1494,713
+        generic #repeater-request-side @9,227,746.5,713
+         generic #repeater-request-head @9,227,746.5,41
+          generic @9,227,746.5,40
+           heading @25,238,51.85,18 t="Request"
+           generic @84.85,247,412.55,0
+           radiogroup #repeater-request-view @505.4,231,234.1,32 lb="Request editor view"
+            radio #repeater-request-view:0 @509.4,235,91.03,24 lb="Raw HTTP" ck tab
+             generic #repeater-request-view:pill:0 @509.4,235,91.03,24
+             text @522.4,239,65.03,16 t="Raw HTTP"
+            radio #repeater-request-view:1 @601.43,235,134.07,24 lb="Session & Macros" ck=false tab
+             text @614.43,239,108.07,16 t="Session & Macros"
+          generic @9,267,746.5,1
+         generic @9,268,746.5,672
+          textbox #repeater-raw @9,268,746.5,672 lb="Raw HTTP request" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
+        generic @755.5,227,1,713
+        generic #repeater-response-side @756.5,227,746.5,713
+         generic #repeater-response-head @756.5,227,746.5,41
+          generic @756.5,227,746.5,40
+           heading @772.5,238,61.77,18 t="Response"
+           generic @842.27,247,383.56,0
+           radiogroup #repeater-response-view @1233.83,231,253.17,32 lb="Response view"
+            radio #repeater-response-view:0 @1237.83,235,64.82,24 lb="Pretty" ck tab
+             generic #repeater-response-view:pill:0 @1237.83,235,64.82,24
+             text @1250.83,239,38.82,16 t="Pretty"
+            radio #repeater-response-view:1 @1303.65,235,76.76,24 lb="Headers" ck=false tab
+             text @1316.65,239,50.76,16 t="Headers"
+            radio #repeater-response-view:2 @1381.4,235,51.19,24 lb="Raw" ck=false tab
+             text @1394.4,239,25.19,16 t="Raw"
+            radio #repeater-response-view:3 @1433.59,235,49.41,24 lb="Hex" ck=false tab
+             text @1446.59,239,23.41,16 t="Hex"
+          generic @756.5,267,746.5,1
+         generic #repeater-response @756.5,268,746.5,672
+          text #repeater-response-empty @772.5,280,714.5,18 t="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
+ generic @16,933,1480,0
+  generic @1496,933,0,0
+   group #shell-toasts @1136,933,360,0 lb="Notifications"

@@ -1,0 +1,140 @@
+//! What the shell's controls do to the app: tabs and splits (each tells the panes that come
+//! into view), the appearance, the testing browser and the CA certificate.
+
+use weft::Act;
+use weft::kit::Tone;
+
+use super::Axis;
+use super::appearance::Appearance;
+use crate::App;
+use crate::panes::{self, Pane};
+
+impl App {
+    /// Tell every pane of the active tab it is in view.
+    fn opened_active(&mut self, act: &mut Act) {
+        panes::repeater::flush(self);
+        let panes = self
+            .shell
+            .active_tab()
+            .map(|t| t.panes())
+            .unwrap_or_default();
+        for pane in panes {
+            panes::opened(pane, self, act);
+        }
+    }
+
+    /// The pane is in the active tab, so it is drawn.
+    pub fn pane_visible(&self, pane: Pane) -> bool {
+        self.shell.visible(pane)
+    }
+
+    pub fn select_tab(&mut self, act: &mut Act, at: usize) {
+        if at < self.shell.tabs.len() {
+            self.shell.active = at;
+            self.opened_active(act);
+        }
+    }
+
+    pub fn close_tab(&mut self, act: &mut Act, at: usize) {
+        self.shell.close_tab(at);
+        self.opened_active(act);
+    }
+
+    pub fn close_pane(&mut self, act: &mut Act, pane: Pane) {
+        let before = self.shell.active_tab().map(|t| t.id);
+        self.shell.close_pane(pane);
+        if self.shell.active_tab().map(|t| t.id) != before {
+            self.opened_active(act);
+        }
+    }
+
+    pub fn open_in_new_tab(&mut self, act: &mut Act, pane: Pane) {
+        self.shell.open_in_new_tab(pane);
+        self.opened_active(act);
+    }
+
+    /// Put `pane` beside the focused pane of the active tab; with no tab it opens in one.
+    pub fn split(&mut self, act: &mut Act, axis: Axis, pane: Pane) {
+        if self.shell.active_tab().is_none() {
+            self.open_pane(act, pane);
+            return;
+        }
+        if self.shell.split(axis, pane) {
+            self.opened_active(act);
+        }
+    }
+
+    /// Apply `next` to the window and save it.
+    pub fn set_appearance(&mut self, act: &mut Act, next: Appearance) {
+        let themes_changed = next.look != self.shell.appearance.look;
+        let scheme_changed = next.theme != self.shell.appearance.theme;
+        self.shell.appearance = next;
+        if themes_changed || scheme_changed {
+            next.apply(act);
+        }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.spawn(host.save_appearance(next.to_json()), |app, _, result| {
+            if let Err(e) = result {
+                app.toast(Tone::Danger, format!("Appearance not saved: {e}"));
+            }
+        });
+    }
+
+    /// The top bar's Open browser (React's `handleOpenBrowser`).
+    pub fn open_browser(&mut self) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        if self.shell.opening_browser {
+            return;
+        }
+        self.shell.opening_browser = true;
+        self.spawn(host.open_testing_browser(), |app, _, result| {
+            app.shell.opening_browser = false;
+            match result {
+                Ok(launch) => {
+                    app.proxy_addr = Some(launch.proxy_addr.clone());
+                    app.toast(
+                        Tone::Success,
+                        format!(
+                            "Opened {} through the proxy on {}.",
+                            launch.browser, launch.proxy_addr
+                        ),
+                    );
+                    panes::intercept::refresh(app);
+                }
+                Err(e) => app.toast(Tone::Danger, format!("Browser did not open: {e}")),
+            }
+        });
+    }
+
+    /// CA certificate › Copy CA certificate (PEM).
+    pub fn copy_ca(&mut self) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.spawn(host.proxy_settings(), |app, act, result| match result {
+            Ok(settings) => {
+                act.copy(settings.ca_pem);
+                app.toast(
+                    Tone::Success,
+                    "Copied the proxy CA certificate. Import it as a trusted root.",
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("CA certificate: {e}")),
+        });
+    }
+
+    /// CA certificate › Show CA certificate in Finder.
+    pub fn reveal_ca(&mut self) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.spawn(host.proxy_settings(), |app, act, result| match result {
+            Ok(settings) => act.reveal_in_file_manager(settings.ca_file),
+            Err(e) => app.toast(Tone::Danger, format!("CA certificate: {e}")),
+        });
+    }
+}

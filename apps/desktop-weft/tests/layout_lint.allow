@@ -1,0 +1,2 @@
+# Panes still waiting for their restyle (stage B): their layout findings print but do not fail.
+# Delete a pane's line once `cargo test --test layout_lint -- <pane>` has no findings.

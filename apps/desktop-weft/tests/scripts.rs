@@ -1,0 +1,318 @@
+//! Every script in `scripts/` runs headless against the built app, over a fresh workspace seeded
+//! with a few exchanges, and its snapshots are compared with `tests/snapshots`.
+//! `WEFT_UPDATE_SNAPSHOTS=1 cargo test` writes the goldens again.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+
+use common::{T0, app, seed, seed_history};
+use penta_core::WorkspaceStore;
+
+/// Runs `scripts/<name>.weft` over its own seeded workspace.
+fn run(name: &str) {
+    run_over(&seed(name), name);
+}
+
+/// Runs `scripts/<name>.weft` over the workspace in `folder`.
+fn run_over(folder: &Path, name: &str) {
+    let script = format!("scripts/{name}.weft");
+    let out = app(folder)
+        .args(["--script", &script])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "{script} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+macro_rules! scripts {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run(stringify!($name));
+            }
+        )*
+
+        const TESTED: &[&str] = &[$(stringify!($name)),*];
+    };
+}
+
+scripts!(shell);
+
+#[test]
+fn every_script_in_the_folder_is_run_by_a_test() {
+    let mut names: Vec<String> = std::fs::read_dir("scripts")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "weft"))
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut tested: Vec<&str> = TESTED.to_vec();
+    tested.extend_from_slice(TESTED_WITH_SETUP);
+    tested.sort();
+    assert_eq!(names, tested, "add a test for the script (or remove it)");
+}
+
+#[test]
+fn a_picture_of_history_in_each_appearance() {
+    if std::env::var_os("WEFT_NO_GPU").is_some() {
+        return;
+    }
+    let folder = seed_history("picture");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (name, extra) in [("light", None), ("dark", Some("--dark"))] {
+        let file = dir.join(format!("penta-weft-history-{name}.png"));
+        let out = app(&folder)
+            .args(["--snap", &file.display().to_string(), "--size", "1280x800"])
+            .args(extra)
+            .output()
+            .expect("the app starts");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(&file).expect("the picture is written");
+        assert_eq!(&bytes[1..4], b"PNG", "{name} is a PNG");
+    }
+}
+
+/// Scripts whose test sets up more than [`seed`] does.
+const TESTED_WITH_SETUP: &[&str] = &["repeater", "scope", "intercept", "history"];
+/// History over [`seed_history`].
+#[test]
+fn history() {
+    run_over(&seed_history("history"), "history");
+}
+
+/// Intercept's controls: the seeded workspace with its proxy on a free loopback port, and a home
+/// of the test's own for the shared CA the proxy loads.
+#[test]
+fn intercept() {
+    let folder = seed("intercept");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
+    store.set_kv("proxy_listener_json", &listener, T0).unwrap();
+    drop(store);
+    let home = folder.parent().unwrap().join("home");
+    if home.exists() {
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    let out = app(&folder)
+        .env("HOME", &home)
+        .args(["--script", "scripts/intercept.weft"])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/intercept.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A loopback HTTP server on an ephemeral port that answers every request with
+/// `you asked for <METHOD> <target>`; it runs until the test process ends.
+fn echo_server() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            // One thread a connection: Race opens several at once.
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let target = parts.next().unwrap_or("").to_string();
+                let reply = if target.starts_with("/json") {
+                    let json = format!(
+                        r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    let said = format!("you asked for {method} {target}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+                        said.len()
+                    )
+                };
+                let _ = reader.get_mut().write_all(reply.as_bytes());
+            });
+        }
+    });
+    port
+}
+
+/// Repeater: three saved tabs (React's `repeater_tabs_v2` format) aimed at [`echo_server`] and at
+/// `blocked.example`, which the scope denies. After the script, the sends it made are saved back.
+#[test]
+fn repeater() {
+    let port = echo_server();
+    let folder = seed("repeater");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let echo = format!("http://127.0.0.1:{port}");
+    let tab = |id: &str, name: &str, target: &str, raw: String| {
+        serde_json::json!({
+            "id": id, "name": name, "target": target, "raw": raw,
+            "redirectMode": "never", "autoContentLength": true, "http2": false,
+            "history": { "cursor": -1, "entries": [] },
+        })
+    };
+    let tabs = serde_json::json!({
+        "version": 2,
+        "activeTabId": "rep-1",
+        "tabs": [
+            tab("rep-1", "Request 1", &echo, format!("GET /json HTTP/1.1\nHost: 127.0.0.1:{port}\nAccept: application/json\n\n")),
+            tab("rep-2", "Request 2", &echo, format!("POST /json/login HTTP/1.1\nHost: 127.0.0.1:{port}\nContent-Type: application/json\nContent-Length: 18\n\n{{\"user\":\"admin\"}}\n")),
+            tab("rep-3", "Request 3", "http://blocked.example", "GET /admin HTTP/1.1\nHost: blocked.example\n\n".to_string()),
+        ],
+    });
+    store
+        .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
+        .unwrap();
+    let scope = r#"{"allow":[],"deny":["blocked.example"],"allow_loopback_lab":false,"rules":[]}"#;
+    store.set_kv("desktop_scope", scope, T0).unwrap();
+    drop(store);
+    run_over(&folder, "repeater");
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&store.get_kv("repeater_tabs_v2").unwrap().unwrap()).unwrap();
+    let entries = |tab: usize| {
+        saved["tabs"][tab]["history"]["entries"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let first = entries(0);
+    assert_eq!(first[0]["hops"][0]["statusCode"], 200);
+    assert!(first[0]["hops"][0]["trafficId"].as_i64().unwrap() > 0);
+    let denied = entries(2);
+    assert_eq!(denied[0]["stop"], "failed");
+    assert!(
+        denied[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("blocked.example")
+    );
+}
+
+/// Settings over the seeded workspace plus penta.yaml's passive-only lock, a saved scope with two
+/// advanced rules and no hosts, and a saved listener with fields the pane does not edit. After
+/// the script's saves, the KV holds its edits, everything else is kept, and the lock is untouched.
+#[test]
+fn scope() {
+    let folder = seed("scope");
+    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let yaml = std::fs::read_to_string(&layout.config_file).unwrap();
+    let locked = yaml.replace("passive_only_lock: false", "passive_only_lock: true");
+    assert_ne!(yaml, locked, "the seeded penta.yaml has the lock setting");
+    std::fs::write(&layout.config_file, &locked).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let rules = r#"[{"kind":"exclude","host":"shop.example","path":"/admin"},{"kind":"include","enabled":false,"protocol":"https","host":"*.lab.example","port":8443}]"#;
+    let scope = format!(r#"{{"allow":[],"deny":[],"allow_loopback_lab":false,"rules":{rules}}}"#);
+    store.set_kv("desktop_scope", &scope, T0).unwrap();
+    let listener = r#"{"bind_address":"127.0.0.1","port":8788,"tls_passthrough":["pinned.example"],"upstream_rules":[{"id":"u1","enabled":true,"destination":"*","kind":"http","proxy_host":"10.0.0.2","proxy_port":3128,"username":""}],"verify_upstream_tls":true,"invisible_tls_port":443,"later_field":{"kept":true}}"#;
+    store.set_kv("proxy_listener_json", listener, T0).unwrap();
+    drop(store);
+
+    // The shared CA lives in `$HOME/.penta/proxy-ca`: give the app a home of the test's own.
+    let home = folder.parent().unwrap().join("home");
+    if home.exists() {
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    let out = app(&folder)
+        .env("HOME", &home)
+        .args(["--script", "scripts/scope.weft"])
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "scripts/scope.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let kv = |key: &str| -> serde_json::Value {
+        serde_json::from_str(&store.get_kv(key).unwrap().expect(key)).unwrap()
+    };
+    let saved = kv("desktop_scope");
+    assert_eq!(
+        saved["allow"],
+        serde_json::json!(["api.example", "new.example"])
+    );
+    assert_eq!(
+        saved["deny"],
+        serde_json::json!(["ads.example", "tracker.example", "cdn.example"])
+    );
+    assert_eq!(saved["allow_loopback_lab"], true);
+    let kept: serde_json::Value = serde_json::from_str(rules).unwrap();
+    let kept_hosts: Vec<_> = kept
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["host"])
+        .collect();
+    let saved_hosts: Vec<_> = saved["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["host"])
+        .collect();
+    assert_eq!(saved_hosts, kept_hosts, "the advanced rules are kept");
+
+    let mut want: serde_json::Value = serde_json::from_str(listener).unwrap();
+    want["port"] = 18899.into();
+    assert_eq!(
+        kv("proxy_listener_json"),
+        want,
+        "only the port changed; the refused bind address was not saved"
+    );
+    assert_eq!(
+        kv("desktop_capture"),
+        serde_json::json!({"record_out_of_scope": true})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&layout.config_file).unwrap(),
+        locked,
+        "penta.yaml, and its passive-only lock, are untouched"
+    );
+}

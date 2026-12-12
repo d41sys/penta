@@ -1,0 +1,1506 @@
+//! The Repeater body, laid out as React's `RepeaterPane`: the tab strip, the target row, the
+//! controls, then the request and response side by side.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use penta_proxy::race::LastByteRaceReport;
+use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
+use weft::kit::{Banner, ContextMenu, Dialog, MenuOption, Textarea, Tone};
+use weft::{
+    Align, Builtin, Color, ContextEvent, Cx, El, Family, Shortcuts, col, el, memo, rich, row, span,
+    text, text_area, wrap_row,
+};
+
+use super::message::{Run, hex_lines, message_bytes, parse_http, pretty_lines, raw_lines};
+use super::wire::{content_length_mismatch, method_of};
+use super::{
+    Busy, Hop, Open, RACE_MAX, RACE_MIN, Restored, SAVE_DELAY, SNIPPETS, Sent, Tab, add_cookie,
+    cancel, close_others, close_race, close_tab, commit_rename, copy_code, curl, duplicate_tab,
+    flush, import_curl, move_tab, new_tab, probe, race, refresh_session, run_macro, save_macro,
+    select_tab, send, set_redirect, set_target, set_text, show_hop, show_send, step,
+    toggle_auto_length, toggle_http2,
+};
+use crate::App;
+use crate::http_text::response_text;
+use crate::panes::Pane;
+use crate::theme::{Syntax, status_color, syntax_color};
+use crate::ui::{self, Item, Kind, Size, Tokens, space};
+
+const HTTP2_TITLE: &str = "Send over HTTP/2. Over HTTPS the server picks the protocol via ALPN, so it may fall back to HTTP/1.1; plain http uses HTTP/2 prior knowledge. Not used for plain http through an HTTP upstream proxy, or with Auto Content-Length off (exact bytes go over HTTP/1).";
+const AUTO_LENGTH_TITLE: &str = "On: Content-Length follows the body as you edit, and framing headers are recomputed on send. Off: the request is sent byte for byte as typed (request line, header case and order, duplicate or conflicting Content-Length and Transfer-Encoding), with CRLF line breaks.";
+const EMPTY_TEXT: &str =
+    "Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body.";
+const REDIRECTS: [(RedirectMode, &str); 3] = [
+    (RedirectMode::Never, "Redirects: never"),
+    (RedirectMode::SameHost, "Redirects: same host"),
+    (RedirectMode::Always, "Redirects: always"),
+];
+const RESPONSE_VIEWS: [&str; 4] = ["Pretty", "Headers", "Raw", "Hex"];
+
+fn version_text(v: Option<HttpVersion>) -> &'static str {
+    match v {
+        Some(HttpVersion::Http2) => "HTTP/2",
+        _ => "HTTP/1.1",
+    }
+}
+
+fn status_tone(code: u16) -> Tone {
+    match code {
+        500.. => Tone::Danger,
+        400..=499 => Tone::Warning,
+        300..=399 => Tone::Neutral,
+        _ => Tone::Success,
+    }
+}
+
+/// `HH:MM:SS` (UTC) of a millisecond timestamp.
+fn clock(ms: i64) -> String {
+    let secs = ms.div_euclid(1000).rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// A send in the history select (`formatRepeaterHistoryEntry`).
+fn history_label(n: usize, sent: &Sent) -> String {
+    let outcome = match sent.hops.last() {
+        Some(hop) => format!("HTTP {}", hop.status),
+        None => "failed".to_string(),
+    };
+    format!("#{n} {outcome} · {}", clock(sent.sent_at_ms))
+}
+
+/// The note under the response header about where the chain stopped.
+fn chain_note(sent: &Sent) -> Option<String> {
+    match sent.stop {
+        RedirectStop::Failed if !sent.hops.is_empty() => Some(format!(
+            "Next redirect failed: {}",
+            sent.error.as_deref().unwrap_or("unknown error")
+        )),
+        RedirectStop::CrossHost => Some("Stopped: the next redirect leaves this host".into()),
+        RedirectStop::HopLimit => Some("Stopped: redirect limit reached".into()),
+        RedirectStop::InvalidLocation => {
+            Some("Stopped: the Location header is not an HTTP URL".into())
+        }
+        _ => None,
+    }
+}
+
+/// `host/path?query` of a hop's URL (`hopPath`).
+fn hop_path(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
+}
+
+/// `1,234` (`toLocaleString`).
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `10 requests released within 312 µs · 200×8, error×2` (`summarizeRace`).
+fn race_summary(report: &LastByteRaceReport) -> String {
+    let mut counts: Vec<(String, usize)> = report
+        .status_histogram
+        .iter()
+        .map(|(code, n)| (code.to_string(), *n))
+        .collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let failed = report
+        .outcomes
+        .iter()
+        .filter(|o| o.status_code.is_none())
+        .count();
+    if failed > 0 {
+        counts.push(("error".to_string(), failed));
+    }
+    let parts: Vec<String> = counts.iter().map(|(c, n)| format!("{c}×{n}")).collect();
+    format!(
+        "{} requests released within {} µs · {}",
+        report.outcomes.len(),
+        grouped(report.release_spread_us),
+        parts.join(", ")
+    )
+}
+
+/// What the response area shows. A message is built only when its memo is stale: the view
+/// itself hashes just which message it is.
+enum Shown {
+    Empty(&'static str),
+    /// The send failed before any response: its error.
+    Failed(String),
+    /// A response History no longer holds.
+    Missing(u16, i64),
+    Live(Arc<Hop>),
+}
+
+fn shown_response(tab: &Tab) -> Shown {
+    let Some(sent) = tab.shown() else {
+        return Shown::Empty(EMPTY_TEXT);
+    };
+    let Some(hop) = tab.shown_hop() else {
+        return Shown::Failed(sent.error.clone().unwrap_or_else(|| "unknown error".into()));
+    };
+    match hop.restored {
+        Restored::Pending => Shown::Empty("Reading this response back from History…"),
+        Restored::Missing => Shown::Missing(hop.status, hop.traffic_id),
+        Restored::Live => Shown::Live(Arc::clone(hop)),
+    }
+}
+
+fn response_message(hop: &Hop) -> String {
+    let body = if hop.body_text.is_empty() && !hop.body.is_empty() {
+        format!(
+            "Binary body, {} bytes. Switch to Hex to see it.",
+            hop.body.len()
+        )
+    } else {
+        hop.body_text.clone()
+    };
+    response_text(hop.status, version_text(hop.version), &hop.headers, &body)
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let r = &app.repeater;
+    let width = app.pane_width(cx, Pane::Repeater);
+    let mut pane = col()
+        .key("repeater-pane")
+        .w_full()
+        .h_full()
+        .shortcuts(Shortcuts::new().bind("mod+enter", "repeater-send", |s: &mut App, _| send(s)))
+        .child(tab_strip(app, cx));
+    if let Some(tab) = r.tab() {
+        // React's `wb-split-h`: two equal halves and a line between; one over the other when
+        // the pane is narrow.
+        let split = if Size::of(width) == Size::Compact {
+            col()
+                .child(request_side(app, tab, width, cx).w_full().h(0.0).grow(1.0))
+                .child(ui::divider(t))
+                .child(response_side(app, tab, width, cx).w_full().h(0.0).grow(1.0))
+        } else {
+            let half = width / 2.0;
+            row()
+                .child(request_side(app, tab, half, cx).w(0.0).grow(1.0))
+                .child(ui::vdivider(t))
+                .child(response_side(app, tab, half, cx).w(0.0).grow(1.0))
+        };
+        pane = pane
+            .child(target_row(app, tab, cx))
+            .child(controls_bar(app, tab, width, cx))
+            .child(ui::divider(t))
+            .child(split.key("repeater-split").w_full().grow(1.0).h(0.0));
+    }
+    if let Some(command) = &r.curl {
+        pane = pane.children(curl_dialog(command, cx));
+    }
+    if r.pending_save {
+        // Keyed by the edit count, so each edit restarts the wait.
+        pane = pane.child(
+            el().key(format!("repeater-save-{}", r.edit_rev))
+                .on_interval(SAVE_DELAY, flush),
+        );
+    }
+    pane
+}
+
+/// A row of controls one control high plus a step above and below, on the inset.
+fn bar(tk: &Tokens) -> El<App> {
+    row()
+        .w_full()
+        .shrink(0.0)
+        .h(tk.control_h + 2.0 * space::SM)
+        .pad_xy(tk.inset, 0.0)
+        .gap(tk.gap)
+        .align(Align::Center)
+}
+
+/// About how wide a button of `label` is (an icon adds its box): what a toolbar fits by.
+fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
+    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
+    ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
+}
+
+/// About how wide a select of `options` is.
+fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>) -> f32 {
+    let longest = options
+        .into_iter()
+        .map(|o| ui::text_w(tk.text.label.size, o))
+        .fold(0.0, f32::max);
+    longest + space::LG + space::XXL
+}
+
+/// About how wide segments of `labels` are.
+fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
+    labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
+}
+
+fn tab_strip(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let r = &app.repeater;
+    let many = r.tabs.len() > 1;
+    let mut tabs = row().gap(space::XS).align(Align::Center);
+    for (at, tab) in r.tabs.iter().enumerate() {
+        tabs = tabs.child(tab_pill_el(app, at, tab, many, cx));
+    }
+    bar(&tk)
+        .key("repeater-tab-strip")
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .align(Align::Center)
+                .scroll_x()
+                .child(tabs),
+        )
+        .child(
+            ui::button(cx, "repeater-new", "New", Kind::Ghost)
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| new_tab(s))
+                .build(cx)
+                .shrink(0.0)
+                .tooltip("New repeater request tab"),
+        )
+        .child(
+            ui::button(cx, "repeater-from-curl", "From cURL…", Kind::Ghost)
+                .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
+                .build(cx)
+                .shrink(0.0)
+                .tooltip("Paste a curl command (bash, cmd or Firefox) into a new tab"),
+        )
+}
+
+fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let r = &app.repeater;
+    let active = at == r.active;
+    let method = method_of(&tab.text);
+    let key = format!("repeater-tab-{}", tab.id);
+    let mut pill = row()
+        .key(key.clone())
+        .label(tab.name.clone())
+        .h(tk.control_h)
+        .shrink(0.0)
+        .gap(space::SM)
+        .align(Align::Center)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: if many { 0.0 } else { space::MD },
+            bottom: 0.0,
+            left: space::MD,
+        })
+        .radius(tk.radius.control)
+        .hover_fill(ui::color::hover(t))
+        .child(ui::text::method(t, method));
+    if active {
+        pill = pill.fill(ui::color::selection(t));
+    }
+    let renaming = r
+        .renaming
+        .as_ref()
+        .filter(|(id, _)| *id == tab.id)
+        .map(|(_, name)| name.clone());
+    pill = match renaming {
+        Some(name) => pill.child(
+            ui::field(cx, "repeater-rename", "Tab name", name)
+                .on_change(|s: &mut App, _, v| {
+                    if let Some((_, name)) = s.repeater.renaming.as_mut() {
+                        *name = v;
+                    }
+                })
+                .on_submit(|s: &mut App, _| commit_rename(s))
+                .build(cx)
+                .w(ui::text_w(tk.text.label.size, "Request name here")),
+        ),
+        None => pill.child(ui::text::label(t, tab.name.clone()).color(if active {
+            t.colors.text_strong
+        } else {
+            t.colors.text_muted
+        })),
+    };
+    if many {
+        let id = tab.id.clone();
+        pill = pill.child(
+            ui::icon_button(
+                cx,
+                &format!("{key}-close"),
+                &format!("Close {}", tab.name),
+                Builtin::Close,
+            )
+            .on_press(move |s: &mut App, _| close_tab(s, &id))
+            .build(cx),
+        );
+    }
+    let (rename_id, rename_name) = (tab.id.clone(), tab.name.clone());
+    let menu_id = tab.id.clone();
+    pill = pill
+        .tooltip("Double-click to rename; right-click for tab actions")
+        .on_press(move |s: &mut App| select_tab(s, at))
+        .on_double_click(move |s: &mut App| {
+            s.repeater.renaming = Some((rename_id.clone(), rename_name.clone()));
+        })
+        .on_context_menu(move |s: &mut App, ev: ContextEvent| {
+            s.repeater.menu_tab = Some(menu_id.clone());
+            s.repeater.tab_menu.open_at(ev.at);
+        });
+    if r.menu_tab.as_deref() != Some(tab.id.as_str()) {
+        return pill;
+    }
+    let last = r.tabs.len() - 1;
+    let item = |label: &str, f: fn(&mut App, &str)| {
+        let id = tab.id.clone();
+        MenuOption::new(label).on_press(move |s: &mut App, _| {
+            s.repeater.tab_menu.close();
+            f(s, &id);
+        })
+    };
+    let items = vec![
+        item("Rename", |s, id| {
+            let name = s
+                .repeater
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            s.repeater.renaming = Some((id.to_string(), name));
+        }),
+        item("Duplicate", duplicate_tab),
+        item("Move left", |s, id| move_tab(s, id, -1)).disabled(at == 0),
+        item("Move right", |s, id| move_tab(s, id, 1)).disabled(at == last),
+        MenuOption::separator(),
+        item("Close", close_tab).disabled(!many),
+        item("Close others", close_others)
+            .disabled(!many)
+            .danger(true),
+    ];
+    ContextMenu::new("repeater-tab-menu", pill)
+        .items(items)
+        .bind(&r.tab_menu, |s: &mut App| &mut s.repeater.tab_menu)
+        .build(cx)
+}
+
+fn target_row(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let sending = app.repeater.busy == Some(Busy::Send);
+    let mut out = bar(&tk)
+        .key("repeater-target-row")
+        .child(ui::text::label(t, "Target").shrink(0.0))
+        .child(
+            ui::field(
+                cx,
+                "repeater-target",
+                "Replay target URL",
+                tab.target.clone(),
+            )
+            .placeholder("https://example.com:8443")
+            .on_change(|s: &mut App, _, v| set_target(s, &v))
+            .on_submit(|s: &mut App, _| send(s))
+            .build(cx)
+            .grow(1.0)
+            .min_w(0.0)
+            .tooltip("Connection origin for requests with a relative path"),
+        );
+    if sending {
+        out = out.child(
+            ui::button(cx, "repeater-cancel", "Cancel", Kind::Quiet)
+                .on_press(|s: &mut App, _| cancel(s))
+                .build(cx)
+                .shrink(0.0)
+                .tooltip("Stop waiting for this request; hops already answered stay in History"),
+        );
+    }
+    out.child(
+        ui::button(cx, "repeater-send", "Send", Kind::Primary)
+            .icon(Builtin::Play)
+            .loading(sending)
+            .disabled(app.repeater.busy.is_some() || app.host.is_none())
+            .on_press(|s: &mut App, _| send(s))
+            .build(cx)
+            .shrink(0.0)
+            .tooltip("Send DNS-pinned scoped HTTP request (Cmd+Enter)"),
+    )
+}
+
+/// Which select or folded segment is open, and the handler that opens or shuts it.
+fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
+    move |s: &mut App, open: bool| s.repeater.open = open.then_some(which)
+}
+
+/// The controls row: one toolbar whose items leave for "More", the least used first.
+fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let r = &app.repeater;
+    let busy = r.busy.is_some();
+    let count = tab.sends.len();
+    let can_back = tab.cursor.is_some_and(|c| c > 0);
+    let can_forward = tab.cursor.is_some_and(|c| c + 1 < count);
+    let open = |which: Open| r.open == Some(which);
+    let labels: Vec<String> = tab
+        .sends
+        .iter()
+        .enumerate()
+        .map(|(i, sent)| history_label(i + 1, sent))
+        .collect();
+    let history_w = select_w(
+        &tk,
+        labels
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("No sends yet")),
+    );
+    let history = ui::select("repeater-history", "No sends yet")
+        .options(labels.iter().cloned())
+        .selected(tab.cursor)
+        .open(open(Open::History))
+        .on_open(opener(Open::History))
+        .on_choose(show_send)
+        .build(cx);
+    let sends_menu = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            MenuOption::new(l.clone())
+                .checked(tab.cursor == Some(i))
+                .on_press(move |s: &mut App, _| show_send(s, i))
+        })
+        .collect();
+    let redirect = ui::select("repeater-redirect", "Redirects")
+        .options(REDIRECTS.map(|(_, l)| l))
+        .selected(REDIRECTS.iter().position(|(m, _)| *m == tab.redirect))
+        .open(open(Open::Redirect))
+        .on_open(opener(Open::Redirect))
+        .on_choose(|s: &mut App, i| {
+            if let Some((mode, _)) = REDIRECTS.get(i) {
+                set_redirect(s, *mode);
+            }
+        })
+        .build(cx);
+    let redirect_menu = REDIRECTS
+        .iter()
+        .map(|&(mode, l)| {
+            MenuOption::new(l)
+                .checked(tab.redirect == mode)
+                .on_press(move |s: &mut App, _| set_redirect(s, mode))
+        })
+        .collect();
+    let snippet = ui::select("repeater-snippet", "Code language")
+        .options(SNIPPETS.map(|(_, l)| l))
+        .selected(Some(r.snippet))
+        .open(open(Open::Snippet))
+        .on_open(opener(Open::Snippet))
+        .on_choose(|s: &mut App, i| s.repeater.snippet = i.min(SNIPPETS.len() - 1))
+        .build(cx);
+    let snippet_menu = SNIPPETS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, l))| {
+            MenuOption::new(*l)
+                .checked(r.snippet == i)
+                .on_press(move |s: &mut App, _| s.repeater.snippet = i)
+        })
+        .collect();
+    let race_counts = [RACE_MIN, 5, 10, 20, RACE_MAX]
+        .into_iter()
+        .map(|n| {
+            MenuOption::new(n.to_string())
+                .checked(r.race_count.trim() == n.to_string())
+                .on_press(move |s: &mut App, _| s.repeater.race_count = n.to_string())
+        })
+        .collect();
+    let http2 = ui::chip_toggle(cx, "repeater-http2", "HTTP/2", tab.http2)
+        .on_change(|s: &mut App, _, _| toggle_http2(s))
+        .build(cx)
+        .tooltip(HTTP2_TITLE);
+    let auto_length = ui::chip_toggle(
+        cx,
+        "repeater-auto-length",
+        "Auto Content-Length",
+        tab.auto_length,
+    )
+    .on_change(|s: &mut App, _, _| toggle_auto_length(s))
+    .build(cx)
+    .tooltip(AUTO_LENGTH_TITLE);
+    let probe_el = ui::button(cx, "repeater-probe", "Probe", Kind::Quiet)
+        .icon(Builtin::Compass)
+        .loading(r.busy == Some(Busy::Probe))
+        .disabled(busy)
+        .on_press(|s: &mut App, _| probe(s))
+        .build(cx)
+        .tooltip("Fingerprint URL with built-in Tier-0 HTTP prober and add to Attack Graph");
+    let race_el = ui::button(cx, "repeater-race", "Race", Kind::Quiet)
+        .icon(Builtin::Play)
+        .loading(r.busy == Some(Busy::Race))
+        .disabled(busy)
+        .on_press(|s: &mut App, _| race(s))
+        .build(cx)
+        .tooltip("Send N copies with last-byte sync: each request is held back by its final byte, then all are released together. Always HTTP/1.1, since the sync needs a separate HTTP/1.1 connection per request.");
+    let race_count = ui::field(
+        cx,
+        "repeater-race-count",
+        "Race request count",
+        r.race_count.clone(),
+    )
+    .on_change(|s: &mut App, _, v| s.repeater.race_count = v)
+    .on_submit(|s: &mut App, _| race(s))
+    .build(cx)
+    .w(button_w(&tk, "000", false))
+    .tooltip(format!("Requests to race ({RACE_MIN}–{RACE_MAX})"));
+    let copy = ui::button(cx, "repeater-copy-code", "Copy as Code", Kind::Quiet)
+        .icon(Builtin::Copy)
+        .on_press(copy_code)
+        .build(cx);
+    let entry = |label: &str| MenuOption::new(label);
+    ui::toolbar("repeater-toolbar", width)
+        .start(
+            Item::new(
+                ui::icon_button(cx, "repeater-back", "Previous send", Builtin::ChevronLeft)
+                    .disabled(!can_back)
+                    .on_press(|s: &mut App, _| step(s, -1))
+                    .build(cx),
+                tk.control_h,
+            )
+            .fold(
+                9,
+                entry("Previous send")
+                    .disabled(!can_back)
+                    .on_press(|s: &mut App, _| step(s, -1)),
+            ),
+        )
+        .start(
+            Item::new(history, history_w)
+                .fold(10, entry("Sends").disabled(count == 0).submenu(sends_menu)),
+        )
+        .start(
+            Item::new(
+                ui::icon_button(cx, "repeater-forward", "Next send", Builtin::ChevronRight)
+                    .disabled(!can_forward)
+                    .on_press(|s: &mut App, _| step(s, 1))
+                    .build(cx),
+                tk.control_h,
+            )
+            .fold(
+                9,
+                entry("Next send")
+                    .disabled(!can_forward)
+                    .on_press(|s: &mut App, _| step(s, 1)),
+            ),
+        )
+        .start(
+            Item::new(redirect, select_w(&tk, REDIRECTS.map(|(_, l)| l)))
+                .fold(8, entry("Redirects").submenu(redirect_menu)),
+        )
+        .start(
+            Item::new(http2, button_w(&tk, "HTTP/2", false)).fold(
+                7,
+                entry("HTTP/2")
+                    .checked(tab.http2)
+                    .on_press(|s: &mut App, _| toggle_http2(s)),
+            ),
+        )
+        .start(
+            Item::new(auto_length, button_w(&tk, "Auto Content-Length", false)).fold(
+                6,
+                entry("Auto Content-Length")
+                    .checked(tab.auto_length)
+                    .on_press(|s: &mut App, _| toggle_auto_length(s)),
+            ),
+        )
+        .start(
+            Item::new(probe_el, button_w(&tk, "Probe", true)).fold(
+                5,
+                entry("Probe")
+                    .disabled(busy)
+                    .on_press(|s: &mut App, _| probe(s)),
+            ),
+        )
+        .start(
+            Item::new(race_el, button_w(&tk, "Race", true)).fold(
+                4,
+                entry("Race")
+                    .disabled(busy)
+                    .on_press(|s: &mut App, _| race(s)),
+            ),
+        )
+        .start(
+            Item::new(race_count, button_w(&tk, "000", false))
+                .fold(3, entry("Race requests").submenu(race_counts)),
+        )
+        .start(
+            Item::new(snippet, select_w(&tk, SNIPPETS.map(|(_, l)| l)))
+                .fold(1, entry("Code language").submenu(snippet_menu)),
+        )
+        .start(
+            Item::new(copy, button_w(&tk, "Copy as Code", true))
+                .fold(2, entry("Copy as Code").on_press(copy_code)),
+        )
+        .build(app, cx)
+}
+
+/// Tags that go in a region's header when they fit there, else in a strip under it.
+struct Badges {
+    tags: Vec<El<App>>,
+    width: f32,
+}
+
+impl Badges {
+    fn new() -> Badges {
+        Badges {
+            tags: Vec::new(),
+            width: 0.0,
+        }
+    }
+
+    fn push(&mut self, cx: &Cx, key: &str, label: String, tone: Tone) -> &mut El<App> {
+        let tk = Tokens::of(cx.theme());
+        self.width += ui::text_w(tk.text.label.size, &label) + space::LG + tk.gap;
+        self.tags.push(
+            ui::tag(cx, label.clone(), tone)
+                .key(key.to_string())
+                .label(label)
+                .shrink(0.0),
+        );
+        let at = self.tags.len() - 1;
+        &mut self.tags[at]
+    }
+}
+
+/// A region's header (`title`, then `badges` and `switch` at the end) and, when the badges do
+/// not fit beside the title in `width`, a strip of them under it.
+fn side_head(
+    cx: &Cx,
+    key: &str,
+    title: &str,
+    badges: Badges,
+    switch: (El<App>, f32),
+    width: f32,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (switch, switch_w) = switch;
+    let room =
+        width - 2.0 * tk.inset - ui::text_w(tk.text.body.size, title) - switch_w - 2.0 * tk.gap;
+    if badges.width <= room {
+        return ui::section_header(cx, key, title, badges.tags.into_iter().chain([switch]));
+    }
+    let head = ui::section_header(cx, key, title, [switch]);
+    if badges.tags.is_empty() {
+        return head;
+    }
+    col()
+        .w_full()
+        .shrink(0.0)
+        .child(head)
+        .child(
+            wrap_row()
+                .key(format!("{key}-badges"))
+                .w_full()
+                .pad_xy(tk.inset, space::SM)
+                .gap(space::XS)
+                .align(Align::Center)
+                .children(badges.tags),
+        )
+        .child(ui::divider(t))
+}
+
+fn request_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let r = &app.repeater;
+    let mut badges = Badges::new();
+    if !tab.auto_length
+        && let Some((declared, actual)) = content_length_mismatch(&tab.text, tab.held.as_ref())
+    {
+        badges.push(
+            cx,
+            "repeater-length-mismatch",
+            format!("Content-Length {declared} ≠ body {actual} B"),
+            Tone::Warning,
+        );
+    }
+    const VIEWS: [&str; 2] = ["Raw HTTP", "Session & Macros"];
+    let size = Size::of(width);
+    let switch = ui::segmented("repeater-request-view", "Request editor view", VIEWS)
+        .selected(Some(usize::from(r.session_view)))
+        .on_select(|s: &mut App, _, i| {
+            s.repeater.session_view = i == 1;
+            if i == 1 {
+                refresh_session(s);
+            }
+        })
+        .fold(
+            size,
+            r.open == Some(Open::RequestView),
+            opener(Open::RequestView),
+        )
+        .build(cx);
+    let switch_w = if size == Size::Compact {
+        button_w(&tk, VIEWS[usize::from(r.session_view)], true)
+    } else {
+        segments_w(&tk, &VIEWS)
+    };
+    let body = if r.session_view {
+        session_view(app, size, cx)
+    } else {
+        col().w_full().grow(1.0).h(0.0).child(
+            text_area("repeater-raw")
+                .label("Raw HTTP request")
+                .value(&tab.text)
+                .family(Family::Mono)
+                .font_size(ui::text::data_size(t))
+                .color(t.colors.text_body)
+                .spellcheck(false)
+                .on_change(|s: &mut App, _, v: &str| set_text(s, v))
+                .on_submit(|s: &mut App, _| send(s))
+                .w_full()
+                .grow(1.0)
+                .pad_xy(tk.inset, tk.block)
+                .fill(ui::color::well(t)),
+        )
+    };
+    col()
+        .key("repeater-request-side")
+        .child(side_head(
+            cx,
+            "repeater-request-head",
+            "Request",
+            badges,
+            (switch, switch_w),
+            width,
+        ))
+        .child(body)
+}
+
+/// A field with its name over it.
+fn named(cx: &Cx, label: &str, input: El<App>) -> El<App> {
+    col()
+        .gap(space::XS)
+        .min_w(0.0)
+        .child(ui::text::label(cx.theme(), label))
+        .child(input)
+}
+
+/// Fields side by side with `action` after them; one under the other in a narrow region.
+fn field_row(size: Size, fields: Vec<(El<App>, f32)>, action: El<App>, cx: &Cx) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    if size == Size::Compact {
+        return col()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Start)
+            .children(fields.into_iter().map(|(f, _)| f.w_full()))
+            .child(action);
+    }
+    row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::End)
+        .children(fields.into_iter().map(|(f, share)| f.w(0.0).grow(share)))
+        .child(action.shrink(0.0))
+}
+
+fn session_view(app: &App, size: Size, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.repeater.session;
+    let input =
+        |key: &str, label: &str, value: &str, placeholder: &str, set: fn(&mut App, String)| {
+            named(
+                cx,
+                label,
+                ui::field(cx, key, label, value.to_string())
+                    .placeholder(placeholder.to_string())
+                    .on_change(move |s: &mut App, _, v| set(s, v))
+                    .build(cx)
+                    .w_full(),
+            )
+        };
+    let mut cookies = wrap_row().w_full().gap(space::XS);
+    for (i, c) in s.cookies.iter().enumerate() {
+        let value: String = c.value.chars().take(14).collect();
+        let label = format!("{} {}={value}", c.domain, c.name);
+        cookies = cookies.child(
+            ui::tag(cx, label.clone(), Tone::Neutral)
+                .key(format!("repeater-cookie-{i}"))
+                .label(label),
+        );
+    }
+    let mut out = col()
+        .key("repeater-session")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .scroll_y()
+        .pad_xy(tk.inset, tk.block)
+        .gap(tk.block)
+        .child(ui::text::body_strong(
+            t,
+            format!("Session Cookie Jar ({})", s.cookies.len()),
+        ))
+        .child(field_row(
+            size,
+            vec![
+                (
+                    input(
+                        "repeater-cookie-domain",
+                        "Domain",
+                        &s.cookie_domain,
+                        "127.0.0.1",
+                        |s, v| s.repeater.session.cookie_domain = v,
+                    ),
+                    1.0,
+                ),
+                (
+                    input(
+                        "repeater-cookie-name",
+                        "Name",
+                        &s.cookie_name,
+                        "session",
+                        |s, v| s.repeater.session.cookie_name = v,
+                    ),
+                    1.0,
+                ),
+                (
+                    input(
+                        "repeater-cookie-value",
+                        "Value",
+                        &s.cookie_value,
+                        "cookie value",
+                        |s, v| s.repeater.session.cookie_value = v,
+                    ),
+                    1.0,
+                ),
+            ],
+            ui::button(cx, "repeater-cookie-add", "Add", Kind::Quiet)
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| add_cookie(s))
+                .build(cx),
+            cx,
+        ));
+    if !s.cookies.is_empty() {
+        out = out.child(cookies);
+    }
+    out = out
+        .child(ui::divider(t))
+        .child(ui::text::body_strong(
+            t,
+            format!("Auth Refresh Macros ({})", s.macros.len()),
+        ))
+        .child(field_row(
+            size,
+            vec![
+                (
+                    input(
+                        "repeater-macro-name",
+                        "Macro name",
+                        &s.macro_name,
+                        "Macro name",
+                        |s, v| s.repeater.session.macro_name = v,
+                    ),
+                    1.0,
+                ),
+                (
+                    input(
+                        "repeater-macro-url",
+                        "Login URL",
+                        &s.macro_url,
+                        "http://127.0.0.1:3000/api/login",
+                        |s, v| s.repeater.session.macro_url = v,
+                    ),
+                    2.0,
+                ),
+                (
+                    input(
+                        "repeater-macro-key",
+                        "Token JSON key",
+                        &s.macro_key,
+                        "token",
+                        |s, v| s.repeater.session.macro_key = v,
+                    ),
+                    1.0,
+                ),
+            ],
+            ui::button(cx, "repeater-macro-save", "Save", Kind::Quiet)
+                .on_press(|s: &mut App, _| save_macro(s))
+                .build(cx),
+            cx,
+        ));
+    for m in &s.macros {
+        let id = m.id.clone();
+        let words = format!("{} ({})", m.name, m.login_url);
+        out = out.child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::text::data(t, words.clone())
+                        .tooltip(words)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        &format!("repeater-macro-run-{}", m.id),
+                        "Run Macro",
+                        Kind::Quiet,
+                    )
+                    .on_press(move |s: &mut App, _| run_macro(s, id.clone()))
+                    .build(cx)
+                    .shrink(0.0),
+                ),
+        );
+    }
+    out
+}
+
+fn response_side(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let r = &app.repeater;
+    let sent = tab.shown();
+    let hop = tab.shown_hop().filter(|h| h.restored != Restored::Pending);
+    let mut badges = Badges::new();
+    if let (Some(sent), Some(hop)) = (sent, hop) {
+        badges.push(
+            cx,
+            "repeater-status-code",
+            format!("HTTP {}", hop.status),
+            status_tone(hop.status),
+        );
+        badges.push(
+            cx,
+            "repeater-duration",
+            format!("{} ms", hop.duration_ms),
+            Tone::Neutral,
+        );
+        let version = badges.push(
+            cx,
+            "repeater-version",
+            version_text(hop.version).to_string(),
+            Tone::Neutral,
+        );
+        *version = std::mem::replace(version, el()).tooltip(HTTP2_TITLE);
+        if sent.hops.len() > 1 {
+            let total: u64 = sent.hops.iter().map(|h| h.duration_ms).sum();
+            badges.push(
+                cx,
+                "repeater-chain",
+                format!("chain {total} ms"),
+                Tone::Neutral,
+            );
+        }
+        badges.push(
+            cx,
+            "repeater-length",
+            format!("{} B", hop.body_len),
+            Tone::Neutral,
+        );
+    }
+    let size = Size::of(width);
+    let switch = ui::segmented("repeater-response-view", "Response view", RESPONSE_VIEWS)
+        .selected(Some(r.response_view))
+        .on_select(|s: &mut App, _, i| s.repeater.response_view = i)
+        .fold(
+            size,
+            r.open == Some(Open::ResponseView),
+            opener(Open::ResponseView),
+        )
+        .build(cx);
+    let switch_w = if size == Size::Compact {
+        button_w(&tk, RESPONSE_VIEWS[r.response_view.min(3)], true)
+    } else {
+        segments_w(&tk, &RESPONSE_VIEWS)
+    };
+    let mut side = col().key("repeater-response-side").child(side_head(
+        cx,
+        "repeater-response-head",
+        "Response",
+        badges,
+        (switch, switch_w),
+        width,
+    ));
+    if let Some(sent) = sent {
+        let note = chain_note(sent);
+        if sent.hops.len() > 1 || note.is_some() {
+            side = side.child(hop_row(tab, sent, note, cx));
+        }
+    }
+    if let Some(report) = &tab.race {
+        side = side.child(race_panel(report, cx));
+    }
+    side.child(response_body(app, tab, cx))
+}
+
+fn hop_row(tab: &Tab, sent: &Sent, note: Option<String>, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let shown = tab.hop.unwrap_or(sent.hops.len().saturating_sub(1));
+    let mut hops = wrap_row()
+        .key("repeater-hops")
+        .w_full()
+        .gap(space::XS)
+        .align(Align::Center);
+    for (i, h) in sent.hops.iter().enumerate() {
+        if i > 0 {
+            hops = hops.child(ui::text::label(t, "→"));
+        }
+        hops = hops.child(
+            ui::button(
+                cx,
+                &format!("repeater-hop-{i}"),
+                &format!("{} {}", h.status, hop_path(&h.url)),
+                Kind::Ghost,
+            )
+            .selected(i == shown)
+            .on_press(move |s: &mut App, _| show_hop(s, i))
+            .build(cx)
+            .tooltip(format!("{} {}", h.method, h.url)),
+        );
+    }
+    if let Some(note) = note {
+        hops = hops.child(
+            ui::tag(cx, note.clone(), Tone::Warning)
+                .key("repeater-chain-note")
+                .label(note),
+        );
+    }
+    col()
+        .w_full()
+        .shrink(0.0)
+        .child(hops.pad_xy(tk.inset, space::SM))
+        .child(ui::divider(t))
+}
+
+fn race_panel(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let size = ui::text::data_size(t);
+    // Each column as wide as its head or its widest figure.
+    let w = |sample: &str| ui::data_w(size, sample);
+    let cols = [
+        w("###"),
+        w("Status"),
+        w("Length 00"),
+        w("ms 000"),
+        w("Traffic 00"),
+    ];
+    // Heads of figures sit right, over their figures.
+    let head = |words: &str, at: usize| {
+        ui::text::label(t, words)
+            .text_align(weft::TextAlign::End)
+            .w(cols[at])
+            .shrink(0.0)
+    };
+    let cell = |words: String, at: usize| ui::text::figure(t, words).w(cols[at]).shrink(0.0);
+    let mut rows = col().w_full().gap(space::XXS).child(
+        row()
+            .gap(tk.gap)
+            .child(head("#", 0))
+            .child(head("Status", 1))
+            .child(head("Length", 2))
+            .child(head("ms", 3))
+            .child(head("Traffic", 4))
+            .child(ui::text::label(t, "Error")),
+    );
+    for o in &report.outcomes {
+        let error = o.error.clone().unwrap_or_default();
+        rows = rows.child(
+            row()
+                .key(format!("repeater-race-row-{}", o.index))
+                .gap(tk.gap)
+                .child(cell(format!("{}", o.index + 1), 0))
+                .child(
+                    cell(
+                        o.status_code.map_or_else(|| "—".into(), |c| c.to_string()),
+                        1,
+                    )
+                    .color(status_color(t, o.status_code)),
+                )
+                .child(cell(o.body_len.to_string(), 2))
+                .child(cell(o.response_ms.to_string(), 3))
+                .child(cell(
+                    o.traffic_id
+                        .map_or_else(|| "—".into(), |id| format!("#{id}")),
+                    4,
+                ))
+                .child(
+                    ui::text::data(t, error.clone())
+                        .tooltip(error)
+                        .color(t.colors.danger)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    let summary = race_summary(report);
+    col()
+        .key("repeater-race-panel")
+        .w_full()
+        .shrink(0.0)
+        .child(
+            col()
+                .w_full()
+                .gap(space::SM)
+                .pad_xy(tk.inset, space::SM)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(tk.gap)
+                        .align(Align::Center)
+                        .child(ui::text::body_strong(t, "Race").shrink(0.0))
+                        .child(
+                            ui::text::label(t, summary.clone())
+                                .key("repeater-race-summary")
+                                .tooltip(summary)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            ui::icon_button(
+                                cx,
+                                "repeater-race-close",
+                                "Close race results",
+                                Builtin::Close,
+                            )
+                            .on_press(|s: &mut App, _| close_race(s))
+                            .build(cx),
+                        ),
+                )
+                .child(rows.max_h(tk.row_h * 7.0).scroll_y()),
+        )
+        .child(ui::divider(t))
+}
+
+/// The colours a response view draws with, copied so a memoised build owns them.
+#[derive(Clone, Copy)]
+struct Palette {
+    body: Color,
+    faint: Color,
+    muted: Color,
+    size: f32,
+    syntax: [Color; 10],
+}
+
+impl Palette {
+    fn of(cx: &Cx) -> Palette {
+        let t = cx.theme();
+        let all = [
+            Syntax::Key,
+            Syntax::Val,
+            Syntax::Str,
+            Syntax::Num,
+            Syntax::Kw,
+            Syntax::Cmd,
+            Syntax::Flag,
+            Syntax::Url,
+            Syntax::Punct,
+            Syntax::Comment,
+        ];
+        Palette {
+            body: t.colors.text_body,
+            faint: t.colors.text_faint,
+            muted: t.colors.text_muted,
+            size: ui::text::data_size(t),
+            syntax: all.map(|s| syntax_color(t, s)),
+        }
+    }
+
+    fn color(&self, s: Option<Syntax>) -> Color {
+        let i = match s {
+            None => return self.body,
+            Some(Syntax::Key) => 0,
+            Some(Syntax::Val) => 1,
+            Some(Syntax::Str) => 2,
+            Some(Syntax::Num) => 3,
+            Some(Syntax::Kw) => 4,
+            Some(Syntax::Cmd) => 5,
+            Some(Syntax::Flag) => 6,
+            Some(Syntax::Url) => 7,
+            Some(Syntax::Punct) => 8,
+            Some(Syntax::Comment) => 9,
+        };
+        self.syntax[i]
+    }
+
+    fn version(&self, h: &mut DefaultHasher) {
+        for c in [self.body, self.faint, self.syntax[0]] {
+            for v in [c.r, c.g, c.b, c.a] {
+                v.to_bits().hash(h);
+            }
+        }
+        self.size.to_bits().hash(h);
+    }
+}
+
+fn response_body(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let shown = shown_response(tab);
+    let pal = Palette::of(cx);
+    let mode = app.repeater.response_view;
+    let tk = Tokens::of(t);
+    let (pad_x, pad_y) = (tk.inset, tk.block);
+    let mut h = DefaultHasher::new();
+    mode.hash(&mut h);
+    pal.version(&mut h);
+    match &shown {
+        Shown::Empty(words) => {
+            return col()
+                .key("repeater-response")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .pad_xy(pad_x, pad_y)
+                .child(
+                    ui::text::body(t, *words)
+                        .key("repeater-response-empty")
+                        .color(t.colors.text_muted),
+                );
+        }
+        Shown::Failed(error) => error.hash(&mut h),
+        Shown::Missing(status, id) => (status, id).hash(&mut h),
+        // A restored hop is a new `Arc` (`Arc::make_mut`), so its address names its content.
+        Shown::Live(hop) => (Arc::as_ptr(hop) as usize).hash(&mut h),
+    }
+    memo("repeater-response", h.finish(), move || {
+        let (raw, body): (String, &[u8]) = match &shown {
+            Shown::Failed(error) => (format!("Request failed: {error}"), &[]),
+            Shown::Missing(status, id) => (
+                format!("HTTP {status}: this response is no longer in History (item #{id})."),
+                &[],
+            ),
+            Shown::Live(hop) => (response_message(hop), &hop.body),
+            Shown::Empty(_) => (String::new(), &[]),
+        };
+        let content = match mode {
+            1 => headers_table(&raw, &pal),
+            2 => code_lines(raw_lines(&raw), &pal),
+            3 => hex_view(&message_bytes(&raw, body), &pal),
+            _ => code_lines(pretty_lines(&raw), &pal),
+        };
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .scroll_y()
+            .pad_xy(pad_x, pad_y)
+            .child(content)
+    })
+}
+
+/// Numbered lines of coloured runs, as React's `CodeViewer`.
+fn code_lines(lines: Vec<Vec<Run>>, pal: &Palette) -> El<App> {
+    // One text per line, its number a leading faint run: half the elements of a number column.
+    let digits = lines.len().to_string().len();
+    let mut out = col().w_full();
+    for (i, runs) in lines.into_iter().enumerate() {
+        let words: String = runs.iter().map(|(_, s)| s.as_str()).collect();
+        let number = span(format!("{:>digits$}   ", i + 1))
+            .mono()
+            .size(pal.size)
+            .color(pal.faint);
+        let spans = std::iter::once(number).chain(
+            runs.into_iter()
+                .map(|(k, s)| span(s).mono().size(pal.size).color(pal.color(k))),
+        );
+        out = out.child(
+            rich(spans)
+                .key(format!("repeater-response-line-{}", i + 1))
+                .label(words)
+                .wrap(true)
+                .break_words(true)
+                .selectable()
+                .w_full(),
+        );
+    }
+    out
+}
+
+fn headers_table(raw: &str, pal: &Palette) -> El<App> {
+    let normalized = raw.replace("\r\n", "\n");
+    let parsed = parse_http(&normalized);
+    let cell = |words: &str, color: Color| {
+        text(words.to_string())
+            .family(Family::Mono)
+            .font_size(pal.size)
+            .color(color)
+            .selectable()
+    };
+    // The name column fits a long common header name.
+    let name_w = ui::data_w(pal.size, "Content-Security-Policy");
+    let pair = |key: String, name: &str, value: &str| {
+        row()
+            .key(key)
+            .label(format!("{name}: {value}"))
+            .w_full()
+            .gap(space::MD)
+            .pad_xy(0.0, space::XS)
+            .child(
+                cell(name, pal.color(Some(Syntax::Key)))
+                    .w(name_w)
+                    .shrink(0.0),
+            )
+            .child(
+                cell(value, pal.body)
+                    .wrap(true)
+                    .break_words(true)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    };
+    let mut out = col()
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .gap(space::MD)
+                .pad_xy(0.0, space::XS)
+                .child(cell("Header", pal.muted).w(name_w).shrink(0.0))
+                .child(cell("Value", pal.muted)),
+        )
+        .child(pair(
+            "repeater-header-start".into(),
+            "Start line",
+            parsed.start,
+        ));
+    if parsed.headers.is_empty() {
+        out = out.child(cell("No headers parsed.", pal.muted));
+    }
+    for (i, (name, value)) in parsed.headers.iter().enumerate() {
+        out = out.child(pair(format!("repeater-header-{i}"), name, value));
+    }
+    out
+}
+
+fn hex_view(bytes: &[u8], pal: &Palette) -> El<App> {
+    let lines = hex_lines(bytes);
+    let mut out = col().w_full().gap(space::XXS);
+    for (i, l) in lines.into_iter().enumerate() {
+        out = out.child(
+            text(l.clone())
+                .key(format!("repeater-response-line-{}", i + 1))
+                .label(l)
+                .family(Family::Mono)
+                .font_size(pal.size)
+                .color(pal.body)
+                .max_lines(1)
+                .selectable(),
+        );
+    }
+    if bytes.len() > super::message::MAX_HEX_BYTES {
+        out = out.child(
+            text(format!(
+                "Showing the first {} of {} bytes.",
+                super::message::MAX_HEX_BYTES,
+                bytes.len()
+            ))
+            .font_size(pal.size)
+            .color(pal.muted),
+        );
+    }
+    out
+}
+
+fn curl_dialog(command: &str, cx: &Cx) -> [El<App>; 2] {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let parsed = (!command.trim().is_empty()).then(|| curl::parse_curl(command));
+    let mut dialog = Dialog::new("repeater-curl", "New Repeater tab from cURL")
+        .initial_focus("repeater-curl-command")
+        .on_dismiss(|s: &mut App, _| s.repeater.curl = None)
+        .child(
+            Textarea::new("repeater-curl-command", "curl command", command.to_string())
+                .placeholder(
+                    "curl 'https://example.com/api' -H 'Accept: application/json' --data-raw '…'",
+                )
+                .min_height(tk.control_h * 5.0)
+                .on_change(|s: &mut App, _, v| s.repeater.curl = Some(v))
+                .build(cx),
+        );
+    let ok = match &parsed {
+        Some(Err(e)) => {
+            dialog = dialog.child(
+                Banner::callout("repeater-curl-error", Tone::Danger, e.clone())
+                    .title("Cannot import")
+                    .build(cx),
+            );
+            false
+        }
+        Some(Ok(import)) => {
+            if !import.warnings.is_empty() {
+                dialog = dialog.child(
+                    Banner::callout(
+                        "repeater-curl-warnings",
+                        Tone::Warning,
+                        import.warnings.join("\n"),
+                    )
+                    .title("Imported with warnings")
+                    .build(cx),
+                );
+            }
+            let req = &import.request;
+            dialog = dialog.child(
+                ui::text::data_muted(
+                    t,
+                    format!(
+                        "{} {} · {} headers · {} byte body",
+                        req.method,
+                        req.url,
+                        req.headers.len(),
+                        req.body.len()
+                    ),
+                )
+                .key("repeater-curl-summary")
+                .max_lines(3)
+                .wrap(true)
+                .break_words(true),
+            );
+            true
+        }
+        None => false,
+    };
+    dialog
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .child(el().grow(1.0))
+                .child(
+                    ui::button(cx, "repeater-curl-cancel", "Cancel", Kind::Quiet)
+                        .on_press(|s: &mut App, _| s.repeater.curl = None)
+                        .build(cx),
+                )
+                .child(
+                    ui::button(cx, "repeater-curl-open", "Open in Repeater", Kind::Primary)
+                        .disabled(!ok)
+                        .on_press(|s: &mut App, _| import_curl(s))
+                        .build(cx),
+                ),
+        )
+        .build(cx)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(clock(1_796_119_535_000), "10:05:35");
+        assert_eq!(grouped(1234567), "1,234,567");
+        assert_eq!(grouped(12), "12");
+        assert_eq!(hop_path("https://a.test/x?y"), "a.test/x?y");
+    }
+}

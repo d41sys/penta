@@ -1,0 +1,196 @@
+# Repeater over three saved tabs (React's `repeater_tabs_v2`): two aimed at a local echo
+# server that answers JSON under /json, one at blocked.example, which the scope denies
+# (tests/scripts.rs, `repeater`).
+# No frame budget here: the test runs a debug build, where wall-clock frame times are noise.
+# Frame cost is measured on an optimised build (see the windowed self-drive runs).
+size 1512 949
+a11y on
+settle
+key 3 cmd
+tick 500
+settle
+
+# The saved tabs come back, the first one active.
+expect repeater-tab-rep-1 label = Request 1
+expect repeater-tab-rep-2 label = Request 2
+expect repeater-tab-rep-3 label = Request 3
+expect repeater-response-empty text contains Send a scoped request
+
+# Golden pictures before any send (sends carry the echo port and the time): the denied tab.
+press repeater-tab-rep-3
+tick 500
+settle
+snapshot repeater-tabs-light
+dark on
+settle
+snapshot repeater-tabs-dark
+dark off
+settle
+press repeater-tab-rep-1
+tick 500
+settle
+
+# Send: the echo server's JSON is shown pretty, coloured, with its badges.
+press repeater-send
+tick 500
+settle
+expect repeater-status-code label = HTTP 200
+expect repeater-version label = HTTP/1.1
+expect repeater-response-line-1 label = HTTP/1.1 200 OK
+expect repeater-response-line-6 label = {
+expect repeater-response-line-7 label contains "asked": {
+
+# Headers and Hex views of the same response.
+press repeater-response-view:1
+settle
+expect repeater-header-start label = Start line: HTTP/1.1 200 OK
+expect repeater-header-0 label contains content-type
+press repeater-response-view:3
+settle
+expect repeater-response-line-1 label contains 48 54 54 50 2f 31 2e 31
+press repeater-response-view:0
+settle
+
+# Edit the path, send again with Cmd+Enter from the editor; the history select lists both.
+focus repeater-raw
+key ArrowUp cmd
+key End shift
+# `type` puts every character in one frame, which no person does: not a frame to time.
+type GET /json/second HTTP/1.1
+key Enter cmd
+tick 500
+settle
+expect repeater-history label contains #2 HTTP 200
+press repeater-back
+tick 500
+settle
+expect repeater-history label contains #1 HTTP 200
+press repeater-forward
+tick 500
+settle
+
+# Copy as Code (cURL).
+press repeater-copy-code
+expect shell-toasts:1 label contains Copied cURL snippet from Repeater (auth headers redacted).
+# Each look at the three window sizes (the last one is the window's own).
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-900x600-light.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-1280x800-light.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-1512x949-light.png
+dark on
+settle
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-900x600-dark.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-1280x800-dark.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-sent-1512x949-dark.png
+
+# A last-byte race of 10 copies: the panel sums them up under the response header.
+press repeater-race
+tick 500
+settle
+expect repeater-race-summary text contains 10 requests released within
+expect repeater-race-row-9 w > 100
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-race-900x600-dark.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-race-1280x800-dark.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-race-1512x949-dark.png
+press repeater-race-close
+settle
+expect-missing repeater-race-panel
+
+# Session & Macros: a cookie goes into the jar the proxy and replays share.
+press repeater-request-view:1
+tick 500
+settle
+expect repeater-cookie-domain:input w > 50
+focus repeater-cookie-value:input
+type abc123
+press repeater-cookie-add
+tick 500
+settle
+expect repeater-cookie-0 label = 127.0.0.1 session=abc123
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-session-900x600-dark.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-session-1280x800-dark.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-session-1512x949-dark.png
+press repeater-request-view:0
+settle
+dark off
+settle
+
+# The third tab aims at a denied host: the scope policy refuses the send.
+press repeater-tab-rep-3
+tick 500
+settle
+press repeater-send
+tick 500
+settle
+expect-missing repeater-status-code
+expect repeater-response-line-1 label contains Request failed: policy denied replay
+expect repeater-history label contains #1 failed
+
+# A new tab, and one from a curl command.
+press repeater-new
+tick 500
+settle
+expect repeater-tab-rep-4 label = Request 4
+press repeater-from-curl
+tick 500
+settle
+focus repeater-curl-command:area
+type curl 'https://a.test/api?q=1' -H 'Accept: application/json' --data-raw '{"a":1}'
+tick 500
+settle
+expect repeater-curl-summary text = POST https://a.test/api?q=1 · 2 headers · 7 byte body
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-curl-900x600-light.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-curl-1280x800-light.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-curl-1512x949-light.png
+press repeater-curl-open
+tick 500
+settle
+expect-missing repeater-curl
+expect repeater-tab-rep-5 label = Request 5
+press repeater-tab-rep-3
+tick 500
+settle
+dark on
+settle
+size 900 600
+settle
+shot /tmp/penta-weft-r3/after/repeater-denied-900x600-dark.png
+size 1280 800
+settle
+shot /tmp/penta-weft-r3/after/repeater-denied-1280x800-dark.png
+size 1512 949
+settle
+shot /tmp/penta-weft-r3/after/repeater-denied-1512x949-dark.png
+
+# Edits are saved 400 ms after the last one; the save timer then leaves the view.
+tick 500
+settle
