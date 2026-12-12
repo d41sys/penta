@@ -1,26 +1,26 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApprovalModal, extractSafeCommandPrefix } from "./components/ApprovalModal";
 import { buildSideBySideRows, ComparerPane, previewDiff } from "./components/ComparerPane";
 import { DocsNotesPane } from "./components/DocsNotesPane";
-import {
-  applyIntruderPayloadsForMode,
-  INTRUDER_MODES,
-  IntruderPane,
-} from "./components/IntruderPane";
+import { INTRUDER_MODES, IntruderPane } from "./components/IntruderPane";
 import { isFailedAlertDelivery, SettingsPane } from "./components/SettingsPane";
+import { HistoryPane } from "./components/traffic/HistoryPane";
+import { InterceptPane } from "./components/traffic/InterceptPane";
+import { RepeaterPane } from "./components/traffic/RepeaterPane";
 import {
-  ANNOTATION_COLORS,
-  buildRepeaterRawRequest,
   buildRepeaterSnippetFallback,
   CODE_SNIPPET_OPTIONS,
-  normalizeAnnotationColor,
-  TrafficPane,
-} from "./components/TrafficPane";
+} from "./components/traffic/trafficShared";
 import { DEFAULT_APPEARANCE } from "./lib/appearance";
 import { getI18nDictionary, getSupportedI18nKeys, I18N_KEYS, tr } from "./lib/i18n";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
-import type { AlertDeliveryItem, HostPaceStatsItem, LlmConfig, PendingApproval } from "./lib/types";
+import type { AlertDeliveryItem, HostPaceStatsItem, PendingApproval } from "./lib/types";
+
+// SettingsPane's terminal preview imports xterm.js, whose bundle needs a browser global scope.
+vi.mock("@xterm/xterm", () => ({ Terminal: class {} }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 
 describe("i18n EN/VI dictionary parity (#49)", () => {
   it("provides 65+ keys with 100% EN/VI parity and zero missing or empty values", () => {
@@ -244,25 +244,6 @@ describe("IntruderPane 4 Burp attack modes (#46)", () => {
     expect(viHtml).toContain(tr("vi", "intruder.run"));
     expect(viHtml).toContain(tr("vi", "intruder.mode.battering_ram.desc"));
   });
-
-  it("substitutes markers accurately for each attack mode", () => {
-    const tpl = "http://127.0.0.1:3000/api/§a§/items/§b§";
-    expect(applyIntruderPayloadsForMode(tpl, ["42"], "sniper", 0)).toBe(
-      "http://127.0.0.1:3000/api/42/items/b",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["42"], "sniper", 1)).toBe(
-      "http://127.0.0.1:3000/api/a/items/42",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["99"], "battering_ram")).toBe(
-      "http://127.0.0.1:3000/api/99/items/99",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["alice", "102"], "pitchfork")).toBe(
-      "http://127.0.0.1:3000/api/alice/items/102",
-    );
-    expect(applyIntruderPayloadsForMode(tpl, ["admin", "999"], "cluster_bomb")).toBe(
-      "http://127.0.0.1:3000/api/admin/items/999",
-    );
-  });
 });
 
 describe("DocsNotesPane editable SKILL.md playbook editor (#31)", () => {
@@ -300,13 +281,6 @@ describe("DocsNotesPane editable SKILL.md playbook editor (#31)", () => {
 });
 
 describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42, #58)", () => {
-  const llmConfig: LlmConfig = {
-    provider: "ollama",
-    baseUrl: "http://127.0.0.1:11434/v1/chat/completions",
-    model: "llama3.1",
-    apiKey: "",
-  };
-
   it("identifies failed alert deliveries and renders Restore Archive, Alert Retry, and Noise Refresh controls", () => {
     expect(isFailedAlertDelivery({ status: "sent" })).toBe(false);
     expect(isFailedAlertDelivery({ status: "SENT" })).toBe(false);
@@ -354,17 +328,18 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
         denyHosts={[]}
         allowLoopbackLab={true}
         vaultRoles={[]}
-        llmConfig={llmConfig}
         workspaceDir="/tmp/penta-lab"
+        proxyAddr={null}
         onSaveScope={() => {}}
         onStoreVaultRole={() => {}}
-        onChangeLlmConfig={() => {}}
         initialAlertDeliveries={deliveries}
         initialPaceStats={paceStats}
       />,
     );
 
     expect(html).toContain('id="penta-restore-archive-path"');
+    expect(html).toContain("Destination directory");
+    expect(html).not.toContain("into the active workspace");
     expect(html).toContain("Restore Archive");
     expect(html).toContain('aria-label="Retry alert delivery 11 for SecOps Slack"');
     expect(html).not.toContain('aria-label="Retry alert delivery 12 for Audit Webhook"');
@@ -380,11 +355,10 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
         denyHosts={[]}
         allowLoopbackLab={true}
         vaultRoles={[]}
-        llmConfig={llmConfig}
         workspaceDir="/tmp/penta-lab"
+        proxyAddr={null}
         onSaveScope={() => {}}
         onStoreVaultRole={() => {}}
-        onChangeLlmConfig={() => {}}
         initialAlertDeliveries={deliveries}
       />,
     );
@@ -394,18 +368,21 @@ describe("SettingsPane Archive Restore, Alert Retry, and Noise Refresh (#39, #42
   });
 });
 
-describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Purge Host (#45, #48, #51, #53, #60)", () => {
+describe("Traffic pane Repeater CodeGen/Decoder/Comparer & History Color Tag / Purge Host (#45, #48, #51, #53, #60)", () => {
   const baseProps = {
     exchanges: LAB_SAMPLE_TRAFFIC,
     pendingIntercepts: [],
     rewriteRules: [],
     wsFrames: [],
     interceptEnabled: false,
+    isTabActive: true,
+    proxyAddr: null,
+    openingBrowser: false,
+    onOpenBrowser: () => {},
     defaultTargetUrl: "http://127.0.0.1:3000",
     spinnerStyle: "orbit" as const,
     repeaterSeed: null,
     onConsumeRepeaterSeed: () => {},
-    onOpenInRepeater: () => {},
     onToggleIntercept: () => {},
     onResolveIntercept: () => {},
     onUpsertRewriteRule: () => {},
@@ -422,7 +399,10 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
       "httpie",
     ]);
 
-    const headers = { Authorization: "Bearer super-secret", "X-Test": "1" };
+    const headers: [string, string][] = [
+      ["Authorization", "Bearer super-secret"],
+      ["X-Test", "1"],
+    ];
     for (const opt of CODE_SNIPPET_OPTIONS) {
       const code = buildRepeaterSnippetFallback(
         "POST",
@@ -434,57 +414,142 @@ describe("TrafficPane Repeater CodeGen/Decoder/Comparer & History Color Tag / Pu
       expect(code).not.toContain("super-secret");
       expect(code).toContain("<REDACTED>");
     }
-
-    expect(
-      buildRepeaterRawRequest("POST", "http://127.0.0.1:3000/api/test", "Bearer tok", '{"a":1}'),
-    ).toContain("POST http://127.0.0.1:3000/api/test HTTP/1.1");
   });
 
   it("renders Repeater Copy as Code, Send to Decoder, and Send to Comparer controls", () => {
-    const withCallbacks = renderToStaticMarkup(
-      <TrafficPane
-        {...baseProps}
-        section="repeater"
-        onSendToDecoder={() => {}}
-        onSendToComparer={() => {}}
-      />,
-    );
-    expect(withCallbacks).toContain('aria-label="Repeater code language"');
-    expect(withCallbacks).toContain("Copy as Code");
-    expect(withCallbacks).toContain("Send to Decoder");
-    expect(withCallbacks).toContain("Send to Comparer");
-
-    const withoutCallbacks = renderToStaticMarkup(
-      <TrafficPane {...baseProps} section="repeater" />,
-    );
-    expect(withoutCallbacks).toContain("Copy as Code");
-    expect(withoutCallbacks).not.toContain("Send to Decoder");
-    expect(withoutCallbacks).not.toContain("Send to Comparer");
+    const html = renderToStaticMarkup(<RepeaterPane {...baseProps} />);
+    expect(html).toContain('aria-label="Repeater code language"');
+    expect(html).toContain('aria-label="Raw HTTP request"');
+    expect(html).toContain("GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n");
+    expect(html).toContain("Session &amp; Macros");
+    expect(html).toContain("Copy as Code");
+    expect(html).toContain("Send to Decoder");
+    expect(html).toContain("Send to Comparer");
   });
 
-  it("renders HTTP History Color Tag selector and Purge Host alongside Purge All", () => {
-    expect(ANNOTATION_COLORS.map((c) => c.value)).toEqual([
-      "accent",
-      "danger",
-      "warn",
-      "ok",
-      "info",
-    ]);
-    expect(normalizeAnnotationColor("danger")).toBe("danger");
-    expect(normalizeAnnotationColor("unknown")).toBe("accent");
+  it("lists every held message and opens the first one complete and editable", () => {
+    const html = renderToStaticMarkup(
+      <InterceptPane
+        {...baseProps}
+        pendingIntercepts={[
+          {
+            id: 1,
+            phase: "request",
+            method: "POST",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            headers: [
+              ["Cookie", "theme=dark"],
+              ["Content-Type", "text/plain"],
+            ],
+            body_b64: btoa("draft message"),
+            body_text: "draft message",
+            held_at_ms: 0,
+          },
+          {
+            id: 2,
+            phase: "response",
+            method: "POST",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            status_code: 201,
+            headers: [
+              ["Set-Cookie", "theme=dark"],
+              ["Set-Cookie", "lang=en"],
+            ],
+            body_b64: btoa("message created"),
+            body_text: "message created",
+            held_at_ms: 0,
+            request: null,
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain(
+      "POST /message HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: theme=dark\nContent-Type: text/plain\n\ndraft message",
+    );
+    expect(html).toContain('aria-label="Held messages"');
+    expect(html.match(/role="option"/g)).toHaveLength(2);
+    expect(html).toContain('aria-label="Raw intercepted request 1"');
+    expect(html).not.toContain('aria-label="Raw intercepted response 2"');
+    expect(html.match(/>Repeater<\/button>/g)).toHaveLength(1);
+  });
 
-    const historyHtml = renderToStaticMarkup(<TrafficPane {...baseProps} section="history" />);
-    expect(historyHtml).toContain('aria-label="Color tag"');
-    expect(historyHtml).toContain("Save tag");
+  it("opens a held response with every repeated header line, complete and editable", () => {
+    const html = renderToStaticMarkup(
+      <InterceptPane
+        {...baseProps}
+        pendingIntercepts={[
+          {
+            id: 2,
+            phase: "response",
+            method: "POST",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/message",
+            status_code: 201,
+            headers: [
+              ["Set-Cookie", "theme=dark"],
+              ["Set-Cookie", "lang=en"],
+            ],
+            body_b64: btoa("message created"),
+            body_text: "message created",
+            held_at_ms: 0,
+            request: null,
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('aria-label="Raw intercepted response 2"');
+    expect(html).toContain(
+      "HTTP/1.1 201 Created\nSet-Cookie: theme=dark\nSet-Cookie: lang=en\n\nmessage created",
+    );
+  });
+
+  it("shows a held response next to the request it answers, read-only", () => {
+    const html = renderToStaticMarkup(
+      <InterceptPane
+        {...baseProps}
+        pendingIntercepts={[
+          {
+            id: 5,
+            phase: "response",
+            method: "GET",
+            scheme: "http",
+            host: "127.0.0.1:3000",
+            path: "/rest/user/whoami",
+            status_code: 200,
+            headers: [["Content-Type", "application/json"]],
+            body_b64: btoa("{}"),
+            body_text: "{}",
+            held_at_ms: 0,
+            request: {
+              headers: [["Authorization", "Bearer abc"]],
+              body_b64: "",
+              body_text: "",
+              was_held: true,
+            },
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('aria-label="Request answered by 5"');
+    expect(html).toContain("held by you");
+    expect(html).toContain("whoami");
+    expect(html).toContain('aria-label="Raw intercepted response 5"');
+  });
+
+  it("renders HTTP History with Purge Host and Purge All and no annotation panel", () => {
+    const historyHtml = renderToStaticMarkup(<HistoryPane {...baseProps} />);
+    expect(historyHtml).not.toContain('aria-label="Exchange annotation"');
     expect(historyHtml).toContain('aria-label="Host to purge (e.g. 127.0.0.1:3000)"');
     expect(historyHtml).toContain("Purge Host");
     expect(historyHtml).toContain("Purge All");
 
-    const viHistoryHtml = renderToStaticMarkup(
-      <TrafficPane {...baseProps} section="history" locale="vi" />,
-    );
+    const viHistoryHtml = renderToStaticMarkup(<HistoryPane {...baseProps} locale="vi" />);
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeHost"));
     expect(viHistoryHtml).toContain(tr("vi", "traffic.purgeAll"));
-    expect(viHistoryHtml).toContain(tr("vi", "traffic.colorTag"));
   });
 });

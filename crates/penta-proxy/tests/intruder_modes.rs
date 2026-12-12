@@ -8,7 +8,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use penta_core::WorkspaceStore;
+use penta_core::{HeaderList, WorkspaceStore};
 use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
 use penta_proxy::intruder::{
     IntruderConfig, IntruderMode, MAX_INTRUDER_REQUESTS, auto_mark_url_and_json_markers,
@@ -135,7 +135,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let sniper_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/sniper/§defA§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "b=§defB§".to_string(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["x".to_string(), "y".to_string()]],
@@ -167,7 +167,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let ram_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/ram/§a§"),
-        headers: BTreeMap::from([("x-token".to_string(), "tok-§b§".to_string())]),
+        headers: HeaderList::from_iter([("x-token".to_string(), "tok-§b§".to_string())]),
         body_template: "{\"v\":\"§c§\"}".to_string(),
         mode: IntruderMode::BatteringRam,
         payload_lists: vec![vec!["one".to_string(), "two".to_string()]],
@@ -198,7 +198,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let pitch_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/pitch/§u§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "p=§p§".to_string(),
         mode: IntruderMode::Pitchfork,
         payload_lists: vec![
@@ -229,7 +229,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
     let cb_cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/cb/§u§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "id=§id§".to_string(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![
@@ -272,7 +272,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
     let small_cap_cfg = IntruderConfig {
         method: "GET".to_string(),
         url_template: format!("http://{addr}/cap/§a§/§b§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![
@@ -295,7 +295,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
     let oom_cfg = IntruderConfig {
         method: "GET".to_string(),
         url_template: format!("http://{addr}/§a§/§b§/§c§/§d§/§e§/§f§/§g§/§h§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![huge_list; 8],
@@ -323,7 +323,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
     let cfg = IntruderConfig {
         method: "§GET§".to_string(),
         url_template: format!("http://{addr}/api/§v1§"),
-        headers: BTreeMap::from([("X-Role".to_string(), "role-§guest§".to_string())]),
+        headers: HeaderList::from_iter([("X-Role".to_string(), "role-§guest§".to_string())]),
         body_template: "payload=§init§".to_string(),
         mode: IntruderMode::Pitchfork,
         payload_lists: vec![
@@ -369,7 +369,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
         let crlf_cfg = IntruderConfig {
             method: "GET".to_string(),
             url_template: format!("http://{addr}/api/test"),
-            headers: BTreeMap::from([("X-Test".to_string(), "§safe§".to_string())]),
+            headers: HeaderList::from_iter([("X-Test".to_string(), "§safe§".to_string())]),
             body_template: String::new(),
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec![bad_header_payload.to_string()]],
@@ -388,7 +388,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
     let bad_method_cfg = IntruderConfig {
         method: "§GET§".to_string(),
         url_template: format!("http://{addr}/api/test"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["GET\r\nX-Evil: 1".to_string()]],
@@ -415,7 +415,7 @@ async fn empty_payload_substitutes_empty_string_instead_of_default_marker_text()
     let sniper_empty = IntruderConfig {
         method: "POST".to_string(),
         url_template: format!("http://{addr}/empty?a=§defaultA§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: "b=§defaultB§".to_string(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec![String::new()]],
@@ -490,7 +490,7 @@ async fn auto_mark_url_and_json_markers_handles_valid_and_malformed_inputs_end_t
     let cfg = IntruderConfig {
         method: "POST".to_string(),
         url_template: marked_url,
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: marked_body,
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["99".to_string()]],
@@ -514,6 +514,196 @@ async fn auto_mark_url_and_json_markers_handles_valid_and_malformed_inputs_end_t
     assert!(seen.iter().any(|r| r.body.contains("\"user\":\"99\"")));
     assert!(seen.iter().any(|r| r.body.contains("\"limit\":99")));
 
+    server.abort();
+    Ok(())
+}
+
+fn numbers_and_prefixed_words() -> Vec<penta_proxy::payloads::PayloadSet> {
+    use penta_proxy::payloads::{NumberFormat, PayloadSet, PayloadSource, ProcessingRule};
+    vec![
+        PayloadSet {
+            source: PayloadSource::Numbers {
+                from: 1,
+                to: 3,
+                step: 1,
+                format: NumberFormat::Decimal,
+                min_digits: 0,
+            },
+            processing: Vec::new(),
+            url_encode_chars: None,
+        },
+        PayloadSet {
+            source: PayloadSource::List {
+                items: vec!["a b".to_string(), "c".to_string()],
+            },
+            processing: vec![ProcessingRule::Prefix {
+                value: "p-".to_string(),
+            }],
+            url_encode_chars: None,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn attack_generates_sets_sends_baseline_and_greps_responses_concurrently()
+-> Result<(), Box<dyn std::error::Error>> {
+    use penta_proxy::intruder::{
+        AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, ResourcePool,
+        preview_intruder_attack, run_intruder_attack,
+    };
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+    let attack = IntruderAttack {
+        request: IntruderConfig {
+            method: "POST".to_string(),
+            url_template: format!("http://{addr}/item/§1§"),
+            headers: HeaderList::new(),
+            body_template: "q=§x§".to_string(),
+            mode: IntruderMode::ClusterBomb,
+            payload_lists: Vec::new(),
+            max_requests: 50,
+        },
+        payload_sets: numbers_and_prefixed_words(),
+        grep: GrepSettings {
+            match_terms: vec!["ITEM/2".to_string()],
+            extract: vec![ExtractRule {
+                name: "echo".to_string(),
+                pattern: r"q=([^|]*)$".to_string(),
+            }],
+            flag_reflected: true,
+            ..GrepSettings::default()
+        },
+        pool: ResourcePool {
+            concurrency: 4,
+            ..ResourcePool::default()
+        },
+        send_baseline: true,
+    };
+
+    let preview = preview_intruder_attack(&attack);
+    assert_eq!(preview.positions, ["1", "x"]);
+    assert_eq!(preview.payload_counts, [3, 2]);
+    assert_eq!(preview.planned_requests, 6);
+    assert_eq!(preview.error, None);
+
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let mut streamed = 0usize;
+    let result =
+        run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| streamed += 1).await;
+
+    assert_eq!(streamed, 7);
+    assert_eq!(result.total_sent, 7);
+    assert!(!result.stopped);
+    let indices: Vec<usize> = result.rows.iter().map(|r| r.index).collect();
+    assert_eq!(indices, [0, 1, 2, 3, 4, 5, 6]);
+    let baseline = &result.rows[0];
+    assert!(baseline.payloads.is_empty());
+    assert_eq!(baseline.extracts, ["x"]);
+    assert!(!baseline.reflected);
+    let sent = snapshot_recorded(&recorded);
+    assert!(
+        sent.iter()
+            .any(|r| r.path_and_query == "/item/1" && r.body == "q=x")
+    );
+    assert!(
+        sent.iter()
+            .any(|r| r.path_and_query == "/item/3" && r.body == "q=p-a%20b")
+    );
+    for row in &result.rows[1..] {
+        assert_eq!(row.status_code, Some(200));
+        assert!(
+            row.reflected,
+            "payloads {:?} echoed by the server",
+            row.payloads
+        );
+        assert_eq!(row.matches, [row.url.ends_with("/item/2")]);
+        assert_eq!(row.extracts, [row.payloads[1].clone()]);
+    }
+    assert_eq!(
+        result.rows.iter().filter(|r| r.matches == [true]).count(),
+        2
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn attack_pauses_on_grep_match_and_stops_without_sending_the_rest()
+-> Result<(), Box<dyn std::error::Error>> {
+    use penta_proxy::intruder::{
+        AttackContext, AttackControl, GrepSettings, IntruderAttack, ResourcePool,
+        run_intruder_attack,
+    };
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+    let attack = IntruderAttack {
+        request: IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/u/§name§"),
+            headers: HeaderList::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![
+                ["miss", "hit", "later1", "later2"]
+                    .map(String::from)
+                    .to_vec(),
+            ],
+            max_requests: 50,
+        },
+        payload_sets: Vec::new(),
+        grep: GrepSettings {
+            match_terms: vec!["/u/hit".to_string()],
+            pause_on_match: true,
+            ..GrepSettings::default()
+        },
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    };
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let control = AttackControl::default();
+    let watcher = async {
+        while !control.is_paused() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Paused rows stay unsent while the operator looks.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let sent_while_paused = snapshot_recorded(&recorded).len();
+        control.stop();
+        sent_while_paused
+    };
+    let (result, sent_while_paused) =
+        tokio::join!(run_intruder_attack(&attack, ctx, &control, |_| {}), watcher);
+
+    assert_eq!(sent_while_paused, 2);
+    assert!(result.stopped);
+    assert_eq!(result.total_sent, 2);
+    let paths: Vec<String> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| r.path_and_query)
+        .collect();
+    assert_eq!(paths, ["/u/miss", "/u/hit"]);
+
+    let stopped_before = AttackControl::default();
+    stopped_before.stop();
+    let none = run_intruder_attack(&attack, ctx, &stopped_before, |_| {}).await;
+    assert_eq!(none.total_sent, 0);
+    assert!(none.rows.is_empty());
     server.abort();
     Ok(())
 }

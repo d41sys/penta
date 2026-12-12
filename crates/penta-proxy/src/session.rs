@@ -3,10 +3,11 @@
 //! Parses `Set-Cookie` headers into scoped cookies, synthesizes `Cookie` headers per request URL,
 //! and executes scope-gated auth macros to extract fresh CSRF/JWT tokens from login responses.
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use penta_core::{AuthMacroRecord, BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
+use penta_core::{
+    AuthMacroRecord, BlobStore, EventBus, HeaderList, SessionCookieRecord, WorkspaceStore,
+};
 use penta_policy::ScopePolicy;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -133,14 +134,13 @@ pub fn build_cookie_header_for_url(
 pub fn extract_macro_token(
     extract_kind: &str,
     extract_pattern: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body: &str,
 ) -> Result<String, String> {
     let token = match extract_kind.trim().to_ascii_lowercase().as_str() {
         "header" => resp_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(extract_pattern))
-            .map(|(_, v)| v.clone())
+            .get(extract_pattern)
+            .map(str::to_string)
             .ok_or_else(|| format!("Response header '{extract_pattern}' not found"))?,
         "regex" => {
             let re = RegexBuilder::new(extract_pattern)
@@ -196,14 +196,14 @@ pub async fn execute_auth_macro(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<AuthMacroOutcome, String> {
-    execute_auth_macro_with_headers(m, &BTreeMap::new(), policy, store, blobs, bus).await
+    execute_auth_macro_with_headers(m, &HeaderList::new(), policy, store, blobs, bus).await
 }
 
 /// Execute an `AuthMacroRecord` with optional custom request headers (preserving any caller
 /// `Content-Type` header instead of unconditionally overwriting it with `application/json`).
 pub async fn execute_auth_macro_with_headers(
     m: &AuthMacroRecord,
-    custom_headers: &BTreeMap<String, String>,
+    custom_headers: &HeaderList,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
@@ -249,20 +249,18 @@ pub async fn execute_auth_macro_with_headers(
 
 fn build_macro_request_headers(
     login_body: &str,
-    custom_headers: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut headers = BTreeMap::new();
+    custom_headers: &HeaderList,
+) -> Result<HeaderList, String> {
+    let mut headers = HeaderList::new();
     for (k, v) in custom_headers {
         if k.trim().is_empty() || contains_crlf_or_nul(k) || contains_crlf_or_nul(v) {
             return Err(
                 "Custom auth macro header contains forbidden CR/LF/NUL characters".to_string(),
             );
         }
-        headers.insert(k.clone(), v.clone());
+        headers.push(k, v);
     }
-    let has_content_type = headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("content-type"));
+    let has_content_type = headers.contains("content-type");
     if !has_content_type && !login_body.is_empty() {
         let trimmed = login_body.trim_start();
         let inferred = if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -272,7 +270,7 @@ fn build_macro_request_headers(
         } else {
             "application/json"
         };
-        headers.insert("Content-Type".to_string(), inferred.to_string());
+        headers.push("Content-Type", inferred);
     }
     Ok(headers)
 }
@@ -435,7 +433,7 @@ mod tests {
         let tok = extract_macro_token(
             "json_key",
             "data.token",
-            &BTreeMap::new(),
+            &HeaderList::new(),
             r#"{"data":{"token":"eyJ-fresh"}}"#,
         )?;
         assert_eq!(tok, "eyJ-fresh");
@@ -537,7 +535,7 @@ mod tests {
         let err = extract_macro_token(
             "xpath",
             "token",
-            &BTreeMap::new(),
+            &HeaderList::new(),
             r#"{"token":"should-not-fallback"}"#,
         );
         assert!(err.is_err());
@@ -546,38 +544,33 @@ mod tests {
         let crlf_tok = extract_macro_token(
             "json_key",
             "token",
-            &BTreeMap::new(),
+            &HeaderList::new(),
             r#"{"token":"abc\r\nX-Smuggled: true"}"#,
         );
         assert!(crlf_tok.is_err());
 
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Token".to_string(), "tok\0nul".to_string());
+        let mut hdrs = HeaderList::new();
+        hdrs.push("X-Token".to_string(), "tok\0nul".to_string());
         assert!(extract_macro_token("header", "X-Token", &hdrs, "").is_err());
     }
 
     #[test]
     fn macro_request_headers_respect_custom_content_type_and_form_bodies() -> Result<(), String> {
-        let mut custom = BTreeMap::new();
-        custom.insert("content-type".to_string(), "text/xml".to_string());
+        let custom: HeaderList = [("content-type", "text/xml")].into_iter().collect();
         let preserved = build_macro_request_headers("{\"a\":1}", &custom)?;
         assert_eq!(
-            preserved.get("content-type").map(String::as_str),
-            Some("text/xml")
+            preserved.iter().collect::<Vec<_>>(),
+            vec![("content-type", "text/xml")]
         );
-        assert!(!preserved.contains_key("Content-Type"));
 
-        let form = build_macro_request_headers("user=alice&pass=secret", &BTreeMap::new())?;
+        let form = build_macro_request_headers("user=alice&pass=secret", &HeaderList::new())?;
         assert_eq!(
-            form.get("Content-Type").map(String::as_str),
+            form.get("Content-Type"),
             Some("application/x-www-form-urlencoded")
         );
 
-        let json_hdrs = build_macro_request_headers("{\"user\":\"alice\"}", &BTreeMap::new())?;
-        assert_eq!(
-            json_hdrs.get("Content-Type").map(String::as_str),
-            Some("application/json")
-        );
+        let json_hdrs = build_macro_request_headers("{\"user\":\"alice\"}", &HeaderList::new())?;
+        assert_eq!(json_hdrs.get("Content-Type"), Some("application/json"));
         Ok(())
     }
 }

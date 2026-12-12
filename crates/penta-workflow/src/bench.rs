@@ -399,11 +399,9 @@ fn bench_agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
             vec![],
             true,
         );
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert(
-            "Authorization".to_string(),
-            "Bearer {{vault:bench/api/tok}}".to_string(),
-        );
+        let hdrs: penta_core::HeaderList = [("Authorization", "Bearer {{vault:bench/api/tok}}")]
+            .into_iter()
+            .collect();
         let blocked_exfil = broker
             .inject_http_request(
                 "agent",
@@ -1462,6 +1460,7 @@ pub fn run_core_perf_suite() -> PerfSuiteReport {
                 response_blob_hash: None,
                 request_headers_json: r#"{"accept":"application/json"}"#.to_string(),
                 response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+                ..TrafficRecord::default()
             };
             let req_body = format!(r#"{{"invoice_id":{seed},"actor":"alice"}}"#);
             let resp_body = format!(

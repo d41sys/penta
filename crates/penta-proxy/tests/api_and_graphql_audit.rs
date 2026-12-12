@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use penta_core::HeaderList;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ where
     Ok((addr, shutdown_tx))
 }
 
-fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     pairs
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -66,10 +66,10 @@ fn base_exchange(method: &str, url: &str) -> ApiExchange {
     ApiExchange {
         method: method.to_string(),
         url: url.to_string(),
-        request_headers: BTreeMap::new(),
+        request_headers: HeaderList::new(),
         request_body: Vec::new(),
         response_status: 200,
-        response_headers: BTreeMap::new(),
+        response_headers: HeaderList::new(),
         response_body: Vec::new(),
     }
 }

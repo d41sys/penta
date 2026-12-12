@@ -5,6 +5,7 @@ import {
   Controls,
   type Edge,
   type Node,
+  type NodeChange,
   Position,
   ReactFlow,
   useEdgesState,
@@ -12,7 +13,10 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GRAPH_NODE_WIDTH, layoutGraph } from "../lib/graphLayout";
 import { invokeNative } from "../lib/ipc";
+import { type MessageSelection, trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
 import type {
   AssetEnrichmentItem,
   GraphEdgeData,
@@ -22,6 +26,7 @@ import type {
   SiteMapHostItem,
 } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
+import { useMessageActions } from "./MessageContextMenu";
 import {
   AddIcon,
   LockKeyholeIcon,
@@ -32,22 +37,42 @@ import {
   TrashBinMinimalisticIcon,
 } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
-import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { RuneBadge } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Pressable,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
-export interface RepeaterSeed {
+interface RepeaterSeed {
   method: string;
   url: string;
   body?: string;
 }
 
-export interface SiteMapPathNode {
+function endpointMessage({ method, url, body }: RepeaterSeed): MessageSelection {
+  return {
+    ref: { kind: "raw", request: { method, url, headers: [], body: body ?? "" } },
+    side: "request",
+  };
+}
+
+interface SiteMapPathNode {
   segment: string;
   fullPath: string;
   url: string;
   methods: string[];
   findingCount: number;
   endpointCount: number;
+  latestTrafficId?: number;
   sampleBody?: string;
   nodeIds: string[];
   children: SiteMapPathNode[];
@@ -81,8 +106,6 @@ interface Props {
   explorationNodes: GraphNodeData[];
   explorationEdges: GraphEdgeData[];
   onRefreshGraphs: () => void;
-  onOpenInRepeater?: (method: string, url: string) => void;
-  onSeedRepeater?: (seed: RepeaterSeed) => void;
   initialView?: DualGraphView;
 }
 
@@ -111,6 +134,7 @@ interface ParsedNodeMetadata {
   body?: string;
   inScope?: boolean;
   findingCount: number;
+  latestTrafficId?: number;
   assetId?: string;
 }
 
@@ -178,6 +202,7 @@ function parseNodeMetadata(raw?: string): ParsedNodeMetadata {
     } else if (Array.isArray(parsed.findings)) {
       findingCount = parsed.findings.length;
     }
+    const trafficId = parsed.latest_traffic_id ?? parsed.traffic_id;
 
     return {
       url: readStringField(parsed, ["url", "target", "endpoint", "endpoint_url"]),
@@ -188,6 +213,10 @@ function parseNodeMetadata(raw?: string): ParsedNodeMetadata {
       body: readStringField(parsed, ["sample_body", "sampleBody", "body"]),
       inScope,
       findingCount,
+      latestTrafficId:
+        typeof trafficId === "number" && Number.isSafeInteger(trafficId) && trafficId > 0
+          ? trafficId
+          : undefined,
       assetId: readStringField(parsed, ["assetId", "asset_id"]),
     };
   } catch {
@@ -257,6 +286,7 @@ interface MutablePathNode {
   ownMethods: Set<string>;
   ownFindingCount: number;
   ownEndpointCount: number;
+  latestTrafficId?: number;
   sampleBody?: string;
   nodeIds: string[];
   children: Map<string, MutablePathNode>;
@@ -359,6 +389,7 @@ function finalizePathNode(node: MutablePathNode): SiteMapPathNode {
     methods: Array.from(methodSet).sort((a, b) => a.localeCompare(b)),
     findingCount,
     endpointCount,
+    latestTrafficId: node.latestTrafficId,
     sampleBody: node.sampleBody,
     nodeIds: node.nodeIds,
     children,
@@ -463,6 +494,9 @@ export function buildHierarchicalSiteMap(nodes: GraphNodeData[]): SiteMapOriginG
     }
     leaf.ownEndpointCount += 1;
     leaf.ownFindingCount += meta.findingCount;
+    if (meta.latestTrafficId !== undefined && meta.latestTrafficId > (leaf.latestTrafficId ?? 0)) {
+      leaf.latestTrafficId = meta.latestTrafficId;
+    }
     leaf.nodeIds.push(node.id);
     if (meta.body && !leaf.sampleBody) {
       leaf.sampleBody = meta.body;
@@ -563,13 +597,12 @@ function SiteMapTreeBranch({
   nodes,
   depth,
   parentLabel,
-  onSeedRepeater,
 }: {
   nodes: SiteMapPathNode[];
   depth: number;
   parentLabel: string;
-  onSeedRepeater?: (seed: RepeaterSeed) => void;
 }) {
+  const { bind, run } = useMessageActions();
   if (nodes.length === 0) {
     return null;
   }
@@ -587,9 +620,11 @@ function SiteMapTreeBranch({
         const hasChildren = node.children.length > 0;
         const primaryMethod = node.methods[0] ?? "GET";
         const isActionableEndpoint = node.nodeIds.length > 0 || !hasChildren;
+        const selection = node.latestTrafficId ? trafficMessage(node.latestTrafficId) : null;
         return (
           <li key={node.fullPath} style={{ marginTop: 4 }}>
             <div
+              {...bind(selection)}
               className="wb-toolbar-group"
               style={{
                 justifyContent: "space-between",
@@ -613,22 +648,25 @@ function SiteMapTreeBranch({
                   </RuneBadge>
                 )}
               </div>
-              {onSeedRepeater && isActionableEndpoint && (
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-xs"
+              {isActionableEndpoint && (
+                <Button
+                  size="sm"
                   aria-label={`Send ${primaryMethod} ${node.url} to Repeater`}
                   onClick={() =>
-                    onSeedRepeater({
-                      method: primaryMethod,
-                      url: node.url,
-                      body: node.sampleBody,
-                    })
+                    run(
+                      "repeater",
+                      selection ??
+                        endpointMessage({
+                          method: primaryMethod,
+                          url: node.url,
+                          body: node.sampleBody,
+                        }),
+                    )
                   }
                 >
                   <SendSquareIcon size={12} aria-hidden="true" />
                   Send to Repeater
-                </button>
+                </Button>
               )}
             </div>
             {hasChildren && (
@@ -636,7 +674,6 @@ function SiteMapTreeBranch({
                 nodes={node.children}
                 depth={depth + 1}
                 parentLabel={node.fullPath}
-                onSeedRepeater={onSeedRepeater}
               />
             )}
           </li>
@@ -656,43 +693,53 @@ function buildNodeStyle(highlighted: boolean) {
     fontFamily: "var(--font-mono)",
     fontWeight: highlighted ? 600 : 500,
     padding: "var(--space-xs) var(--space-sm)",
-    width: 224,
+    width: GRAPH_NODE_WIDTH,
   };
 }
 
 function toFlowNodes(
   items: GraphNodeData[],
+  links: readonly { source: string; target: string }[],
   selectedId: string | null,
-  prevPositions: Map<string, { x: number; y: number }>,
+  draggedPositions: Map<string, { x: number; y: number }>,
 ): Node[] {
-  return items.map((item, idx) => {
-    const upperKind = item.kind.toUpperCase();
-    const isRoot = idx === 0 || upperKind === "ORIGIN" || upperKind === "GOAL";
-    const col = isRoot ? 0 : upperKind === "FINDING" ? 2 : 1;
-    const row = isRoot ? 1 : idx - 1;
+  const layout = layoutGraph(items, links);
+  return items.map((item) => {
     const highlighted = item.id === selectedId || Boolean(item.focal);
-    const saved = prevPositions.get(item.id);
     return {
       id: item.id,
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
-      position: saved ?? { x: 48 + col * 300, y: 64 + row * 88 },
+      position: draggedPositions.get(item.id) ?? layout.get(item.id) ?? { x: 0, y: 0 },
       data: { label: `${item.kind.toLowerCase()}: ${item.label}` },
       style: buildNodeStyle(highlighted),
     };
   });
 }
 
+// A relation repeated on more edges than this is not labelled on each one: the labels pile up
+// in the gap between two columns and cover each other.
+const MAX_LABELLED_EDGES_PER_RELATION = 6;
+
 function toFlowEdges(items: GraphEdgeData[]): Edge[] {
-  return items.map((e) => ({
-    id: e.id,
-    source: e.source,
-    target: e.target,
-    label: e.label.toLowerCase(),
-    style: { stroke: "var(--ink-muted)", strokeWidth: 1.25 },
-    labelStyle: { fill: "var(--ink-secondary)", fontSize: 11, fontWeight: 500 },
-    labelBgStyle: { fill: "var(--bg-surface)", fillOpacity: 0.92 },
-  }));
+  const perRelation = new Map<string, number>();
+  for (const e of items) {
+    const relation = e.label.toLowerCase();
+    perRelation.set(relation, (perRelation.get(relation) ?? 0) + 1);
+  }
+  return items.map((e) => {
+    const relation = e.label.toLowerCase();
+    const labelled = (perRelation.get(relation) ?? 0) <= MAX_LABELLED_EDGES_PER_RELATION;
+    return {
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      label: labelled ? relation : undefined,
+      style: { stroke: "var(--ink-muted)", strokeWidth: 1.25 },
+      labelStyle: { fill: "var(--ink-secondary)", fontSize: 11, fontWeight: 500 },
+      labelBgStyle: { fill: "var(--bg-surface)", fillOpacity: 0.92 },
+    };
+  });
 }
 
 function extractRepeaterSeed(node: GraphNodeData, fallbackOrigin?: string): RepeaterSeed | null {
@@ -725,10 +772,9 @@ export function DualGraphPane({
   explorationNodes,
   explorationEdges,
   onRefreshGraphs,
-  onOpenInRepeater,
-  onSeedRepeater,
   initialView = "asset",
 }: Props) {
+  const { bind, openMenu, run } = useMessageActions();
   const [graphView, setGraphView] = useState<DualGraphView>(initialView);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [customNodes, setCustomNodes] = useState<Record<"asset" | "exploration", GraphNodeData[]>>({
@@ -743,7 +789,6 @@ export function DualGraphPane({
 
   const [enrichTarget, setEnrichTarget] = useState("http://127.0.0.1:3000");
   const [enrichBusy, setEnrichBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const [hypotheses, setHypotheses] = useState<HypothesisItem[]>([]);
   const [newHypothesis, setNewHypothesis] = useState("");
@@ -755,7 +800,15 @@ export function DualGraphPane({
   const [dslQuery, setDslQuery] = useState("");
   const [dslResults, setDslResults] = useState<SearchableAssetItem[] | null>(null);
   const [importKind, setImportKind] = useState<
-    "api_schema" | "nmap_xml" | "nuclei_jsonl" | "httpx_json" | "ffuf_json"
+    | "api_schema"
+    | "nmap_xml"
+    | "nuclei_jsonl"
+    | "httpx_json"
+    | "ffuf_json"
+    | "sarif"
+    | "trivy_json"
+    | "capa_json"
+    | "floss_json"
   >("api_schema");
   const [importBaseUrl, setImportBaseUrl] = useState("http://127.0.0.1:3000");
   const [importPayload, setImportPayload] = useState(
@@ -771,19 +824,18 @@ export function DualGraphPane({
   );
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
-
-  const canSeedRepeater = Boolean(onSeedRepeater || onOpenInRepeater);
-  const handleSeedRepeater = useCallback(
-    (seed: RepeaterSeed) => {
-      if (onSeedRepeater) {
-        onSeedRepeater(seed);
-      } else if (onOpenInRepeater) {
-        onOpenInRepeater(seed.method, seed.url);
+  // Only positions the user dragged survive a re-layout; everything else follows the layout.
+  const draggedIds = useRef(new Set<string>());
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<Node>[]) => {
+      for (const change of changes) {
+        if (change.type === "position" && change.dragging) draggedIds.current.add(change.id);
       }
+      onNodesChange(changes);
     },
-    [onOpenInRepeater, onSeedRepeater],
+    [onNodesChange],
   );
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   const hierarchicalSiteMap = useMemo(() => {
     const liveNodes: GraphNodeData[] = [];
@@ -801,6 +853,7 @@ export function DualGraphPane({
           metadata: JSON.stringify({
             url: buildSiteMapEndpointUrl(hostEntry.host, ep.path),
             methods: ep.methods,
+            latest_traffic_id: ep.latest_traffic_id,
           }),
         });
       }
@@ -844,7 +897,7 @@ export function DualGraphPane({
         }
       } catch (err) {
         if (!cancelled) {
-          setNotice(`Failed to load site map: ${String(err)}`);
+          notify(`Failed to load site map: ${String(err)}`, "error");
         }
       }
     })();
@@ -856,10 +909,12 @@ export function DualGraphPane({
   useEffect(() => {
     const combined = [...serverItems, ...userNodes];
     setNodes((prev) => {
-      const prevPos = new Map(prev.map((n) => [n.id, n.position]));
-      return toFlowNodes(combined, selectedNodeId, prevPos);
+      const dragged = new Map(
+        prev.filter((n) => draggedIds.current.has(n.id)).map((n) => [n.id, n.position]),
+      );
+      return toFlowNodes(combined, serverEdges, selectedNodeId, dragged);
     });
-  }, [serverItems, userNodes, selectedNodeId, setNodes]);
+  }, [serverItems, serverEdges, userNodes, selectedNodeId, setNodes]);
 
   useEffect(() => {
     const base = toFlowEdges(serverEdges);
@@ -922,7 +977,6 @@ export function DualGraphPane({
       return;
     }
     setEnrichBusy(true);
-    setNotice(null);
     try {
       const result = await invokeNative<AssetEnrichmentItem>("enrich_asset_host_cmd", { target });
       if (result) {
@@ -930,15 +984,15 @@ export function DualGraphPane({
           result.missing_security_headers.length > 0
             ? ` Missing headers: ${result.missing_security_headers.join(", ")}.`
             : "";
-        setNotice(
+        notify(
           `Enriched ${result.host} (${result.resolved_ips.join(", ") || "no DNS IPs"}), HTTP ${result.status_code ?? "n/a"}, +${result.nodes_added} nodes.${missing}`,
         );
         onRefreshGraphs();
       } else {
-        setNotice(`Preview mode: queued passive DNS & header enrichment for ${target}.`);
+        notify(`Preview mode: queued passive DNS & header enrichment for ${target}.`);
       }
     } catch (err) {
-      setNotice(`Enrichment blocked or failed: ${String(err)}`);
+      notify(`Enrichment blocked or failed: ${String(err)}`, "error");
     } finally {
       setEnrichBusy(false);
     }
@@ -976,9 +1030,8 @@ export function DualGraphPane({
       setHypotheses((prev) => [saved ?? draft, ...prev]);
       setNewHypothesis("");
       setNewDirection("");
-      setNotice(null);
     } catch (err) {
-      setNotice(`Failed to save hypothesis: ${String(err)}`);
+      notify(`Failed to save hypothesis: ${String(err)}`, "error");
     }
   }, [newDirection, newHypothesis]);
 
@@ -1014,9 +1067,8 @@ export function DualGraphPane({
         });
         setHypotheses((prev) => prev.map((h) => (h.id === item.id ? (saved ?? next) : h)));
         setTransitionNote("");
-        setNotice(null);
       } catch (err) {
-        setNotice(`Failed to update hypothesis: ${String(err)}`);
+        notify(`Failed to update hypothesis: ${String(err)}`, "error");
       }
     },
     [transitionNote],
@@ -1024,6 +1076,8 @@ export function DualGraphPane({
 
   const allItems = [...serverItems, ...userNodes];
   const selectedNode = allItems.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedTrafficId = parseNodeMetadata(selectedNode?.metadata).latestTrafficId;
+  const selectedMessage = selectedTrafficId ? trafficMessage(selectedTrafficId) : null;
   const selectedNodeSeed = selectedNode
     ? extractRepeaterSeed(selectedNode, hierarchicalSiteMap[0]?.origin)
     : null;
@@ -1034,7 +1088,7 @@ export function DualGraphPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <SlidingSeg activeKey={graphView}>
-          <button
+          <Pressable
             type="button"
             aria-pressed={graphView === "asset"}
             className={`wb-seg-btn ${graphView === "asset" ? "active" : ""}`}
@@ -1044,8 +1098,8 @@ export function DualGraphPane({
             }}
           >
             Graph ({assetTotal})
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             aria-pressed={graphView === "sitemap"}
             className={`wb-seg-btn ${graphView === "sitemap" ? "active" : ""}`}
@@ -1055,8 +1109,8 @@ export function DualGraphPane({
             }}
           >
             Site Map ({hierarchicalSiteMap.length})
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             aria-pressed={graphView === "exploration"}
             className={`wb-seg-btn ${graphView === "exploration" ? "active" : ""}`}
@@ -1066,8 +1120,8 @@ export function DualGraphPane({
             }}
           >
             Exploration ({explorationTotal})
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             aria-pressed={graphView === "hypotheses"}
             className={`wb-seg-btn ${graphView === "hypotheses" ? "active" : ""}`}
@@ -1077,8 +1131,8 @@ export function DualGraphPane({
             }}
           >
             Hypotheses ({hypotheses.length})
-          </button>
-          <button
+          </Pressable>
+          <Pressable
             type="button"
             aria-pressed={graphView === "import"}
             className={`wb-seg-btn ${graphView === "import" ? "active" : ""}`}
@@ -1088,65 +1142,53 @@ export function DualGraphPane({
             }}
           >
             Import API / Scan
-          </button>
+          </Pressable>
         </SlidingSeg>
 
         {(graphView === "asset" || graphView === "exploration") && (
           <div className="wb-toolbar-group">
             {graphView === "asset" && (
               <>
-                <input
+                <TextInput
                   aria-label="Target URL to enrich"
-                  className="wb-input mono"
+                  mono
                   style={{ width: 210 }}
                   value={enrichTarget}
                   onChange={(e) => setEnrichTarget(e.target.value)}
                   placeholder="http://127.0.0.1:3000"
                 />
-                <button
-                  type="button"
-                  className="wb-btn"
-                  disabled={enrichBusy}
-                  onClick={() => void handleEnrichAsset()}
-                >
+                <Button disabled={enrichBusy} onClick={() => void handleEnrichAsset()}>
                   <Radar2Icon size={14} />
                   {enrichBusy ? "Enriching..." : "Enrich"}
-                </button>
+                </Button>
               </>
             )}
-            <button type="button" className="wb-btn" onClick={handleAddNode}>
+            <Button onClick={handleAddNode}>
               <AddIcon size={14} />
               Add node
-            </button>
-            <button type="button" className="wb-btn" onClick={onRefreshGraphs}>
+            </Button>
+            <Button onClick={onRefreshGraphs}>
               <RefreshIcon size={14} />
               Refresh
-            </button>
+            </Button>
           </div>
         )}
       </div>
-
-      {notice && (
-        <div style={{ padding: "var(--space-xs) var(--space-md) 0" }}>
-          <RuneCallout tone="info" description={notice} onDismiss={() => setNotice(null)} />
-        </div>
-      )}
 
       {graphView === "sitemap" ? (
         <div className="wb-pane" style={{ flex: 1 }}>
           <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
             <MagnifierIcon size={14} style={{ color: "var(--ink-muted)" }} />
-            <input
+            <TextInput
               aria-label="Asset DSL search expression"
-              className="wb-input mono"
+              mono
               style={{ flex: 1 }}
               value={dslQuery}
               onChange={(e) => setDslQuery(e.target.value)}
               placeholder={"Asset DSL: domain=lab AND status_code>=200 OR method=POST"}
             />
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button
+              variant="primary"
               onClick={async () => {
                 try {
                   const res = await invokeNative<SearchableAssetItem[]>("search_assets_dsl_cmd", {
@@ -1171,47 +1213,45 @@ export function DualGraphPane({
                     );
                   }
                 } catch (err) {
-                  setNotice(`DSL parse error: ${String(err)}`);
+                  notify(`DSL parse error: ${String(err)}`, "error");
                 }
               }}
             >
               Filter DSL
-            </button>
-            {dslResults && (
-              <button type="button" className="wb-btn" onClick={() => setDslResults(null)}>
-                Clear
-              </button>
-            )}
+            </Button>
+            {dslResults && <Button onClick={() => setDslResults(null)}>Clear</Button>}
           </div>
 
           {dslResults ? (
             <div className="wb-scroll">
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Kind</th>
-                    <th>Label</th>
-                    <th>Domain / IP</th>
-                    <th>Tech</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Kind</TableHeaderCell>
+                    <TableHeaderCell>Label</TableHeaderCell>
+                    <TableHeaderCell>Domain / IP</TableHeaderCell>
+                    <TableHeaderCell>Tech</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {dslResults.map((a) => (
-                    <tr key={a.id}>
-                      <td>
+                    <TableRow key={a.id}>
+                      <TableCell>
                         <RuneBadge variant="accent" mono>
                           {a.kind}
                         </RuneBadge>
-                      </td>
-                      <td className="mono">{a.label}</td>
-                      <td className="mono">{a.domain || a.ip}</td>
-                      <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                      </TableCell>
+                      <TableCell className="mono">{a.label}</TableCell>
+                      <TableCell className="mono">{a.domain || a.ip}</TableCell>
+                      <TableCell
+                        style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                      >
                         {a.technology}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           ) : hierarchicalSiteMap.length === 0 ? (
             <div className="wb-empty">
@@ -1269,7 +1309,6 @@ export function DualGraphPane({
                       nodes={originGroup.children}
                       depth={2}
                       parentLabel={originGroup.origin}
-                      onSeedRepeater={canSeedRepeater ? handleSeedRepeater : undefined}
                     />
                   </li>
                 ))}
@@ -1297,22 +1336,25 @@ export function DualGraphPane({
                 { value: "httpx_json", label: "httpx JSONL (-json)" },
                 { value: "ffuf_json", label: "ffuf JSON (-of json)" },
                 { value: "nmap_xml", label: "Nmap XML (-oX)" },
+                { value: "sarif", label: "SARIF 2.1.0 (Semgrep, CodeQL, …)" },
+                { value: "trivy_json", label: "Trivy JSON (-f json)" },
+                { value: "capa_json", label: "capa JSON (-j)" },
+                { value: "floss_json", label: "FLOSS JSON (-j)" },
               ]}
               onChange={setImportKind}
             />
             {importKind === "api_schema" && (
-              <input
+              <TextInput
                 aria-label="Default API base URL"
-                className="wb-input mono"
+                mono
                 style={{ width: 220 }}
                 value={importBaseUrl}
                 onChange={(e) => setImportBaseUrl(e.target.value)}
                 placeholder="http://127.0.0.1:3000"
               />
             )}
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
+            <Button
+              variant="primary"
               onClick={async () => {
                 try {
                   if (importKind === "api_schema") {
@@ -1327,7 +1369,7 @@ export function DualGraphPane({
                     if (res) {
                       setImportedEndpoints(res.endpoints);
                     }
-                    setNotice(
+                    notify(
                       res
                         ? `Imported ${res.endpoints.length} ${res.schema_kind.toUpperCase()} endpoints (+${res.nodes_added} graph nodes).`
                         : "Preview mode: parsed OpenAPI/GraphQL schema endpoints.",
@@ -1338,74 +1380,75 @@ export function DualGraphPane({
                       assets_added: number;
                       findings_added: number;
                       findings_deduplicated: number;
+                      coverage_added: number;
                     }>("ingest_scan_output_cmd", {
                       format: importKind,
                       rawContent: importPayload,
                     });
-                    setNotice(
+                    notify(
                       res
-                        ? `Ingested ${res.format}: +${res.assets_added} assets, +${res.findings_added} findings (${res.findings_deduplicated} deduplicated).`
+                        ? `Ingested ${res.format}: +${res.assets_added} assets, +${res.findings_added} findings (${res.findings_deduplicated} deduplicated), +${res.coverage_added} coverage entries.`
                         : `Preview mode: deterministically parsed ${importKind} output.`,
                     );
                   }
                   onRefreshGraphs();
                 } catch (err) {
-                  setNotice(`Import error: ${String(err)}`);
+                  notify(`Import error: ${String(err)}`, "error");
                 }
               }}
             >
               <AddIcon size={14} />
               Import deterministically
-            </button>
+            </Button>
           </div>
-          <textarea
+          <TextArea
             aria-label="API schema or scanner output payload"
-            className="wb-textarea mono"
+            className="mono"
             rows={14}
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
           />
           {importedEndpoints.length > 0 && (
-            <table className="wb-table" aria-label="Imported HTTP endpoints">
-              <thead>
-                <tr>
-                  <th>Method</th>
-                  <th>URL</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
+            <Table aria-label="Imported HTTP endpoints">
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>Method</TableHeaderCell>
+                  <TableHeaderCell>URL</TableHeaderCell>
+                  <TableHeaderCell />
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {importedEndpoints.map((ep) => (
-                  <tr key={`${ep.method}:${ep.url}`}>
-                    <td>
+                  <TableRow key={`${ep.method}:${ep.url}`}>
+                    <TableCell>
                       <RuneBadge variant="subtle" mono>
                         {ep.method}
                       </RuneBadge>
-                    </td>
-                    <td className="mono">{ep.url}</td>
-                    <td style={{ textAlign: "right" }}>
-                      {canSeedRepeater && (
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          aria-label={`Send ${ep.method} ${ep.url} to Repeater`}
-                          onClick={() =>
-                            handleSeedRepeater({
+                    </TableCell>
+                    <TableCell className="mono">{ep.url}</TableCell>
+                    <TableCell style={{ textAlign: "right" }}>
+                      <Button
+                        size="sm"
+                        aria-label={`Send ${ep.method} ${ep.url} to Repeater`}
+                        onClick={() =>
+                          run(
+                            "repeater",
+                            endpointMessage({
                               method: ep.method,
                               url: ep.url,
-                              body: ep.sample_body || undefined,
-                            })
-                          }
-                        >
-                          <SendSquareIcon size={12} aria-hidden="true" />
-                          Send to Repeater
-                        </button>
-                      )}
-                    </td>
-                  </tr>
+                              body: ep.sample_body,
+                            }),
+                          )
+                        }
+                      >
+                        <SendSquareIcon size={12} aria-hidden="true" />
+                        Send to Repeater
+                      </Button>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           )}
         </div>
       ) : graphView === "hypotheses" ? (
@@ -1419,35 +1462,28 @@ export function DualGraphPane({
               gap: "var(--space-xs)",
             }}
           >
-            <input
+            <TextInput
               aria-label="Hypothesis statement"
-              className="wb-input"
               value={newHypothesis}
               onChange={(e) => setNewHypothesis(e.target.value)}
               placeholder="Hypothesis (e.g., Invoice download lacks tenant ownership check)"
             />
-            <input
+            <TextInput
               aria-label="Investigation direction"
-              className="wb-input"
               value={newDirection}
               onChange={(e) => setNewDirection(e.target.value)}
               placeholder="Direction (e.g., IDOR / AuthZ)"
             />
-            <input
+            <TextInput
               aria-label="Close or reopen evidence note"
-              className="wb-input"
               value={transitionNote}
               onChange={(e) => setTransitionNote(e.target.value)}
               placeholder="Evidence note for close/reopen"
             />
-            <button
-              type="button"
-              className="wb-btn wb-btn-primary"
-              onClick={() => void handleAddHypothesis()}
-            >
+            <Button variant="primary" onClick={() => void handleAddHypothesis()}>
               <AddIcon size={14} />
               Add
-            </button>
+            </Button>
           </div>
 
           {hypotheses.length === 0 ? (
@@ -1460,49 +1496,47 @@ export function DualGraphPane({
             </div>
           ) : (
             <div className="wb-scroll">
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>Status</th>
-                    <th>Hypothesis</th>
-                    <th>Direction</th>
-                    <th>Evidence / Reason</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>Status</TableHeaderCell>
+                    <TableHeaderCell>Hypothesis</TableHeaderCell>
+                    <TableHeaderCell>Direction</TableHeaderCell>
+                    <TableHeaderCell>Evidence / Reason</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {hypotheses.map((h) => (
-                    <tr key={h.id}>
-                      <td>
+                    <TableRow key={h.id}>
+                      <TableCell>
                         <RuneBadge variant={h.status === "open" ? "accent" : "neutral"} mono>
                           {h.status}
                         </RuneBadge>
-                      </td>
-                      <td style={{ fontWeight: 500 }}>{h.hypothesis}</td>
-                      <td>{h.direction}</td>
-                      <td style={{ color: "var(--ink-secondary)", fontSize: "var(--text-xs)" }}>
+                      </TableCell>
+                      <TableCell style={{ fontWeight: 500 }}>{h.hypothesis}</TableCell>
+                      <TableCell>{h.direction}</TableCell>
+                      <TableCell
+                        style={{ color: "var(--ink-secondary)", fontSize: "var(--text-xs)" }}
+                      >
                         {h.status === "closed"
                           ? h.close_reason || "Closed"
                           : h.reopen_reason || h.new_evidence || "Active investigation"}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          onClick={() => void handleToggleHypothesis(h)}
-                        >
+                      </TableCell>
+                      <TableCell>
+                        <Button size="sm" onClick={() => void handleToggleHypothesis(h)}>
                           {h.status === "open" ? "Close" : "Reopen"}
-                        </button>
-                      </td>
-                    </tr>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           )}
         </div>
       ) : (
-        <div className="wb-graph-canvas">
+        <div className="wb-graph-canvas" {...bind(selectedMessage)}>
           <div className="wb-graph-legend">
             <span className="wb-graph-legend-item">
               <span className="wb-dot accent" />
@@ -1529,10 +1563,19 @@ export function DualGraphPane({
             key={canvasView}
             nodes={nodes}
             edges={edges}
-            onNodesChange={onNodesChange}
+            onNodesChange={handleNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={handleConnect}
             onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
+            onNodeContextMenu={(event, node) => {
+              const trafficId = parseNodeMetadata(
+                allItems.find(({ id }) => id === node.id)?.metadata,
+              ).latestTrafficId;
+              if (trafficId) {
+                setSelectedNodeId(node.id);
+                openMenu(event, trafficMessage(trafficId));
+              }
+            }}
             onPaneClick={() => setSelectedNodeId(null)}
             proOptions={{ hideAttribution: true }}
             fitView={nodes.length > 0}
@@ -1549,40 +1592,45 @@ export function DualGraphPane({
                   {selectedNode.kind.toLowerCase()}
                 </RuneBadge>
                 <div className="wb-toolbar-group">
-                  {canSeedRepeater && selectedNodeSeed && (
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs"
-                      aria-label={`Send ${selectedNodeSeed.method} ${selectedNodeSeed.url} to Repeater`}
-                      onClick={() => handleSeedRepeater(selectedNodeSeed)}
+                  {(selectedMessage || selectedNodeSeed) && (
+                    <Button
+                      size="sm"
+                      aria-label={
+                        selectedNodeSeed
+                          ? `Send ${selectedNodeSeed.method} ${selectedNodeSeed.url} to Repeater`
+                          : "Send captured request to Repeater"
+                      }
+                      onClick={() =>
+                        run(
+                          "repeater",
+                          selectedMessage ??
+                            (selectedNodeSeed && endpointMessage(selectedNodeSeed)),
+                        )
+                      }
                     >
                       <SendSquareIcon size={12} aria-hidden="true" />
                       Send to Repeater
-                    </button>
+                    </Button>
                   )}
                   {selectedNode.id.startsWith("wb-") && (
-                    <button
-                      type="button"
-                      className="wb-btn wb-btn-xs wb-btn-danger"
+                    <Button
+                      variant="danger"
+                      size="sm"
                       aria-label="Delete custom node"
                       onClick={handleDeleteSelected}
                     >
                       <TrashBinMinimalisticIcon size={12} />
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
-                    onClick={() => setSelectedNodeId(null)}
-                  >
+                  <Button variant="ghost" size="sm" onClick={() => setSelectedNodeId(null)}>
                     Close
-                  </button>
+                  </Button>
                 </div>
               </div>
               {selectedNode.id.startsWith("wb-") ? (
-                <input
+                <TextInput
                   aria-label="Edit node label"
-                  className="wb-input mono"
+                  mono
                   value={selectedNode.label}
                   onChange={(e) => {
                     const nextLabel = e.target.value;

@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use penta_policy::ScopePolicy;
 use penta_proxy::oast::{MAX_OAST_CALLBACK_BODY_BYTES, start_loopback_oast_catcher};
 use penta_proxy::{ProxyConfig, ReplayError, ReplayRequest, replay_request, start_proxy};
@@ -327,7 +326,7 @@ async fn replay_caps_oversized_non_sse_upstream_response_bodies()
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/ok"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,
@@ -344,7 +343,7 @@ async fn replay_caps_oversized_non_sse_upstream_response_bodies()
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/oversized-cl"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,
@@ -366,7 +365,7 @@ async fn replay_caps_oversized_non_sse_upstream_response_bodies()
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/oversized-chunked"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,

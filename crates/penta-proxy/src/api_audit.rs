@@ -14,10 +14,11 @@
 //!   disabled system proxies, disabled redirects, and streaming `resp.chunk()` body reads capped
 //!   at `256 KiB`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::time::Duration;
 
+use penta_core::HeaderList;
 use penta_policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -73,7 +74,8 @@ pub const MAX_API_PROBE_TIMEOUT_MS: u64 = 30_000;
 /// Benign reserved RFC 2606 origin sent during live CORS reflection probes.
 pub const UNTRUSTED_CORS_PROBE_ORIGIN: &str = "https://untrusted-origin.example";
 
-const GRAPHQL_INTROSPECTION_PROBE_BODY: &str = r#"{"query":"query PentaIntrospectionProbe { __schema { queryType { name } types { name } } }"}"#;
+/// Body of the GraphQL introspection probe (a read-only `__schema` query).
+pub const GRAPHQL_INTROSPECTION_PROBE_BODY: &str = r#"{"query":"query PentaIntrospectionProbe { __schema { queryType { name } types { name } } }"}"#;
 
 const SENSITIVE_RESPONSE_JSON_KEYS: &[&str] = &[
     "passwordhash",
@@ -220,12 +222,12 @@ pub struct ApiExchange {
     pub method: String,
     pub url: String,
     #[serde(default)]
-    pub request_headers: BTreeMap<String, String>,
+    pub request_headers: HeaderList,
     #[serde(default)]
     pub request_body: Vec<u8>,
     pub response_status: u16,
     #[serde(default)]
-    pub response_headers: BTreeMap<String, String>,
+    pub response_headers: HeaderList,
     #[serde(default)]
     pub response_body: Vec<u8>,
 }
@@ -513,7 +515,7 @@ fn check_api3_bopla_and_mass_assignment(
 
 fn check_api4_unrestricted_resource_consumption(
     response_status: u16,
-    response_headers: &BTreeMap<String, String>,
+    response_headers: &HeaderList,
     raw_resp_body: &[u8],
     bounded_resp_body: &[u8],
     resp_json: Option<&Value>,
@@ -524,10 +526,10 @@ fn check_api4_unrestricted_resource_consumption(
     }
     let has_rate_limit = RATE_LIMIT_HEADERS
         .iter()
-        .any(|h| get_header_ci(response_headers, h).is_some());
+        .any(|h| response_headers.get(h).is_some());
     let has_pagination = PAGINATION_HEADERS
         .iter()
-        .any(|h| get_header_ci(response_headers, h).is_some());
+        .any(|h| response_headers.get(h).is_some());
     if has_rate_limit || has_pagination {
         return;
     }
@@ -574,7 +576,7 @@ fn check_api4_unrestricted_resource_consumption(
 
 fn check_api5_bfla(
     parsed_url: Option<&Url>,
-    request_headers: &BTreeMap<String, String>,
+    request_headers: &HeaderList,
     response_status: u16,
     findings: &mut Vec<ApiAuditFinding>,
 ) {
@@ -584,7 +586,7 @@ fn check_api5_bfla(
     {
         let has_auth = AUTH_HEADERS
             .iter()
-            .any(|h| get_header_ci(request_headers, h).is_some_and(|v| !v.trim().is_empty()));
+            .any(|h| request_headers.get(h).is_some_and(|v| !v.trim().is_empty()));
         if !has_auth {
             findings.push(ApiAuditFinding {
                 rule_id: "API5-BFLA-UNAUTHENTICATED-ADMIN-PATH".to_string(),
@@ -626,15 +628,16 @@ fn check_api5_bfla(
 
 fn check_api8_cors(
     parsed_url: Option<&Url>,
-    request_headers: &BTreeMap<String, String>,
-    response_headers: &BTreeMap<String, String>,
+    request_headers: &HeaderList,
+    response_headers: &HeaderList,
     findings: &mut Vec<ApiAuditFinding>,
 ) {
-    let Some(acao_raw) = get_header_ci(response_headers, "access-control-allow-origin") else {
+    let Some(acao_raw) = response_headers.get("access-control-allow-origin") else {
         return;
     };
     let acao = acao_raw.trim();
-    let allow_creds = get_header_ci(response_headers, "access-control-allow-credentials")
+    let allow_creds = response_headers
+        .get("access-control-allow-credentials")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
 
     if acao == "*" && allow_creds {
@@ -651,7 +654,7 @@ fn check_api8_cors(
         return;
     }
 
-    let req_origin = get_header_ci(request_headers, "origin").map(str::trim);
+    let req_origin = request_headers.get("origin").map(str::trim);
 
     if acao.eq_ignore_ascii_case("null")
         && (req_origin.is_some_and(|o| o.eq_ignore_ascii_case("null")) || allow_creds)
@@ -785,7 +788,7 @@ fn check_api8_graphql_field_suggestions(
 fn check_api9_inventory_management(
     parsed_url: Option<&Url>,
     response_status: u16,
-    response_headers: &BTreeMap<String, String>,
+    response_headers: &HeaderList,
     findings: &mut Vec<ApiAuditFinding>,
 ) {
     if !(200..300).contains(&response_status) {
@@ -817,8 +820,8 @@ fn check_api9_inventory_management(
         }
     }
 
-    let has_deprecation_header = get_header_ci(response_headers, "deprecation").is_some()
-        || get_header_ci(response_headers, "sunset").is_some();
+    let has_deprecation_header =
+        response_headers.get("deprecation").is_some() || response_headers.get("sunset").is_some();
     if has_deprecation_header && segments.iter().any(|s| *s == "v1" || s.starts_with('v')) {
         reasons
             .push("deprecated API version active alongside Deprecation/Sunset header".to_string());
@@ -1794,11 +1797,9 @@ pub async fn run_api_active_probes_with_resolver(
     };
 
     if config.probe_cors_reflection {
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "Origin".to_string(),
-            UNTRUSTED_CORS_PROBE_ORIGIN.to_string(),
-        );
+        let headers: HeaderList = [("Origin", UNTRUSTED_CORS_PROBE_ORIGIN)]
+            .into_iter()
+            .collect();
         let resp = send_bounded_probe_request(
             &client,
             Method::GET,
@@ -1814,9 +1815,12 @@ pub async fn run_api_active_probes_with_resolver(
     }
 
     if config.probe_graphql_introspection {
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_string(), "application/json".to_string());
-        headers.insert("Accept".to_string(), "application/json".to_string());
+        let headers: HeaderList = [
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ]
+        .into_iter()
+        .collect();
         let resp = send_bounded_probe_request(
             &client,
             Method::POST,
@@ -1869,7 +1873,7 @@ fn map_dns_pin_error(target_url: &str, host: &str, err: DnsPinError) -> ApiAudit
 
 struct BoundedProbeResponse {
     status: u16,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body: Vec<u8>,
 }
 
@@ -1877,14 +1881,14 @@ async fn send_bounded_probe_request(
     client: &reqwest::Client,
     method: Method,
     target_url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderList,
     body: &[u8],
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<BoundedProbeResponse, ApiAuditError> {
     let mut builder = client.request(method, target_url);
-    for (k, v) in headers {
-        builder = builder.header(k.as_str(), v.as_str());
+    for (k, v) in headers.iter() {
+        builder = builder.header(k, v);
     }
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
@@ -1912,18 +1916,7 @@ async fn send_bounded_probe_request(
     };
 
     let status = resp.status().as_u16();
-    let mut resp_headers = BTreeMap::new();
-    for (name, val) in resp.headers() {
-        if let Ok(val_str) = val.to_str() {
-            resp_headers
-                .entry(name.as_str().to_string())
-                .and_modify(|existing: &mut String| {
-                    existing.push('\n');
-                    existing.push_str(val_str);
-                })
-                .or_insert_with(|| val_str.to_string());
-        }
-    }
+    let resp_headers = crate::capture_headers(resp.headers());
 
     let mut resp_body = Vec::new();
     loop {
@@ -1966,15 +1959,29 @@ async fn send_bounded_probe_request(
     })
 }
 
-fn inspect_cors_probe_response(
-    response_headers: &BTreeMap<String, String>,
-    findings: &mut Vec<ApiAuditFinding>,
-) {
-    let Some(acao_raw) = get_header_ci(response_headers, "access-control-allow-origin") else {
+/// Findings for the response to a `GET` sent with `Origin: UNTRUSTED_CORS_PROBE_ORIGIN`.
+#[must_use]
+pub fn cors_probe_findings(response_headers: &HeaderList) -> Vec<ApiAuditFinding> {
+    let mut findings = Vec::new();
+    inspect_cors_probe_response(response_headers, &mut findings);
+    findings
+}
+
+/// Findings for the response to a `POST` of [`GRAPHQL_INTROSPECTION_PROBE_BODY`].
+#[must_use]
+pub fn graphql_introspection_findings(status: u16, body: &[u8]) -> Vec<ApiAuditFinding> {
+    let mut findings = Vec::new();
+    inspect_graphql_introspection_response(status, body, &mut findings);
+    findings
+}
+
+fn inspect_cors_probe_response(response_headers: &HeaderList, findings: &mut Vec<ApiAuditFinding>) {
+    let Some(acao_raw) = response_headers.get("access-control-allow-origin") else {
         return;
     };
     let acao = acao_raw.trim();
-    let allow_creds = get_header_ci(response_headers, "access-control-allow-credentials")
+    let allow_creds = response_headers
+        .get("access-control-allow-credentials")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
 
     if acao.eq_ignore_ascii_case(UNTRUSTED_CORS_PROBE_ORIGIN) {
@@ -2129,18 +2136,8 @@ fn is_admin_or_management_path(path: &str) -> bool {
     })
 }
 
-fn get_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    get_header_entry_ci(headers, name).map(|(_, v)| v)
-}
-
-fn get_header_entry_ci<'a>(
-    headers: &'a BTreeMap<String, String>,
-    name: &str,
-) -> Option<(&'a str, &'a str)> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+fn get_header_entry_ci<'a>(headers: &'a HeaderList, name: &str) -> Option<(&'a str, &'a str)> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
 }
 
 fn is_same_origin(origin_header: &str, target_url: Option<&Url>) -> bool {
@@ -2180,14 +2177,14 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || lower.contains("key")
 }
 
-fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+fn redact_headers_for_debug(headers: &HeaderList) -> Vec<(&str, &str)> {
     headers
         .iter()
         .map(|(k, v)| {
             if is_sensitive_header_name(k) {
-                (k.as_str(), "[REDACTED]")
+                (k, "[REDACTED]")
             } else {
-                (k.as_str(), v.as_str())
+                (k, v)
             }
         })
         .collect()

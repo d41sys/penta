@@ -34,17 +34,14 @@ const SAMPLE_LLM_CONFIG: LlmConfig = {
 
 const BASE_MENTOR_PROPS = {
   mode: "autonomous" as const,
-  acpProvider: "codex" as const,
   llmConfig: SAMPLE_LLM_CONFIG,
   spinnerStyle: "orbit" as const,
   cards: [],
   approvalRecords: [],
-  toolTraces: [],
   onChangeMode: () => {},
-  onChangeAcpProvider: () => {},
   onSendToTerminal: () => {},
   onClearApprovals: () => {},
-  onRefreshWorkspace: () => {},
+  onRecordApproval: () => {},
 };
 
 const SAMPLE_STATIC_RE_REPORT: StaticReTriageReport = {
@@ -649,9 +646,16 @@ describe("StaticReTriagePane workbench UI", () => {
     expect((html.match(/aria-selected="false"/g) ?? []).length).toBe(4);
     expect((html.match(/tabindex="0"/g) ?? []).length).toBe(1);
     expect((html.match(/tabindex="-1"/g) ?? []).length).toBe(4);
-    expect(html).toContain(
-      'id="static-re-tab-strings" type="button" role="tab" aria-selected="true" aria-controls="static-re-panel-strings" tabindex="0"',
-    );
+    const stringsTab = html.match(/<button[^>]*id="static-re-tab-strings"[^>]*>/)?.[0] ?? "";
+    for (const attr of [
+      'type="button"',
+      'role="tab"',
+      'aria-selected="true"',
+      'aria-controls="static-re-panel-strings"',
+      'tabindex="0"',
+    ]) {
+      expect(stringsTab).toContain(attr);
+    }
 
     // Keyboard navigation helper (WAI-ARIA APG Tabs pattern)
     expect(getNextStaticReTab("sections", "ArrowRight")).toBe("strings");

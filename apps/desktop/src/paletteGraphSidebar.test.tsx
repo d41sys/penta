@@ -183,7 +183,6 @@ describe("Issue #137 — DualGraphPane Hierarchical Site Map & Repeater Seeding"
         explorationNodes={[]}
         explorationEdges={[]}
         onRefreshGraphs={() => {}}
-        onSeedRepeater={() => {}}
         initialView="sitemap"
       />,
     );

@@ -1,7 +1,5 @@
 //! W3C HAR 1.2 export and import for captured HTTP traffic exchanges.
 
-use std::collections::BTreeMap;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -9,7 +7,8 @@ use thiserror::Error;
 
 use crate::blobs::BlobStore;
 use crate::export::ExportRedactor;
-use crate::store::{StoreError, TrafficRecord, WorkspaceStore};
+use crate::headers::HeaderList;
+use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
 
 #[derive(Debug, Error)]
 pub enum HarError {
@@ -57,11 +56,13 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 })
             };
 
-            let scheme = if rec.host.ends_with(":443") {
-                "https"
-            } else {
-                "http"
-            };
+            let scheme = rec.scheme.as_http_str().unwrap_or_else(|| {
+                if rec.host.ends_with(":443") {
+                    "https"
+                } else {
+                    "http"
+                }
+            });
             let url = format!("{scheme}://{}{}", rec.host, rec.path);
 
             let mut content = json!({
@@ -76,10 +77,15 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 obj.insert("encoding".to_string(), json!(enc));
             }
 
+            let http_version = if rec.http_version.is_empty() {
+                "HTTP/1.1"
+            } else {
+                rec.http_version.as_str()
+            };
             let mut request_obj = json!({
                 "method": rec.method,
                 "url": url,
-                "httpVersion": "HTTP/1.1",
+                "httpVersion": http_version,
                 "headers": req_headers,
                 "queryString": [],
                 "cookies": [],
@@ -99,7 +105,7 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 "response": {
                     "status": rec.status_code,
                     "statusText": "",
-                    "httpVersion": "HTTP/1.1",
+                    "httpVersion": http_version,
                     "headers": resp_headers,
                     "cookies": [],
                     "content": content,
@@ -274,15 +280,15 @@ pub fn import_traffic_har(
             .unwrap_or("GET")
             .to_string();
         let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("/");
-        let (host, path) = split_url_host_path(raw_url);
+        let (scheme, host, path) = split_traffic_url(raw_url);
         let status_code = resp
             .get("status")
             .and_then(Value::as_u64)
             .and_then(|s| u16::try_from(s).ok())
             .unwrap_or(0);
 
-        let req_headers_map = har_headers_to_map(req.get("headers"));
-        let resp_headers_map = har_headers_to_map(resp.get("headers"));
+        let req_headers = har_header_list(req.get("headers"));
+        let resp_headers = har_header_list(resp.get("headers"));
 
         let req_body_text = req
             .get("postData")
@@ -330,8 +336,15 @@ pub fn import_traffic_har(
             status_code,
             request_blob_hash,
             response_blob_hash,
-            request_headers_json: serde_json::to_string(&req_headers_map)?,
-            response_headers_json: serde_json::to_string(&resp_headers_map)?,
+            request_headers_json: req_headers.to_json(),
+            response_headers_json: resp_headers.to_json(),
+            scheme,
+            tool: TrafficTool::Import,
+            http_version: har_http_version(
+                resp.get("httpVersion").or_else(|| req.get("httpVersion")),
+            ),
+            state: crate::TrafficState::Complete,
+            state_reason: String::new(),
         };
         let id = store.record_traffic_with_fts(
             &record,
@@ -346,45 +359,67 @@ pub fn import_traffic_har(
 }
 
 fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {
-    let map: BTreeMap<String, String> = serde_json::from_str(headers_json).unwrap_or_default();
-    map.into_iter()
+    HeaderList::from_json(headers_json)
+        .unwrap_or_default()
+        .iter()
         .map(|(name, value)| json!({ "name": name, "value": value }))
         .collect()
 }
 
-fn har_headers_to_map(val: Option<&Value>) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    if let Some(arr) = val.and_then(Value::as_array) {
-        for item in arr {
-            if let (Some(k), Some(v)) = (
-                item.get("name").and_then(Value::as_str),
-                item.get("value").and_then(Value::as_str),
-            ) {
-                map.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    map
+/// Normalise a HAR `httpVersion` ("HTTP/1.1", "h2", "HTTP/2.0", ...) to the History form;
+/// "" when absent or unrecognised.
+fn har_http_version(val: Option<&Value>) -> String {
+    let raw = val.and_then(Value::as_str).unwrap_or("").trim();
+    let version = if raw.eq_ignore_ascii_case("h2")
+        || raw.eq_ignore_ascii_case("http/2")
+        || raw.eq_ignore_ascii_case("http/2.0")
+    {
+        "HTTP/2"
+    } else if raw.eq_ignore_ascii_case("http/1.1") {
+        "HTTP/1.1"
+    } else if raw.eq_ignore_ascii_case("http/1.0") {
+        "HTTP/1.0"
+    } else {
+        ""
+    };
+    version.to_string()
+}
+
+fn har_header_list(val: Option<&Value>) -> HeaderList {
+    val.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some((
+                item.get("name").and_then(Value::as_str)?,
+                item.get("value").and_then(Value::as_str)?,
+            ))
+        })
+        .collect()
 }
 
 fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
-    let map: BTreeMap<String, String> = serde_json::from_str(headers_json).ok()?;
-    map.into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
-        .map(|(_, v)| v)
+    HeaderList::from_json(headers_json)
+        .ok()?
+        .get(wanted)
+        .map(str::to_string)
 }
 
-fn split_url_host_path(raw: &str) -> (String, String) {
-    let without_scheme = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .unwrap_or(raw);
+fn split_traffic_url(raw: &str) -> (TrafficScheme, String, String) {
+    let (prefix, rest) = raw.split_once("://").unwrap_or(("", raw));
+    let scheme = TrafficScheme::from_scheme(prefix);
+    let without_scheme = if scheme == TrafficScheme::Unknown {
+        raw
+    } else {
+        rest
+    };
     match without_scheme.find('/') {
         Some(idx) => (
+            scheme,
             without_scheme[..idx].to_string(),
             without_scheme[idx..].to_string(),
         ),
-        None => (without_scheme.to_string(), "/".to_string()),
+        None => (scheme, without_scheme.to_string(), "/".to_string()),
     }
 }
 
@@ -467,6 +502,7 @@ mod tests {
                 "X-Leaked-Key": aws_key,
                 "Content-Type": "application/octet-stream"
             }))?,
+            ..TrafficRecord::default()
         };
 
         let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);

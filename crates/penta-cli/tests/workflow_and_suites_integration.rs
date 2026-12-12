@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{AuthRole, CredentialVault, evaluate_acp_permission};
 use penta_core::{
-    AssetKind, BlobStore, EventBus, EventKind, WorkspaceLayout, WorkspaceStore, init_workspace,
-    lookup_living_remediation,
+    AssetKind, BlobStore, EventBus, EventKind, HeaderList, WorkspaceLayout, WorkspaceStore,
+    init_workspace, lookup_living_remediation,
 };
 use penta_lab::start_practice_lab;
 use penta_plugins::mcp::evaluate_mcp_tool_policy;
@@ -283,7 +283,7 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
     let intruder_cfg = IntruderConfig {
         method: "GET".to_string(),
         url_template: format!("http://{addr}/plc/§1§"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body_template: String::new(),
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["1".into(), "2".into(), "3".into(), "4".into()]],

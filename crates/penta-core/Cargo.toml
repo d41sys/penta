@@ -13,6 +13,7 @@ cvss.workspace = true
 flate2.workspace = true
 petgraph.workspace = true
 rusqlite.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Button } from "./components/ui";
 
 interface Props {
   paneName: string;
@@ -44,9 +45,7 @@ export class PaneErrorBoundary extends Component<Props, State> {
         <div className="wb-empty" role="alert">
           <strong>{this.props.paneName} encountered an error</strong>
           <span className="mono">{this.state.message}</span>
-          <button type="button" className="wb-btn" onClick={this.handleReset}>
-            Reload pane
-          </button>
+          <Button onClick={this.handleReset}>Reload pane</Button>
         </div>
       );
     }

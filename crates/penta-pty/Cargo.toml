@@ -8,11 +8,16 @@ description = "Cross-OS PTY terminal session bridge for Penta (Unix PTY + Window
 
 [dependencies]
 penta-core = { path = "../penta-core" }
+penta-policy = { path = "../penta-policy" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", default-features = false, features = ["user"] }
+sysinfo.workspace = true
 
 [lints]
 workspace = true

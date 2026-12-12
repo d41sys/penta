@@ -1,0 +1,1159 @@
+//! Repeater: edit a raw request and send it again, in several tabs, each with its own history
+//! of sends, as React's `components/traffic/RepeaterPane.tsx`. The target field gives the
+//! origin of a request whose line holds a path; Content-Length follows the body unless the
+//! operator turns that off (then the text goes out byte for byte); every send goes through
+//! [`Host::replay`](crate::host::Host::replay), which applies the operator scope policy. Tabs
+//! are saved to the workspace in React's format, so both apps open the same ones.
+
+mod curl;
+mod host;
+mod message;
+mod saved;
+mod view;
+mod wire;
+
+use std::sync::Arc;
+
+use penta_core::{AuthMacroRecord, HeaderList, SessionCookieRecord};
+use penta_proxy::race::LastByteRaceReport;
+use penta_proxy::replay::{HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use penta_proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
+use tokio::sync::oneshot;
+use weft::Act;
+use weft::kit::{ContextMenuModel, Tone};
+
+use crate::App;
+use crate::host::Detail;
+use crate::http_text::{parse_request, request_text};
+use crate::panes::Pane;
+
+pub use view::view;
+use wire::{
+    HeldBody, draft_from_request, header_pairs, origin_of, prepare, sync_content_length,
+    target_origin,
+};
+
+/// Sends a tab keeps; the oldest go first (`MAX_REPEATER_HISTORY`).
+const MAX_SENDS: usize = 50;
+/// The target of a new tab when the workspace has no scope host (React's `defaultTargetUrl`).
+const FALLBACK_TARGET: &str = "http://127.0.0.1:3000";
+/// Requests one race sends by default, and its bounds.
+const RACE_DEFAULT: usize = 10;
+const RACE_MIN: usize = 2;
+const RACE_MAX: usize = 32;
+/// Seconds after the last edit that the tabs are saved (`SAVE_DELAY_MS`).
+pub const SAVE_DELAY: f32 = 0.4;
+
+/// Where a hop's response is: in hand, still to be read back from History, or gone from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restored {
+    Live,
+    Pending,
+    Missing,
+}
+
+/// One response of a send's redirect chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hop {
+    pub method: String,
+    pub url: String,
+    pub traffic_id: i64,
+    pub status: u16,
+    pub headers: HeaderList,
+    /// The body as text; empty when it is binary.
+    pub body_text: String,
+    /// Exact body bytes.
+    pub body: Vec<u8>,
+    pub body_len: usize,
+    pub duration_ms: u64,
+    pub version: Option<HttpVersion>,
+    pub restored: Restored,
+}
+
+/// One send: the request as it was sent and what came back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub sent_at_ms: i64,
+    pub target: String,
+    pub raw: String,
+    pub hops: Vec<Arc<Hop>>,
+    pub stop: RedirectStop,
+    pub error: Option<String>,
+}
+
+impl Sent {
+    fn of_chain(sent_at_ms: i64, target: String, raw: String, chain: RedirectChain) -> Sent {
+        let hops = chain
+            .hops
+            .into_iter()
+            .map(|h| {
+                let r = h.response;
+                Arc::new(Hop {
+                    method: h.method,
+                    url: h.url,
+                    traffic_id: r.traffic_id,
+                    status: r.status_code,
+                    headers: r.headers,
+                    body_text: r.body_utf8,
+                    body_len: r.body.len(),
+                    body: r.body,
+                    duration_ms: r.duration_ms,
+                    version: Some(r.http_version),
+                    restored: Restored::Live,
+                })
+            })
+            .collect();
+        Sent {
+            sent_at_ms,
+            target,
+            raw,
+            hops,
+            stop: chain.stop,
+            error: chain.error,
+        }
+    }
+}
+
+/// One Repeater tab.
+#[derive(Debug)]
+pub struct Tab {
+    pub id: String,
+    pub name: String,
+    /// `scheme://host[:port]` that a request line holding a path is sent to.
+    pub target: String,
+    /// The raw request in the editor.
+    pub text: String,
+    pub held: Option<HeldBody>,
+    pub redirect: RedirectMode,
+    pub http2: bool,
+    pub auto_length: bool,
+    pub sends: Vec<Sent>,
+    /// The shown send.
+    pub cursor: Option<usize>,
+    /// The shown hop of the shown send; `None` shows the last.
+    pub hop: Option<usize>,
+    pub race: Option<Arc<LastByteRaceReport>>,
+}
+
+impl Tab {
+    fn new(id: String, name: String) -> Tab {
+        Tab {
+            id,
+            name,
+            target: String::new(),
+            text: String::new(),
+            held: None,
+            redirect: RedirectMode::Never,
+            http2: false,
+            auto_length: true,
+            sends: Vec::new(),
+            cursor: None,
+            hop: None,
+            race: None,
+        }
+    }
+
+    /// A fresh tab for `default_target` (`createRepeaterTab`).
+    fn blank(n: u64, default_target: &str) -> Tab {
+        let mut tab = Tab::new(format!("rep-{n}"), format!("Request {n}"));
+        (tab.target, tab.text) = draft_from_request("GET", default_target, &[], "");
+        tab
+    }
+
+    /// Nothing typed and nothing sent since the tab was made (`isUntouchedRepeaterTab`).
+    fn untouched(&self, default_target: &str) -> bool {
+        let (target, text) = draft_from_request("GET", default_target, &[], "");
+        self.sends.is_empty() && self.held.is_none() && self.target == target && self.text == text
+    }
+
+    fn shown(&self) -> Option<&Sent> {
+        self.cursor.and_then(|i| self.sends.get(i))
+    }
+
+    /// The shown hop: the chosen one, else the last.
+    fn shown_hop(&self) -> Option<&Arc<Hop>> {
+        let sent = self.shown()?;
+        self.hop
+            .and_then(|i| sent.hops.get(i))
+            .or_else(|| sent.hops.last())
+    }
+}
+
+/// A request another tool hands the Repeater.
+struct Seed {
+    target: String,
+    text: String,
+    held: Option<HeldBody>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Idle,
+    Loading,
+    Loaded,
+    /// Loading failed: the tabs here are not saved, so they cannot overwrite the saved ones.
+    Failed,
+}
+
+/// What the pane is doing; one thing at a time, as React's `repAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    Send,
+    Probe,
+    Race,
+}
+
+/// The select that is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Open {
+    History,
+    Redirect,
+    Snippet,
+    /// The request or response view switch, folded into a menu in a narrow region.
+    RequestView,
+    ResponseView,
+}
+
+pub const SNIPPETS: [(SnippetLang, &str); 5] = [
+    (SnippetLang::Curl, "cURL"),
+    (SnippetLang::PythonRequests, "Python"),
+    (SnippetLang::JsFetch, "JavaScript"),
+    (SnippetLang::GoNetHttp, "Go"),
+    (SnippetLang::Httpie, "HTTPie"),
+];
+
+/// The Session & Macros view: the workspace's cookie jar and auth macros and the add forms.
+#[derive(Default)]
+pub struct Session {
+    pub loaded: bool,
+    pub cookies: Vec<SessionCookieRecord>,
+    pub macros: Vec<AuthMacroRecord>,
+    pub cookie_domain: String,
+    pub cookie_name: String,
+    pub cookie_value: String,
+    pub macro_name: String,
+    pub macro_url: String,
+    pub macro_key: String,
+}
+
+pub struct State {
+    tabs: Vec<Tab>,
+    active: usize,
+    default_target: String,
+    load: Load,
+    seeds: Vec<Seed>,
+    /// JSON last written to (or read from) the workspace.
+    saved: Option<String>,
+    /// Number of the last save started, and of the newest one written (shared with the
+    /// writes, which can finish out of order).
+    save_generation: u64,
+    written: Arc<std::sync::Mutex<u64>>,
+    /// Edits not yet saved: the view holds a timer that saves them [`SAVE_DELAY`] after the
+    /// last one (`edit_rev` restarts it).
+    pending_save: bool,
+    edit_rev: u64,
+    /// The (tab id, send time) whose hops are being read back from History.
+    restoring: Option<(String, i64)>,
+    busy: Option<Busy>,
+    cancel: Option<oneshot::Sender<()>>,
+    open: Option<Open>,
+    /// Request side: Raw HTTP (false) or Session & Macros (true).
+    session_view: bool,
+    /// Response view: Pretty, Headers, Raw, Hex.
+    response_view: usize,
+    race_count: String,
+    snippet: usize,
+    tab_menu: ContextMenuModel,
+    menu_tab: Option<String>,
+    /// The tab being renamed and its name so far.
+    renaming: Option<(String, String)>,
+    /// The From cURL dialog's command, while it is open.
+    curl: Option<String>,
+    session: Session,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            tabs: vec![Tab::blank(1, FALLBACK_TARGET)],
+            active: 0,
+            default_target: FALLBACK_TARGET.to_string(),
+            load: Load::Idle,
+            seeds: Vec::new(),
+            saved: None,
+            save_generation: 0,
+            written: Arc::default(),
+            pending_save: false,
+            edit_rev: 0,
+            restoring: None,
+            busy: None,
+            cancel: None,
+            open: None,
+            session_view: false,
+            response_view: 0,
+            race_count: RACE_DEFAULT.to_string(),
+            snippet: 0,
+            tab_menu: ContextMenuModel::default(),
+            menu_tab: None,
+            renaming: None,
+            curl: None,
+            session: Session::default(),
+        }
+    }
+}
+
+impl State {
+    fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    fn tab_by_id(&mut self, id: &str) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The number after the highest `rep-N` id (`nextRepTab`).
+    fn next_n(&self) -> u64 {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.id.strip_prefix("rep-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    fn push_tab(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Put `seed` in the active tab when it is untouched, else in a new one
+    /// (`seedRepeaterTab`).
+    fn apply_seed(&mut self, seed: Seed) {
+        let fresh = self
+            .tab()
+            .is_some_and(|t| t.untouched(&self.default_target));
+        if !fresh {
+            let tab = Tab::blank(self.next_n(), &self.default_target);
+            self.push_tab(tab);
+        }
+        if let Some(tab) = self.tab_mut() {
+            tab.target = seed.target;
+            tab.text = seed.text;
+            tab.held = seed.held;
+            tab.cursor = None;
+            tab.hop = None;
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// `http://host` or `https://host:443` for a scope host (`guessScheme`).
+fn scope_target(host: &str) -> String {
+    let scheme = if host.ends_with(":443") || host.ends_with(":8443") {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}")
+}
+
+/// Runs when the Repeater pane becomes active: the first time, read the saved tabs.
+pub fn opened(app: &mut App, _act: &mut Act) {
+    if app.repeater.load != Load::Idle {
+        return;
+    }
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    app.repeater.load = Load::Loading;
+    let tabs = host.load_repeater_tabs();
+    let scope = host.scope_snapshot();
+    app.spawn(
+        async move { (tabs.await, scope.await) },
+        |app, _, (tabs, scope)| {
+            let r = &mut app.repeater;
+            if let Some(host) = scope.allow_hosts().first().cloned() {
+                let target = scope_target(&host);
+                for tab in &mut r.tabs {
+                    if tab.untouched(&r.default_target) {
+                        (tab.target, tab.text) = draft_from_request("GET", &target, &[], "");
+                    }
+                }
+                r.default_target = target;
+            }
+            match tabs {
+                Ok(json) => {
+                    if let Some(json) = json {
+                        let (saved, active) = saved::deserialize(&json);
+                        if !saved.is_empty() {
+                            r.tabs = saved.into_iter().map(tab_of_saved).collect();
+                            r.active = active
+                                .and_then(|id| r.tabs.iter().position(|t| t.id == id))
+                                .unwrap_or(0);
+                        }
+                        r.saved = Some(json);
+                    }
+                    r.load = Load::Loaded;
+                }
+                Err(e) => {
+                    r.load = Load::Failed;
+                    app.toast(
+                        Tone::Danger,
+                        format!(
+                            "Could not load this workspace's Repeater tabs; edits here are not saved: {e}"
+                        ),
+                    );
+                }
+            }
+            let seeds = std::mem::take(&mut app.repeater.seeds);
+            for seed in seeds {
+                app.repeater.apply_seed(seed);
+            }
+            changed(app);
+        },
+    );
+}
+
+fn tab_of_saved(s: saved::SavedTab) -> Tab {
+    Tab {
+        held: s.held,
+        redirect: s.redirect,
+        auto_length: s.auto_length,
+        http2: s.http2,
+        sends: s.sends,
+        cursor: s.cursor,
+        target: s.target,
+        text: s.raw,
+        ..Tab::new(s.id, s.name)
+    }
+}
+
+fn seed(app: &mut App, act: &mut Act, seed: Seed) {
+    app.repeater.session_view = false;
+    if app.repeater.load == Load::Loading || app.repeater.load == Load::Idle {
+        app.repeater.seeds.push(seed);
+    } else {
+        app.repeater.apply_seed(seed);
+        changed(app);
+    }
+    app.open_pane(act, Pane::Repeater);
+}
+
+/// Put the request of a History exchange into a Repeater tab (the active one when it is
+/// untouched, else a new one) and open the Repeater pane.
+pub fn load_from_history(app: &mut App, act: &mut Act, detail: &Detail) {
+    let body = parse_request(&detail.request_text)
+        .map(|p| p.body)
+        .unwrap_or_default();
+    let (target, text) = draft_from_request(
+        &detail.record.method,
+        &detail.url,
+        &header_pairs(&detail.request_headers),
+        &body,
+    );
+    let held = HeldBody {
+        text: body,
+        bytes: detail.request_body.clone(),
+    };
+    seed(
+        app,
+        act,
+        Seed {
+            target,
+            text,
+            held: Some(held),
+        },
+    );
+}
+
+/// Put a raw request for `url` (e.g. from Intercept) into a Repeater tab, sending `body` as
+/// its exact bytes while the editor's body is unedited, and open the Repeater pane.
+pub fn load_request(app: &mut App, act: &mut Act, url: &str, request_text: String, body: Vec<u8>) {
+    let held = parse_request(&request_text).ok().map(|p| HeldBody {
+        text: p.body,
+        bytes: body,
+    });
+    seed(
+        app,
+        act,
+        Seed {
+            target: origin_of(url).to_string(),
+            text: request_text,
+            held,
+        },
+    );
+}
+
+/// The tabs changed: read back the shown send if needed, and save [`SAVE_DELAY`] after the last
+/// change (the timer is in the view).
+fn changed(app: &mut App) {
+    if app.repeater.load != Load::Loaded {
+        return;
+    }
+    restore_shown(app);
+    app.repeater.pending_save = true;
+    app.repeater.edit_rev += 1;
+}
+
+/// Save the tabs now when they differ from what was last saved. Runs from the save timer,
+/// when a send starts and when its result lands, when a tab closes and when the pane leaves
+/// the window. Saves are numbered, so the newest state is the one that stays written whatever
+/// order the writes finish in.
+pub fn flush(app: &mut App) {
+    if let Some((_, save)) = start_save(app) {
+        app.spawn(save, move |app, _, result| saved(app, result));
+    }
+}
+
+/// [`flush`], waiting for the write to finish: for the window closing and the app quitting,
+/// when nothing runs after the handler.
+pub fn flush_and_wait(app: &mut App) {
+    if let Some((host, save)) = start_save(app) {
+        let result = host.runtime().block_on(save);
+        saved(app, result);
+    }
+}
+
+/// Number and start the write of the tabs, when they changed since the last one.
+fn start_save(
+    app: &mut App,
+) -> Option<(
+    Arc<crate::host::Host>,
+    impl Future<Output = Result<(), String>> + Send + use<>,
+)> {
+    if app.repeater.load != Load::Loaded {
+        return None;
+    }
+    app.repeater.pending_save = false;
+    let host = app.host.clone()?;
+    let r = &mut app.repeater;
+    let active = r.tab().map(|t| t.id.as_str());
+    let json = saved::serialize(&r.tabs, active);
+    if r.saved.as_deref() == Some(json.as_str()) {
+        return None;
+    }
+    r.save_generation += 1;
+    let save = host.save_repeater_tabs(json.clone(), r.save_generation, Arc::clone(&r.written));
+    r.saved = Some(json);
+    Some((host, save))
+}
+
+/// A write failed: say so, and try again after the next edit's delay.
+fn saved(app: &mut App, result: Result<(), String>) {
+    if let Err(e) = result {
+        app.repeater.saved = None;
+        app.repeater.pending_save = true;
+        app.repeater.edit_rev += 1;
+        app.toast(Tone::Danger, format!("Could not save Repeater tabs: {e}"));
+    }
+}
+
+/// Read the shown send's saved responses back from History.
+fn restore_shown(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let r = &mut app.repeater;
+    if r.restoring.is_some() {
+        return;
+    }
+    let Some(tab) = r.tab() else { return };
+    let Some(sent) = tab.shown() else { return };
+    if !sent.hops.iter().any(|h| h.restored == Restored::Pending) {
+        return;
+    }
+    let key = (tab.id.clone(), sent.sent_at_ms);
+    let reads: Vec<_> = sent
+        .hops
+        .iter()
+        .map(|h| host.stored_response(h.traffic_id))
+        .collect();
+    r.restoring = Some(key.clone());
+    app.spawn(
+        async move {
+            let mut out = Vec::with_capacity(reads.len());
+            for read in reads {
+                out.push(read.await);
+            }
+            out
+        },
+        move |app, _, responses| {
+            let r = &mut app.repeater;
+            r.restoring = None;
+            let (id, at) = key;
+            let Some(sent) = r
+                .tab_by_id(&id)
+                .and_then(|t| t.sends.iter_mut().find(|s| s.sent_at_ms == at))
+            else {
+                return;
+            };
+            for (hop, stored) in sent.hops.iter_mut().zip(responses) {
+                let h = Arc::make_mut(hop);
+                match stored {
+                    Some(stored) => {
+                        h.status = stored.status;
+                        h.headers = stored.headers;
+                        h.body = stored.body;
+                        h.body_text = stored.body_text;
+                        h.restored = Restored::Live;
+                    }
+                    None => h.restored = Restored::Missing,
+                }
+            }
+            restore_shown(app);
+        },
+    );
+}
+
+fn new_tab(app: &mut App) {
+    let r = &mut app.repeater;
+    let tab = Tab::blank(r.next_n(), &r.default_target);
+    r.push_tab(tab);
+    r.session_view = false;
+    changed(app);
+}
+
+fn select_tab(app: &mut App, at: usize) {
+    if at < app.repeater.tabs.len() {
+        app.repeater.active = at;
+        app.repeater.open = None;
+        changed(app);
+    }
+}
+
+fn close_tab(app: &mut App, id: &str) {
+    let r = &mut app.repeater;
+    if r.tabs.len() <= 1 {
+        return;
+    }
+    let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
+        return;
+    };
+    let active_id = r.tab().map(|t| t.id.clone());
+    r.tabs.remove(at);
+    r.active = active_id
+        .and_then(|a| r.tabs.iter().position(|t| t.id == a))
+        .unwrap_or_else(|| at.min(r.tabs.len() - 1));
+    flush(app);
+}
+
+fn close_others(app: &mut App, id: &str) {
+    let r = &mut app.repeater;
+    r.tabs.retain(|t| t.id == id);
+    r.active = 0;
+    flush(app);
+}
+
+fn duplicate_tab(app: &mut App, id: &str) {
+    let r = &mut app.repeater;
+    let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
+        return;
+    };
+    let n = r.next_n();
+    let src = &r.tabs[at];
+    let copy = Tab {
+        target: src.target.clone(),
+        text: src.text.clone(),
+        held: src.held.clone(),
+        redirect: src.redirect,
+        http2: src.http2,
+        auto_length: src.auto_length,
+        ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
+    };
+    r.tabs.insert(at + 1, copy);
+    r.active = at + 1;
+    changed(app);
+}
+
+fn move_tab(app: &mut App, id: &str, delta: isize) {
+    let r = &mut app.repeater;
+    let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
+        return;
+    };
+    let Some(to) = at.checked_add_signed(delta).filter(|&to| to < r.tabs.len()) else {
+        return;
+    };
+    let active_id = r.tab().map(|t| t.id.clone());
+    r.tabs.swap(at, to);
+    r.active = active_id
+        .and_then(|a| r.tabs.iter().position(|t| t.id == a))
+        .unwrap_or(0);
+    changed(app);
+}
+
+fn commit_rename(app: &mut App) {
+    let Some((id, name)) = app.repeater.renaming.take() else {
+        return;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Some(tab) = app.repeater.tab_by_id(&id) {
+        tab.name = name.to_string();
+    }
+    changed(app);
+}
+
+fn set_text(app: &mut App, text: &str) {
+    let Some(tab) = app.repeater.tab_mut() else {
+        return;
+    };
+    tab.text = if tab.auto_length {
+        sync_content_length(text).unwrap_or_else(|| text.to_string())
+    } else {
+        text.to_string()
+    };
+    changed(app);
+}
+
+fn set_target(app: &mut App, target: &str) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.target = target.to_string();
+    }
+    changed(app);
+}
+
+fn set_redirect(app: &mut App, mode: RedirectMode) {
+    app.repeater.open = None;
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.redirect = mode;
+    }
+    changed(app);
+}
+
+fn toggle_http2(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.http2 = !tab.http2;
+    }
+    changed(app);
+}
+
+/// Turning updates back on fixes the Content-Length the text has.
+fn toggle_auto_length(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.auto_length = !tab.auto_length;
+        if tab.auto_length
+            && let Some(text) = sync_content_length(&tab.text)
+        {
+            tab.text = text;
+        }
+    }
+    changed(app);
+}
+
+/// The request the editor holds, as a send would read it; errors are toasted.
+fn read_request(app: &mut App) -> Option<ReplayRequest> {
+    let tab = app.repeater.tab()?;
+    match prepare(&tab.text, &tab.target, true, tab.held.as_ref()) {
+        Ok(p) => Some(p.request),
+        Err(e) => {
+            app.toast(Tone::Danger, e);
+            None
+        }
+    }
+}
+
+fn send(app: &mut App) {
+    if app.repeater.busy.is_some() {
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    let Some(tab) = app.repeater.tab_mut() else {
+        return;
+    };
+    let id = tab.id.clone();
+    let target = tab.target.clone();
+    let prepared = match prepare(&tab.text, &target, tab.auto_length, tab.held.as_ref()) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            app.toast(Tone::Danger, e);
+            return;
+        }
+    };
+    if let Some(text) = prepared.text {
+        tab.text = text;
+    }
+    let raw = tab.text.clone();
+    let replay = host.replay(prepared.request, prepared.raw, tab.redirect, tab.http2);
+    let (cancel, cancelled) = oneshot::channel::<()>();
+    app.repeater.cancel = Some(cancel);
+    app.repeater.busy = Some(Busy::Send);
+    flush(app);
+    let sent_at = now_ms();
+    let run = async move {
+        tokio::select! {
+            result = replay => result,
+            _ = cancelled => Err("Request cancelled".to_string()),
+        }
+    };
+    app.spawn(run, move |app, _, result| {
+        let r = &mut app.repeater;
+        r.busy = None;
+        r.cancel = None;
+        let Some(tab) = r.tab_by_id(&id) else {
+            return;
+        };
+        let sent = match result {
+            Ok(chain) => Sent::of_chain(sent_at, target, raw, chain),
+            Err(e) => Sent {
+                sent_at_ms: sent_at,
+                target,
+                raw,
+                hops: Vec::new(),
+                stop: RedirectStop::Failed,
+                error: Some(e),
+            },
+        };
+        tab.sends.push(sent);
+        if tab.sends.len() > MAX_SENDS {
+            tab.sends.remove(0);
+        }
+        tab.cursor = Some(tab.sends.len() - 1);
+        tab.hop = None;
+        if r.response_view >= 4 {
+            r.response_view = 0;
+        }
+        changed(app);
+        // A send's result is saved as it lands, not after the edit delay.
+        flush(app);
+    });
+}
+
+fn cancel(app: &mut App) {
+    if let Some(cancel) = app.repeater.cancel.take() {
+        // The send may have just finished; then there is nothing to cancel.
+        let _ = cancel.send(());
+    }
+}
+
+/// Show send `at`, with the request it sent in the editor.
+fn show_send(app: &mut App, at: usize) {
+    app.repeater.open = None;
+    let Some(tab) = app.repeater.tab_mut() else {
+        return;
+    };
+    let Some(sent) = tab.sends.get(at) else {
+        return;
+    };
+    tab.target = sent.target.clone();
+    tab.text = sent.raw.clone();
+    tab.cursor = Some(at);
+    tab.hop = None;
+    changed(app);
+}
+
+fn step(app: &mut App, delta: isize) {
+    let Some(next) = app
+        .repeater
+        .tab()
+        .and_then(|t| t.cursor)
+        .and_then(|c| c.checked_add_signed(delta))
+    else {
+        return;
+    };
+    show_send(app, next);
+}
+
+fn show_hop(app: &mut App, at: usize) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.hop = Some(at);
+    }
+}
+
+/// The race size field as a count (`clampRaceCount`).
+fn race_count(text: &str) -> usize {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map_or(RACE_DEFAULT, |n| {
+            (n.floor().max(0.0) as usize).clamp(RACE_MIN, RACE_MAX)
+        })
+}
+
+fn race(app: &mut App) {
+    if app.repeater.busy.is_some() {
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    let Some(request) = read_request(app) else {
+        return;
+    };
+    let Some(id) = app.repeater.tab().map(|t| t.id.clone()) else {
+        return;
+    };
+    let count = race_count(&app.repeater.race_count);
+    app.repeater.race_count = count.to_string();
+    app.repeater.busy = Some(Busy::Race);
+    let run = host.race(vec![request; count]);
+    app.spawn(run, move |app, _, result| {
+        app.repeater.busy = None;
+        match result {
+            Ok(report) => {
+                if let Some(tab) = app.repeater.tab_by_id(&id) {
+                    tab.race = Some(Arc::new(report));
+                }
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Race failed: {e}")),
+        }
+    });
+}
+
+fn close_race(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.race = None;
+    }
+}
+
+fn probe(app: &mut App) {
+    if app.repeater.busy.is_some() {
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    let Some(request) = read_request(app) else {
+        return;
+    };
+    app.repeater.busy = Some(Busy::Probe);
+    app.spawn(host.probe(request.url), |app, _, result| {
+        app.repeater.busy = None;
+        match result {
+            Ok(res) => {
+                let title = res.title.as_deref().unwrap_or("no title");
+                let tech = if res.detected_tech.is_empty() {
+                    "none".to_string()
+                } else {
+                    res.detected_tech.join(", ")
+                };
+                app.toast(
+                    Tone::Neutral,
+                    format!(
+                        "Probe {}: HTTP {} ({title}), tech: {tech}",
+                        res.url, res.status_code
+                    ),
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Probe blocked: {e}")),
+        }
+    });
+}
+
+fn copy_code(app: &mut App, act: &mut Act) {
+    let Some(request) = read_request(app) else {
+        return;
+    };
+    let (lang, label) = SNIPPETS[app.repeater.snippet.min(SNIPPETS.len() - 1)];
+    let snippet = generate_request_snippet(&request, lang, true);
+    act.copy(snippet);
+    app.toast(
+        Tone::Success,
+        format!("Copied {label} snippet from Repeater (auth headers redacted)."),
+    );
+}
+
+/// Open a new tab with the request of a curl command.
+fn import_curl(app: &mut App) {
+    let Some(command) = app.repeater.curl.as_deref() else {
+        return;
+    };
+    let Ok(parsed) = curl::parse_curl(command) else {
+        return;
+    };
+    let req = parsed.request;
+    let (target, text) = draft_from_request(&req.method, &req.url, &req.headers, &req.body);
+    let r = &mut app.repeater;
+    r.curl = None;
+    let mut tab = Tab::blank(r.next_n(), &r.default_target);
+    tab.target = target;
+    tab.text = text;
+    r.push_tab(tab);
+    r.session_view = false;
+    changed(app);
+}
+
+/// Read the cookie jar and macros for the Session & Macros view.
+fn refresh_session(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let r = &mut app.repeater;
+    if !r.session.loaded {
+        r.session.loaded = true;
+        r.session.cookie_domain = "127.0.0.1".to_string();
+        r.session.cookie_name = "session".to_string();
+        r.session.macro_name = "Refresh JWT".to_string();
+        r.session.macro_url = format!("{}/api/login", r.default_target);
+        r.session.macro_key = "token".to_string();
+    }
+    let cookies = host.session_cookies();
+    let macros = host.auth_macros();
+    app.spawn(
+        async move { (cookies.await, macros.await) },
+        |app, _, (cookies, macros)| match (cookies, macros) {
+            (Ok(cookies), Ok(macros)) => {
+                app.repeater.session.cookies = cookies;
+                app.repeater.session.macros = macros;
+            }
+            (Err(e), _) | (_, Err(e)) => app.toast(Tone::Danger, e),
+        },
+    );
+}
+
+fn add_cookie(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let s = &app.repeater.session;
+    let (domain, name) = (s.cookie_domain.trim(), s.cookie_name.trim());
+    if name.is_empty() {
+        return;
+    }
+    let run =
+        host.upsert_session_cookie(domain.to_string(), name.to_string(), s.cookie_value.clone());
+    app.spawn(run, |app, _, result| match result {
+        Ok(_) => {
+            app.repeater.session.cookie_value.clear();
+            refresh_session(app);
+        }
+        Err(e) => app.toast(Tone::Danger, format!("Failed to save session cookie: {e}")),
+    });
+}
+
+fn save_macro(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let s = &app.repeater.session;
+    let (name, url) = (s.macro_name.trim(), s.macro_url.trim());
+    let rec = AuthMacroRecord {
+        id: format!("macro-{}", now_ms()),
+        name: name.to_string(),
+        login_method: "POST".to_string(),
+        login_url: url.to_string(),
+        login_body: "{}".to_string(),
+        extract_kind: "json_key".to_string(),
+        extract_pattern: s.macro_key.trim().to_string(),
+        inject_header: "Authorization".to_string(),
+        inject_prefix: "Bearer ".to_string(),
+        enabled: true,
+        updated_at_ms: now_ms(),
+    };
+    app.spawn(host.upsert_auth_macro(rec), |app, _, result| match result {
+        Ok(_) => refresh_session(app),
+        Err(e) => app.toast(Tone::Danger, format!("Failed to save auth macro: {e}")),
+    });
+}
+
+/// Run a macro's login and put the header it yields into the active tab's request.
+fn run_macro(app: &mut App, id: String) {
+    let Some(host) = app.host.clone() else { return };
+    let Some(tab_id) = app.repeater.tab().map(|t| t.id.clone()) else {
+        return;
+    };
+    app.spawn(host.run_auth_macro(id), move |app, _, result| {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                app.toast(Tone::Danger, format!("Auth macro failed: {e}"));
+                return;
+            }
+        };
+        let Some(tab) = app.repeater.tab_by_id(&tab_id) else {
+            return;
+        };
+        match with_header(
+            &tab.text,
+            &tab.target,
+            &outcome.inject_header,
+            &outcome.inject_value,
+        ) {
+            Ok(text) => {
+                tab.text = text;
+                app.toast(
+                    Tone::Success,
+                    format!("Macro refreshed {} header.", outcome.inject_header),
+                );
+                changed(app);
+            }
+            Err(e) => app.toast(Tone::Danger, e),
+        }
+    });
+}
+
+/// `raw` with header `name` set to `value`, and a Host header when it has none.
+fn with_header(raw: &str, target: &str, name: &str, value: &str) -> Result<String, String> {
+    let mut parsed = parse_request(raw)?;
+    parsed.headers.set(name, value);
+    if !parsed.headers.contains("host") {
+        let url = if parsed.target.starts_with('/') {
+            target_origin(target).unwrap_or_default()
+        } else {
+            parsed.target.clone()
+        };
+        let host_port = origin_of(&url)
+            .split_once("://")
+            .map_or("", |(_, h)| h)
+            .to_string();
+        let mut headers = HeaderList::new();
+        headers.push("Host", host_port);
+        for (n, v) in parsed.headers.iter() {
+            headers.push(n, v);
+        }
+        parsed.headers = headers;
+    }
+    Ok(request_text(&parsed))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn race_counts_are_clamped() {
+        assert_eq!(race_count("10"), 10);
+        assert_eq!(race_count("1"), 2);
+        assert_eq!(race_count("99"), 32);
+        assert_eq!(race_count("7.9"), 7);
+        assert_eq!(race_count("x"), 10);
+    }
+
+    #[test]
+    fn a_seed_fills_an_untouched_tab_else_a_new_one() {
+        let mut r = State::default();
+        let seed = |t: &str| Seed {
+            target: t.to_string(),
+            text: "GET /a HTTP/1.1\n\n".to_string(),
+            held: None,
+        };
+        r.apply_seed(seed("https://a.test"));
+        assert_eq!(r.tabs.len(), 1);
+        assert_eq!(r.tabs[0].target, "https://a.test");
+        r.apply_seed(seed("https://b.test"));
+        assert_eq!(r.tabs.len(), 2);
+        assert_eq!((r.active, r.tabs[1].name.as_str()), (1, "Request 2"));
+    }
+
+    #[test]
+    fn macro_headers_replace_and_host_is_filled() {
+        assert_eq!(
+            with_header(
+                "GET /me HTTP/1.1\nAuthorization: old\n\n",
+                "https://a.test",
+                "Authorization",
+                "Bearer t"
+            )
+            .unwrap(),
+            "GET /me HTTP/1.1\nHost: a.test\nAuthorization: Bearer t\n\n"
+        );
+    }
+
+    #[test]
+    fn scope_hosts_guess_their_scheme() {
+        assert_eq!(scope_target("a.test:8443"), "https://a.test:8443");
+        assert_eq!(scope_target("a.test"), "http://a.test");
+    }
+}

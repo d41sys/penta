@@ -1,0 +1,546 @@
+/*
+ * Program surfaces: Penta's styles for the TSP DOM contract
+ * (https://docs.stencil.so/tern/styles/). Variables follow Tern's documented names so program
+ * stylesheets written for Tern read the same values here; their values come from Penta's tokens.
+ */
+
+.tsp-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  outline: none;
+  --panel: var(--term-bg, var(--bg-surface));
+}
+
+.sf-surface {
+  /* Kit tokens: text and lines. */
+  --ink: var(--ink-primary);
+  --t1: var(--ink-primary);
+  --t2: var(--ink-secondary);
+  --t3: var(--ink-muted);
+  --t4: rgb(from var(--ink-muted) r g b / 62%);
+  --ink2: rgb(from var(--ink) r g b / 70%);
+  --ink3: rgb(from var(--ink) r g b / 42%);
+  --ink4: rgb(from var(--ink) r g b / 14%);
+  --l1: rgb(from var(--ink) r g b / 7%);
+  --l2: rgb(from var(--ink) r g b / 10%);
+  --l3: rgb(from var(--ink) r g b / 15%);
+  --l4: rgb(from var(--ink) r g b / 24%);
+  --lc: var(--l2);
+
+  /* Accent and status. */
+  --accent-ink: var(--accent);
+  --accent-fill: var(--accent);
+  --a1: #44cfff;
+  --a2: var(--accent);
+  --grad: linear-gradient(135deg, var(--a1), var(--a2));
+  --grad-ink: #05070b;
+  --ok: var(--sem-ok, #3ecf8e);
+  --warn: var(--sem-warn, #f5a524);
+  --bad: var(--sem-err, #ff6166);
+  --live: #a86af4;
+  --ok-fill: #137348;
+  --bad-fill: #b52c35;
+  --live-fill: #6d37b5;
+  --ink-pen: #ff7040;
+  --ink-pen-fill: #a9391b;
+
+  /* Surfaces and materials. */
+  --card: var(--layer-02, #161619);
+  --raise: var(--layer-03, #1d1d21);
+  --code-bg: var(--surface-code, #0c0c0d);
+  --tbl-head: var(--code-bg);
+  --chip-bg: rgb(from var(--ink) r g b / 7%);
+  --pop-bg: var(--bg-elevated, rgb(35 35 39 / 98%));
+  --well: rgb(255 255 255 / 3.5%);
+  --well-line: rgb(255 255 255 / 7.5%);
+  --dim: rgb(0 0 0 / 55%);
+  --rail: rgb(110 150 255);
+
+  /* Shape, type, motion. */
+  --r-chip: 6px;
+  --r-ctl: 8px;
+  --r-card: 12px;
+  --r-panel: 16px;
+  --sans: var(--font-sans);
+  --mono: var(--tv-font, var(--font-mono)), "Penta Nerd Symbols";
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Surface grid metrics (the view sets --sf-fs, --sf-cw and --sf-grid-lh from the terminal). */
+  --sf-lh: 1.5em;
+  --sf-cw: 0.6em;
+
+  /* Rhythm and fills. */
+  --sf-block-gap: 16px;
+  --sf-inner-gap: 8px;
+  --sf-card-bg: rgb(255 255 255 / 2.8%);
+  --sf-shade: rgb(from var(--t1) r g b / 3%);
+
+  /* Tones. */
+  --sf-ok: var(--ok);
+  --sf-warn: var(--warn);
+  --sf-bad: var(--bad);
+  --sf-info: #35c7e6;
+  --sf-muted: #939393;
+  --sf-neutral: var(--ink);
+  --sf-user: var(--ink-pen);
+
+  /* Span token colours: omp's theme key first, then the kit colour. */
+  --sf-c-muted: var(--omp-muted, var(--t3));
+  --sf-c-dim: var(--omp-dim, var(--t4));
+  --sf-c-accent: var(--omp-accent, var(--accent-ink));
+  --sf-c-success: var(--omp-success, var(--ok));
+  --sf-c-warning: var(--omp-warning, var(--warn));
+  --sf-c-error: var(--omp-error, var(--bad));
+  --sf-c-info: var(--omp-syntaxType, var(--sf-info));
+  --sf-c-link: var(--omp-mdLink, var(--omp-accent, var(--accent)));
+  --sf-c-num: var(--omp-syntaxNumber, #f5b54a);
+  --sf-c-path: var(--omp-statusLinePath, var(--omp-mdLinkUrl, var(--t1)));
+  --sf-c-key: var(--t2);
+  --sf-c-ins: var(--omp-toolDiffAdded, var(--omp-success, var(--ok)));
+  --sf-c-del: var(--omp-toolDiffRemoved, var(--omp-error, var(--t3)));
+  --sf-c-code: var(--omp-mdCode, currentColor);
+
+  /* Syntax highlight tokens. */
+  --tk-comment: var(--omp-syntaxComment, var(--t3));
+  --tk-doc: #7bb9b0;
+  --tk-keyword: var(--omp-syntaxKeyword, #c29bff);
+  --tk-function: var(--omp-syntaxFunction, #8fb6ff);
+  --tk-macro: #f08ade;
+  --tk-variable: var(--omp-syntaxVariable, var(--t1));
+  --tk-property: #a8d1ee;
+  --tk-string: var(--omp-syntaxString, #5fd39c);
+  --tk-escape: #a0f8c5;
+  --tk-number: var(--omp-syntaxNumber, #f5b54a);
+  --tk-constant: #e0da69;
+  --tk-type: var(--omp-syntaxType, #4fd2ee);
+  --tk-tag: #f8907f;
+  --tk-heading: var(--omp-mdHeading, #b6a5fd);
+  --tk-link: var(--omp-mdLink, #6fc1f6);
+  --tk-operator: var(--omp-syntaxOperator, #ff8db2);
+  --tk-punct: var(--omp-syntaxPunctuation, var(--t2));
+  --tk-inserted: var(--ok);
+  --tk-deleted: var(--bad);
+
+  --tc: var(--sf-neutral);
+
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--t1);
+  font-family: var(--sf-font, var(--sans)), "Penta Nerd Symbols", sans-serif;
+  font-size: var(--sf-fs, 13px);
+  line-height: 1.5;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+:root[data-theme="light"] .sf-surface {
+  --t4: rgb(from var(--ink-muted) r g b / 55%);
+  --l1: rgb(from var(--ink) r g b / 6%);
+  --l2: rgb(from var(--ink) r g b / 9%);
+  --l3: rgb(from var(--ink) r g b / 14%);
+  --l4: rgb(from var(--ink) r g b / 22%);
+  --ok-fill: #167a4d;
+  --bad-fill: #bf3038;
+  --live-fill: #7540bd;
+  --ink-pen: #e8552d;
+  --ink-pen-fill: #b43f1e;
+  --chip-bg: rgb(from var(--ink) r g b / 5.5%);
+  --well: rgb(255 255 255 / 62%);
+  --well-line: rgb(from var(--ink) r g b / 6.5%);
+  --dim: rgb(244 244 241 / 50%);
+  --rail: rgb(96 120 178);
+  --sf-card-bg: rgb(255 255 255 / 55%);
+  --sf-shade: rgb(from var(--t1) r g b / 2.8%);
+  --sf-info: #0e89a8;
+  --sf-muted: #64666e;
+  --sf-c-num: var(--omp-syntaxNumber, #b25e00);
+  --tk-doc: #35726b;
+  --tk-keyword: var(--omp-syntaxKeyword, #8a3fd6);
+  --tk-function: var(--omp-syntaxFunction, #2448c4);
+  --tk-macro: #a52a9a;
+  --tk-property: #325a86;
+  --tk-string: var(--omp-syntaxString, #1d7f52);
+  --tk-escape: #055c3e;
+  --tk-number: var(--omp-syntaxNumber, #b25e00);
+  --tk-constant: #737007;
+  --tk-type: var(--omp-syntaxType, #0b7894);
+  --tk-tag: #b63b32;
+  --tk-heading: var(--omp-mdHeading, #6744c5);
+  --tk-link: var(--omp-mdLink, #0070a6);
+  --tk-operator: var(--omp-syntaxOperator, #c2335f);
+}
+
+/* Tones set --tc on the node; tone-aware kinds paint with it. */
+.sf-surface [data-tone="neutral"] {
+  --tc: var(--sf-neutral);
+}
+.sf-surface [data-tone="accent"] {
+  --tc: var(--sf-accent, var(--accent));
+}
+.sf-surface [data-tone="info"] {
+  --tc: var(--sf-info);
+}
+.sf-surface [data-tone="success"] {
+  --tc: var(--sf-ok);
+}
+.sf-surface [data-tone="warning"] {
+  --tc: var(--sf-warn);
+}
+.sf-surface [data-tone="error"] {
+  --tc: var(--sf-bad);
+}
+.sf-surface [data-tone="pending"] {
+  --tc: var(--live);
+}
+.sf-surface [data-tone="muted"] {
+  --tc: var(--sf-muted);
+}
+.sf-surface [data-tone="user"] {
+  --tc: var(--sf-user);
+}
+
+/* Regions. */
+.sf-region {
+  --tc: var(--sf-neutral);
+  min-width: 0;
+}
+.sf-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.sf-main-content {
+  box-sizing: border-box;
+  padding: 14px 18px 10px;
+}
+.sf-main-content > .sf-col[data-id="main"] {
+  gap: var(--sf-block-gap);
+}
+.sf-dock {
+  flex: none;
+  max-height: 70%;
+  overflow-y: auto;
+  padding: 0 18px 12px;
+  scrollbar-width: thin;
+}
+.sf-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.sf-layer > .sf > * {
+  pointer-events: auto;
+}
+
+/* Common states. */
+.sf-surface .sf.sf-hidden,
+.sf-surface .sf-hidden:not(.sf),
+.sf-surface .sf.sf-void {
+  display: none;
+}
+.sf-surface .sf-act {
+  cursor: pointer;
+}
+.sf-surface [data-mark="pick"] {
+  outline: 1px dashed var(--accent);
+  outline-offset: 2px;
+}
+.sf-surface [data-mark="drop"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Layout. */
+.sf-surface .sf-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.sf-surface .sf-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+}
+.sf-surface .sf-row > * {
+  min-width: 0;
+}
+.sf-surface .gap-none {
+  gap: 0;
+}
+.sf-surface .gap-xs {
+  gap: 2px;
+}
+.sf-surface .gap-sm {
+  gap: 6px;
+}
+.sf-surface .gap-md {
+  gap: 10px;
+}
+.sf-surface .gap-lg {
+  gap: 16px;
+}
+.sf-surface .al-start {
+  align-items: flex-start;
+}
+.sf-surface .al-center {
+  align-items: center;
+}
+.sf-surface .al-end {
+  align-items: flex-end;
+}
+.sf-surface .al-baseline {
+  align-items: baseline;
+}
+.sf-surface .al-stretch {
+  align-items: stretch;
+}
+.sf-surface .js-start {
+  justify-content: flex-start;
+}
+.sf-surface .js-between {
+  justify-content: space-between;
+}
+.sf-surface .js-end {
+  justify-content: flex-end;
+}
+.sf-surface .sf-row.wrap {
+  flex-wrap: wrap;
+}
+
+/* Span tokens. */
+.sf-surface .sf-t-strong {
+  color: var(--t1);
+  font-weight: 600;
+}
+.sf-surface .sf-t-em {
+  font-style: italic;
+}
+.sf-surface .sf-t-underline {
+  text-decoration: underline;
+}
+.sf-surface .sf-t-strike {
+  text-decoration: line-through;
+}
+.sf-surface .sf-t-inverse {
+  color: var(--panel);
+  background: var(--t1);
+}
+.sf-surface .sf-t-faint {
+  opacity: 0.6;
+}
+.sf-surface .sf-t-typo {
+  text-decoration: underline dotted var(--spelling-error-color, #ff3b30);
+  text-underline-offset: 3px;
+}
+.sf-surface .sf-t-hide {
+  visibility: hidden;
+}
+.sf-surface .sf-t-muted {
+  color: var(--sf-c-muted);
+}
+.sf-surface .sf-t-dim {
+  color: var(--sf-c-dim);
+}
+.sf-surface .sf-t-accent {
+  color: var(--sf-c-accent);
+}
+.sf-surface .sf-t-success {
+  color: var(--sf-c-success);
+}
+.sf-surface .sf-t-warning,
+.sf-surface .sf-t-pending {
+  color: var(--sf-c-warning);
+}
+.sf-surface .sf-t-error {
+  color: var(--sf-c-error);
+}
+.sf-surface .sf-t-info {
+  color: var(--sf-c-info);
+}
+.sf-surface .sf-t-neutral {
+  color: var(--t1);
+}
+.sf-surface .sf-t-user {
+  color: var(--omp-customMessageLabel, var(--sf-user));
+}
+.sf-surface .sf-t-link,
+.sf-surface .sf-link {
+  color: var(--sf-c-link);
+  text-decoration: none;
+}
+.sf-surface a.sf-span:hover {
+  text-decoration: underline;
+}
+.sf-surface .sf-t-num {
+  color: var(--sf-c-num);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-t-path {
+  color: var(--sf-c-path);
+}
+.sf-surface .sf-t-path .dir {
+  color: var(--sf-c-muted);
+}
+.sf-surface .sf-t-ins {
+  color: var(--sf-c-ins);
+}
+.sf-surface .sf-t-del {
+  color: var(--sf-c-del);
+  text-decoration: line-through;
+}
+.sf-surface .sf-t-code {
+  color: var(--sf-c-code);
+  font-family: var(--mono);
+  font-size: 0.92em;
+  padding: 0.05em 0.35em;
+  border-radius: var(--r-chip);
+  background: var(--chip-bg);
+}
+.sf-surface .sf-t-key {
+  color: var(--sf-c-key);
+  font-family: var(--mono);
+  font-size: 0.88em;
+  padding: 0 0.4em;
+  border-radius: 4px;
+  background: var(--l1);
+  box-shadow: inset 0 -1px 0 var(--l3);
+}
+.sf-surface .sf-t-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-t-title {
+  font-weight: 600;
+  font-size: 1.08em;
+}
+.sf-surface .sf-t-icon {
+  font-family: "Penta Nerd Symbols", var(--mono);
+  font-style: normal;
+}
+.sf-surface .sf-t-mark {
+  background: var(--sf-mark-bg, rgb(from var(--accent) r g b / 16%));
+  border-radius: 3px;
+}
+
+/* Span effects. */
+.sf-surface .sf-fx-shimmer {
+  background:
+    linear-gradient(
+      100deg,
+      currentColor 0%,
+      currentColor 40%,
+      color-mix(in srgb, currentColor 35%, var(--panel)) 50%,
+      currentColor 60%,
+      currentColor 100%
+    )
+    0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: sf-shimmer 1.8s linear infinite;
+}
+.sf-surface .sf-fx-pulse {
+  animation: sf-pulse 1.6s ease-in-out infinite;
+}
+@keyframes sf-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}
+@keyframes sf-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-fx-shimmer,
+  .sf-surface .sf-fx-pulse {
+    animation: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+/* Menus and hovercards (drawn above surfaces, outside .sf-surface). */
+.sf-popup {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  max-width: min(520px, 90vw);
+  color: var(--ink-primary);
+  background: var(--bg-elevated, #232327);
+  border: 1px solid var(--border-subtle, rgb(255 255 255 / 10%));
+  border-radius: 10px;
+  box-shadow: var(--shadow-popover, 0 12px 32px rgb(0 0 0 / 35%));
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+.sf-menu-popup {
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: 4px;
+}
+.sf-menu-entry {
+  display: grid;
+  grid-template-columns: 16px 1fr auto auto;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sf-menu-entry:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.sf-menu-entry:hover:not(:disabled),
+.sf-menu-entry.open {
+  background: var(--accent-tint, rgb(from var(--accent) r g b / 18%));
+}
+.sf-menu-entry.danger {
+  color: var(--sem-err, #ff6166);
+}
+.sf-menu-keys {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.sf-menu-more {
+  color: var(--ink-muted);
+}
+.sf-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  border: 0;
+  background: var(--border-subtle, rgb(255 255 255 / 10%));
+}
+.sf-menu-header {
+  padding: 6px 8px 2px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.sf-hovercard {
+  padding: 10px 12px;
+}

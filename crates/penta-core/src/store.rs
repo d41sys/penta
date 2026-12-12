@@ -16,8 +16,25 @@ use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
 };
+use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
+
+mod ws_history;
+pub use ws_history::{NewWsConnection, WebSocketFrameRecord, WsConnectionRecord};
+mod traffic_filter;
+mod traffic_query;
+pub use traffic_filter::FilterExpr;
+pub use traffic_query::{
+    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
+    TrafficSort, TrafficSortColumn,
+};
+mod organizer;
+pub use organizer::{
+    NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
+    OrganizerItem, OrganizerStatus,
+};
+mod issues;
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -572,6 +589,82 @@ CREATE INDEX IF NOT EXISTS idx_finding_triage_fingerprint
     ON finding_triage(fingerprint);
 "#;
 
+const MIGRATION_0011_NAME: &str = "0011_traffic_provenance";
+const MIGRATION_0011_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN scheme TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_exchanges ADD COLUMN tool TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_tool ON traffic_exchanges(tool, id);
+"#;
+
+/// Header columns move from one-value-per-name objects to ordered `[name, value]` arrays. The
+/// rows themselves are rewritten in Rust by [`convert_legacy_header_rows`] (`Set-Cookie`
+/// values joined by `\n` split back into separate lines).
+const MIGRATION_0017_NAME: &str = "0017_header_lists";
+const MIGRATION_0017_SQL: &str = "-- rows rewritten by convert_legacy_header_rows\n";
+
+/// Exchange lifecycle (pending rows written before the response) and protocol version.
+/// Existing rows were all recorded after their response, so they default to complete.
+const MIGRATION_0018_NAME: &str = "0018_traffic_lifecycle";
+const MIGRATION_0018_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN state TEXT NOT NULL DEFAULT 'complete';
+ALTER TABLE traffic_exchanges ADD COLUMN state_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_exchanges ADD COLUMN http_version TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_pending ON traffic_exchanges(state) WHERE state = 'pending';
+"#;
+
+/// Highlight colours are stored under their own names. The old theme-token names map to the
+/// nearest colour; `accent`, which every note used to get, becomes no highlight. An annotation
+/// left with nothing in it is removed, as `patch_traffic_annotations` does.
+const MIGRATION_0019_NAME: &str = "0019_highlight_colour_names";
+const MIGRATION_0019_SQL: &str = r#"
+UPDATE traffic_annotations SET color = CASE color
+    WHEN 'danger' THEN 'red'
+    WHEN 'warn' THEN 'orange'
+    WHEN 'ok' THEN 'green'
+    WHEN 'info' THEN 'blue'
+    ELSE ''
+END
+WHERE color IN ('danger', 'warn', 'ok', 'info', 'accent');
+DELETE FROM traffic_annotations
+WHERE color = '' AND bookmarked = 0 AND note = '' AND tags_json IN ('[]', '');
+"#;
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
+    (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
+    (MIGRATION_0003_NAME, MIGRATION_0003_SQL),
+    (MIGRATION_0004_NAME, MIGRATION_0004_SQL),
+    (MIGRATION_0005_NAME, MIGRATION_0005_SQL),
+    (MIGRATION_0006_NAME, MIGRATION_0006_SQL),
+    (MIGRATION_0007_NAME, MIGRATION_0007_SQL),
+    (MIGRATION_0008_NAME, MIGRATION_0008_SQL),
+    (MIGRATION_0009_NAME, MIGRATION_0009_SQL),
+    (MIGRATION_0010_NAME, MIGRATION_0010_SQL),
+    (MIGRATION_0011_NAME, MIGRATION_0011_SQL),
+    (
+        traffic_query::MIGRATION_0012_NAME,
+        traffic_query::MIGRATION_0012_SQL,
+    ),
+    (
+        ws_history::MIGRATION_0013_NAME,
+        ws_history::MIGRATION_0013_SQL,
+    ),
+    (
+        organizer::MIGRATION_0015_NAME,
+        organizer::MIGRATION_0015_SQL,
+    ),
+    (issues::MIGRATION_0016_NAME, issues::MIGRATION_0016_SQL),
+    (MIGRATION_0017_NAME, MIGRATION_0017_SQL),
+    (MIGRATION_0018_NAME, MIGRATION_0018_SQL),
+    (MIGRATION_0019_NAME, MIGRATION_0019_SQL),
+];
+
+const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    name TEXT PRIMARY KEY,
+    checksum TEXT NOT NULL,
+    applied_at_ms INTEGER NOT NULL
+);";
+
 /// Maximum input byte length accepted for an FTS5 search query before truncation (CWE-400).
 pub const MAX_FTS_QUERY_BYTES: usize = 1_024;
 /// Maximum whitespace-separated tokens accepted for an FTS5 search query (CWE-400).
@@ -584,12 +677,14 @@ pub const MAX_LLM_TELEMETRY_LIMIT: usize = 2_000;
 /// Hard upper bound for `list_binary_triage_reports` query results.
 pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
-const BLOB_REFERENCE_QUERIES: [&str; 5] = [
+const BLOB_REFERENCE_QUERIES: [&str; 7] = [
     "SELECT request_blob_hash FROM traffic_exchanges WHERE request_blob_hash IS NOT NULL",
     "SELECT response_blob_hash FROM traffic_exchanges WHERE response_blob_hash IS NOT NULL",
     "SELECT evidence_blob_hash FROM poc_replays WHERE evidence_blob_hash IS NOT NULL",
     "SELECT payload_blob_hash FROM websocket_frames WHERE payload_blob_hash IS NOT NULL",
     "SELECT evidence_blob_hash FROM finding_retests WHERE evidence_blob_hash IS NOT NULL",
+    "SELECT request_blob_hash FROM organizer_items",
+    "SELECT response_blob_hash FROM organizer_items WHERE response_blob_hash IS NOT NULL",
 ];
 
 #[derive(Debug, Error)]
@@ -614,8 +709,139 @@ pub enum StoreError {
     InvalidHypothesisTransition(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficScheme {
+    Http,
+    Https,
+    #[default]
+    Unknown,
+}
+
+impl TrafficScheme {
+    #[must_use]
+    pub fn from_scheme(scheme: &str) -> Self {
+        if scheme.eq_ignore_ascii_case("https") {
+            Self::Https
+        } else if scheme.eq_ignore_ascii_case("http") {
+            Self::Http
+        } else {
+            Self::Unknown
+        }
+    }
+
+    #[must_use]
+    pub const fn as_http_str(self) -> Option<&'static str> {
+        match self {
+            Self::Http => Some("http"),
+            Self::Https => Some("https"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficScheme {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(Self::from_scheme(value.as_str()?))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficTool {
+    Proxy,
+    Repeater,
+    Intruder,
+    Scanner,
+    Crawler,
+    Sequencer,
+    Discovery,
+    Import,
+    Agent,
+    Authz,
+    #[default]
+    Unknown,
+}
+
+impl TrafficTool {
+    const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Repeater => "repeater",
+            Self::Intruder => "intruder",
+            Self::Scanner => "scanner",
+            Self::Crawler => "crawler",
+            Self::Sequencer => "sequencer",
+            Self::Discovery => "discovery",
+            Self::Import => "import",
+            Self::Agent => "agent",
+            Self::Authz => "authz",
+            Self::Unknown => "",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficTool {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "proxy" => Self::Proxy,
+            "repeater" => Self::Repeater,
+            "intruder" => Self::Intruder,
+            "scanner" => Self::Scanner,
+            "crawler" => Self::Crawler,
+            "sequencer" => Self::Sequencer,
+            "discovery" => Self::Discovery,
+            "import" => Self::Import,
+            "agent" => Self::Agent,
+            "authz" => Self::Authz,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+/// Lifecycle of a recorded exchange. Live proxy exchanges are written `Pending` when the request
+/// goes upstream (or is held at Intercept) and finish in one of the other states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficState {
+    Pending,
+    #[default]
+    Complete,
+    /// Ended without a usable response (upstream error, client gone, proxy error).
+    Failed,
+    /// The operator dropped the request or the response at Intercept.
+    Dropped,
+    /// Still pending when the process stopped.
+    Interrupted,
+}
+
+impl TrafficState {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Dropped => "dropped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TrafficState {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "pending" => Self::Pending,
+            "failed" => Self::Failed,
+            "dropped" => Self::Dropped,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Complete,
+        })
+    }
+}
+
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficRecord {
     pub id: i64,
     pub timestamp_ms: i64,
@@ -627,6 +853,18 @@ pub struct TrafficRecord {
     pub response_blob_hash: Option<String>,
     pub request_headers_json: String,
     pub response_headers_json: String,
+    #[serde(default)]
+    pub scheme: TrafficScheme,
+    #[serde(default)]
+    pub tool: TrafficTool,
+    /// Protocol of the recorded exchange: "HTTP/1.0" | "HTTP/1.1" | "HTTP/2"; "" when unknown.
+    #[serde(default)]
+    pub http_version: String,
+    #[serde(default)]
+    pub state: TrafficState,
+    /// Why the exchange ended without a normal response; "" for complete and pending rows.
+    #[serde(default)]
+    pub state_reason: String,
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
@@ -649,18 +887,6 @@ pub struct FindingRecord {
 pub struct TrafficSearchHit {
     pub record: TrafficRecord,
     pub matched_excerpt: String,
-}
-
-/// Persisted WebSocket frame metadata (raw bytes live in `BlobStore`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebSocketFrameRecord {
-    pub id: i64,
-    pub traffic_id: Option<i64>,
-    pub timestamp_ms: i64,
-    pub direction: String,
-    pub opcode: String,
-    pub payload_preview: String,
-    pub payload_blob_hash: Option<String>,
 }
 
 /// Persisted proxy rewrite rule record.
@@ -853,24 +1079,19 @@ impl WorkspaceStore {
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                name TEXT PRIMARY KEY,
-                checksum TEXT NOT NULL,
-                applied_at_ms INTEGER NOT NULL
-            );",
-        )?;
-
-        apply_migration(&mut conn, MIGRATION_0001_NAME, MIGRATION_0001_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0002_NAME, MIGRATION_0002_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0003_NAME, MIGRATION_0003_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0004_NAME, MIGRATION_0004_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0005_NAME, MIGRATION_0005_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0006_NAME, MIGRATION_0006_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0007_NAME, MIGRATION_0007_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0008_NAME, MIGRATION_0008_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0009_NAME, MIGRATION_0009_SQL)?;
-        apply_migration(&mut conn, MIGRATION_0010_NAME, MIGRATION_0010_SQL)?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS {
+            // 0017 rewrites rows in the transaction that records it, so a crash can never
+            // leave it marked applied with rows still in the legacy form.
+            let applied = if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?
+            } else {
+                apply_migration(&mut conn, name, sql)?
+            };
+            if applied && name == traffic_query::MIGRATION_0012_NAME {
+                traffic_query::backfill_traffic_metadata(&mut conn)?;
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1070,6 +1291,27 @@ impl WorkspaceStore {
         req_body_text: &str,
         resp_body_text: &str,
     ) -> Result<i64, StoreError> {
+        self.record_traffic_timed(record, req_body_text, resp_body_text, None)
+    }
+
+    /// Like [`Self::record_traffic_with_fts`], also storing how long the exchange took.
+    /// Response length, MIME class, page title and extension are derived here from the
+    /// response headers and body, so every tool gets the same History columns.
+    pub fn record_traffic_timed(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<i64, StoreError> {
+        let request_headers = normalized_headers_json(&record.request_headers_json);
+        let response_headers = normalized_headers_json(&record.response_headers_json);
+        let derived = traffic_query::derive_traffic_metadata(
+            &record.path,
+            record.status_code,
+            &response_headers,
+            Some(resp_body_text),
+        );
         let mut conn = self
             .conn
             .lock()
@@ -1077,8 +1319,11 @@ impl WorkspaceStore {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO traffic_exchanges
-                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                 request_headers_json, response_headers_json, scheme, tool,
+                 response_length, mime_type, page_title, duration_ms, extension,
+                 http_version, state, state_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 record.timestamp_ms,
                 record.method,
@@ -1087,29 +1332,149 @@ impl WorkspaceStore {
                 i64::from(record.status_code),
                 record.request_blob_hash,
                 record.response_blob_hash,
-                record.request_headers_json,
-                record.response_headers_json,
+                request_headers,
+                response_headers,
+                record.scheme.as_http_str().unwrap_or_default(),
+                record.tool.as_db_str(),
+                derived.response_length,
+                derived.mime_db_str(),
+                derived.page_title,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+                derived.extension,
+                record.http_version,
+                record.state.as_db_str(),
+                record.state_reason,
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let req_excerpt = truncate_fts_body(req_body_text, 65_536);
-        let resp_excerpt = truncate_fts_body(resp_body_text, 65_536);
-        tx.execute(
-            "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        insert_traffic_fts(
+            &tx,
+            id,
+            record,
+            &request_headers,
+            &response_headers,
+            req_body_text,
+            resp_body_text,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Finish a `Pending` exchange recorded by [`Self::record_traffic_timed`]: every column
+    /// (except the start timestamp) and its FTS row are replaced by `record`. A row another
+    /// proxy's start marked `Interrupted` is finished too: the live exchange knows better.
+    ///
+    /// Returns `false` when the row is gone or already finished.
+    pub fn complete_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let request_headers = normalized_headers_json(&record.request_headers_json);
+        let response_headers = normalized_headers_json(&record.response_headers_json);
+        let derived = traffic_query::derive_traffic_metadata(
+            &record.path,
+            record.status_code,
+            &response_headers,
+            Some(resp_body_text),
+        );
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE traffic_exchanges SET
+                method = ?2, host = ?3, path = ?4, status_code = ?5, request_blob_hash = ?6,
+                response_blob_hash = ?7, request_headers_json = ?8, response_headers_json = ?9,
+                scheme = ?10, tool = ?11, response_length = ?12, mime_type = ?13, page_title = ?14,
+                duration_ms = ?15, extension = ?16, http_version = ?17, state = ?18,
+                state_reason = ?19
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')",
             params![
                 id,
                 record.method,
                 record.host,
                 record.path,
-                record.request_headers_json,
-                record.response_headers_json,
-                req_excerpt,
-                resp_excerpt,
+                i64::from(record.status_code),
+                record.request_blob_hash,
+                record.response_blob_hash,
+                request_headers,
+                response_headers,
+                record.scheme.as_http_str().unwrap_or_default(),
+                record.tool.as_db_str(),
+                derived.response_length,
+                derived.mime_db_str(),
+                derived.page_title,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+                derived.extension,
+                record.http_version,
+                record.state.as_db_str(),
+                record.state_reason,
             ],
         )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM traffic_fts WHERE traffic_id = ?1", params![id])?;
+        insert_traffic_fts(
+            &tx,
+            id,
+            record,
+            &request_headers,
+            &response_headers,
+            req_body_text,
+            resp_body_text,
+        )?;
         tx.commit()?;
-        Ok(id)
+        Ok(true)
+    }
+
+    /// End a `Pending` (or wrongly `Interrupted`) exchange without a response (`Failed`,
+    /// `Dropped`), keeping what was recorded when it started. Returns `false` when it was
+    /// gone or already finished.
+    pub fn finish_pending_traffic(
+        &self,
+        id: i64,
+        state: TrafficState,
+        reason: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = conn.execute(
+            "UPDATE traffic_exchanges SET state = ?2, state_reason = ?3, duration_ms = ?4
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')",
+            params![
+                id,
+                state.as_db_str(),
+                reason,
+                duration_ms.and_then(|d| i64::try_from(d).ok()),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Mark every `Pending` exchange `Interrupted`. Run when a proxy starts and when the desktop
+    /// opens a workspace: rows left pending then normally belong to a session that stopped
+    /// mid-exchange. Should a proxy on the same workspace still be finishing one, its completion
+    /// wins over the mark.
+    pub fn interrupt_pending_traffic(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn.execute(
+            "UPDATE traffic_exchanges
+             SET state = 'interrupted', state_reason = 'Penta stopped before the response arrived'
+             WHERE state = 'pending'",
+            [],
+        )?)
     }
 
     /// Fetch a single captured traffic exchange by primary key.
@@ -1119,24 +1484,11 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
              FROM traffic_exchanges WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            let status_i64: i64 = row.get(5)?;
-            Ok(TrafficRecord {
-                id: row.get(0)?,
-                timestamp_ms: row.get(1)?,
-                method: row.get(2)?,
-                host: row.get(3)?,
-                path: row.get(4)?,
-                status_code: u16::try_from(status_i64).unwrap_or(0),
-                request_blob_hash: row.get(6)?,
-                response_blob_hash: row.get(7)?,
-                request_headers_json: row.get(8)?,
-                response_headers_json: row.get(9)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], map_traffic_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
@@ -1164,7 +1516,9 @@ impl WorkspaceStore {
         let mut stmt = conn.prepare(
             "SELECT t.id, t.timestamp_ms, t.method, t.host, t.path, t.status_code,
                     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
-                    snippet(traffic_fts, -1, '[', ']', '...', 16)
+                    t.scheme, t.tool,
+                    snippet(traffic_fts, -1, '[', ']', '...', 16),
+                    t.http_version, t.state, t.state_reason
              FROM traffic_fts
              JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
              WHERE traffic_fts MATCH ?1
@@ -1172,79 +1526,14 @@ impl WorkspaceStore {
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![sanitized, clamp_query_limit(limit)], |row| {
-            let status_i64: i64 = row.get(5)?;
             Ok(TrafficSearchHit {
-                record: TrafficRecord {
-                    id: row.get(0)?,
-                    timestamp_ms: row.get(1)?,
-                    method: row.get(2)?,
-                    host: row.get(3)?,
-                    path: row.get(4)?,
-                    status_code: u16::try_from(status_i64).unwrap_or(0),
-                    request_blob_hash: row.get(6)?,
-                    response_blob_hash: row.get(7)?,
-                    request_headers_json: row.get(8)?,
-                    response_headers_json: row.get(9)?,
-                },
-                matched_excerpt: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                record: map_traffic_row(row)?,
+                matched_excerpt: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn record_ws_frame(&self, frame: &WebSocketFrameRecord) -> Result<i64, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO websocket_frames (traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                frame.traffic_id,
-                frame.timestamp_ms,
-                frame.direction,
-                frame.opcode,
-                frame.payload_preview,
-                frame.payload_blob_hash,
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_ws_frames(
-        &self,
-        traffic_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<WebSocketFrameRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
-        let mut out = Vec::new();
-        if let Some(tid) = traffic_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
-                 FROM websocket_frames WHERE traffic_id = ?1 ORDER BY id ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![tid, lim], map_ws_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, traffic_id, timestamp_ms, direction, opcode, payload_preview, payload_blob_hash
-                 FROM websocket_frames ORDER BY id DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], map_ws_row)?;
-            for r in rows {
-                out.push(r?);
-            }
         }
         Ok(out)
     }
@@ -1478,24 +1767,11 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash, request_headers_json, response_headers_json
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![clamp_query_limit(limit)], |row| {
-            let status_i64: i64 = row.get(5)?;
-            Ok(TrafficRecord {
-                id: row.get(0)?,
-                timestamp_ms: row.get(1)?,
-                method: row.get(2)?,
-                host: row.get(3)?,
-                path: row.get(4)?,
-                status_code: u16::try_from(status_i64).unwrap_or(0),
-                request_blob_hash: row.get(6)?,
-                response_blob_hash: row.get(7)?,
-                request_headers_json: row.get(8)?,
-                response_headers_json: row.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![clamp_query_limit(limit)], map_traffic_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -2151,6 +2427,17 @@ impl WorkspaceStore {
             ));
         }
         let incoming_status = rec.status.trim().to_ascii_lowercase();
+        // An unrecognised status is neither open nor closed, so it would slip past both the
+        // close-reason and the reopen-evidence rules below.
+        if !is_hypothesis_closed_status(&incoming_status)
+            && !is_hypothesis_open_status(&incoming_status)
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown hypothesis status '{}': expected open, active, investigating, reopened, \
+                 closed, refuted, or confirmed",
+                rec.status
+            )));
+        }
         if is_hypothesis_closed_status(&incoming_status) && rec.close_reason.trim().is_empty() {
             return Err(StoreError::InvalidHypothesisTransition(
                 "transitioning a hypothesis to a closed state requires a non-empty close_reason"
@@ -2989,6 +3276,91 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Apply `patch` to the annotation of every exchange in `traffic_ids`, keeping the fields it
+    /// leaves out. An annotation left with no colour, note, tags or bookmark is removed. All or
+    /// nothing: an unknown exchange id fails the whole call.
+    pub fn patch_traffic_annotations(
+        &self,
+        traffic_ids: &[i64],
+        patch: &TrafficAnnotationPatch,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        for &traffic_id in traffic_ids {
+            let parent_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM traffic_exchanges WHERE id = ?1 LIMIT 1",
+                    params![traffic_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if parent_exists.is_none() {
+                return Err(StoreError::TrafficNotFound(traffic_id));
+            }
+            let existing: Option<(String, bool, String, String)> = tx
+                .query_row(
+                    "SELECT color, bookmarked, tags_json, note FROM traffic_annotations WHERE traffic_id = ?1",
+                    params![traffic_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, i32>(1)? != 0,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let (color, bookmarked, tags_json, note) =
+                existing.unwrap_or_else(|| (String::new(), false, "[]".to_string(), String::new()));
+            let color = patch.color.clone().unwrap_or(color);
+            let note = patch.note.as_deref().map_or(note, |n| n.trim().to_string());
+            let bookmarked = patch.bookmarked.unwrap_or(bookmarked);
+            let tags_json = match &patch.tags {
+                Some(tags) => serde_json::to_string(
+                    &tags
+                        .iter()
+                        .map(|t| t.trim())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>(),
+                )?,
+                None => tags_json,
+            };
+            let has_tags = !matches!(tags_json.trim(), "" | "[]");
+            if color.is_empty() && note.is_empty() && !bookmarked && !has_tags {
+                tx.execute(
+                    "DELETE FROM traffic_annotations WHERE traffic_id = ?1",
+                    params![traffic_id],
+                )?;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO traffic_annotations (traffic_id, color, bookmarked, tags_json, note, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(traffic_id) DO UPDATE SET
+                   color = excluded.color,
+                   bookmarked = excluded.bookmarked,
+                   tags_json = excluded.tags_json,
+                   note = excluded.note,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    traffic_id,
+                    color,
+                    i32::from(bookmarked),
+                    tags_json,
+                    note,
+                    updated_at_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_traffic_annotations(
         &self,
     ) -> Result<HashMap<i64, TrafficAnnotationRecord>, StoreError> {
@@ -3482,6 +3854,17 @@ pub struct TrafficAnnotationRecord {
     pub tags: Vec<String>,
     pub note: String,
     pub updated_at_ms: i64,
+}
+
+/// Annotation fields to change on exchanges; `None` keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficAnnotationPatch {
+    pub color: Option<String>,
+    pub note: Option<String>,
+    pub bookmarked: Option<bool>,
+    /// Replaces the tag list; entries are trimmed and empty ones dropped.
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4746,7 +5129,19 @@ fn clamp_query_limit(limit: usize) -> i64 {
     i64::try_from(limit.min(MAX_QUERY_LIMIT)).unwrap_or(MAX_QUERY_LIMIT_I64)
 }
 
-fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), StoreError> {
+/// Apply `sql` once under `name`; returns whether it ran now (false when already recorded).
+fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<bool, StoreError> {
+    apply_migration_with(conn, name, sql, |_| Ok(()))
+}
+
+/// [`apply_migration`] that also runs `data_step` inside the migration's transaction, before
+/// the ledger row is written.
+fn apply_migration_with(
+    conn: &mut Connection,
+    name: &str,
+    sql: &str,
+    data_step: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<bool, StoreError> {
     let checksum = blake3::hash(sql.as_bytes()).to_hex().to_string();
     let tx = conn.transaction()?;
     let existing: Option<String> = tx
@@ -4763,10 +5158,11 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), S
                 name: name.to_string(),
             });
         }
-        return Ok(());
+        return Ok(false);
     }
 
     tx.execute_batch(sql)?;
+    data_step(&tx)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -4776,19 +5172,89 @@ fn apply_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<(), S
         params![name, checksum, now_ms],
     )?;
     tx.commit()?;
+    Ok(true)
+}
+
+/// The stored header form: a [`HeaderList`] array. Legacy objects are converted; text that is
+/// not header JSON at all stores as an empty list.
+pub(crate) fn normalized_headers_json(raw: &str) -> String {
+    HeaderList::from_json(raw).unwrap_or_default().to_json()
+}
+
+/// Migration 0017: rewrite every legacy object header column to the array form. Rows that do
+/// not parse as headers are left as they are.
+fn convert_legacy_header_rows(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    for (table, column) in [
+        ("traffic_exchanges", "request_headers_json"),
+        ("traffic_exchanges", "response_headers_json"),
+        ("ws_connections", "request_headers_json"),
+    ] {
+        let rows = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, {column} FROM {table} WHERE substr(ltrim({column}), 1, 1) = '{{'"
+            ))?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut update = tx.prepare(&format!("UPDATE {table} SET {column} = ?2 WHERE id = ?1"))?;
+        for (id, raw) in rows {
+            if let Ok(headers) = HeaderList::from_json(&raw) {
+                update.execute(params![id, headers.to_json()])?;
+            }
+        }
+    }
     Ok(())
 }
 
-fn map_ws_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSocketFrameRecord> {
-    Ok(WebSocketFrameRecord {
+/// Map a traffic row selected with the columns of `get_traffic_by_id` (positions 0-11) plus
+/// `http_version`, `state` and `state_reason` (read by name, anywhere in the select list).
+fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
+    let status: i64 = row.get(5)?;
+    Ok(TrafficRecord {
         id: row.get(0)?,
-        traffic_id: row.get(1)?,
-        timestamp_ms: row.get(2)?,
-        direction: row.get(3)?,
-        opcode: row.get(4)?,
-        payload_preview: row.get(5)?,
-        payload_blob_hash: row.get(6)?,
+        timestamp_ms: row.get(1)?,
+        method: row.get(2)?,
+        host: row.get(3)?,
+        path: row.get(4)?,
+        status_code: u16::try_from(status).unwrap_or(0),
+        request_blob_hash: row.get(6)?,
+        response_blob_hash: row.get(7)?,
+        request_headers_json: row.get(8)?,
+        response_headers_json: row.get(9)?,
+        scheme: row.get(10)?,
+        tool: row.get(11)?,
+        http_version: row.get("http_version")?,
+        state: row.get("state")?,
+        state_reason: row.get("state_reason")?,
     })
+}
+
+fn insert_traffic_fts(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    record: &TrafficRecord,
+    request_headers: &str,
+    response_headers: &str,
+    req_body_text: &str,
+    resp_body_text: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO traffic_fts (traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            record.method,
+            record.host,
+            record.path,
+            request_headers,
+            response_headers,
+            truncate_fts_body(req_body_text, 65_536),
+            truncate_fts_body(resp_body_text, 65_536),
+        ],
+    )?;
+    Ok(())
 }
 
 fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
@@ -4955,6 +5421,96 @@ mod hardening_unit_tests {
     use super::*;
 
     #[test]
+    fn traffic_provenance_migration_preserves_legacy_rows() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name <= MIGRATION_0010_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        conn.execute(
+            "INSERT INTO traffic_exchanges (timestamp_ms, method, host, path, status_code)
+             VALUES (1000, 'GET', 'legacy.example:443', '/old', 200)",
+            [],
+        )?;
+        let id = conn.last_insert_rowid();
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(row) = store.get_traffic_by_id(id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert_eq!(row.path, "/old");
+        assert_eq!(row.scheme, TrafficScheme::Unknown);
+        assert_eq!(row.tool, TrafficTool::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn header_list_migration_converts_legacy_object_rows() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0017_NAME)
+        {
+            apply_migration(&mut conn, name, sql)?;
+        }
+        let legacy_response = r#"{"content-type":"text/html","set-cookie":"a=1\nb=2"}"#;
+        conn.execute(
+            "INSERT INTO traffic_exchanges
+             (timestamp_ms, method, host, path, status_code, request_headers_json, response_headers_json)
+             VALUES (1000, 'GET', 'legacy.example', '/old', 200, ?1, ?2)",
+            rusqlite::params![r#"{"host":"legacy.example"}"#, legacy_response],
+        )?;
+        let traffic_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ws_connections (url, tool, opened_ms, request_headers_json)
+             VALUES ('ws://legacy.example/', 'proxy', 1000, ?1)",
+            [r#"{"cookie":"sid=1"}"#],
+        )?;
+        let ws_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO traffic_exchanges
+             (timestamp_ms, method, host, path, status_code, request_headers_json, response_headers_json)
+             VALUES (1001, 'GET', 'legacy.example', '/bad', 200, '{not json', '{\"n\":1}')",
+            [],
+        )?;
+        let bad_id = conn.last_insert_rowid();
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(bad) = store.get_traffic_by_id(bad_id)? else {
+            panic!("unparseable legacy row must survive the migration");
+        };
+        assert_eq!(bad.request_headers_json, "{not json");
+        assert_eq!(bad.response_headers_json, r#"{"n":1}"#);
+        let Some(row) = store.get_traffic_by_id(traffic_id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert!(row.response_headers_json.starts_with('['));
+        let response = HeaderList::from_json(&row.response_headers_json)?;
+        assert_eq!(response.get("content-type"), Some("text/html"));
+        assert_eq!(
+            response.get_all("set-cookie").collect::<Vec<_>>(),
+            ["a=1", "b=2"]
+        );
+        assert_eq!(
+            HeaderList::from_json(&row.request_headers_json)?.get("host"),
+            Some("legacy.example")
+        );
+        let Some(ws) = store.get_ws_connection(ws_id)? else {
+            panic!("legacy ws connection must survive the migration");
+        };
+        assert!(ws.request_headers_json.starts_with('['));
+        assert_eq!(
+            HeaderList::from_json(&ws.request_headers_json)?.get("cookie"),
+            Some("sid=1")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn apply_migration_rolls_back_partial_ddl_and_propagates_lookup_errors()
     -> Result<(), StoreError> {
         let mut conn = Connection::open_in_memory()?;
@@ -5004,6 +5560,161 @@ mod hardening_unit_tests {
             "CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY);",
         );
         assert!(matches!(lookup_err, Err(StoreError::Sqlite(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_migration_marks_existing_rows_complete() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0018_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO traffic_exchanges (timestamp_ms, method, host, path, status_code)
+             VALUES (1000, 'GET', 'legacy.example', '/old', 200)",
+            [],
+        )?;
+        let id = conn.last_insert_rowid();
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let Some(row) = store.get_traffic_by_id(id)? else {
+            panic!("legacy traffic must survive the migration");
+        };
+        assert_eq!(row.state, TrafficState::Complete);
+        assert_eq!(row.http_version, "");
+        assert_eq!(row.state_reason, "");
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_migration_renames_old_colours_and_clears_the_default_one() -> Result<(), StoreError>
+    {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name < MIGRATION_0019_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        for (id, color, note) in [
+            (1, "danger", "kept"),
+            (2, "accent", "kept"),
+            (3, "cyan", "kept"),
+            (4, "accent", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO traffic_exchanges (id, timestamp_ms, method, host, path, status_code)
+                 VALUES (?1, 1000, 'GET', 'legacy.example', '/old', 200)",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT INTO traffic_annotations (traffic_id, color, note, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1000)",
+                rusqlite::params![id, color, note],
+            )?;
+        }
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let annotations = store.list_traffic_annotations()?;
+        let colour = |id: i64| annotations.get(&id).map(|a| a.color.as_str());
+        assert_eq!(colour(1), Some("red"));
+        assert_eq!(colour(2), Some(""));
+        assert_eq!(colour(3), Some("cyan"));
+        assert_eq!(colour(4), None);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rows_finish_once_and_a_live_finisher_beats_the_interrupt_sweep()
+    -> Result<(), StoreError> {
+        let dir =
+            std::env::temp_dir().join(format!("penta-store-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("workspace.db");
+        let pending = |p: &str| TrafficRecord {
+            method: "GET".to_string(),
+            host: "a.test:80".to_string(),
+            path: p.to_string(),
+            http_version: "HTTP/2".to_string(),
+            state: TrafficState::Pending,
+            ..TrafficRecord::default()
+        };
+        let complete = |p: &str| TrafficRecord {
+            status_code: 200,
+            response_headers_json: r#"[["Content-Type","text/plain"]]"#.to_string(),
+            state: TrafficState::Complete,
+            ..pending(p)
+        };
+        let live = WorkspaceStore::open(&path)?;
+        let done_id = live.record_traffic_timed(&pending("/done"), "", "", None)?;
+        let failed_id = live.record_traffic_timed(&pending("/failed"), "", "", None)?;
+        let slow_id = live.record_traffic_timed(&pending("/slow"), "", "", None)?;
+        let left_id = live.record_traffic_timed(&pending("/left"), "", "", None)?;
+        assert!(live.complete_traffic(
+            done_id,
+            &complete("/done"),
+            "",
+            "finished body",
+            Some(7)
+        )?);
+        assert!(
+            !live.complete_traffic(done_id, &complete("/done"), "", "again", Some(7))?,
+            "a finished row is not completed twice"
+        );
+        assert!(live.finish_pending_traffic(
+            failed_id,
+            TrafficState::Failed,
+            "upstream gone",
+            Some(3)
+        )?);
+        assert!(!live.finish_pending_traffic(done_id, TrafficState::Failed, "late", None)?);
+        assert_eq!(live.search_traffic_fts("finished", 10)?.len(), 1);
+        assert!(live.search_traffic_fts("again", 10)?.is_empty());
+
+        // Another process opening the workspace (CLI, MCP server) leaves live rows alone.
+        let other = WorkspaceStore::open(&path)?;
+        let row = |id| {
+            other
+                .get_traffic_by_id(id)?
+                .ok_or(StoreError::TrafficNotFound(id))
+        };
+        assert_eq!(row(slow_id)?.state, TrafficState::Pending);
+        // A second proxy starting sweeps them; the live exchange still finishes its row.
+        assert_eq!(other.interrupt_pending_traffic()?, 2);
+        assert_eq!(row(slow_id)?.state, TrafficState::Interrupted);
+        assert!(live.complete_traffic(slow_id, &complete("/slow"), "", "slow body", Some(9))?);
+
+        let done = row(done_id)?;
+        assert_eq!(done.state, TrafficState::Complete);
+        assert_eq!(done.status_code, 200);
+        assert_eq!(done.http_version, "HTTP/2");
+        let failed = row(failed_id)?;
+        assert_eq!(failed.state, TrafficState::Failed);
+        assert_eq!(failed.state_reason, "upstream gone");
+        let slow = row(slow_id)?;
+        assert_eq!(slow.state, TrafficState::Complete);
+        assert_eq!(
+            slow.state_reason, "",
+            "the interrupt reason does not survive completion"
+        );
+        assert_eq!(slow.status_code, 200);
+        let left = row(left_id)?;
+        assert_eq!(left.state, TrafficState::Interrupted);
+        assert!(!left.state_reason.is_empty());
+        drop((live, other));
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

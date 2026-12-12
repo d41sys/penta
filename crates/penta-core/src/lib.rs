@@ -11,7 +11,7 @@ pub mod export;
 pub mod fingerprint;
 pub mod graph;
 pub mod har;
-pub mod httpql;
+pub mod headers;
 pub mod js_deobf;
 pub mod notify;
 pub mod re_llm_packet;
@@ -65,7 +65,7 @@ pub use graph::{
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
-pub use httpql::{HttpqlError, filter_traffic_httpql};
+pub use headers::HeaderList;
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
@@ -98,12 +98,13 @@ pub use store::{
     FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
     FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
     LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
-    MAX_LLM_TELEMETRY_LIMIT, OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow,
-    PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow,
-    PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary, ProxyPoolRecord,
-    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord, SseEventRecord,
-    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord, TrafficRecord,
-    TrafficSearchHit, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
+    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
+    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
+    PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
+    ProxyPoolRecord, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, SessionCookieRecord,
+    SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
+    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
+    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
@@ -184,7 +185,15 @@ mod tests {
                 "0007_protect_and_workflow",
                 "0008_kms_and_pam",
                 "0009_referential_integrity",
-                "0010_telemetry_and_binary_triage"
+                "0010_telemetry_and_binary_triage",
+                "0011_traffic_provenance",
+                "0012_traffic_history_columns",
+                "0013_websocket_connections",
+                "0015_organizer",
+                "0016_session_rules",
+                "0017_header_lists",
+                "0018_traffic_lifecycle",
+                "0019_highlight_colour_names",
             ]
         );
 
@@ -233,6 +242,7 @@ mod tests {
             response_blob_hash: None,
             request_headers_json: "{}".to_string(),
             response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
         })?;
         assert!(traffic_id > 0);
 
@@ -281,6 +291,11 @@ mod tests {
                 response_blob_hash: Some(resp_hash),
                 request_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
                 response_headers_json: r#"{"content-type":"application/json"}"#.to_string(),
+                scheme: TrafficScheme::Https,
+                tool: TrafficTool::Proxy,
+                http_version: String::new(),
+                state: crate::TrafficState::Complete,
+                state_reason: String::new(),
             },
             req_body,
             resp_body,
@@ -291,14 +306,23 @@ mod tests {
         let hits = store.search_traffic_fts("idor_verified_102", 10)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.id, tid);
+        assert_eq!(hits[0].record.scheme, TrafficScheme::Https);
+        assert_eq!(hits[0].record.tool, TrafficTool::Proxy);
 
         // HAR 1.2 export + import into a fresh store
         let har = export_traffic_har(&store.list_traffic(10)?, Some(&blobs));
         assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(
+            har["log"]["entries"][0]["request"]["url"],
+            "https://127.0.0.1:3000/api/invoices/102"
+        );
         let store2 = WorkspaceStore::open_in_memory()?;
         let count = import_traffic_har(&serde_json::to_string(&har)?, &store2, Some(&blobs))?;
         assert_eq!(count, 1);
-        assert_eq!(store2.search_traffic_fts("bob", 10)?.len(), 1);
+        let hits = store2.search_traffic_fts("bob", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.scheme, TrafficScheme::Https);
+        assert_eq!(hits[0].record.tool, TrafficTool::Import);
 
         // Rewrite rules, WS frames, and LLM session replay ledger
         store.upsert_rewrite_rule(&PersistedRewriteRule {
@@ -319,6 +343,9 @@ mod tests {
             opcode: "text".to_string(),
             payload_preview: "hello ws".to_string(),
             payload_blob_hash: None,
+            connection_id: None,
+            payload_len: None,
+            edited: false,
         })?;
         assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);
 

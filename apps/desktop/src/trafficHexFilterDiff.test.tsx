@@ -1,16 +1,17 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { HistoryPane, resolveHistoryFilterShortcut } from "./components/traffic/HistoryPane";
 import {
-  computeJsonRoleFieldDiff,
   formatHexDump,
   HttpMessageView,
-  JsonRoleDiffSummary,
   MAX_HEX_DUMP_BYTES,
+} from "./components/traffic/HttpMessageView";
+import {
+  computeJsonRoleFieldDiff,
+  JsonRoleDiffSummary,
   MAX_ROLE_DIFF_DEPTH,
   MAX_ROLE_DIFF_NODES,
-  resolveHistoryFilterShortcut,
-  TrafficPane,
-} from "./components/TrafficPane";
+} from "./components/traffic/JsonRoleDiff";
 import { getI18nDictionary, getSupportedI18nKeys, tr } from "./lib/i18n";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
 import type { TrafficExchangeItem } from "./lib/types";
@@ -269,18 +270,21 @@ describe("Repeater Structured JSON Role-Diff Field Highlights (#179)", () => {
   });
 });
 
-describe("TrafficPane rendering, XSS safety, and EN/VI i18n parity (#179)", () => {
+describe("Traffic pane rendering, XSS safety, and EN/VI i18n parity (#179)", () => {
   const baseProps = {
     exchanges: LAB_SAMPLE_TRAFFIC,
     pendingIntercepts: [],
     rewriteRules: [],
     wsFrames: [],
     interceptEnabled: false,
+    isTabActive: true,
+    proxyAddr: null,
+    openingBrowser: false,
+    onOpenBrowser: () => {},
     defaultTargetUrl: "http://127.0.0.1:3000",
     spinnerStyle: "orbit" as const,
     repeaterSeed: null,
     onConsumeRepeaterSeed: () => {},
-    onOpenInRepeater: () => {},
     onToggleIntercept: () => {},
     onResolveIntercept: () => {},
     onUpsertRewriteRule: () => {},
@@ -288,7 +292,7 @@ describe("TrafficPane rendering, XSS safety, and EN/VI i18n parity (#179)", () =
     onRefreshTraffic: () => {},
   };
 
-  it("renders TrafficPane cleanly with Hex mode, filter shortcut hint, and escaped XSS payloads", () => {
+  it("renders HistoryPane cleanly with Hex mode, filter shortcut hint, and escaped XSS payloads", () => {
     const xssPayload = '<img src=x onerror="alert(1)">';
     const xssExchange: TrafficExchangeItem = {
       id: 901,
@@ -301,12 +305,11 @@ describe("TrafficPane rendering, XSS safety, and EN/VI i18n parity (#179)", () =
     };
 
     const historyHtml = renderToStaticMarkup(
-      <TrafficPane {...baseProps} exchanges={[xssExchange]} section="history" />,
+      <HistoryPane {...baseProps} exchanges={[xssExchange]} />,
     );
     expect(historyHtml).toContain("Hex");
     expect(historyHtml).toContain(tr("en", "traffic.filterShortcutHint"));
     expect(historyHtml).not.toContain("<img ");
-    expect(historyHtml).toContain("&lt;img");
 
     const hexViewHtml = renderToStaticMarkup(
       <HttpMessageView

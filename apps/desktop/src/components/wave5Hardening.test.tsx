@@ -22,6 +22,8 @@ vi.mock("@xterm/xterm", () => ({
   },
 }));
 
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
+
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class MockFitAddon {
     proposeDimensions() {
@@ -30,6 +32,7 @@ vi.mock("@xterm/addon-fit", () => ({
   },
 }));
 
+import { placeAnchoredMenu } from "../lib/anchoredMenu";
 import { STARTER_PLUGINS } from "../lib/ipc";
 import { bindTerminalOutputListener, sanitizeTerminalPaste } from "../lib/terminalPool";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
@@ -37,7 +40,7 @@ import { ContextMenu, type ContextMenuState, clampMenuPosition } from "./Context
 import { buildSiteMapEndpointUrl } from "./DualGraphPane";
 import { type AppNotification, formatRelativeTime, NotificationCenter } from "./NotificationCenter";
 import { PluginSidebar, validateMcpServerUrl } from "./PluginSidebar";
-import { computeSelectDropdownPosition, ProSelect } from "./ProSelect";
+import { ProSelect } from "./ProSelect";
 import { TerminalPane } from "./TerminalPane";
 
 const ESC = String.fromCharCode(0x1b);
@@ -172,32 +175,44 @@ describe("Wave 5 hardening — viewport clamping & relative time helpers", () =>
     expect(clampMenuPosition(50, 50, 300, 300, 200, 200)).toEqual({ left: 8, top: 8 });
   });
 
-  it("computeSelectDropdownPosition flips upward when overflowing bottom and clamps height", () => {
-    const below = computeSelectDropdownPosition(
+  it("placeAnchoredMenu sits 4px off the trigger, flips up when it does not fit, clamps edges", () => {
+    const viewport = { width: 1280, height: 800 };
+    const below = placeAnchoredMenu(
       { top: 40, bottom: 72, left: 100, width: 140 },
-      4,
-      800,
+      { width: 120, height: 128 },
+      viewport,
+      148,
     );
-    expect(below.placement).toBe("bottom");
-    expect(below.top).toBe(76);
-    expect(below.top + below.maxHeight).toBeLessThanOrEqual(800);
+    expect(below).toEqual({
+      top: 76,
+      left: 100,
+      minWidth: 148,
+      maxHeight: 128,
+      placement: "bottom",
+    });
 
-    const flipped = computeSelectDropdownPosition(
+    const flipped = placeAnchoredMenu(
       { top: 720, bottom: 752, left: 100, width: 140 },
-      5,
-      800,
+      { width: 160, height: 158 },
+      viewport,
     );
     expect(flipped.placement).toBe("top");
-    expect(flipped.top).toBeLessThan(720);
-    expect(flipped.top).toBeGreaterThanOrEqual(8);
+    expect(flipped.top + flipped.maxHeight).toBe(720 - 4);
+    expect(flipped.maxHeight).toBe(158);
 
-    const rightEdge = computeSelectDropdownPosition(
-      { top: 50, bottom: 82, left: 1250, width: 140 },
-      3,
-      800,
-      1280,
+    const tall = placeAnchoredMenu(
+      { top: 40, bottom: 72, left: 100, width: 140 },
+      { width: 160, height: 900 },
+      viewport,
     );
-    expect(rightEdge.left).toBeLessThanOrEqual(1280 - 160 - 8);
+    expect(tall.maxHeight).toBe(280);
+
+    const rightEdge = placeAnchoredMenu(
+      { top: 50, bottom: 82, left: 1250, width: 140 },
+      { width: 200, height: 100 },
+      viewport,
+    );
+    expect(rightEdge.left).toBe(1280 - 200 - 8);
   });
 
   it("formatRelativeTime formats timestamps deterministically", () => {

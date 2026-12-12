@@ -8,11 +8,12 @@
 //! 3. Live passive secret scanning flags leaked third-party keys on captured responses without
 //!    storing the raw key in the passive alert.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, WorkspaceLayout, WorkspaceStore, init_workspace};
+use penta_core::{
+    BlobStore, EventBus, HeaderList, WorkspaceLayout, WorkspaceStore, init_workspace,
+};
 use penta_policy::ScopePolicy;
 use penta_protect::{AccessBundle, AgentVaultBroker, SecretVault};
 use penta_proxy::{ReplayRequest, replay_request_with_vault};
@@ -82,8 +83,8 @@ async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
     vault.put_secret("engagement", "api", "prod_key", raw_secret, bundle)?;
     let broker = AgentVaultBroker::new(vault);
 
-    let mut hdrs = BTreeMap::new();
-    hdrs.insert(
+    let mut hdrs = HeaderList::new();
+    hdrs.push(
         "Authorization".to_string(),
         "Bearer {{vault:engagement/api/prod_key}}".to_string(),
     );
@@ -162,7 +163,7 @@ async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
     // Yet caller response, response headers, SQLite FTS5, and BLAKE3 blobs MUST NOT contain raw_secret!
     assert!(!resp.body_utf8.contains(raw_secret));
     assert!(resp.body_utf8.contains("[REDACTED_VAULT_SECRET]"));
-    assert!(resp.headers.values().all(|v| !v.contains(raw_secret)));
+    assert!(resp.headers.iter().all(|(_, v)| !v.contains(raw_secret)));
     let fts_hits = store.search_traffic_fts(raw_secret, 10)?;
     assert!(
         fts_hits.is_empty(),
@@ -499,8 +500,8 @@ async fn adversarial_mixed_case_encoded_gzip_binary_and_header_name_scrubbing()
     vault.put_secret("Prod", "API", "Key", secret, bundle)?;
     let broker = AgentVaultBroker::new(vault);
 
-    let mut hdrs = BTreeMap::new();
-    hdrs.insert(
+    let mut hdrs = HeaderList::new();
+    hdrs.push(
         "Authorization".to_string(),
         "Bearer {{vault:Prod/API/Key}}".to_string(),
     );
@@ -546,8 +547,8 @@ async fn adversarial_mixed_case_encoded_gzip_binary_and_header_name_scrubbing()
     assert!(
         resp1
             .headers
-            .keys()
-            .all(|k| !k.to_ascii_lowercase().contains(&hex_lo)),
+            .iter()
+            .all(|(k, _)| !k.to_ascii_lowercase().contains(&hex_lo)),
         "secret hex echoed in header name must be scrubbed"
     );
 
@@ -569,18 +570,11 @@ async fn adversarial_mixed_case_encoded_gzip_binary_and_header_name_scrubbing()
     )
     .await?;
     assert!(
-        !resp2
-            .headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("content-encoding")),
+        !resp2.headers.contains("content-encoding"),
         "Content-Encoding must be stripped after redacting gzipped body"
     );
     assert_eq!(
-        resp2
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .map(|(_, v)| v.as_str()),
+        resp2.headers.get("content-length"),
         Some(resp2.body.len().to_string().as_str())
     );
     assert!(!resp2.body_utf8.contains(secret));
@@ -725,8 +719,8 @@ async fn adversarial_access_bundle_ttl_max_uses_revocation_prefix_boundary_and_t
     )?;
 
     let broker = AgentVaultBroker::new(vault);
-    let mut hdrs = BTreeMap::new();
-    hdrs.insert(
+    let mut hdrs = HeaderList::new();
+    hdrs.push(
         "Authorization".to_string(),
         "Bearer {{vault:prod/api/limited}}".to_string(),
     );
@@ -755,8 +749,8 @@ async fn adversarial_access_bundle_ttl_max_uses_revocation_prefix_boundary_and_t
     }
 
     // 2. Expired TTL MUST fail closed
-    let mut exp_hdrs = BTreeMap::new();
-    exp_hdrs.insert(
+    let mut exp_hdrs = HeaderList::new();
+    exp_hdrs.push(
         "Authorization".to_string(),
         "Bearer {{vault:prod/api/expired}}".to_string(),
     );
@@ -868,8 +862,8 @@ async fn adversarial_vault_rotation_rollback_sqlite_tamper_and_audit_chain()
         bundle.clone(),
     )?;
 
-    let mut hdrs = BTreeMap::new();
-    hdrs.insert(
+    let mut hdrs = HeaderList::new();
+    hdrs.push(
         "Authorization".to_string(),
         "Bearer {{vault:prod/svc/tok}}".to_string(),
     );

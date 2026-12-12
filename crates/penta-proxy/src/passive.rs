@@ -4,10 +4,9 @@
 //! missing/weak security headers, insecure cookies, permissive/reflected CORS, open redirects,
 //! verbose banners, stack traces, and exposed bearer/JWT tokens without issuing extra traffic.
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use penta_core::{PassiveAlertRecord, SseEventRecord, WorkspaceStore};
+use penta_core::{HeaderList, PassiveAlertRecord, SseEventRecord, WorkspaceStore};
 use regex::Regex;
 use url::Url;
 
@@ -44,7 +43,7 @@ pub fn scan_and_persist_passive_alerts(
     traffic_id: i64,
     host: &str,
     path: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     timestamp_ms: i64,
 ) -> Vec<PassiveAlertRecord> {
@@ -70,7 +69,7 @@ pub fn scan_and_persist_passive_alerts_with_context(
     traffic_id: i64,
     host: &str,
     path: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     ctx: &PassiveScanContext<'_>,
 ) -> Vec<PassiveAlertRecord> {
@@ -122,7 +121,7 @@ pub fn scan_exchange_passively(
     traffic_id: Option<i64>,
     host: &str,
     path: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     timestamp_ms: i64,
 ) -> Vec<PassiveAlertRecord> {
@@ -142,7 +141,7 @@ pub fn analyze_response(
     traffic_id: Option<i64>,
     host: &str,
     path: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     timestamp_ms: i64,
 ) -> Vec<PassiveAlertRecord> {
@@ -159,17 +158,14 @@ pub fn analyze_response_with_context(
     traffic_id: Option<i64>,
     host: &str,
     path: &str,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     ctx: &PassiveScanContext<'_>,
 ) -> Vec<PassiveAlertRecord> {
     let mut out = Vec::new();
-    let lower_headers: BTreeMap<String, String> = resp_headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect();
+    let headers = resp_headers;
 
-    let content_type = lower_headers
+    let content_type = headers
         .get("content-type")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
@@ -197,7 +193,7 @@ pub fn analyze_response_with_context(
 
     // 1. Security headers (CSP presence & strength, XCTO, XFO w/ frame-ancestors check, HSTS)
     let mut csp_has_frame_ancestors = false;
-    if let Some(csp) = lower_headers.get("content-security-policy") {
+    if let Some(csp) = headers.get("content-security-policy") {
         let (has_fa, weaknesses) = inspect_csp(csp);
         csp_has_frame_ancestors = has_fa;
         if !weaknesses.is_empty() {
@@ -222,7 +218,7 @@ pub fn analyze_response_with_context(
         );
     }
 
-    if !lower_headers.contains_key("x-content-type-options") {
+    if !headers.contains("x-content-type-options") {
         push(
             &mut out,
             "PASSIVE-HDR-XCTO",
@@ -232,7 +228,7 @@ pub fn analyze_response_with_context(
         );
     }
 
-    if is_html && !lower_headers.contains_key("x-frame-options") && !csp_has_frame_ancestors {
+    if is_html && !headers.contains("x-frame-options") && !csp_has_frame_ancestors {
         push(
             &mut out,
             "PASSIVE-HDR-XFO",
@@ -242,7 +238,7 @@ pub fn analyze_response_with_context(
         );
     }
 
-    if ctx.is_https && !lower_headers.contains_key("strict-transport-security") {
+    if ctx.is_https && !headers.contains("strict-transport-security") {
         push(
             &mut out,
             "PASSIVE-HDR-HSTS",
@@ -253,7 +249,7 @@ pub fn analyze_response_with_context(
     }
 
     if is_html || is_json {
-        match lower_headers.get("referrer-policy") {
+        match headers.get("referrer-policy") {
             None => {
                 push(
                     &mut out,
@@ -282,9 +278,9 @@ pub fn analyze_response_with_context(
     }
 
     // 2. Permissive / null / reflected CORS checks
-    if let Some(acao) = lower_headers.get("access-control-allow-origin") {
+    if let Some(acao) = headers.get("access-control-allow-origin") {
         let acao_trimmed = acao.trim();
-        let acac = lower_headers
+        let acac = headers
             .get("access-control-allow-credentials")
             .map(|v| v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -390,7 +386,7 @@ pub fn analyze_response_with_context(
     // 4. Open Redirect detection (3xx + external Location differing from target host)
     if let Some(status) = ctx.status_code
         && (300..400).contains(&status)
-        && let Some(location) = lower_headers.get("location")
+        && let Some(location) = headers.get("location")
         && is_external_redirect(location, host)
     {
         let preview: String = location.trim().chars().take(160).collect();
@@ -405,7 +401,7 @@ pub fn analyze_response_with_context(
 
     // 5. Verbose server / framework disclosure
     for hdr in ["server", "x-powered-by"] {
-        if let Some(val) = lower_headers.get(hdr)
+        if let Some(val) = headers.get(hdr)
             && val.chars().any(|c| c.is_ascii_digit())
         {
             push(
@@ -461,7 +457,7 @@ pub fn analyze_response_with_context(
                 format!("Observed JWT prefix in query string on {path}: {preview}..."),
             );
         }
-        if let Some(location) = lower_headers.get("location")
+        if let Some(location) = headers.get("location")
             && let Some(m) = re.find(location)
         {
             let preview: String = m.as_str().chars().take(36).collect();
@@ -475,7 +471,41 @@ pub fn analyze_response_with_context(
         }
     }
 
-    // 8. Infisical-class 3-stage Secret & PII/DSPM passive leak detection (cached singleton)
+    // 8. Known-vulnerable JavaScript libraries (script names, CDN paths, banners, script tags)
+    for lib in crate::sca::detect_libraries(path, &content_type, resp_body_text) {
+        let advisories = crate::sca::advisories_for(&lib.name, &lib.version);
+        if advisories.is_empty() {
+            continue;
+        }
+        let severity = if advisories.iter().any(|a| a.severity == "high") {
+            "high"
+        } else {
+            "medium"
+        };
+        let details: Vec<String> = advisories
+            .iter()
+            .map(|a| format!("{} ({}; fixed in {})", a.id, a.summary, a.fixed))
+            .collect();
+        push(
+            &mut out,
+            &format!("PASSIVE-SCA-{}", lib.name.to_ascii_uppercase()),
+            severity,
+            &format!(
+                "Vulnerable JavaScript library: {} {}",
+                lib.name, lib.version
+            ),
+            format!(
+                "{} {} detected from {} `{}`. Known issues: {}",
+                lib.name,
+                lib.version,
+                lib.source,
+                lib.evidence,
+                details.join("; ")
+            ),
+        );
+    }
+
+    // 9. Infisical-class 3-stage Secret & PII/DSPM passive leak detection (cached singleton)
     let location = format!("{host}{path}");
     for hit in secret_scanner().scan_text(
         resp_body_text,
@@ -503,10 +533,7 @@ pub fn analyze_response_with_context(
     out
 }
 
-fn collect_set_cookies<'a>(
-    resp_headers: &'a BTreeMap<String, String>,
-    explicit: &'a [String],
-) -> Vec<&'a str> {
+fn collect_set_cookies<'a>(resp_headers: &'a HeaderList, explicit: &'a [String]) -> Vec<&'a str> {
     if !explicit.is_empty() {
         return explicit
             .iter()
@@ -515,14 +542,10 @@ fn collect_set_cookies<'a>(
             .collect();
     }
     let mut cookies = Vec::new();
-    for (k, v) in resp_headers {
-        if k.eq_ignore_ascii_case("set-cookie") {
-            for line in v.split('\n') {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    cookies.push(trimmed);
-                }
-            }
+    for v in resp_headers.get_all("set-cookie") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cookies.push(trimmed);
         }
     }
     cookies
@@ -651,15 +674,11 @@ fn is_external_redirect(location: &str, target_host: &str) -> bool {
 pub fn extract_and_persist_sse_events(
     store: &WorkspaceStore,
     traffic_id: i64,
-    resp_headers: &BTreeMap<String, String>,
+    resp_headers: &HeaderList,
     resp_body_text: &str,
     timestamp_ms: i64,
 ) -> usize {
-    let is_sse = resp_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("content-type")
-            && v.to_ascii_lowercase().contains("text/event-stream")
-    });
-    if !is_sse {
+    if !crate::egress::is_sse_response(resp_headers) {
         return 0;
     }
     let events = parse_sse_events(Some(traffic_id), resp_body_text, timestamp_ms);
@@ -723,16 +742,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vulnerable_js_libraries_raise_one_alert_each() {
+        let html = [("Content-Type".to_string(), "text/html".to_string())]
+            .into_iter()
+            .collect::<HeaderList>();
+        let alerts = analyze_response(
+            Some(1),
+            "shop.test",
+            "/",
+            &html,
+            r#"<script src="/js/jquery-1.8.3.min.js"></script><script src="/js/lodash-4.17.21.min.js"></script><script src="/npm/handlebars@4.0.11/h.js"></script>"#,
+            0,
+        );
+        let sca: Vec<(&str, &str)> = alerts
+            .iter()
+            .filter(|a| a.rule_id.starts_with("PASSIVE-SCA-"))
+            .map(|a| (a.rule_id.as_str(), a.severity.as_str()))
+            .collect();
+        assert_eq!(
+            sca,
+            [
+                ("PASSIVE-SCA-JQUERY", "medium"),
+                ("PASSIVE-SCA-HANDLEBARS", "high")
+            ],
+            "lodash 4.17.21 has no listed advisory"
+        );
+        let jq = alerts.iter().find(|a| a.rule_id == "PASSIVE-SCA-JQUERY");
+        assert!(jq.is_some_and(
+            |a| a.evidence.contains("CVE-2019-11358") && a.evidence.contains("fixed in 3.4.0")
+        ));
+    }
+
+    #[test]
     fn passive_scanner_detects_cors_cookie_headers_and_sse() {
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_string(), "text/html".to_string());
-        headers.insert("Access-Control-Allow-Origin".to_string(), "*".to_string());
-        headers.insert(
+        let mut headers = HeaderList::new();
+        headers.push("Content-Type".to_string(), "text/html".to_string());
+        headers.push("Access-Control-Allow-Origin".to_string(), "*".to_string());
+        headers.push(
             "Access-Control-Allow-Credentials".to_string(),
             "true".to_string(),
         );
-        headers.insert("Set-Cookie".to_string(), "session=abc123".to_string());
-        headers.insert("Server".to_string(), "nginx/1.25.3".to_string());
+        headers.push("Set-Cookie".to_string(), "session=abc123".to_string());
+        headers.push("Server".to_string(), "nginx/1.25.3".to_string());
 
         let alerts = scan_exchange_passively(
             Some(1),
@@ -761,12 +812,9 @@ mod tests {
 
     #[test]
     fn evaluates_multi_set_cookie_independently_and_flags_samesite_none_without_secure() {
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "Set-Cookie".to_string(),
-            "safe=1; HttpOnly; Secure; SameSite=Strict\ninsecure=2; HttpOnly; SameSite=None"
-                .to_string(),
-        );
+        let mut headers = HeaderList::new();
+        headers.push("Set-Cookie", "safe=1; HttpOnly; Secure; SameSite=Strict");
+        headers.push("Set-Cookie", "insecure=2; HttpOnly; SameSite=None");
         let alerts = analyze_response(Some(1), "app.local", "/", &headers, "", 1000);
         let rules: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
         assert!(rules.contains(&"PASSIVE-COOKIE-SAMESITE-NONE-INSECURE"));
@@ -782,14 +830,14 @@ mod tests {
 
     #[test]
     fn detects_weak_csp_and_suppresses_xfo_when_frame_ancestors_present() {
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_string(), "text/html".to_string());
-        headers.insert(
+        let mut headers = HeaderList::new();
+        headers.push("Content-Type".to_string(), "text/html".to_string());
+        headers.push(
             "Content-Security-Policy".to_string(),
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' *; frame-ancestors 'none'"
                 .to_string(),
         );
-        headers.insert("X-Content-Type-Options".to_string(), "nosniff".to_string());
+        headers.push("X-Content-Type-Options".to_string(), "nosniff".to_string());
 
         let alerts = analyze_response(Some(1), "app.local", "/dash", &headers, "", 1000);
         let rules: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
@@ -800,12 +848,12 @@ mod tests {
 
     #[test]
     fn detects_cors_null_and_reflected_origin_with_credentials() {
-        let mut null_hdrs = BTreeMap::new();
-        null_hdrs.insert(
+        let mut null_hdrs = HeaderList::new();
+        null_hdrs.push(
             "Access-Control-Allow-Origin".to_string(),
             "null".to_string(),
         );
-        null_hdrs.insert(
+        null_hdrs.push(
             "Access-Control-Allow-Credentials".to_string(),
             "true".to_string(),
         );
@@ -816,12 +864,12 @@ mod tests {
                 .any(|a| a.rule_id == "PASSIVE-CORS-NULL-CREDS")
         );
 
-        let mut reflected_hdrs = BTreeMap::new();
-        reflected_hdrs.insert(
+        let mut reflected_hdrs = HeaderList::new();
+        reflected_hdrs.push(
             "Access-Control-Allow-Origin".to_string(),
             "https://evil.example".to_string(),
         );
-        reflected_hdrs.insert(
+        reflected_hdrs.push(
             "Access-Control-Allow-Credentials".to_string(),
             "true".to_string(),
         );
@@ -848,16 +896,16 @@ mod tests {
         assert!(alerts.iter().any(|a| a.rule_id == "PASSIVE-HDR-HSTS"));
 
         // Same-origin reflection should NOT trigger cross-origin reflection alert
-        let mut same_origin_hdrs = BTreeMap::new();
-        same_origin_hdrs.insert(
+        let mut same_origin_hdrs = HeaderList::new();
+        same_origin_hdrs.push(
             "Access-Control-Allow-Origin".to_string(),
             "https://api.local".to_string(),
         );
-        same_origin_hdrs.insert(
+        same_origin_hdrs.push(
             "Access-Control-Allow-Credentials".to_string(),
             "true".to_string(),
         );
-        same_origin_hdrs.insert(
+        same_origin_hdrs.push(
             "Strict-Transport-Security".to_string(),
             "max-age=31536000".to_string(),
         );
@@ -896,8 +944,8 @@ mod tests {
             "abcdef1234",
         ]
         .concat();
-        let mut headers = BTreeMap::new();
-        headers.insert(
+        let mut headers = HeaderList::new();
+        headers.push(
             "Location".to_string(),
             format!("https://attacker.example/callback#token={jwt}"),
         );
@@ -922,8 +970,8 @@ mod tests {
         assert!(!rules.contains(&"PASSIVE-HDR-HSTS"));
 
         // Same-host redirect must NOT trigger open redirect
-        let mut safe_redir = BTreeMap::new();
-        safe_redir.insert(
+        let mut safe_redir = HeaderList::new();
+        safe_redir.push(
             "Location".to_string(),
             "https://app.local/dashboard".to_string(),
         );
@@ -974,7 +1022,7 @@ mod tests {
             updated_at_ms: 1000,
         })?;
 
-        let headers = BTreeMap::new();
+        let headers = HeaderList::new();
         let ctx_500 = PassiveScanContext {
             status_code: Some(500),
             timestamp_ms: 1000,

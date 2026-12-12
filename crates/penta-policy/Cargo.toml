@@ -15,9 +15,14 @@ hickory-resolver.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
+shell-words.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true

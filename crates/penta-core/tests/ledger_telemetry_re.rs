@@ -51,7 +51,6 @@ fn migration_0010_is_idempotent_across_reopens() -> Result<(), Box<dyn std::erro
     {
         let store = WorkspaceStore::open(&db_path)?;
         let migrations = store.applied_migrations()?;
-        assert_eq!(migrations.len(), 10);
         assert!(
             migrations
                 .iter()
@@ -62,7 +61,12 @@ fn migration_0010_is_idempotent_across_reopens() -> Result<(), Box<dyn std::erro
 
     // Reopening the same SQLite database must pass checksum verification idempotently.
     let reopened = WorkspaceStore::open(&db_path)?;
-    assert_eq!(reopened.applied_migrations()?.len(), 10);
+    assert!(
+        reopened
+            .applied_migrations()?
+            .iter()
+            .any(|name| name == "0010_telemetry_and_binary_triage")
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -371,6 +375,18 @@ fn upsert_hypothesis_enforces_close_and_reopen_invariants() -> Result<(), Box<dy
     }
 
     // State remains refuted after rejected reopen attempts.
+    assert_eq!(store.list_hypotheses()?[0].status, "refuted");
+
+    // A typo'd status is neither open nor closed: it must not slip past the reopen rule.
+    let typo_status = HypothesisRecord {
+        status: "opne".to_string(),
+        updated_at_ms: 1_350,
+        ..closed_hyp.clone()
+    };
+    assert!(matches!(
+        store.upsert_hypothesis(&typo_status),
+        Err(StoreError::InvalidInput(_))
+    ));
     assert_eq!(store.list_hypotheses()?[0].status, "refuted");
 
     // 5. Reopening succeeds when BOTH non-empty new_evidence and reopen_reason are provided.

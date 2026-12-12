@@ -1,93 +1,60 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE } from "../lib/appearance";
-import type { LlmConfig, PendingApproval, TrafficExchangeItem } from "../lib/types";
+import { bytesToText, hexToBytes, textToBytes } from "../lib/bytes";
+import type { LlmConfig, PendingApproval } from "../lib/types";
 import { PaneErrorBoundary } from "../PaneErrorBoundary";
 import { ApprovalModal } from "./ApprovalModal";
 import { CodeViewer } from "./CodeViewer";
 import { ComparerPane, previewDiff } from "./ComparerPane";
 import { DashboardPane } from "./DashboardPane";
 import {
-  analyzePreviewEntropy,
   base64UrlDecode,
-  computeMonobitOnesRatio,
   DecoderPane,
-  hexDecode,
   isInsecureJwtAlgorithm,
   previewInspectJwt,
-  runBrowserPreviewStep,
+  renderDecoderBytes,
+  utf8ToBase64,
 } from "./DecoderPane";
 import { DocsNotesPane } from "./DocsNotesPane";
-import { applyIntruderPayload, clampMaxRequests, IntruderPane } from "./IntruderPane";
+import { IntruderPane } from "./IntruderPane";
 import { MentorPane } from "./MentorPane";
 import { SettingsPane } from "./SettingsPane";
 import { SideQuestionDrawer } from "./SideQuestionDrawer";
-import { buildCurlCommand, TrafficPane } from "./TrafficPane";
+import { HistoryPane } from "./traffic/HistoryPane";
 
-describe("TrafficPane.buildCurlCommand shell escaping", () => {
-  it("single-quote escapes method, host, path, header keys, header values, and adds --", () => {
-    const item: TrafficExchangeItem = {
-      id: 7,
-      method: "POST'; rm -rf / #",
-      host: "evil.test'$(id)'",
-      path: "/search?q=apple'$(whoami)",
-      statusCode: 200,
-      requestRaw: [
-        "POST /search?q=apple'$(whoami) HTTP/1.1",
-        "Host: evil.test",
-        "X-Bad'Key: val'$(uname)",
-        "",
-        "body='$(cat /etc/passwd)'",
-      ].join("\n"),
-      responseRaw: "",
-    };
+// SettingsPane's terminal preview imports xterm.js, whose bundle needs a browser global scope.
+vi.mock("@xterm/xterm", () => ({ Terminal: class {} }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 
-    const cmd = buildCurlCommand(item);
-    expect(cmd).toContain("-X 'GET'");
-    expect(cmd).toContain("-- 'http://evil.test'\\''$(id)'\\''/search?q=apple'\\''$(whoami)'");
-    expect(cmd).toContain("-H 'X-Bad'\\''Key: val'\\''$(uname)'");
-    expect(cmd).toContain("--data 'body='\\''$(cat /etc/passwd)'\\'''");
-  });
-
-  it("respects https:// when host uses port 443, scheme prefix, or X-Forwarded-Proto", () => {
-    const tlsPort: TrafficExchangeItem = {
-      id: 8,
-      method: "GET",
-      host: "api.example.com:443",
-      path: "/v1/me",
-      statusCode: 200,
-      requestRaw: "GET /v1/me HTTP/1.1\nHost: api.example.com:443",
-      responseRaw: "",
-    };
-    expect(buildCurlCommand(tlsPort)).toContain("-- 'https://api.example.com:443/v1/me'");
-
-    const forwardedHttps: TrafficExchangeItem = {
-      id: 9,
-      method: "POST",
-      host: "app.example.com",
-      path: "/login",
-      statusCode: 200,
-      requestRaw: "POST /login HTTP/1.1\nX-Forwarded-Proto: https\n\n{}",
-      responseRaw: "",
-    };
-    expect(buildCurlCommand(forwardedHttps)).toContain("-- 'https://app.example.com/login'");
-  });
-});
+const base64Url = (text: string) =>
+  utf8ToBase64(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 describe("DecoderPane security & encoding invariants", () => {
-  it("throws clear errors on odd-length or non-hex input in hexDecode", () => {
-    expect(hexDecode("48656c6c6f")).toBe("Hello");
-    expect(hexDecode("48 65 6c 6c 6f")).toBe("Hello");
-    expect(() => hexDecode("abc")).toThrow(/odd/i);
-    expect(() => hexDecode("zzzz")).toThrow(/non-hex/i);
-    expect(() => hexDecode("48g0")).toThrow(/non-hex/i);
+  it("parses compact, spaced and escaped hex and rejects malformed hex", () => {
+    expect(bytesToText(hexToBytes("48656c6c6f"))).toBe("Hello");
+    expect(bytesToText(hexToBytes("48 65 6c 6c 6f"))).toBe("Hello");
+    expect(bytesToText(hexToBytes("0x48 \\x65\\x6c 6c:6f"))).toBe("Hello");
+    expect(() => hexToBytes("abc")).toThrow(/odd/i);
+    expect(() => hexToBytes("zzzz")).toThrow(/non-hex/i);
+    expect(() => hexToBytes("48g0")).toThrow(/non-hex/i);
+  });
+
+  it("renders native decoder bytes as text or hex without losing binary bytes", () => {
+    const binary = { b64: "AP8Q", len: 3, printable: false };
+    expect(renderDecoderBytes(binary, "hex")).toBe("00 ff 10");
+    const text = { b64: utf8ToBase64("Tiếng Việt 🔐"), len: 0, printable: true };
+    expect(renderDecoderBytes(text, "text")).toBe("Tiếng Việt 🔐");
+    expect(renderDecoderBytes(text, "hex")).toBe(
+      Array.from(textToBytes("Tiếng Việt 🔐"), (b) => b.toString(16).padStart(2, "0")).join(" "),
+    );
   });
 
   it("handles unpadded Base64URL and multibyte UTF-8 cleanly", () => {
-    const encoded = runBrowserPreviewStep("Tiếng Việt 🔐", { op: "base64_url_encode" });
+    const encoded = base64Url("Tiếng Việt 🔐");
     expect(encoded).not.toContain("=");
     expect(base64UrlDecode(encoded)).toBe("Tiếng Việt 🔐");
-    expect(runBrowserPreviewStep(encoded, { op: "base64_url_decode" })).toBe("Tiếng Việt 🔐");
     expect(base64UrlDecode("YQ")).toBe("a");
   });
 
@@ -98,45 +65,11 @@ describe("DecoderPane security & encoding invariants", () => {
     expect(isInsecureJwtAlgorithm("missing")).toBe(true);
     expect(isInsecureJwtAlgorithm("HS256")).toBe(false);
 
-    const hdr = runBrowserPreviewStep(JSON.stringify({ alg: "NONE", typ: "JWT" }), {
-      op: "base64_url_encode",
-    });
-    const pay = runBrowserPreviewStep(JSON.stringify({ sub: "admin" }), {
-      op: "base64_url_encode",
-    });
+    const hdr = base64Url(JSON.stringify({ alg: "NONE", typ: "JWT" }));
+    const pay = base64Url(JSON.stringify({ sub: "admin" }));
     const inspected = previewInspectJwt(`${hdr}.${pay}.`);
     expect(inspected.algorithm).toBe("NONE");
     expect(inspected.findings.some((f) => f.code === "JWT-ALG-NONE")).toBe(true);
-  });
-
-  it("computes real monobit ones ratio instead of hardcoded 0.49", () => {
-    expect(computeMonobitOnesRatio(["U"])).toBe(0.5);
-    expect(computeMonobitOnesRatio(["\u0000"])).toBe(0);
-    expect(computeMonobitOnesRatio(["\u007f"])).toBe(0.875);
-
-    const report = analyzePreviewEntropy(["\u007f\u007f\u007f\u007f"]);
-    expect(report.monobit_ones_ratio).toBe(0.875);
-  });
-});
-
-describe("IntruderPane bounds & payload substitution", () => {
-  it("clamps maxRequests to integer [1, 200] and rejects NaN/overflow/negative/float", () => {
-    expect(clampMaxRequests(25)).toBe(25);
-    expect(clampMaxRequests("100")).toBe(100);
-    expect(clampMaxRequests(0)).toBe(1);
-    expect(clampMaxRequests(-42)).toBe(1);
-    expect(clampMaxRequests(12.9)).toBe(12);
-    expect(clampMaxRequests(500)).toBe(200);
-    expect(clampMaxRequests(Number.MAX_SAFE_INTEGER)).toBe(200);
-    expect(clampMaxRequests(Number.NaN)).toBe(25);
-    expect(clampMaxRequests(Number.POSITIVE_INFINITY)).toBe(25);
-    expect(clampMaxRequests("")).toBe(25);
-  });
-
-  it("substitutes payloads literally without interpreting $& or $$ replacement patterns", () => {
-    expect(applyIntruderPayload("http://127.0.0.1:3000/api/§id§", "$&$$$`$'")).toBe(
-      "http://127.0.0.1:3000/api/$&$$$`$'",
-    );
   });
 });
 
@@ -244,7 +177,7 @@ describe("Untouched workbench panes SSR rendering", () => {
     apiKey: "",
   };
 
-  it("renders Dashboard, Decoder, Intruder, Comparer, DocsNotes, Settings, Mentor, SideQuestionDrawer, and TrafficPane cleanly", () => {
+  it("renders Dashboard, Decoder, Intruder, Comparer, DocsNotes, Settings, Mentor, SideQuestionDrawer, and HistoryPane cleanly", () => {
     expect(renderToStaticMarkup(<DashboardPane />)).toContain("LLM Tokens");
     expect(renderToStaticMarkup(<DecoderPane />)).toContain("Transform Pipeline");
     expect(
@@ -271,11 +204,10 @@ describe("Untouched workbench panes SSR rendering", () => {
           denyHosts={[]}
           allowLoopbackLab={true}
           vaultRoles={[]}
-          llmConfig={llmConfig}
           workspaceDir="/tmp/penta-lab"
+          proxyAddr={null}
           onSaveScope={() => {}}
           onStoreVaultRole={() => {}}
-          onChangeLlmConfig={() => {}}
         />,
       ),
     ).toContain("Target Scope");
@@ -283,17 +215,14 @@ describe("Untouched workbench panes SSR rendering", () => {
       renderToStaticMarkup(
         <MentorPane
           mode="autonomous"
-          acpProvider="codex"
           llmConfig={llmConfig}
           spinnerStyle="orbit"
           cards={[]}
           approvalRecords={[]}
-          toolTraces={[]}
           onChangeMode={() => {}}
-          onChangeAcpProvider={() => {}}
           onSendToTerminal={() => {}}
           onClearApprovals={() => {}}
-          onRefreshWorkspace={() => {}}
+          onRecordApproval={() => {}}
         />,
       ),
     ).toContain('disabled=""');
@@ -320,26 +249,7 @@ describe("Untouched workbench panes SSR rendering", () => {
       ),
     ).toContain("Side Question");
     expect(
-      renderToStaticMarkup(
-        <TrafficPane
-          section="history"
-          exchanges={[]}
-          pendingIntercepts={[]}
-          rewriteRules={[]}
-          wsFrames={[]}
-          interceptEnabled={false}
-          defaultTargetUrl="http://127.0.0.1:3000"
-          spinnerStyle="orbit"
-          repeaterSeed={null}
-          onConsumeRepeaterSeed={() => {}}
-          onOpenInRepeater={() => {}}
-          onToggleIntercept={() => {}}
-          onResolveIntercept={() => {}}
-          onUpsertRewriteRule={() => {}}
-          onDeleteRewriteRule={() => {}}
-          onRefreshTraffic={() => {}}
-        />,
-      ),
+      renderToStaticMarkup(<HistoryPane exchanges={[]} isTabActive onRefreshTraffic={() => {}} />),
     ).toContain("No HTTP traffic captured yet");
   });
 });

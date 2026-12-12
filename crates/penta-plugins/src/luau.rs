@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use mlua::{Lua, LuaSerdeExt, Value as LuaValue, VmState};
+use penta_core::HeaderList;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -31,6 +32,8 @@ pub enum LuauError {
     Runtime(#[from] mlua::Error),
     #[error("Luau script exceeded execution budget")]
     BudgetExceeded,
+    #[error("Luau script does not define function `{0}`")]
+    MissingFunction(String),
 }
 
 fn map_luau_err(err: mlua::Error) -> LuauError {
@@ -360,6 +363,22 @@ pub fn run_sandboxed_parser(script: &str, raw_input: &str) -> Result<JsonValue, 
     Ok(json)
 }
 
+/// Compile an HTTP rewrite hook and require each of `fn_names` (`on_request`, `on_response`)
+/// to be a function, without running any of them against traffic.
+pub fn validate_luau_http_hook(script: &str, fn_names: &[&str]) -> Result<(), LuauError> {
+    let lua = new_sandboxed_lua()?;
+    lua.load(script)
+        .set_name("rewrite_hook.luau")
+        .exec()
+        .map_err(map_luau_err)?;
+    for name in fn_names {
+        if !matches!(lua.globals().get::<LuaValue>(*name)?, LuaValue::Function(_)) {
+            return Err(LuauError::MissingFunction((*name).to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// Execute a sandboxed Luau HTTP rewrite hook (`on_request(msg)` or `on_response(msg)`).
 /// Receives `{ method, path, headers, body }` and returns the modified message JSON.
 pub fn run_luau_http_hook(
@@ -374,11 +393,151 @@ pub fn run_luau_http_hook(
         .map_err(map_luau_err)?;
     let hook_fn: mlua::Function = lua.globals().get(fn_name)?;
     let arg = lua.to_value(payload)?;
+    if let LuaValue::Table(msg) = &arg {
+        attach_header_list(&lua, msg, payload.get("headers"))?;
+        if let (Some(LuaValue::Table(resp)), Some(resp_json)) = (
+            msg.get::<Option<LuaValue>>("response")?,
+            payload.get("response"),
+        ) {
+            attach_header_list(&lua, &resp, resp_json.get("headers"))?;
+        }
+    }
     let result: LuaValue = hook_fn.call(arg).map_err(map_luau_err)?;
     let mut nodes = 0;
     validate_lua_value_bounds(&result, 0, &mut nodes)?;
-    let out: JsonValue = lua.from_value(result)?;
+    let mut out: JsonValue = lua.from_value(result)?;
+    normalize_header_field(&mut out);
+    if let Some(resp) = out.get_mut("response") {
+        normalize_header_field(resp);
+    }
     Ok(out)
+}
+
+/// Replace `owner.headers` with the script view of a header list: an ordered array of
+/// `{ name = ..., value = ... }` entries (wire order, repeats kept) whose metatable also answers
+/// `headers["Host"]` with the first value of that name (case-insensitive). Assigning
+/// `headers["X-Name"] = v` replaces the first line of that name and drops later repeats, or
+/// appends a line; assigning `nil` removes every line of that name.
+fn attach_header_list(
+    lua: &Lua,
+    owner: &mlua::Table,
+    headers: Option<&JsonValue>,
+) -> Result<(), LuauError> {
+    let Some(headers) = headers else {
+        return Ok(());
+    };
+    let list: HeaderList = serde_json::from_value(headers.clone()).unwrap_or_default();
+    let table = lua.create_table()?;
+    for (index, (name, value)) in list.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.raw_set("name", name)?;
+        entry.raw_set("value", value)?;
+        table.raw_set(index + 1, entry)?;
+    }
+    let meta = lua.create_table()?;
+    meta.raw_set(
+        "__index",
+        lua.create_function(|_, (table, key): (mlua::Table, LuaValue)| {
+            let LuaValue::String(key) = key else {
+                return Ok(LuaValue::Nil);
+            };
+            let key = key.to_str()?.to_string();
+            for index in 1..=table.raw_len() {
+                if let LuaValue::Table(entry) = table.raw_get::<LuaValue>(index)? {
+                    let name: String = entry.raw_get("name")?;
+                    if name.eq_ignore_ascii_case(&key) {
+                        return entry.raw_get("value");
+                    }
+                }
+            }
+            Ok(LuaValue::Nil)
+        })?,
+    )?;
+    meta.raw_set(
+        "__newindex",
+        lua.create_function(
+            |lua, (table, key, value): (mlua::Table, LuaValue, LuaValue)| {
+                let LuaValue::String(key) = key else {
+                    return table.raw_set(key, value);
+                };
+                let key = key.to_str()?.to_string();
+                let new_value = match &value {
+                    LuaValue::Nil => None,
+                    LuaValue::String(s) => Some(s.to_str()?.to_string()),
+                    other => Some(other.to_string()?),
+                };
+                let mut kept: Vec<LuaValue> = Vec::new();
+                let mut replaced = false;
+                for index in 1..=table.raw_len() {
+                    let item: LuaValue = table.raw_get(index)?;
+                    if let LuaValue::Table(entry) = &item {
+                        let name: String = entry.raw_get("name")?;
+                        if name.eq_ignore_ascii_case(&key) {
+                            if let (Some(v), false) = (&new_value, replaced) {
+                                entry.raw_set("value", v.as_str())?;
+                                replaced = true;
+                                kept.push(item);
+                            }
+                            continue;
+                        }
+                    }
+                    kept.push(item);
+                }
+                if let (Some(v), false) = (&new_value, replaced) {
+                    let entry = lua.create_table()?;
+                    entry.raw_set("name", key)?;
+                    entry.raw_set("value", v.as_str())?;
+                    kept.push(LuaValue::Table(entry));
+                }
+                let old_len = table.raw_len();
+                for (index, item) in kept.iter().enumerate() {
+                    table.raw_set(index + 1, item.clone())?;
+                }
+                for index in kept.len() + 1..=old_len {
+                    table.raw_set(index, LuaValue::Nil)?;
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    table.set_metatable(Some(meta));
+    owner.raw_set("headers", table)?;
+    Ok(())
+}
+
+/// Return script headers in the wire form `[[name, value], ...]`. Entries may be
+/// `{ name, value }` tables or `{ name, value }` arrays; a plain `{ Name = value }` map (old
+/// scripts that build a new table) is accepted too.
+fn normalize_header_field(owner: &mut JsonValue) {
+    let Some(headers) = owner.get_mut("headers") else {
+        return;
+    };
+    let list: HeaderList = match &*headers {
+        JsonValue::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                JsonValue::Object(entry) => Some((
+                    entry.get("name")?.as_str()?.to_string(),
+                    json_scalar_text(entry.get("value")?),
+                )),
+                JsonValue::Array(pair) => Some((
+                    pair.first()?.as_str()?.to_string(),
+                    json_scalar_text(pair.get(1)?),
+                )),
+                _ => None,
+            })
+            .collect(),
+        JsonValue::Object(map) if map.is_empty() => HeaderList::new(),
+        other => serde_json::from_value(other.clone()).unwrap_or_default(),
+    };
+    *headers = serde_json::to_value(&list).unwrap_or(JsonValue::Array(Vec::new()));
+}
+
+fn json_scalar_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -401,16 +560,48 @@ end
         let input = json!({
             "method": "POST",
             "path": "/api/profile",
-            "headers": { "Content-Type": "application/json" },
+            "headers": [["Content-Type", "application/json"]],
             "body": "{\"role\":\"guest\"}"
         });
         let out = run_luau_http_hook(script, "on_request", &input)?;
-        assert_eq!(out["headers"]["X-Penta-B64"], "b2s=");
-        assert_eq!(
-            out["headers"]["X-Penta-Sig"].as_str().map(str::len),
-            Some(64)
-        );
+        let headers = HeaderList::from_json(&out["headers"].to_string())?;
+        assert_eq!(headers.get("X-Penta-B64"), Some("b2s="));
+        assert_eq!(headers.get("X-Penta-Sig").map(str::len), Some(64));
         assert_eq!(out["body"], "{\"role\":\"auditor\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn luau_hook_headers_keep_order_and_repeats_and_answer_name_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = r#"
+function run(msg)
+  local seen = {}
+  for _, h in ipairs(msg.headers) do
+    table.insert(seen, h.name .. "=" .. h.value)
+  end
+  msg.headers["x-trace"] = "t2"
+  msg.headers["Cookie"] = nil
+  msg.headers["X-New"] = "n"
+  return { headers = msg.headers, host = msg.headers["HOST"], seen = table.concat(seen, ","),
+           status_cookie = msg.response.headers["set-cookie"] }
+end
+"#;
+        let input = json!({
+            "headers": [["Host", "a.test"], ["Cookie", "a=1"], ["X-Trace", "t1"], ["Cookie", "b=2"], ["x-trace", "t3"]],
+            "response": { "status": 200, "headers": [["Set-Cookie", "s=1"], ["Set-Cookie", "s=2"]], "body": "" }
+        });
+        let out = run_luau_http_hook(script, "run", &input)?;
+        assert_eq!(out["host"], "a.test");
+        assert_eq!(out["status_cookie"], "s=1");
+        assert_eq!(
+            out["seen"],
+            "Host=a.test,Cookie=a=1,X-Trace=t1,Cookie=b=2,x-trace=t3"
+        );
+        assert_eq!(
+            out["headers"],
+            json!([["Host", "a.test"], ["X-Trace", "t2"], ["X-New", "n"]])
+        );
         Ok(())
     }
 

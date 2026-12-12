@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/desktop/src-tauri"]
+exclude = ["apps/desktop/src-tauri", "apps/desktop-weft"]
 members = [
     "crates/penta-core",
     "crates/penta-policy",
@@ -63,6 +63,9 @@ cvss = { version = "3.0", features = ["v4", "serde"] }
 keyring = "4.2"
 time = "0.3"
 x509-parser = "0.18"
+proptest = "1"
+shell-words = "1.1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

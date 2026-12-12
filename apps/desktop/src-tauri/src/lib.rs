@@ -4,19 +4,20 @@
 //! Streams live PTY bytes (`pty://output`) and EventBus notifications (`penta://event`) over
 //! private native IPC.
 
+use penta_core::HeaderList;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use penta_agent::{
     AssessmentReport, AuthRole, AutonomousConfig, AutonomousRunSummary, BreakerRegistry,
-    BreakerStatus, CredentialVault, KnowledgeEntry, LlmPool, LlmPoolEntry, LlmProviderKind,
-    MentorCard, MentorLens, ModelProfile, PlaybookSkill, ScanFormat, ScanIngestionReport,
-    SideQuestionResponse, answer_side_question, compute_finding_fingerprint, ingest_scan_output,
-    list_playbook_skills, run_autonomous_loop, run_two_phase_assessment, save_playbook_skill,
-    search_knowledge,
+    BreakerStatus, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, CredentialVault, KnowledgeEntry,
+    LlmPool, LlmPoolEntry, LlmProviderKind, MentorCard, MentorLens, ModelProfile, PlaybookSkill,
+    ScanFormat, ScanIngestionReport, SideQuestionExchange, SideQuestionResponse,
+    answer_side_question, compute_finding_fingerprint, ingest_scan_output, list_playbook_skills,
+    run_autonomous_loop, run_two_phase_assessment, save_playbook_skill, search_knowledge,
 };
 use penta_core::{
     Actor, AlertChannelConfig, AlertDeliveryRecord, AlertSnapshot, ApprovalRuleRecord,
@@ -25,13 +26,12 @@ use penta_core::{
     CustomToolRecord, EventBus, EventKind, ExplorationKind, ExplorationNode, ExplorationStatus,
     FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord, GraphSnapshot,
     HoneytokenRow, HypothesisRecord, IntegrityReport, LlmTurnRecord, LuauHookRecord,
-    OastCallbackRecord, PassiveAlertRecord, PersistedRewriteRule, ProxyPoolRecord, RsiLessonRecord,
-    SearchableAsset, SessionCookieRecord, SiteMapHost, SseEventRecord, TaskGoalRecord,
-    TrafficAnnotationRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord, WorkspaceEvent,
-    WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_workspace_archive, filter_assets_dsl, filter_traffic_httpql,
-    load_manifest, render_alert_payload, restore_workspace_archive,
+    PassiveAlertRecord, RsiLessonRecord, SearchableAsset, SessionCookieRecord, SiteMapHost,
+    SseEventRecord, TaskGoalRecord, TrafficRecord, TrafficSearchHit, WebSocketFrameRecord,
+    WorkspaceEvent, WorkspaceLayout, WorkspaceStore, build_site_map, enrich_findings,
+    export_executive_report_html, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_sarif, export_traffic_har, export_workspace_archive,
+    filter_assets_dsl, load_manifest, render_alert_payload, restore_workspace_archive,
 };
 use penta_lab::{LabScenario, RunningLab, STARTER_LABS, start_practice_lab};
 use penta_plugins::{
@@ -41,29 +41,58 @@ use penta_plugins::{
     run_tier0_http_probe,
 };
 use penta_policy::{
-    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, AssessmentIdentity,
-    EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec, PolicyDecision, SandboxProfile,
-    ScopePolicy, WorkspaceRoot, evaluate_approval_rules, evaluate_shell_command,
-    parse_shell_commands, run_sandboxed_command, score_command_risk, validate_always_allow_prefix,
-    validate_upstream_proxy_url,
+    ActionRisk, AssessmentIdentity, EgressPacer, HostPaceStats, NoiseProfile, NoiseProfileSpec,
+    PolicyDecision, SandboxProfile, ScopePolicy, ScopeRule, WorkspaceRoot, parse_shell_commands,
+    run_sandboxed_command, validate_always_allow_prefix,
 };
 use penta_proxy::{
-    ApiImportResult, AssetEnrichmentResult, AuthMacroOutcome, DecoderPipelineResult, DecoderStep,
-    DiffResult, EntropyReport, InterceptResolution, IntruderConfig, IntruderRunResult,
-    JwtInspectionResult, PendingIntercept, ProxyConfig, ReplayRequest, ReplayResponse, RewriteRule,
-    RoleDiffResult, RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang,
-    TemplateEvalResult, analyze_token_samples, builtin_intruder_presets, compute_text_diff,
+    ApiImportResult, AssetEnrichmentResult, AttackContext, AttackControl, AuthMacroOutcome,
+    DiffResult, EntropyReport, InterceptResolution, InterceptResolveError, IntruderAttack,
+    IntruderPreview, IntruderRow, IntruderRunResult, JwtInspectionResult, PendingIntercept,
+    ProxyConfig, ProxyStartOptions, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
+    RunningOastCatcher, RunningProxy, RunningSocks5Proxy, SnippetLang, TemplateEvalResult,
+    ToolSource, analyze_token_samples, builtin_intruder_presets, compute_text_diff,
     decode_body_for_text, diff_role_replay, dispatch_alert_channel, dispatch_matching_alerts,
     enrich_asset_target, evaluate_yaml_template, execute_auth_macro, generate_request_snippet,
-    import_api_schema, inspect_jwt, parse_yaml_template, replay_request, run_decoder_pipeline,
-    run_intruder_batch, sample_audit_template_yaml, start_loopback_oast_catcher, start_proxy,
-    start_socks5_proxy,
+    import_api_schema, inspect_jwt, parse_yaml_template, preview_intruder_attack, replay_request,
+    run_intruder_attack, sample_audit_template_yaml, start_proxy_with_options, start_socks5_proxy,
 };
 use penta_pty::{PtyConfig, PtySession};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
+
+mod acp_cmds;
+mod agent_cmds;
+mod agent_settings;
+mod analysis_cmds;
+mod approval_gate;
+mod authz_cmds;
+mod collaborator_cmds;
+mod extensibility_cmds;
+mod font_cmds;
+mod history_cmds;
+mod intercept_cmds;
+mod issues_cmds;
+mod jwt_cmds;
+mod organizer_cmds;
+mod poc_cmds;
+mod proxy_cmds;
+mod proxy_pipeline;
+mod repeater_cmds;
+mod rest_api;
+mod rewrite_cmds;
+mod scan_cmds;
+mod target_cmds;
+mod testing_browser;
+mod workspace_catalog;
+mod ws_cmds;
+
+use workspace_catalog::{
+    DesktopWorkspace, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    require_empty_dir,
+};
 
 const MAX_PTY_SCROLLBACK_BYTES: usize = 131_072;
 const MAX_PTY_SESSIONS: usize = 16;
@@ -298,6 +327,20 @@ struct ValidatedCustomTool {
     template: CustomToolTemplate,
     dry_run: CustomToolDryRunResult,
     command_argv: Option<(String, Vec<String>)>,
+    /// Saved approval rules and the shell policy; `RequireApproval` runs only once approved.
+    decision: PolicyDecision,
+    /// What the rules matched and the command audit records.
+    policy_subject: String,
+}
+
+/// The stricter of two decisions: Deny, then RequireApproval, then Allow.
+fn stricter(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
+    match (&a, &b) {
+        (PolicyDecision::Deny { .. }, _) => a,
+        (_, PolicyDecision::Deny { .. }) => b,
+        (PolicyDecision::RequireApproval { .. }, _) => a,
+        _ => b,
+    }
 }
 
 fn validate_custom_tool_name(tool_name: &str) -> Result<(), String> {
@@ -699,25 +742,12 @@ fn validate_custom_tool_execution(
 
     let params = validate_custom_tool_arguments(&record.schema_json, arguments)?;
 
-    let command_argv = if record.kind.eq_ignore_ascii_case("command") {
+    let (command_argv, policy_subject) = if record.kind.eq_ignore_ascii_case("command") {
         let (program, args, rendered_for_policy) =
             render_validated_custom_command(tool_name, &template.target, &params)?;
-        match evaluate_shell_command(&rendered_for_policy) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::RequireApproval { reason } => {
-                return Err(format!(
-                    "custom tool '{tool_name}' blocked by policy (ask): {reason}"
-                ));
-            }
-            PolicyDecision::Deny { reason } => {
-                return Err(format!(
-                    "custom tool '{tool_name}' blocked by policy (deny): {reason}"
-                ));
-            }
-        }
-        Some((program, args))
+        (Some((program, args)), rendered_for_policy)
     } else if record.kind.eq_ignore_ascii_case("http") {
-        None
+        (None, String::new())
     } else {
         return Err(format!(
             "unsupported custom tool kind '{}' for '{tool_name}'",
@@ -726,16 +756,33 @@ fn validate_custom_tool_execution(
     };
 
     let dry_run = dry_run_custom_tool(&record.kind, &template, &params, scope);
-    if dry_run.policy_decision != "allow" {
-        return Err(format!(
-            "custom tool '{tool_name}' blocked by policy ({}): {}",
-            dry_run.policy_decision, dry_run.policy_reason
-        ));
-    }
+    let dry_run_decision = match dry_run.policy_decision.as_str() {
+        "allow" => PolicyDecision::Allow,
+        // A command the shell policy asks about can run once the operator approves it.
+        "ask" if command_argv.is_some() => PolicyDecision::RequireApproval {
+            reason: dry_run.policy_reason.clone(),
+        },
+        _ => {
+            return Err(format!(
+                "custom tool '{tool_name}' blocked by policy ({}): {}",
+                dry_run.policy_decision, dry_run.policy_reason
+            ));
+        }
+    };
 
-    if record.kind.eq_ignore_ascii_case("http") {
+    let (decision, policy_subject) = if command_argv.is_some() {
+        let decision = approval_gate::decide_command(store, &policy_subject);
+        (decision, policy_subject)
+    } else {
         validate_outbound_endpoint_against_scope(&dry_run.rendered_target, scope, "custom tool")?;
-    }
+        let input = json!({ "url": dry_run.rendered_target, "arguments": arguments }).to_string();
+        let decision = approval_gate::decide_tool_call(store, &record.name, &input)
+            .unwrap_or(PolicyDecision::Allow);
+        (
+            decision,
+            approval_gate::tool_call_subject(&record.name, &input),
+        )
+    };
 
     Ok(ValidatedCustomTool {
         canonical_workspace,
@@ -743,14 +790,19 @@ fn validate_custom_tool_execution(
         template,
         dry_run,
         command_argv,
+        decision: stricter(dry_run_decision, decision),
+        policy_subject,
     })
 }
 
+/// Run a saved custom tool. A tool the approval rules ask about runs only with `approved`
+/// (the operator confirmed it); every run attempt lands in the command audit.
 async fn execute_custom_tool_in_workspace(
     ctx: &CustomToolExecContext<'_>,
     tool_name: &str,
     arguments: &Value,
     requested_workspace_path: Option<&str>,
+    approved: bool,
 ) -> Result<CustomToolExecutionResult, String> {
     let validated = validate_custom_tool_execution(
         ctx.workspace_dir,
@@ -760,6 +812,29 @@ async fn execute_custom_tool_in_workspace(
         arguments,
         requested_workspace_path,
     )?;
+    let decision = match validated.decision {
+        PolicyDecision::RequireApproval { .. } if approved => PolicyDecision::Allow,
+        other => other,
+    };
+    approval_gate::audit(
+        ctx.store,
+        validated.policy_subject.clone(),
+        Some(&decision),
+        "custom_tool",
+    );
+    match decision {
+        PolicyDecision::Allow => {}
+        PolicyDecision::RequireApproval { reason } => {
+            return Err(format!(
+                "custom tool '{tool_name}' needs your approval: {reason}"
+            ));
+        }
+        PolicyDecision::Deny { reason } => {
+            return Err(format!(
+                "custom tool '{tool_name}' blocked by policy (deny): {reason}"
+            ));
+        }
+    }
 
     if validated.record.kind.eq_ignore_ascii_case("http") {
         if let Ok((host, _)) = parse_http_endpoint_host_and_port(&validated.dry_run.rendered_target)
@@ -770,7 +845,7 @@ async fn execute_custom_tool_in_workspace(
         let req = ReplayRequest {
             method: validated.template.method,
             url: validated.dry_run.rendered_target,
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: validated.dry_run.rendered_body.into_bytes(),
         };
         let resp = replay_request(&req, ctx.scope, ctx.store, Some(ctx.blobs), Some(ctx.bus))
@@ -1080,6 +1155,9 @@ fn restore_workspace_archive_safe(
 ) -> Result<ArchiveSummary, String> {
     let archive = validate_restore_path_str(archive_path, "archive")?;
     let dest = validate_restore_path_str(dest_dir, "destination")?;
+    if !dest.is_absolute() {
+        return Err("Enter an absolute destination directory path.".to_owned());
+    }
 
     let archive_meta = std::fs::symlink_metadata(&archive)
         .map_err(|e| format!("archive path '{archive_path}' is not accessible: {e}"))?;
@@ -1110,6 +1188,7 @@ fn restore_workspace_archive_safe(
             ));
         }
     }
+    require_empty_dir(&dest)?;
 
     restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())
 }
@@ -1533,6 +1612,61 @@ fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     .with_passive_only_lock(passive_lock)
 }
 
+const DESKTOP_SCOPE_KV: &str = "desktop_scope";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredScope {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    allow_loopback_lab: bool,
+    #[serde(default)]
+    rules: Vec<ScopeRule>,
+}
+
+/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
+fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
+    let base = load_startup_scope_policy(workspace_dir);
+    match store
+        .get_kv(DESKTOP_SCOPE_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
+    {
+        Some(saved) => rebuild_scope_preserving_safety(
+            &base.with_rules(saved.rules),
+            saved.allow,
+            saved.deny,
+            saved.allow_loopback_lab,
+        ),
+        None => base,
+    }
+}
+
+/// Persists the operator's scope. The host of a running Practice Lab (`lab_host`) is a guest of
+/// this session only: its port is free for any local service after a restart, so it is not saved.
+fn save_desktop_scope(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    lab_host: Option<&str>,
+) -> Result<(), String> {
+    let saved = StoredScope {
+        allow: scope
+            .allow_hosts()
+            .iter()
+            .filter(|host| Some(host.as_str()) != lab_host)
+            .cloned()
+            .collect(),
+        deny: scope.deny_hosts().to_vec(),
+        allow_loopback_lab: scope.allow_loopback_lab(),
+        rules: scope.rules().to_vec(),
+    };
+    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    store
+        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .map_err(|e| e.to_string())
+}
+
+/// Replace the host lists; the passive-only lock and advanced rules of `current` are kept.
 fn rebuild_scope_preserving_safety(
     current: &ScopePolicy,
     allow_hosts: Vec<String>,
@@ -1551,17 +1685,47 @@ fn rebuild_scope_preserving_safety(
         .collect();
     ScopePolicy::new(clean_allow, clean_deny, allow_loopback_lab)
         .with_passive_only_lock(current.passive_only_lock())
+        .with_rules(current.rules().to_vec())
 }
 
-fn scope_for_lab_session(current: &ScopePolicy, lab_scope_host: String) -> ScopePolicy {
-    ScopePolicy::new(vec![lab_scope_host], current.deny_hosts().to_vec(), true)
-        .with_passive_only_lock(current.passive_only_lock())
+/// Starting the lab adds its host to the operator's scope; the hosts, deny list, rules and
+/// passive-only lock already there are kept, so the proxy keeps recording and intercepting the
+/// real target. The host of a lab this one replaces (`previous_lab_host`) is dropped.
+///
+/// Loopback dialling is switched on only when the lab is all there is in scope. An operator
+/// with hosts or include rules of their own keeps their setting: forcing it on would let the
+/// agent and scanners dial loopback through any of those hosts that resolves there.
+fn scope_for_lab_session(
+    current: &ScopePolicy,
+    lab_scope_host: String,
+    previous_lab_host: Option<&str>,
+) -> ScopePolicy {
+    let mut allow: Vec<String> = current
+        .allow_hosts()
+        .iter()
+        .filter(|host| Some(host.as_str()) != previous_lab_host && **host != lab_scope_host)
+        .cloned()
+        .collect();
+    let operator_scoped = !allow.is_empty()
+        || current
+            .rules()
+            .iter()
+            .any(|rule| rule.spec().kind == penta_policy::ScopeRuleKind::Include);
+    allow.push(lab_scope_host);
+    rebuild_scope_preserving_safety(
+        current,
+        allow,
+        current.deny_hosts().to_vec(),
+        current.allow_loopback_lab() || !operator_scoped,
+    )
 }
 
 #[derive(Debug)]
 struct PtyEntry {
     session: PtySession,
     scrollback: Arc<Mutex<Vec<u8>>>,
+    /// Secret the session's completion script echoes (`PENTA_COMPLETE_TOKEN`).
+    completion_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1575,11 +1739,16 @@ pub struct PtyEnsurePayload {
     pub session_id: String,
     pub replay_utf8: String,
     pub existed: bool,
+    /// The session's completion secret: completion payloads without it are forged.
+    pub completion_token: Option<String>,
 }
 
 #[derive(Debug)]
 struct DesktopState {
+    /// The folder the operator chose; the Terminal starts here.
+    folder: PathBuf,
     workspace_dir: PathBuf,
+    workspace_name: String,
     store: WorkspaceStore,
     blobs: BlobStore,
     bus: EventBus,
@@ -1591,9 +1760,68 @@ struct DesktopState {
     active_proxy: Mutex<Option<RunningProxy>>,
     active_socks5: Mutex<Option<RunningSocks5Proxy>>,
     active_oast: Mutex<Option<RunningOastCatcher>>,
+    active_oast_dns: Mutex<Option<penta_proxy::oast_dns::RunningDnsCatcher>>,
     llm_breakers: BreakerRegistry,
     pacer: Mutex<EgressPacer>,
+    /// Session cookies the browser proxy injects: saved cookies plus `Set-Cookie` it observed.
+    session_jar: penta_proxy::SessionJarStore,
     pty_sessions: Mutex<BTreeMap<String, PtyEntry>>,
+    intruder_attacks: std::sync::Mutex<BTreeMap<u64, IntruderAttackEntry>>,
+    next_attack_id: std::sync::atomic::AtomicU64,
+    /// The operator chose this workspace in this session (the chooser gates the UI until then).
+    workspace_chosen: std::sync::atomic::AtomicBool,
+}
+
+/// Most recent attacks kept for re-opened Intruder tabs; older finished ones are dropped.
+const MAX_RETAINED_ATTACKS: usize = 16;
+
+#[derive(Debug)]
+struct IntruderAttackEntry {
+    control: Arc<AttackControl>,
+    rows: Arc<std::sync::Mutex<Vec<IntruderRow>>>,
+    result: Option<IntruderRunResult>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntruderAttackStatus {
+    Running,
+    Paused,
+    Stopped,
+    Finished,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IntruderAttackSnapshot {
+    pub attack_id: u64,
+    pub status: IntruderAttackStatus,
+    pub rows: Vec<IntruderRow>,
+    pub total_sent: usize,
+}
+
+/// `penta://intruder` payload: one completed row, or the attack's end.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IntruderAttackEvent {
+    Row {
+        attack_id: u64,
+        row: IntruderRow,
+    },
+    Finished {
+        attack_id: u64,
+        total_sent: usize,
+        stopped: bool,
+    },
+}
+
+fn attack_status(entry: &IntruderAttackEntry) -> IntruderAttackStatus {
+    match &entry.result {
+        Some(result) if result.stopped => IntruderAttackStatus::Stopped,
+        Some(_) => IntruderAttackStatus::Finished,
+        None if entry.control.is_stopped() => IntruderAttackStatus::Stopped,
+        None if entry.control.is_paused() => IntruderAttackStatus::Paused,
+        None => IntruderAttackStatus::Running,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1606,6 +1834,7 @@ pub struct VaultRoleSummary {
 #[derive(Debug, Serialize)]
 pub struct WorkspaceInfoPayload {
     pub workspace_dir: String,
+    pub workspace_name: String,
     pub allow_hosts: Vec<String>,
     pub deny_hosts: Vec<String>,
     pub allow_loopback_lab: bool,
@@ -1626,6 +1855,8 @@ pub struct LabLaunchResult {
 pub struct ProxyLaunchResult {
     pub listen_addr: String,
     pub ca_pem: String,
+    /// Settings that could not be applied; the proxy started without them.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1637,8 +1868,21 @@ pub struct DualGraphPayload {
 #[derive(Debug, Serialize)]
 pub struct TrafficDetailPayload {
     pub record: TrafficRecord,
+    /// Display text of the request body; empty when the body is binary.
     pub request_body: String,
     pub response_body: String,
+    /// Exact stored body bytes, sent as standard base64.
+    #[serde(rename = "request_body_b64", serialize_with = "serialize_b64")]
+    pub request_body_raw: Vec<u8>,
+    #[serde(rename = "response_body_b64", serialize_with = "serialize_b64")]
+    pub response_body_raw: Vec<u8>,
+    /// The body has bytes but no display text.
+    pub request_body_binary: bool,
+    pub response_body_binary: bool,
+}
+
+fn serialize_b64<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&penta_proxy::encode_body_b64(bytes))
 }
 
 #[derive(Debug, Serialize)]
@@ -1681,6 +1925,7 @@ async fn get_workspace_info(
 
     Ok(WorkspaceInfoPayload {
         workspace_dir: state.workspace_dir.display().to_string(),
+        workspace_name: state.workspace_name.clone(),
         allow_hosts: scope.allow_hosts().to_vec(),
         deny_hosts: scope.deny_hosts().to_vec(),
         allow_loopback_lab: scope.allow_loopback_lab(),
@@ -1689,6 +1934,84 @@ async fn get_workspace_info(
         intercept_enabled,
         vault_roles,
     })
+}
+
+#[tauri::command]
+fn get_workspace_catalog(state: tauri::State<'_, Arc<DesktopState>>) -> WorkspaceCatalog {
+    let mut catalog = desktop_config_path()
+        .as_deref()
+        .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
+    catalog.current.clone_from(&state.folder);
+    catalog
+}
+
+#[tauri::command]
+fn create_workspace(dir: PathBuf, name: String) -> Result<PathBuf, String> {
+    create_workspace_dir(&dir, &name)
+}
+
+#[tauri::command]
+fn open_workspace(app: AppHandle, dir: PathBuf) -> Result<(), String> {
+    let config_path = desktop_config_path().ok_or("Cannot locate the home directory.")?;
+    let mut catalog = WorkspaceCatalog::load(&config_path);
+    let workspace = DesktopWorkspace::open(&dir, &catalog)?;
+    catalog.select(&workspace, now_ms());
+    catalog.skip_chooser_once = true;
+    drop(workspace);
+    catalog.save(&config_path).map_err(|err| err.to_string())?;
+    app.restart()
+}
+
+/// Whether the operator has chosen a workspace in this session.
+#[tauri::command]
+fn is_workspace_chosen(state: tauri::State<'_, Arc<DesktopState>>) -> bool {
+    state
+        .workspace_chosen
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Native folder picker for the workspace chooser; `None` when cancelled.
+#[tauri::command]
+async fn pick_workspace_folder(app: AppHandle) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a Penta workspace folder")
+        .set_can_create_directories(true)
+        .pick_folder(move |folder| {
+            let _ = tx.send(folder.and_then(|f| f.into_path().ok()));
+        });
+    rx.await.ok().flatten()
+}
+
+/// Start working in `dir`: the open folder continues in place; any other folder opens after a
+/// restart.
+#[tauri::command]
+fn choose_workspace(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<DesktopState>>,
+    dir: PathBuf,
+) -> Result<(), String> {
+    if dir.canonicalize().ok().as_ref() == Some(&state.folder) {
+        state
+            .workspace_chosen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    open_workspace(app, dir)
+}
+
+#[tauri::command]
+fn forget_recent_workspace(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    dir: PathBuf,
+) -> Result<(), String> {
+    let config_path = desktop_config_path().ok_or("Cannot locate the home directory.")?;
+    let mut catalog = get_workspace_catalog(state);
+    let path = dir.canonicalize().unwrap_or(dir);
+    catalog.forget(&path);
+    catalog.save(&config_path).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -1706,6 +2029,16 @@ async fn update_scope_config(
             deny_hosts,
             allow_loopback_lab,
         );
+        if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
+            proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
+        }
+        let lab_host = state
+            .active_lab
+            .lock()
+            .await
+            .as_ref()
+            .map(|lab| lab.addr.to_string());
+        save_desktop_scope(&state.store, &scope_guard, lab_host.as_deref())?;
     }
     state.bus.publish(
         Actor::Operator,
@@ -1863,21 +2196,21 @@ fn load_finding_original_request(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     finding_id: &str,
-) -> (BTreeMap<String, String>, Vec<u8>) {
+) -> (HeaderList, Vec<u8>) {
     let Ok(findings) = store.list_findings() else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
     let Some(traffic_id) = findings
         .into_iter()
         .find(|f| f.id == finding_id)
         .and_then(|f| f.traffic_id)
     else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
     let Ok(Some(traffic)) = store.get_traffic_by_id(traffic_id) else {
-        return (BTreeMap::new(), Vec::new());
+        return (HeaderList::new(), Vec::new());
     };
-    let headers = serde_json::from_str::<BTreeMap<String, String>>(&traffic.request_headers_json)
+    let headers = HeaderList::from_json(&traffic.request_headers_json)
         .unwrap_or_default()
         .into_iter()
         .filter(|(k, _)| {
@@ -1966,7 +2299,7 @@ fn select_retest_vault_role(
 }
 
 fn inject_retest_vault_role_header(
-    headers: &mut BTreeMap<String, String>,
+    headers: &mut HeaderList,
     vault: &CredentialVault,
     scope: &ScopePolicy,
     url: &str,
@@ -1991,16 +2324,14 @@ fn inject_retest_vault_role_header(
             continue;
         }
         if let Ok((hdr_name, hdr_val)) = vault.header_for_role(role) {
-            let already_present = headers
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(&hdr_name));
+            let already_present = headers.contains(&hdr_name);
             if already_present && !force_override {
                 return None;
             }
             if force_override {
-                headers.retain(|k, _| !k.eq_ignore_ascii_case(&hdr_name));
+                headers.remove(&hdr_name);
             }
-            headers.insert(hdr_name, hdr_val);
+            headers.push(hdr_name, hdr_val);
             return Some(role);
         }
     }
@@ -2134,8 +2465,21 @@ async fn start_lab_session(
     let scope_host = lab.addr.to_string();
 
     {
+        // Scope stays locked across the swap, so two starts cannot leave both lab hosts in it.
         let mut scope_guard = state.scope.lock().await;
-        *scope_guard = scope_for_lab_session(&scope_guard, scope_host.clone());
+        let previous_lab = state.active_lab.lock().await.replace(lab);
+        let previous_lab_host = previous_lab.as_ref().map(|prev| prev.addr.to_string());
+        if let Some(prev) = previous_lab {
+            prev.shutdown();
+        }
+        *scope_guard = scope_for_lab_session(
+            &scope_guard,
+            scope_host.clone(),
+            previous_lab_host.as_deref(),
+        );
+        if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
+            proxy.update_scope(target_cmds::proxy_scope(&state.store, &scope_guard));
+        }
     }
 
     // Seed default lab credentials into AES-256-GCM vault
@@ -2169,12 +2513,6 @@ async fn start_lab_session(
         });
     }
 
-    let mut guard = state.active_lab.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.shutdown();
-    }
-    *guard = Some(lab);
-
     state.bus.publish_with_payload(
         Actor::System,
         EventKind::AssetDiscovered,
@@ -2189,39 +2527,91 @@ async fn start_lab_session(
     })
 }
 
+/// Start (or restart) the browser proxy on `listen_override` (loopback only) or the saved
+/// listener address. Operator scope: out-of-scope hosts pass through untouched, and the CA is
+/// stored outside the workspace so browsers keep trusting it.
+async fn launch_proxy(
+    state: &DesktopState,
+    listen_override: Option<&str>,
+) -> Result<ProxyLaunchResult, String> {
+    let listener = proxy_cmds::load_listener_settings(state)?;
+    let validated_addr = match listen_override {
+        Some(raw) => validate_loopback_listen_addr(raw)?,
+        None => listener.listen_addr()?,
+    };
+    let routing = proxy_cmds::listener_routing(&state.workspace_dir, &listener)?;
+    let scope = target_cmds::proxy_scope(&state.store, &*state.scope.lock().await);
+    let cfg = ProxyConfig {
+        listen_addr: validated_addr.to_string(),
+        ..ProxyConfig::default()
+    };
+    let mut guard = state.active_proxy.lock().await;
+    // Build the controls before stopping the running proxy, so a failure leaves it running.
+    let (pipeline, identity_error) =
+        proxy_pipeline::build_pipeline(&state.store, &state.session_jar)?;
+    // Free the port before binding when restarting on the same address.
+    if let Some(prev) = guard.take() {
+        prev.shutdown();
+    }
+    let running = start_proxy_with_options(
+        cfg,
+        scope,
+        state.store.clone(),
+        state.blobs.clone(),
+        state.bus.clone(),
+        "penta-desktop",
+        ProxyStartOptions::default()
+            .with_ca_dir(proxy_cmds::proxy_ca_dir(&state.workspace_dir))
+            .with_passthrough_out_of_scope(true)
+            .with_routing(routing)
+            .with_pipeline(pipeline),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    intercept_cmds::restore_intercept_rules(&state.workspace_dir, &running.intercept);
+
+    let res = ProxyLaunchResult {
+        listen_addr: running.addr.to_string(),
+        ca_pem: running.ca_pem.clone(),
+        warnings: identity_error.into_iter().collect(),
+    };
+    *guard = Some(running);
+    Ok(res)
+}
+
 #[tauri::command]
 async fn start_proxy_session(
     state: tauri::State<'_, Arc<DesktopState>>,
     listen_addr: Option<String>,
 ) -> Result<ProxyLaunchResult, String> {
-    let raw_addr = listen_addr.unwrap_or_else(|| "127.0.0.1:8788".to_string());
-    let validated_addr = validate_loopback_listen_addr(&raw_addr)?;
-    let policy = state.scope.lock().await.clone();
-    let cfg = ProxyConfig {
-        listen_addr: validated_addr.to_string(),
-        ..ProxyConfig::default()
-    };
-    let running = start_proxy(
-        cfg,
-        policy,
-        state.store.clone(),
-        state.blobs.clone(),
-        state.bus.clone(),
-        "penta-desktop",
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    launch_proxy(&state, listen_addr.as_deref()).await
+}
 
-    let res = ProxyLaunchResult {
-        listen_addr: running.addr.to_string(),
-        ca_pem: running.ca_pem.clone(),
-    };
-    let mut guard = state.active_proxy.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.shutdown();
+/// Address and CA key of the recording proxy, started if it is not running.
+pub(crate) async fn running_proxy(state: &DesktopState) -> Result<(String, String), String> {
+    let needs_proxy = state.active_proxy.lock().await.is_none();
+    if needs_proxy {
+        launch_proxy(state, None).await?;
     }
-    *guard = Some(running);
-    Ok(res)
+    let guard = state.active_proxy.lock().await;
+    let proxy = guard
+        .as_ref()
+        .ok_or_else(|| "proxy is not running".to_string())?;
+    Ok((
+        proxy_cmds::client_proxy_addr(proxy.addr),
+        proxy.ca_spki_sha256.clone(),
+    ))
+}
+
+/// Chromium flags that send all traffic (loopback included) through the proxy and trust its CA.
+pub(crate) fn proxy_browser_flags(proxy_addr: &str, ca_spki_sha256: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server=http://{proxy_addr}"),
+        // Chromium bypasses proxies for localhost unless told otherwise; local targets must be captured.
+        // PoC pages are the exception: they are served by Penta itself, not part of the target.
+        format!("--proxy-bypass-list=<-loopback>;{}", poc_cmds::POC_HOST),
+        format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
+    ]
 }
 
 #[tauri::command]
@@ -2256,6 +2646,8 @@ async fn list_pending_intercepts(
         .map_or_else(Vec::new, |p| p.intercept.list_pending()))
 }
 
+/// Resolve a held message. `false` when it is no longer held; an edit that aims the request at
+/// another target is refused with an error and the message stays held.
 #[tauri::command]
 async fn resolve_intercept(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -2266,63 +2658,11 @@ async fn resolve_intercept(
     let proxy = guard
         .as_ref()
         .ok_or_else(|| "proxy is not running".to_string())?;
-    Ok(proxy.intercept.resolve(id, resolution))
-}
-
-#[tauri::command]
-async fn upsert_rewrite_rule(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    rule: RewriteRule,
-) -> Result<(), String> {
-    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy
-            .rewrite
-            .upsert_rule(rule.clone())
-            .map_err(|e| e.to_string())?;
+    match proxy.intercept.resolve(id, resolution) {
+        Ok(()) => Ok(true),
+        Err(InterceptResolveError::NotPending(_)) => Ok(false),
+        Err(err) => Err(err.to_string()),
     }
-    let rule_json = serde_json::to_string(&rule).map_err(|e| e.to_string())?;
-    state
-        .store
-        .upsert_rewrite_rule(&PersistedRewriteRule {
-            id: rule.id,
-            name: rule.name,
-            enabled: rule.enabled,
-            priority: rule.priority,
-            rule_json,
-            updated_at_ms: now_ms(),
-        })
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_rewrite_rules(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<RewriteRule>, String> {
-    let rows = state
-        .store
-        .list_rewrite_rules()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Ok(rule) = serde_json::from_str::<RewriteRule>(&row.rule_json) {
-            out.push(rule);
-        }
-    }
-    Ok(out)
-}
-
-#[tauri::command]
-async fn delete_rewrite_rule(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-) -> Result<bool, String> {
-    if let Some(proxy) = state.active_proxy.lock().await.as_ref() {
-        proxy.rewrite.remove_rule(&id);
-    }
-    state
-        .store
-        .delete_rewrite_rule(&id)
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2501,6 +2841,47 @@ async fn run_lab_assessment(
     Ok(report)
 }
 
+/// The operator's chosen model first, then the saved fallback profiles.
+fn desktop_llm_pool(
+    state: &DesktopState,
+    provider: &str,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> LlmPool {
+    let kind = match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => LlmProviderKind::Anthropic,
+        "ollama" => LlmProviderKind::Ollama,
+        _ => LlmProviderKind::OpenAiCompatible,
+    };
+    let primary = LlmPoolEntry {
+        id: "primary-desktop".to_string(),
+        name: "Primary".to_string(),
+        provider: kind,
+        base_url,
+        model,
+        api_key: api_key.filter(|k| !k.trim().is_empty()),
+        enabled: true,
+        priority: 0,
+    };
+    LlmPool::new(
+        agent_settings::llm_pool_entries(state, primary),
+        state.llm_breakers.clone(),
+    )
+}
+
+fn desktop_autonomous_config(state: &DesktopState, session_id: String) -> AutonomousConfig {
+    let noise_raw = state
+        .store
+        .get_kv("noise_profile")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "balanced".to_string());
+    let mut cfg = AutonomousConfig::new(session_id).with_workspace_dir(&state.workspace_dir);
+    cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
+    cfg
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_autonomous_agent(
@@ -2520,38 +2901,8 @@ async fn run_autonomous_agent(
         .await
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
-    let kind = match provider.to_ascii_lowercase().as_str() {
-        "anthropic" => LlmProviderKind::Anthropic,
-        "ollama" => LlmProviderKind::Ollama,
-        _ => LlmProviderKind::OpenAiCompatible,
-    };
-    let mut pool_entries = vec![LlmPoolEntry {
-        id: "primary-desktop".to_string(),
-        name: "Primary".to_string(),
-        provider: kind,
-        base_url,
-        model,
-        api_key: api_key.filter(|k| !k.trim().is_empty()),
-        enabled: true,
-        priority: 0,
-    }];
-    if let Ok(Some(raw_pool)) = state.store.get_kv("llm_pool_profiles_json")
-        && let Ok(saved) = serde_json::from_str::<Vec<LlmPoolEntry>>(&raw_pool)
-    {
-        for mut entry in saved {
-            entry.priority = entry.priority.saturating_add(1);
-            pool_entries.push(entry);
-        }
-    }
-    let pool = LlmPool::new(pool_entries, state.llm_breakers.clone());
-    let noise_raw = state
-        .store
-        .get_kv("noise_profile")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "balanced".to_string());
-    let mut cfg = AutonomousConfig::new(format!("desktop-{}", now_ms()));
-    cfg.noise_profile = NoiseProfile::from_str_lossy(&noise_raw);
+    let pool = desktop_llm_pool(&state, &provider, base_url, model, api_key);
+    let cfg = desktop_autonomous_config(&state, format!("desktop-{}", now_ms()));
 
     let run_id = cfg.session_id.clone();
     emit_agent_stream(
@@ -2575,7 +2926,12 @@ async fn run_autonomous_agent(
     let stream_run_id = run_id.clone();
     let stream_provider = provider.clone();
     let stream_forwarder = tauri::async_runtime::spawn(async move {
-        while let Ok(ev) = bus_rx.recv().await {
+        loop {
+            let ev = match bus_rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let matches_session = ev
                 .payload
                 .get("session_id")
@@ -2704,85 +3060,12 @@ async fn run_autonomous_agent(
 }
 
 #[tauri::command]
-async fn replay_http_request(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    method: String,
-    url: String,
-    headers: BTreeMap<String, String>,
-    body_utf8: String,
-) -> Result<ReplayResponse, String> {
-    let policy = state.scope.lock().await.clone();
-    let pacer = state.pacer.lock().await.clone();
-    let host_opt: Option<String> = url
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
-        .filter(|h| !h.is_empty());
-    if let Some(ref host) = host_opt {
-        pacer.acquire(host).await;
-    }
-
-    // Apply any enabled persisted Luau request tamper hooks before replay
-    let mut final_method = method;
-    let mut final_headers = headers;
-    let mut final_body = body_utf8;
-    if let Ok(hooks) = state.store.list_luau_hooks() {
-        for hook in hooks
-            .into_iter()
-            .filter(|h| h.enabled && h.phase == "request")
-        {
-            let payload = json!({
-                "method": final_method,
-                "url": url,
-                "headers": final_headers,
-                "body": final_body,
-            });
-            if let Ok(mutated) = run_luau_http_hook(&hook.script, "on_request", &payload) {
-                if let Some(m) = mutated["method"].as_str() {
-                    final_method = m.to_string();
-                }
-                if let Some(b) = mutated["body"].as_str() {
-                    final_body = b.to_string();
-                }
-                if let Some(hobj) = mutated["headers"].as_object() {
-                    let mut next_h = BTreeMap::new();
-                    for (k, v) in hobj {
-                        if let Some(vs) = v.as_str() {
-                            next_h.insert(k.clone(), vs.to_string());
-                        }
-                    }
-                    final_headers = next_h;
-                }
-            }
-        }
-    }
-
-    let req = ReplayRequest {
-        method: final_method,
-        url,
-        headers: final_headers,
-        body: final_body.into_bytes(),
-    };
-    let resp = replay_request(
-        &req,
-        &policy,
-        &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(ref host) = host_opt {
-        pacer.record_status(host, resp.status_code);
-    }
-    Ok(resp)
-}
-
-#[tauri::command]
 async fn diff_auth_roles_request(
     state: tauri::State<'_, Arc<DesktopState>>,
     method: String,
     url: String,
+    headers: HeaderList,
+    body: String,
     baseline_role: String,
     test_role: String,
 ) -> Result<RoleDiffResult, String> {
@@ -2797,8 +3080,8 @@ async fn diff_auth_roles_request(
     let req = ReplayRequest {
         method,
         url,
-        headers: BTreeMap::new(),
-        body: Vec::new(),
+        headers,
+        body: body.into_bytes(),
     };
     diff_role_replay(
         &req,
@@ -2808,13 +3091,35 @@ async fn diff_auth_roles_request(
         test_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         &policy,
         &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
+        ReplayOptions {
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+            tool_source: ToolSource::Repeater,
+            ..ReplayOptions::default()
+        },
     )
     .await
     .map_err(|e| e.to_string())
 }
 
+/// How a new Terminal session's shell starts; ignored when the session already runs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PtySpawnOptions {
+    /// The Shell setting (empty: the login shell).
+    shell: String,
+    native_prompt: bool,
+    native_completion: bool,
+    prompt_blank_line: bool,
+    prompt_collapse: bool,
+    /// The folder the shell starts in, as typed (`~` is home); the workspace folder when it is
+    /// empty or names no existing directory.
+    cwd: Option<String>,
+}
+
+/// Spawn (or reattach to) a Terminal session. A Shell setting that names no runnable shell is an
+/// error the pane shows. `cwd` picks the start folder; the other options become the shell's
+/// `PENTA_*` flags. Like the shell, they apply to new sessions only.
 #[tauri::command]
 async fn pty_ensure(
     app: AppHandle,
@@ -2822,6 +3127,7 @@ async fn pty_ensure(
     session_id: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    options: Option<PtySpawnOptions>,
 ) -> Result<PtyEnsurePayload, String> {
     let sid = session_id.unwrap_or_else(|| "shell-1".to_string());
     {
@@ -2836,6 +3142,7 @@ async fn pty_ensure(
                 session_id: sid,
                 replay_utf8,
                 existed: true,
+                completion_token: existing.completion_token.clone(),
             });
         }
         validate_pty_session_capacity(sessions.len())?;
@@ -2847,19 +3154,50 @@ async fn pty_ensure(
         .await
         .as_ref()
         .map(|p| format!("http://{}", p.addr));
-    let mut cfg = PtyConfig::for_workspace(state.workspace_dir.clone(), proxy_url);
+    let options = options.unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let working_dir = options
+        .cwd
+        .as_deref()
+        .and_then(|requested| penta_policy::resolve_start_folder(requested, home.as_deref()))
+        .unwrap_or_else(|| state.folder.clone());
+    let mut cfg = PtyConfig::for_workspace(working_dir, proxy_url);
     if let Some(c) = cols {
         cfg.cols = c;
     }
     if let Some(r) = rows {
         cfg.rows = r;
     }
-    let (session, mut rx) =
-        PtySession::spawn(&cfg, state.bus.clone()).map_err(|e| e.to_string())?;
+    let shell_line = options.shell;
+    // The first bare shell name asks the login shell for its PATH, which may take a moment.
+    cfg.shell = tokio::task::spawn_blocking(move || penta_pty::resolve_shell_setting(&shell_line))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    cfg.integration_dir = shell_integration_dir();
+    cfg.native_prompt = options.native_prompt;
+    cfg.native_completion = options.native_completion;
+    cfg.prompt_blank_line = options.prompt_blank_line;
+    cfg.prompt_collapse = options.prompt_collapse;
+    // Completion payloads must echo this per-session secret (only the shell's environment has
+    // it), so a program printing a look-alike payload cannot drive the completion popover.
+    let completion_token = Some(penta_policy::generate_run_nonce());
+    cfg.completion_token.clone_from(&completion_token);
+    // A start folder can exist yet refuse entry (`drwx------` of another user); then the shell
+    // starts in the workspace folder, as for any other folder it cannot use.
+    let spawned = match PtySession::spawn(&cfg, state.bus.clone()) {
+        Err(_) if cfg.working_dir != state.folder => {
+            cfg.working_dir.clone_from(&state.folder);
+            PtySession::spawn(&cfg, state.bus.clone())
+        }
+        spawned => spawned,
+    };
+    let (session, mut rx) = spawned.map_err(|e| e.to_string())?;
     let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
     let entry = PtyEntry {
         session,
         scrollback: Arc::clone(&scrollback),
+        completion_token: completion_token.clone(),
     };
     {
         let mut sessions = state.pty_sessions.lock().await;
@@ -2873,6 +3211,7 @@ async fn pty_ensure(
                 session_id: sid,
                 replay_utf8,
                 existed: true,
+                completion_token: existing.completion_token.clone(),
             });
         }
         validate_pty_session_capacity(sessions.len())?;
@@ -2881,6 +3220,7 @@ async fn pty_ensure(
 
     let emit_sid = sid.clone();
     tokio::spawn(async move {
+        let mut decoder = penta_pty::Utf8Stream::default();
         while let Some(chunk) = rx.recv().await {
             {
                 let mut buf = scrollback.lock().await;
@@ -2890,7 +3230,10 @@ async fn pty_ensure(
                     buf.drain(..excess);
                 }
             }
-            let text = String::from_utf8_lossy(&chunk).into_owned();
+            let text = decoder.decode(&chunk);
+            if text.is_empty() {
+                continue;
+            }
             let _ = app.emit(
                 "pty://output",
                 PtyOutputEvent {
@@ -2905,7 +3248,25 @@ async fn pty_ensure(
         session_id: sid,
         replay_utf8: String::new(),
         existed: false,
+        completion_token,
     })
+}
+
+/// Install the shell integration scripts under `~/.penta/shell-integration` (Penta's own folder,
+/// next to `desktop.json`), once per run. Without it the shell still starts, just without
+/// integration.
+fn shell_integration_dir() -> Option<PathBuf> {
+    static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        let root = desktop_config_path()?.parent()?.to_path_buf();
+        if let Err(err) = std::fs::create_dir_all(&root) {
+            eprintln!("could not create {}: {err}", root.display());
+            return None;
+        }
+        penta_pty::install_shell_integration(&root)
+            .map_err(|err| eprintln!("{err}"))
+            .ok()
+    });
+    DIR.clone()
 }
 
 #[tauri::command]
@@ -2916,7 +3277,7 @@ async fn pty_spawn(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<PtyEnsurePayload, String> {
-    pty_ensure(app, state, session_id, cols, rows).await
+    pty_ensure(app, state, session_id, cols, rows, None).await
 }
 
 #[tauri::command]
@@ -2988,62 +3349,50 @@ async fn pty_resize(
     Ok(())
 }
 
+/// Whether the pane's shell has its terminal back (no job runs in it). The pane asks while a
+/// program's surface is live, to clean up after a program that died without closing it.
+#[tauri::command]
+async fn pty_shell_in_foreground(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<Option<bool>, String> {
+    let guard = state.pty_sessions.lock().await;
+    Ok(guard
+        .get(&session_id)
+        .and_then(|pty| pty.session.shell_in_foreground()))
+}
+
+/// Zooms the main webview to `factor` for the UI font size setting. App command rather than the
+/// `core:webview` zoom grant, so the frontend can only set a clamped zoom on its own webview.
+#[tauri::command]
+fn set_ui_zoom(webview: tauri::Webview, factor: f64) -> Result<(), String> {
+    if !factor.is_finite() {
+        return Err("zoom must be a finite number".to_string());
+    }
+    webview
+        .set_zoom(factor.clamp(0.5, 2.0))
+        .map_err(|e| e.to_string())
+}
+
+/// The command name of the job holding the pane's terminal (`vim`, `cargo`), or `None` while the
+/// shell itself does (or the session is unknown, or the OS cannot say).
+#[tauri::command]
+async fn pty_foreground_process(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    let guard = state.pty_sessions.lock().await;
+    Ok(guard
+        .get(&session_id)
+        .and_then(|pty| pty.session.foreground_process()))
+}
+
 #[tauri::command]
 fn evaluate_terminal_command(
     state: tauri::State<'_, Arc<DesktopState>>,
     command: String,
 ) -> PolicyDecision {
-    let risk = score_command_risk(&command);
-    let base = evaluate_shell_command(&command);
-    let final_decision = if matches!(base, PolicyDecision::Deny { .. }) {
-        base
-    } else {
-        let persisted = state.store.list_approval_rules().unwrap_or_default();
-        let rules: Vec<ApprovalRule> = persisted
-            .into_iter()
-            .map(|r| ApprovalRule {
-                id: r.id,
-                name: r.name,
-                enabled: r.enabled,
-                match_kind: match r.match_kind.as_str() {
-                    "regex" => ApprovalMatchKind::Regex,
-                    "argv_prefix" => ApprovalMatchKind::ArgvPrefix,
-                    _ => ApprovalMatchKind::String,
-                },
-                pattern: r.pattern,
-                action: match r.action.as_str() {
-                    "allow" => ApprovalRuleAction::Allow,
-                    "deny" => ApprovalRuleAction::Deny,
-                    _ => ApprovalRuleAction::Ask,
-                },
-            })
-            .collect();
-        if let Some(m) = evaluate_approval_rules(&command, &rules) {
-            match m.action {
-                ApprovalRuleAction::Deny => PolicyDecision::Deny { reason: m.reason },
-                ApprovalRuleAction::Ask => PolicyDecision::RequireApproval { reason: m.reason },
-                ApprovalRuleAction::Allow => PolicyDecision::Allow,
-            }
-        } else {
-            base
-        }
-    };
-
-    let dec_label = match &final_decision {
-        PolicyDecision::Allow => "allow",
-        PolicyDecision::RequireApproval { .. } => "ask",
-        PolicyDecision::Deny { .. } => "deny",
-    };
-    let _ = state.store.record_command_audit(&CommandAuditRecord {
-        id: 0,
-        timestamp_ms: now_ms(),
-        command,
-        risk_score: risk.score,
-        risk_reasons: risk.reasons,
-        decision: dec_label.to_string(),
-        actor: "operator".to_string(),
-    });
-    final_decision
+    approval_gate::gate_command(&state.store, &command, "operator")
 }
 
 #[tauri::command]
@@ -3078,42 +3427,53 @@ fn list_traffic(
         .map_err(|e| e.to_string())?;
     Ok(records
         .into_iter()
-        .map(|record| {
-            let req_enc =
-                serde_json::from_str::<BTreeMap<String, String>>(&record.request_headers_json)
-                    .ok()
-                    .and_then(|m| {
-                        m.into_iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                            .map(|(_, v)| v)
-                    });
-            let resp_enc =
-                serde_json::from_str::<BTreeMap<String, String>>(&record.response_headers_json)
-                    .ok()
-                    .and_then(|m| {
-                        m.into_iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                            .map(|(_, v)| v)
-                    });
-            let request_body = record
-                .request_blob_hash
-                .as_deref()
-                .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| decode_body_for_text(req_enc.as_deref(), &b))
-                .unwrap_or_default();
-            let response_body = record
-                .response_blob_hash
-                .as_deref()
-                .and_then(|h| state.blobs.get(h).ok())
-                .map(|b| decode_body_for_text(resp_enc.as_deref(), &b))
-                .unwrap_or_default();
-            TrafficDetailPayload {
-                record,
-                request_body,
-                response_body,
-            }
-        })
+        .map(|record| traffic_detail(&state, record))
         .collect())
+}
+
+/// Fetch one captured exchange with decoded bodies, for send-to actions on rows outside the loaded page.
+#[tauri::command]
+fn get_traffic(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    id: i64,
+) -> Result<Option<TrafficDetailPayload>, String> {
+    let record = state
+        .store
+        .get_traffic_by_id(id)
+        .map_err(|e| e.to_string())?;
+    Ok(record.map(|record| traffic_detail(&state, record)))
+}
+
+fn traffic_detail(state: &DesktopState, record: TrafficRecord) -> TrafficDetailPayload {
+    traffic_detail_from(&state.blobs, record)
+}
+
+/// A stored exchange with its bodies loaded from `blobs` and decoded to text.
+fn traffic_detail_from(blobs: &BlobStore, record: TrafficRecord) -> TrafficDetailPayload {
+    let body = |hash: Option<&str>, headers_json: &str| {
+        let raw = hash.and_then(|h| blobs.get(h).ok()).unwrap_or_default();
+        let headers = HeaderList::from_json(headers_json).unwrap_or_default();
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw);
+        let binary = text.is_empty() && !raw.is_empty();
+        (text, raw, binary)
+    };
+    let (request_body, request_body_raw, request_body_binary) = body(
+        record.request_blob_hash.as_deref(),
+        &record.request_headers_json,
+    );
+    let (response_body, response_body_raw, response_body_binary) = body(
+        record.response_blob_hash.as_deref(),
+        &record.response_headers_json,
+    );
+    TrafficDetailPayload {
+        record,
+        request_body,
+        response_body,
+        request_body_raw,
+        response_body_raw,
+        request_body_binary,
+        response_body_binary,
+    }
 }
 
 #[tauri::command]
@@ -3284,23 +3644,15 @@ fn upsert_approval_rule(
     pattern: String,
     action: String,
 ) -> Result<ApprovalRuleRecord, String> {
-    if action == "allow" && match_kind == "argv_prefix" {
-        validate_always_allow_prefix(&pattern).map_err(|e| e.to_string())?;
-    }
-    let rec = ApprovalRuleRecord {
+    approval_gate::save_rule(
+        &state.store,
         id,
         name,
         enabled,
-        match_kind,
+        &match_kind,
         pattern,
-        action,
-        created_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_approval_rule(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
+        &action,
+    )
 }
 
 #[tauri::command]
@@ -3359,6 +3711,37 @@ fn list_coverage_entries(
         .map_err(|e| e.to_string())
 }
 
+/// The coverage row the operator submitted, refused when the surface is empty or the outcome is
+/// not one of the five ledger outcomes (ARTEX `coverage_ledger` CHECK); a typo would otherwise be
+/// stored and counted as `needs_followup` by the compliance matrix.
+fn coverage_entry_from_input(
+    id: String,
+    surface: String,
+    risk_area: String,
+    outcome: &str,
+    evidence: String,
+    reason: String,
+) -> Result<CoverageEntryRecord, String> {
+    let Some(outcome) = CoverageOutcome::parse(outcome) else {
+        return Err(format!(
+            "unknown coverage outcome '{outcome}': expected one of {}",
+            CANONICAL_COVERAGE_OUTCOMES.join(", ")
+        ));
+    };
+    if surface.trim().is_empty() {
+        return Err("coverage surface must not be empty".to_owned());
+    }
+    Ok(CoverageEntryRecord {
+        id,
+        surface,
+        risk_area,
+        outcome: outcome.as_str().to_owned(),
+        evidence,
+        reason,
+        updated_at_ms: now_ms(),
+    })
+}
+
 #[tauri::command]
 fn upsert_coverage_entry(
     state: tauri::State<'_, Arc<DesktopState>>,
@@ -3369,15 +3752,7 @@ fn upsert_coverage_entry(
     evidence: String,
     reason: String,
 ) -> Result<CoverageEntryRecord, String> {
-    let rec = CoverageEntryRecord {
-        id,
-        surface,
-        risk_area,
-        outcome,
-        evidence,
-        reason,
-        updated_at_ms: now_ms(),
-    };
+    let rec = coverage_entry_from_input(id, surface, risk_area, &outcome, evidence, reason)?;
     state
         .store
         .upsert_coverage_entry(&rec)
@@ -3514,16 +3889,25 @@ fn save_playbook_skill_cmd(
     save_playbook_skill(&state.workspace_dir, &id, &markdown)
 }
 
+/// A `/btw` question with the earlier answered exchanges it follows up on.
+#[derive(Debug, Deserialize)]
+struct SideQuestionAsk {
+    question: String,
+    #[serde(default)]
+    history: Vec<SideQuestionExchange>,
+}
+
 #[tauri::command]
 async fn ask_side_question_cmd(
     app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
-    question: String,
+    ask: SideQuestionAsk,
     provider: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<SideQuestionResponse, String> {
+    let SideQuestionAsk { question, history } = ask;
     let run_id = format!("side-question-{}", now_ms());
     let provider_label = provider.clone();
     let scope = state.scope.lock().await.clone();
@@ -3558,7 +3942,8 @@ async fn ask_side_question_cmd(
             provider: provider_label.clone(),
         },
     );
-    let response = answer_side_question(&question, &state.store, &scope, profile, api_key).await;
+    let response =
+        answer_side_question(&question, &history, &state.store, &scope, profile, api_key).await;
     emit_agent_stream(
         &app,
         &AgentStreamPayload {
@@ -3583,33 +3968,6 @@ async fn ask_side_question_cmd(
         emit_agent_stream(&app, &payload);
     }
     Ok(response)
-}
-
-#[tauri::command]
-fn list_llm_pool_profiles(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<LlmPoolEntry>, String> {
-    let raw = state
-        .store
-        .get_kv("llm_pool_profiles_json")
-        .map_err(|e| e.to_string())?;
-    match raw {
-        Some(json_str) => serde_json::from_str(&json_str).map_err(|e| e.to_string()),
-        None => Ok(Vec::new()),
-    }
-}
-
-#[tauri::command]
-fn save_llm_pool_profiles(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    profiles: Vec<LlmPoolEntry>,
-) -> Result<Vec<LlmPoolEntry>, String> {
-    let json_str = serde_json::to_string(&profiles).map_err(|e| e.to_string())?;
-    state
-        .store
-        .set_kv("llm_pool_profiles_json", &json_str, now_ms())
-        .map_err(|e| e.to_string())?;
-    Ok(profiles)
 }
 
 #[tauri::command]
@@ -3865,6 +4223,7 @@ fn upsert_luau_hook_versioned(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
+    proxy_pipeline::validate_luau_hook(&phase, &script)?;
     let existing_version = store
         .list_luau_hooks()
         .map_err(|e| e.to_string())?
@@ -3886,7 +4245,7 @@ fn upsert_luau_hook_versioned(
 }
 
 #[tauri::command]
-fn upsert_luau_hook_cmd(
+async fn upsert_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
     name: String,
@@ -3894,15 +4253,22 @@ fn upsert_luau_hook_cmd(
     enabled: bool,
     script: String,
 ) -> Result<LuauHookRecord, String> {
-    upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)
+    let rec = upsert_luau_hook_versioned(&state.store, id, name, phase, enabled, script)?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(rec)
 }
 
 #[tauri::command]
-fn delete_luau_hook_cmd(
+async fn delete_luau_hook_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state.store.delete_luau_hook(&id).map_err(|e| e.to_string())
+    let removed = state
+        .store
+        .delete_luau_hook(&id)
+        .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -3927,7 +4293,7 @@ fn list_asset_intercept_rules_cmd(
 }
 
 #[tauri::command]
-fn upsert_asset_intercept_rule_cmd(
+async fn upsert_asset_intercept_rule_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
     name: String,
@@ -3949,18 +4315,21 @@ fn upsert_asset_intercept_rule_cmd(
         .store
         .upsert_asset_intercept_rule(&rec)
         .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
     Ok(rec)
 }
 
 #[tauri::command]
-fn delete_asset_intercept_rule_cmd(
+async fn delete_asset_intercept_rule_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state
+    let removed = state
         .store
         .delete_asset_intercept_rule(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -4327,11 +4696,6 @@ fn delete_workspace_file_cmd(
 }
 
 #[tauri::command]
-fn run_decoder_pipeline_cmd(input: String, steps: Vec<DecoderStep>) -> DecoderPipelineResult {
-    run_decoder_pipeline(&input, &steps)
-}
-
-#[tauri::command]
 fn inspect_jwt_cmd(token: String) -> Result<JwtInspectionResult, String> {
     inspect_jwt(&token)
 }
@@ -4342,21 +4706,147 @@ fn list_intruder_presets_cmd() -> BTreeMap<String, Vec<String>> {
 }
 
 #[tauri::command]
-async fn run_intruder_cmd(
+fn preview_intruder_attack_cmd(attack: IntruderAttack) -> IntruderPreview {
+    preview_intruder_attack(&attack)
+}
+
+/// Start an attack in the background; rows stream as `penta://intruder` events.
+#[tauri::command]
+async fn start_intruder_attack(
+    app: AppHandle,
     state: tauri::State<'_, Arc<DesktopState>>,
-    config: IntruderConfig,
-) -> Result<IntruderRunResult, String> {
-    let policy = state.scope.lock().await.clone();
-    let pacer = state.pacer.lock().await.clone();
-    Ok(run_intruder_batch(
-        &config,
-        &policy,
-        &pacer,
-        &state.store,
-        Some(&state.blobs),
-        Some(&state.bus),
-    )
-    .await)
+    attack: IntruderAttack,
+) -> Result<u64, String> {
+    let state = state.inner().clone();
+    let attack_id = state
+        .next_attack_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let control = Arc::new(AttackControl::default());
+    let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let mut attacks = state
+            .intruder_attacks
+            .lock()
+            .map_err(|_| "intruder registry poisoned".to_string())?;
+        while attacks.len() >= MAX_RETAINED_ATTACKS {
+            let Some(oldest) = attacks
+                .iter()
+                .find(|(_, entry)| entry.result.is_some())
+                .map(|(id, _)| *id)
+            else {
+                return Err(format!(
+                    "{MAX_RETAINED_ATTACKS} attacks are still running; stop one first"
+                ));
+            };
+            attacks.remove(&oldest);
+        }
+        attacks.insert(
+            attack_id,
+            IntruderAttackEntry {
+                control: Arc::clone(&control),
+                rows: Arc::clone(&rows),
+                result: None,
+            },
+        );
+    }
+    tauri::async_runtime::spawn(async move {
+        let policy = state.scope.lock().await.clone();
+        let pacer = state.pacer.lock().await.clone();
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &state.store,
+            blobs: Some(&state.blobs),
+            bus: Some(&state.bus),
+        };
+        let result = run_intruder_attack(&attack, ctx, &control, |row| {
+            if let Ok(mut live) = rows.lock() {
+                live.push(row.clone());
+            }
+            let _ = app.emit(
+                "penta://intruder",
+                IntruderAttackEvent::Row {
+                    attack_id,
+                    row: row.clone(),
+                },
+            );
+        })
+        .await;
+        let finished = IntruderAttackEvent::Finished {
+            attack_id,
+            total_sent: result.total_sent,
+            stopped: result.stopped,
+        };
+        if let Ok(mut attacks) = state.intruder_attacks.lock()
+            && let Some(entry) = attacks.get_mut(&attack_id)
+        {
+            entry.result = Some(result);
+        }
+        let _ = app.emit("penta://intruder", finished);
+    });
+    Ok(attack_id)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntruderControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[tauri::command]
+fn control_intruder_attack(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    attack_id: u64,
+    action: IntruderControlAction,
+) -> Result<IntruderAttackStatus, String> {
+    let attacks = state
+        .intruder_attacks
+        .lock()
+        .map_err(|_| "intruder registry poisoned".to_string())?;
+    let entry = attacks
+        .get(&attack_id)
+        .ok_or_else(|| format!("no attack {attack_id}"))?;
+    match action {
+        IntruderControlAction::Pause => entry.control.pause(),
+        IntruderControlAction::Resume => entry.control.resume(),
+        IntruderControlAction::Stop => entry.control.stop(),
+    }
+    Ok(attack_status(entry))
+}
+
+#[tauri::command]
+fn get_intruder_attack(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    attack_id: u64,
+) -> Result<Option<IntruderAttackSnapshot>, String> {
+    let attacks = state
+        .intruder_attacks
+        .lock()
+        .map_err(|_| "intruder registry poisoned".to_string())?;
+    Ok(attacks.get(&attack_id).map(|entry| {
+        let (mut rows, total_sent) = match &entry.result {
+            Some(result) => (result.rows.clone(), result.total_sent),
+            None => {
+                let rows = entry
+                    .rows
+                    .lock()
+                    .map(|rows| rows.clone())
+                    .unwrap_or_default();
+                let sent = rows.iter().filter(|r| r.status_code.is_some()).count();
+                (rows, sent)
+            }
+        };
+        rows.sort_by_key(|row| row.index);
+        IntruderAttackSnapshot {
+            attack_id,
+            status: attack_status(entry),
+            rows,
+            total_sent,
+        }
+    }))
 }
 
 #[tauri::command]
@@ -4538,145 +5028,15 @@ fn list_recent_events_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Vec<Wor
 }
 
 #[tauri::command]
-fn search_traffic_httpql_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    query: String,
-    limit: usize,
-) -> Result<Vec<i64>, String> {
-    let recs = state
-        .store
-        .list_traffic(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
-        .map_err(|e| e.to_string())?;
-    let anns = state
-        .store
-        .list_traffic_annotations()
-        .map_err(|e| e.to_string())?;
-    filter_traffic_httpql(&recs, &anns, &query).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_traffic_annotations_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<TrafficAnnotationRecord>, String> {
-    let map = state
-        .store
-        .list_traffic_annotations()
-        .map_err(|e| e.to_string())?;
-    Ok(map.into_values().collect())
-}
-
-#[tauri::command]
-fn upsert_traffic_annotation_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    traffic_id: i64,
-    color: String,
-    bookmarked: bool,
-    tags: Vec<String>,
-    note: String,
-) -> Result<TrafficAnnotationRecord, String> {
-    let rec = TrafficAnnotationRecord {
-        traffic_id,
-        color,
-        bookmarked,
-        tags,
-        note,
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_traffic_annotation(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
-#[tauri::command]
 fn analyze_token_entropy_cmd(samples: Vec<String>) -> EntropyReport {
     analyze_token_samples(&samples)
-}
-
-#[derive(Debug, Serialize)]
-pub struct OastStatusPayload {
-    pub running: bool,
-    pub listen_addr: Option<String>,
-    pub sample_url: Option<String>,
-    pub hits_total: u64,
-}
-
-#[tauri::command]
-async fn get_oast_status_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<OastStatusPayload, String> {
-    let guard = state.active_oast.lock().await;
-    if let Some(c) = guard.as_ref() {
-        Ok(OastStatusPayload {
-            running: true,
-            listen_addr: Some(c.listen_addr.to_string()),
-            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
-            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
-        })
-    } else {
-        Ok(OastStatusPayload {
-            running: false,
-            listen_addr: None,
-            sample_url: None,
-            hits_total: 0,
-        })
-    }
-}
-
-#[tauri::command]
-async fn start_oast_catcher_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    bind_addr: Option<String>,
-) -> Result<OastStatusPayload, String> {
-    let mut guard = state.active_oast.lock().await;
-    if let Some(c) = guard.as_ref() {
-        return Ok(OastStatusPayload {
-            running: true,
-            listen_addr: Some(c.listen_addr.to_string()),
-            sample_url: Some(c.callback_url(&format!("probe-{}", now_ms() % 10000))),
-            hits_total: c.hits_total.load(std::sync::atomic::Ordering::Relaxed),
-        });
-    }
-    let addr = bind_addr.unwrap_or_else(|| "127.0.0.1:8799".to_string());
-    let catcher =
-        start_loopback_oast_catcher(&addr, state.store.clone(), state.bus.clone()).await?;
-    let payload = OastStatusPayload {
-        running: true,
-        listen_addr: Some(catcher.listen_addr.to_string()),
-        sample_url: Some(catcher.callback_url(&format!("probe-{}", now_ms() % 10000))),
-        hits_total: 0,
-    };
-    *guard = Some(catcher);
-    Ok(payload)
-}
-
-#[tauri::command]
-async fn stop_oast_catcher_cmd(state: tauri::State<'_, Arc<DesktopState>>) -> Result<bool, String> {
-    let mut guard = state.active_oast.lock().await;
-    if let Some(mut c) = guard.take() {
-        c.shutdown();
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-#[tauri::command]
-fn list_oast_callbacks_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    limit: usize,
-) -> Result<Vec<OastCallbackRecord>, String> {
-    state
-        .store
-        .list_oast_callbacks(clamp_ipc_limit(limit, MAX_IPC_LIST_LIMIT))
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn generate_request_snippet_cmd(
     method: String,
     url: String,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body_utf8: String,
     lang: SnippetLang,
     redact_auth: bool,
@@ -4742,7 +5102,7 @@ fn delete_audit_template_cmd(
 fn test_audit_template_cmd(
     yaml_text: String,
     status_code: u16,
-    resp_headers: BTreeMap<String, String>,
+    resp_headers: HeaderList,
     resp_body: String,
 ) -> Result<TemplateEvalResult, String> {
     let parsed = parse_yaml_template(&yaml_text)?;
@@ -4783,6 +5143,7 @@ fn upsert_session_cookie_cmd(
         .store
         .upsert_session_cookie(&rec)
         .map_err(|e| e.to_string())?;
+    state.session_jar.upsert(rec.clone());
     Ok(rec)
 }
 
@@ -4791,10 +5152,12 @@ fn delete_session_cookie_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     id: String,
 ) -> Result<bool, String> {
-    state
+    let removed = state
         .store
         .delete_session_cookie(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.session_jar.remove(&id);
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -4940,12 +5303,34 @@ async fn dry_run_custom_tool_cmd(
     Ok(dry_run_custom_tool(&kind, &template, &params, &scope))
 }
 
+/// What running a saved custom tool needs: Allow runs at once, RequireApproval needs the
+/// operator's confirmation (`approved` on Execute), Deny never runs.
+#[tauri::command]
+async fn check_custom_tool_cmd(
+    state: tauri::State<'_, Arc<DesktopState>>,
+    tool_name: String,
+    arguments: Option<Value>,
+) -> Result<PolicyDecision, String> {
+    let scope = state.scope.lock().await.clone();
+    let args = arguments.unwrap_or_else(|| json!({}));
+    validate_custom_tool_execution(
+        &state.workspace_dir,
+        &state.store,
+        &scope,
+        &tool_name,
+        &args,
+        None,
+    )
+    .map(|validated| validated.decision)
+}
+
 #[tauri::command]
 async fn execute_custom_tool_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     tool_name: String,
     arguments: Option<Value>,
     workspace_path: Option<String>,
+    approved: Option<bool>,
 ) -> Result<CustomToolExecutionResult, String> {
     let scope = state.scope.lock().await.clone();
     let pacer = state.pacer.lock().await.clone();
@@ -4965,7 +5350,14 @@ async fn execute_custom_tool_cmd(
         proxy_url: proxy_url.as_deref(),
     };
     let args = arguments.unwrap_or_else(|| json!({}));
-    execute_custom_tool_in_workspace(&ctx, &tool_name, &args, workspace_path.as_deref()).await
+    execute_custom_tool_in_workspace(
+        &ctx,
+        &tool_name,
+        &args,
+        workspace_path.as_deref(),
+        approved.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -4988,74 +5380,23 @@ fn restore_workspace_archive_cmd(
 }
 
 #[tauri::command]
-fn list_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-) -> Result<Vec<ProxyPoolRecord>, String> {
-    state.store.list_proxy_pool().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn upsert_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-    label: String,
-    address: String,
-    active: bool,
-) -> Result<ProxyPoolRecord, String> {
-    let (scheme, masked) = validate_upstream_proxy_url(&address)?;
-    let rec = ProxyPoolRecord {
-        id,
-        label,
-        scheme,
-        address: masked,
-        enabled: true,
-        active,
-        last_check_ok: false,
-        egress_ip: String::new(),
-        updated_at_ms: now_ms(),
-    };
-    state
-        .store
-        .upsert_proxy_pool_entry(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
-#[tauri::command]
-fn delete_proxy_pool_cmd(
-    state: tauri::State<'_, Arc<DesktopState>>,
-    id: String,
-) -> Result<bool, String> {
-    state
-        .store
-        .delete_proxy_pool_entry(&id)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn get_assessment_identity_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
 ) -> Result<AssessmentIdentity, String> {
-    match state
-        .store
-        .get_kv("assessment_identity_json")
-        .map_err(|e| e.to_string())?
-    {
-        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
-        None => Ok(AssessmentIdentity::default()),
-    }
+    proxy_pipeline::load_assessment_identity(&state.store)
 }
 
 #[tauri::command]
-fn save_assessment_identity_cmd(
+async fn save_assessment_identity_cmd(
     state: tauri::State<'_, Arc<DesktopState>>,
     identity: AssessmentIdentity,
 ) -> Result<AssessmentIdentity, String> {
     let raw = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
     state
         .store
-        .set_kv("assessment_identity_json", &raw, now_ms())
+        .set_kv(proxy_pipeline::ASSESSMENT_IDENTITY_KV, &raw, now_ms())
         .map_err(|e| e.to_string())?;
+    proxy_pipeline::refresh_proxy_pipeline(&state).await?;
     Ok(identity)
 }
 
@@ -5210,29 +5551,80 @@ async fn run_regression_benchmark_cmd() -> penta_workflow::BenchmarkReport {
     penta_workflow::run_regression_benchmark().await
 }
 
-fn default_workspace_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let p = PathBuf::from(home).join(".penta").join("workspace");
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
-        }
+/// The home folder, whose data lives in `~/.penta/workspace`; a temp folder without a home.
+fn default_folder() -> PathBuf {
+    if let Some(home) = desktop_config_path()
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        return home.to_path_buf();
     }
     let fallback = std::env::temp_dir().join("penta-desktop-workspace");
     let _ = std::fs::create_dir_all(&fallback);
     fallback
 }
 
+/// The global hotkey (Settings → Keyboard): brings Penta to the front, or hides it when it is
+/// already in front, as Tern's `global_hotkey`. The webview registers the shortcut; this runs on
+/// every press so a hidden or throttled webview still answers it.
+fn toggle_main_window(app: &AppHandle, event: &tauri_plugin_global_shortcut::ShortcutEvent) {
+    use tauri::Manager;
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let frontmost = window.is_visible().unwrap_or(false)
+        && window.is_focused().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false);
+    if frontmost {
+        #[cfg(target_os = "macos")]
+        let _ = app.hide();
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.hide();
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 /// Launch the Tauri v2 desktop application with live EventBus forwarding.
 pub fn run() {
-    let workspace_dir = default_workspace_dir();
-    let Ok(blobs) = BlobStore::open(workspace_dir.join("blobs")) else {
-        eprintln!("failed to initialize Penta blob store");
-        return;
+    let config_path = desktop_config_path();
+    let mut catalog = config_path
+        .as_deref()
+        .map_or_else(WorkspaceCatalog::default, WorkspaceCatalog::load);
+    let workspace = match catalog.startup(default_folder) {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            eprintln!("failed to initialize Penta workspace: {err}");
+            return;
+        }
     };
-    let Ok(store) = WorkspaceStore::open(workspace_dir.join("workspace.db")) else {
-        eprintln!("failed to initialize Penta workspace store");
-        return;
-    };
+    let workspace_chosen = catalog.take_skip_chooser();
+    if (workspace_chosen || catalog.current != workspace.folder)
+        && let Some(path) = config_path
+    {
+        if catalog.current != workspace.folder {
+            catalog.select(&workspace, now_ms());
+        }
+        if let Err(err) = catalog.save(&path) {
+            eprintln!("could not save Penta desktop config: {err}");
+        }
+    }
+    let DesktopWorkspace {
+        folder,
+        path: workspace_dir,
+        name: workspace_name,
+        store,
+        blobs,
+    } = workspace;
 
     let bus = EventBus::new();
     let llm_breakers = BreakerRegistry::new();
@@ -5243,9 +5635,12 @@ pub fn run() {
         .flatten()
         .map(|s| NoiseProfile::from_str_lossy(&s))
         .unwrap_or(NoiseProfile::Balanced);
-    let init_scope = load_startup_scope_policy(&workspace_dir);
+    let init_scope = load_desktop_scope(&workspace_dir, &store);
+    let session_jar = proxy_pipeline::load_session_jar(&store);
     let state = Arc::new(DesktopState {
+        folder,
         workspace_dir,
+        workspace_name,
         store,
         blobs,
         bus: bus.clone(),
@@ -5257,19 +5652,42 @@ pub fn run() {
         active_proxy: Mutex::new(None),
         active_socks5: Mutex::new(None),
         active_oast: Mutex::new(None),
+        active_oast_dns: Mutex::new(None),
         llm_breakers,
         pacer: Mutex::new(EgressPacer::from_profile(init_noise)),
+        session_jar,
         pty_sessions: Mutex::new(BTreeMap::new()),
+        intruder_attacks: std::sync::Mutex::new(BTreeMap::new()),
+        next_attack_id: std::sync::atomic::AtomicU64::new(0),
+        workspace_chosen: std::sync::atomic::AtomicBool::new(workspace_chosen),
     });
+    proxy_cmds::apply_upstream_tls_setting(&state);
 
+    let live_state = Arc::clone(&state);
     let _ = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| toggle_main_window(app, &event))
+                .build(),
+        )
         .manage(state)
+        .manage(acp_cmds::AcpBridge::default())
         .setup(move |app| {
+            authz_cmds::spawn_live_checker(app.handle().clone(), live_state);
             let handle = app.handle().clone();
             let mut rx = bus.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = handle.emit("penta://event", &ev);
+                // A burst (every proxied exchange now starts and finishes) can outrun the
+                // channel; skipping what was missed beats ending the UI's live updates.
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = handle.emit("penta://event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
             Ok(())
@@ -5277,6 +5695,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_starter_labs,
             get_workspace_info,
+            get_workspace_catalog,
+            is_workspace_chosen,
+            font_cmds::list_terminal_fonts,
+            font_cmds::terminal_font_face,
+            pick_workspace_folder,
+            choose_workspace,
+            create_workspace,
+            open_workspace,
+            forget_recent_workspace,
             update_scope_config,
             load_notes,
             save_notes,
@@ -5286,16 +5713,50 @@ pub fn run() {
             run_tier0_probe,
             start_lab_session,
             start_proxy_session,
+            testing_browser::open_testing_browser,
+            testing_browser::list_testing_browsers,
+            testing_browser::save_testing_browser_prefs,
+            agent_settings::get_agent_settings,
+            agent_settings::save_agent_settings,
+            agent_settings::get_default_llm_config,
+            acp_cmds::acp_start,
+            acp_cmds::acp_prompt,
+            acp_cmds::acp_cancel,
+            acp_cmds::acp_respond_permission,
+            acp_cmds::acp_set_model,
+            acp_cmds::acp_stop,
+            acp_cmds::acp_probe_agent,
+            proxy_cmds::get_proxy_ca,
+            proxy_cmds::export_proxy_ca,
+            proxy_cmds::regenerate_proxy_ca,
+            proxy_cmds::reveal_proxy_ca,
+            proxy_cmds::get_proxy_listener_settings,
+            proxy_cmds::save_proxy_listener_settings,
             stop_proxy_session,
             set_intercept_enabled,
             list_pending_intercepts,
             resolve_intercept,
-            upsert_rewrite_rule,
-            list_rewrite_rules,
-            delete_rewrite_rule,
+            intercept_cmds::get_intercept_state,
+            intercept_cmds::set_intercept_phase_enabled,
+            intercept_cmds::set_intercept_rules,
+            intercept_cmds::add_intercept_quick_exclusion,
+            intercept_cmds::resolve_all_intercepts,
+            intercept_cmds::clear_intercept_history,
+            intercept_cmds::set_intercept_in_scope_only,
+            rewrite_cmds::upsert_rewrite_rule,
+            rewrite_cmds::list_rewrite_rules,
+            rewrite_cmds::rewrite_rule_problems,
+            rewrite_cmds::validate_rewrite_rule_draft,
+            rewrite_cmds::get_rewrite_variables,
+            rewrite_cmds::set_rewrite_variables,
+            rewrite_cmds::delete_rewrite_rule,
             run_lab_assessment,
             run_autonomous_agent,
-            replay_http_request,
+            repeater_cmds::repeater_send,
+            repeater_cmds::repeater_cancel,
+            repeater_cmds::repeater_race,
+            repeater_cmds::load_repeater_tabs,
+            repeater_cmds::save_repeater_tabs,
             diff_auth_roles_request,
             pty_ensure,
             pty_spawn,
@@ -5304,11 +5765,58 @@ pub fn run() {
             pty_write,
             pty_paste_for_review,
             pty_resize,
+            pty_shell_in_foreground,
+            pty_foreground_process,
+            set_ui_zoom,
             evaluate_terminal_command,
             load_dual_graphs,
             list_traffic,
+            get_traffic,
+            history_cmds::query_traffic_cmd,
+            collaborator_cmds::collaborator_status,
+            collaborator_cmds::collaborator_start,
+            collaborator_cmds::collaborator_stop,
+            collaborator_cmds::collaborator_dns_start,
+            collaborator_cmds::collaborator_dns_stop,
+            collaborator_cmds::collaborator_set_public_base,
+            collaborator_cmds::collaborator_generate,
+            collaborator_cmds::collaborator_poll,
+            collaborator_cmds::collaborator_clear_view,
+            collaborator_cmds::collaborator_forget_identifiers,
+            issues_cmds::list_issues,
+            issues_cmds::set_issues_triage_state,
+            issues_cmds::delete_issues,
+            issues_cmds::save_issue_report,
+            issues_cmds::list_session_rules,
+            issues_cmds::save_session_rules,
+            organizer_cmds::organizer_list_collections,
+            organizer_cmds::organizer_create_collection,
+            organizer_cmds::organizer_rename_collection,
+            organizer_cmds::organizer_delete_collection,
+            organizer_cmds::organizer_clear_collection,
+            organizer_cmds::organizer_stash,
+            organizer_cmds::organizer_list_items,
+            organizer_cmds::organizer_get_item,
+            organizer_cmds::organizer_update_item,
+            organizer_cmds::organizer_move_items,
+            organizer_cmds::organizer_delete_items,
             search_traffic_fts,
             list_ws_frames,
+            ws_cmds::list_ws_connections,
+            ws_cmds::list_ws_connection_frames,
+            ws_cmds::get_ws_frame_detail,
+            ws_cmds::get_ws_intercept_state,
+            ws_cmds::set_ws_intercept,
+            ws_cmds::forward_ws_frame,
+            ws_cmds::drop_ws_frame,
+            ws_cmds::forward_all_ws_frames,
+            ws_cmds::get_ws_rewrite_rules,
+            ws_cmds::set_ws_rewrite_rules,
+            ws_cmds::ws_repeater_template,
+            ws_cmds::open_ws_repeater_session,
+            ws_cmds::send_ws_repeater_frame,
+            ws_cmds::close_ws_repeater_session,
+            ws_cmds::list_ws_repeater_sessions,
             export_traffic_har_json,
             export_findings_report,
             verify_workspace_integrity,
@@ -5329,8 +5837,6 @@ pub fn run() {
             list_playbook_skills_cmd,
             save_playbook_skill_cmd,
             ask_side_question_cmd,
-            list_llm_pool_profiles,
-            save_llm_pool_profiles,
             list_llm_breaker_status,
             reset_llm_breaker,
             enrich_asset_host_cmd,
@@ -5367,16 +5873,73 @@ pub fn run() {
             promote_passive_alert_cmd,
             search_assets_dsl_cmd,
             get_site_map_cmd,
+            target_cmds::list_site_map_rows,
+            target_cmds::get_scope_rules,
+            target_cmds::set_scope_rules,
+            target_cmds::get_scope_capture_status,
+            target_cmds::set_record_out_of_scope,
             import_api_schema_cmd,
             ingest_scan_output_cmd,
             list_workspace_files_cmd,
             read_workspace_file_cmd,
             write_workspace_file_cmd,
             delete_workspace_file_cmd,
-            run_decoder_pipeline_cmd,
+            analysis_cmds::run_decoder_pipeline_cmd,
+            analysis_cmds::smart_decode_cmd,
+            analysis_cmds::compute_word_diff_cmd,
+            analysis_cmds::compute_byte_diff_cmd,
+            analysis_cmds::start_sequencer_capture_cmd,
+            analysis_cmds::stop_sequencer_capture_cmd,
             inspect_jwt_cmd,
             list_intruder_presets_cmd,
-            run_intruder_cmd,
+            preview_intruder_attack_cmd,
+            start_intruder_attack,
+            control_intruder_attack,
+            get_intruder_attack,
+            scan_cmds::start_scan_task,
+            scan_cmds::list_scan_tasks,
+            scan_cmds::get_scan_task,
+            scan_cmds::control_scan_task,
+            scan_cmds::rename_scan_task,
+            scan_cmds::delete_scan_task,
+            scan_cmds::rerun_scan_task,
+            rest_api::get_rest_api_status,
+            rest_api::set_rest_api_enabled,
+            rest_api::regenerate_rest_api_key,
+            rest_api::resume_rest_api,
+            agent_cmds::list_agent_tasks,
+            agent_cmds::create_agent_task,
+            agent_cmds::get_agent_task,
+            agent_cmds::send_agent_prompt,
+            agent_cmds::resolve_agent_tool_call,
+            agent_cmds::cancel_agent_task,
+            agent_cmds::remove_agent_queued_prompt,
+            agent_cmds::set_agent_approval_mode,
+            agent_cmds::add_agent_document,
+            agent_cmds::remove_agent_document,
+            agent_cmds::delete_agent_task,
+            authz_cmds::get_authz_settings,
+            authz_cmds::save_authz_settings,
+            authz_cmds::start_authz_run,
+            authz_cmds::stop_authz_run,
+            authz_cmds::list_authz_runs,
+            authz_cmds::list_authz_results,
+            authz_cmds::clear_authz_results,
+            extensibility_cmds::list_scripts,
+            extensibility_cmds::save_script,
+            extensibility_cmds::delete_script,
+            extensibility_cmds::run_script,
+            extensibility_cmds::start_custom_check_run,
+            extensibility_cmds::list_custom_check_runs,
+            extensibility_cmds::stop_custom_check_run,
+            extensibility_cmds::list_custom_check_results,
+            extensibility_cmds::clear_custom_check_results,
+            extensibility_cmds::list_check_hosts,
+            extensibility_cmds::get_sample_active_check,
+            extensibility_cmds::test_active_check,
+            jwt_cmds::jwt_forge,
+            jwt_cmds::jwt_attack,
+            poc_cmds::open_poc_in_testing_browser,
             compute_text_diff_cmd,
             call_remote_mcp_tool_cmd,
             get_workspace_analytics_cmd,
@@ -5386,14 +5949,8 @@ pub fn run() {
             list_rsi_lessons_cmd,
             upsert_rsi_lesson_cmd,
             list_recent_events_cmd,
-            search_traffic_httpql_cmd,
-            list_traffic_annotations_cmd,
-            upsert_traffic_annotation_cmd,
+            history_cmds::patch_traffic_annotations_cmd,
             analyze_token_entropy_cmd,
-            get_oast_status_cmd,
-            start_oast_catcher_cmd,
-            stop_oast_catcher_cmd,
-            list_oast_callbacks_cmd,
             generate_request_snippet_cmd,
             get_sample_audit_template_cmd,
             list_audit_templates_cmd,
@@ -5412,11 +5969,9 @@ pub fn run() {
             delete_custom_tool_cmd,
             dry_run_custom_tool_cmd,
             execute_custom_tool_cmd,
+            check_custom_tool_cmd,
             export_workspace_archive_cmd,
             restore_workspace_archive_cmd,
-            list_proxy_pool_cmd,
-            upsert_proxy_pool_cmd,
-            delete_proxy_pool_cmd,
             get_assessment_identity_cmd,
             save_assessment_identity_cmd,
             purge_traffic_cmd,
@@ -5446,10 +6001,11 @@ mod tests {
         TrafficRecord, UpsertCustomToolInput, UpsertHypothesisInput, WorkspaceStore,
         build_fallback_registry, build_retest_evidence_blob, build_workspace_analytics,
         cap_output_utf8, chunk_agent_stream_tokens, clamp_ipc_limit, classify_retest_status,
-        delete_workspace_user_file, dispatch_alerts_for_findings, execute_custom_tool_in_workspace,
-        export_workspace_archive, filter_alert_channels_for_scope, honeytoken_record_to_row,
-        honeytoken_row_to_record, inject_retest_vault_role_header, list_domain_suites_cmd,
-        list_workspace_files_in_dir, load_finding_original_request, load_startup_scope_policy,
+        coverage_entry_from_input, delete_workspace_user_file, dispatch_alerts_for_findings,
+        execute_custom_tool_in_workspace, export_workspace_archive,
+        filter_alert_channels_for_scope, honeytoken_record_to_row, honeytoken_row_to_record,
+        inject_retest_vault_role_header, list_domain_suites_cmd, list_workspace_files_in_dir,
+        load_finding_original_request, load_startup_scope_policy,
         prepare_remote_mcp_server_for_scope, promote_passive_alert_in_store,
         rebuild_scope_preserving_safety, redact_export_payload, reset_and_persist_llm_breaker,
         resolve_registry_path, restore_workspace_archive_safe, retry_alert_delivery,
@@ -5459,7 +6015,7 @@ mod tests {
         validate_outbound_endpoint_against_scope, validate_pty_session_capacity,
         validate_pty_write_size, validate_workspace_file_size, validate_workspace_user_rel_path,
     };
-    use std::collections::BTreeMap;
+    use penta_core::HeaderList;
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -5635,6 +6191,7 @@ mod tests {
                 })
                 .to_string(),
                 response_headers_json: "{}".to_string(),
+                ..TrafficRecord::default()
             })
             .expect("insert traffic");
         store
@@ -5654,15 +6211,12 @@ mod tests {
 
         let (headers, body) = load_finding_original_request(&store, &blobs, "F-RETEST-1");
         assert_eq!(
-            headers.get("Authorization").map(String::as_str),
+            headers.get("Authorization"),
             Some("Bearer demo-token-alice")
         );
-        assert_eq!(
-            headers.get("Content-Type").map(String::as_str),
-            Some("application/json")
-        );
-        assert!(!headers.contains_key("Host"));
-        assert!(!headers.contains_key("Content-Length"));
+        assert_eq!(headers.get("Content-Type"), Some("application/json"));
+        assert!(!headers.contains("Host"));
+        assert!(!headers.contains("Content-Length"));
         assert_eq!(body, req_body);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5993,6 +6547,8 @@ mod tests {
                 endpoint_url: "https://hooks.slack.com/services/T/B/X".to_string(),
                 min_severity: "high".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
             AlertChannelConfig {
                 id: "denied".to_string(),
@@ -6001,6 +6557,8 @@ mod tests {
                 endpoint_url: "https://ops.internal.corp/hook".to_string(),
                 min_severity: "low".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
         ];
         let filtered = filter_alert_channels_for_scope(&channels, &scope);
@@ -6118,12 +6676,71 @@ mod tests {
         assert!(updated.allow_loopback_lab());
         assert!(updated.passive_only_lock());
 
-        // start_lab_session preserves deny_hosts and passive_only_lock fail-closed
-        let lab_scope = scope_for_lab_session(&locked, "127.0.0.1:41234".to_string());
-        assert_eq!(lab_scope.allow_hosts(), &["127.0.0.1:41234"]);
+        // start_lab_session adds the lab host and keeps the operator's hosts, deny_hosts,
+        // passive_only_lock and loopback guard
+        let lab_scope = scope_for_lab_session(&locked, "127.0.0.1:41234".to_string(), None);
+        let mut expected_allow = locked.allow_hosts().to_vec();
+        expected_allow.push("127.0.0.1:41234".to_string());
+        assert_eq!(lab_scope.allow_hosts(), expected_allow.as_slice());
         assert_eq!(lab_scope.deny_hosts(), &["safety-plc.ot.local"]);
-        assert!(lab_scope.allow_loopback_lab());
+        assert!(!locked.allow_loopback_lab());
+        assert!(!lab_scope.allow_loopback_lab());
         assert!(lab_scope.passive_only_lock());
+
+        // With nothing else in scope the lab is dialable, as a lab-only session always was.
+        let lab_only =
+            scope_for_lab_session(&ScopePolicy::default(), "127.0.0.1:41234".to_string(), None);
+        assert_eq!(lab_only.allow_hosts(), &["127.0.0.1:41234"]);
+        assert!(lab_only.allow_loopback_lab());
+
+        // A restarted lab replaces the old lab host instead of piling up beside it.
+        let restarted = scope_for_lab_session(
+            &lab_scope,
+            "127.0.0.1:41235".to_string(),
+            Some("127.0.0.1:41234"),
+        );
+        expected_allow.pop();
+        expected_allow.push("127.0.0.1:41235".to_string());
+        assert_eq!(restarted.allow_hosts(), expected_allow.as_slice());
+
+        // The operator's target stays in scope beside the lab, and their rules still apply.
+        let rule = |kind, host: &str, path: &str| {
+            penta_policy::ScopeRule::try_from(penta_policy::ScopeRuleSpec {
+                kind,
+                enabled: true,
+                protocol: penta_policy::ScopeProtocol::Any,
+                host: host.to_string(),
+                host_regex: false,
+                port: None,
+                path: path.to_string(),
+            })
+            .expect("valid rule")
+        };
+        let operator = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], Vec::new(), true)
+            .with_rules(vec![
+                rule(penta_policy::ScopeRuleKind::Include, "other.test", ""),
+                rule(penta_policy::ScopeRuleKind::Exclude, "127.0.0.1", "/logout"),
+            ]);
+        // An include rule alone is operator scope too: the loopback guard stays off.
+        let rules_only = ScopePolicy::default().with_rules(vec![rule(
+            penta_policy::ScopeRuleKind::Include,
+            "other.test",
+            "",
+        )]);
+        assert!(
+            !scope_for_lab_session(&rules_only, "127.0.0.1:41234".to_string(), None)
+                .allow_loopback_lab()
+        );
+        assert!(!operator.url_in_scope("http://127.0.0.1:41234/shop"));
+        let lab_scope = scope_for_lab_session(&operator, "127.0.0.1:41234".to_string(), None);
+        assert!(lab_scope.url_in_scope("http://127.0.0.1:41234/shop"));
+        assert!(lab_scope.url_in_scope("http://127.0.0.1:3000/rest/products/search?q=a"));
+        assert!(!lab_scope.url_in_scope("http://127.0.0.1:41234/logout"));
+        assert_eq!(
+            lab_scope.url_in_scope("https://other.test/"),
+            operator.url_in_scope("https://other.test/")
+        );
+        assert!(!lab_scope.url_in_scope("https://unlisted.test/"));
 
         let _ = std::fs::remove_dir_all(&empty_ws);
     }
@@ -6351,8 +6968,7 @@ mod tests {
     fn retest_evidence_blob_and_vault_role_header_injection() {
         let blob_dir = unique_test_dir("retest-blob");
         let blobs = BlobStore::open(&blob_dir).expect("open blob store");
-        let mut resp_headers = BTreeMap::new();
-        resp_headers.insert("content-type".to_string(), "application/json".to_string());
+        let resp_headers = HeaderList::from_iter([("content-type", "application/json")]);
         let resp = ReplayResponse {
             traffic_id: 42,
             status_code: 200,
@@ -6362,13 +6978,18 @@ mod tests {
             body_utf8: "{\"invoice\":102,\"token\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"
                 .to_string(),
             duration_ms: 17,
+            http_version: penta_proxy::HttpVersion::Http11,
         };
         let evidence_bytes = build_retest_evidence_blob(&resp);
         let hash = blobs.put(&evidence_bytes).expect("store evidence blob");
         let stored_text =
             String::from_utf8(blobs.get(&hash).expect("read evidence blob")).expect("utf8");
         assert!(stored_text.contains("\"status_code\": 200"));
-        assert!(stored_text.contains("\"content-type\": \"application/json\""));
+        let evidence: serde_json::Value = serde_json::from_str(&stored_text).expect("json");
+        assert_eq!(
+            evidence["headers"],
+            serde_json::json!([["content-type", "application/json"]])
+        );
         assert!(!stored_text.contains("ghp_1234567890abcdef1234567890abcdef1234"));
 
         let mut vault = CredentialVault::generate_ephemeral();
@@ -6404,7 +7025,7 @@ mod tests {
         };
 
         // Injects matching role header for in-scope matching target
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         let injected = inject_retest_vault_role_header(
             &mut headers,
             &vault,
@@ -6414,7 +7035,7 @@ mod tests {
             None,
         );
         assert!(injected.is_some());
-        assert!(headers.contains_key("Authorization"));
+        assert!(headers.contains("Authorization"));
 
         // Explicit role override replaces existing Authorization header
         let overridden = inject_retest_vault_role_header(
@@ -6426,13 +7047,10 @@ mod tests {
             Some("user_b"),
         );
         assert_eq!(overridden, Some(AuthRole::UserB));
-        assert_eq!(
-            headers.get("Authorization").map(String::as_str),
-            Some("Bearer bob-secret")
-        );
+        assert_eq!(headers.get("Authorization"), Some("Bearer bob-secret"));
 
         // Out-of-scope target receives NO vault credential injection
-        let mut oos_headers = BTreeMap::new();
+        let mut oos_headers = HeaderList::new();
         assert_eq!(
             inject_retest_vault_role_header(
                 &mut oos_headers,
@@ -6452,7 +7070,7 @@ mod tests {
             vec![],
             true,
         );
-        let mut mismatch_headers = BTreeMap::new();
+        let mut mismatch_headers = HeaderList::new();
         assert_eq!(
             inject_retest_vault_role_header(
                 &mut mismatch_headers,
@@ -6534,6 +7152,19 @@ mod tests {
     }
 
     #[test]
+    fn a_running_labs_host_is_not_saved_with_the_scope() {
+        let store = WorkspaceStore::open_in_memory().expect("in-memory store");
+        let scope = ScopePolicy::new(
+            vec!["target.example".to_string(), "127.0.0.1:4010".to_string()],
+            vec![],
+            true,
+        );
+        super::save_desktop_scope(&store, &scope, Some("127.0.0.1:4010")).expect("save scope");
+        let reloaded = super::load_desktop_scope(std::path::Path::new("/nonexistent"), &store);
+        assert_eq!(reloaded.allow_hosts(), ["target.example".to_string()]);
+    }
+
+    #[test]
     fn workspace_analytics_reports_findings_by_severity_breakdown() {
         let store = WorkspaceStore::open_in_memory().expect("in-memory store");
         let sample = [
@@ -6588,24 +7219,55 @@ mod tests {
         let src = unique_test_dir("archive-src");
         let dst = unique_test_dir("archive-dst");
         let archive_path = src.join("workspace-backup.tar.gz");
+        let layout = penta_core::init_workspace(&src, "Restored project", &[]).expect("workspace");
+        let store = WorkspaceStore::open(&layout.db_file).expect("open source store");
+        store
+            .set_kv("workspace_test", "source value", 1)
+            .expect("seed source store");
+        drop(store);
 
         std::fs::write(src.join("notes.md"), "# Restored notes").expect("write notes");
-        std::fs::write(src.join("penta.yaml"), "apiVersion: penta/v1\nname: demo\n")
-            .expect("write yaml");
+        let occupied = src.join("occupied");
+        std::fs::create_dir(&occupied).expect("create occupied directory");
+        std::fs::write(occupied.join("notes.md"), "Keep these notes")
+            .expect("write occupied notes");
 
         let exported =
             export_workspace_archive(&src, &archive_path, 1_700_000_000_000).expect("export");
-        assert_eq!(exported.file_count, 2);
+        assert_eq!(exported.file_count, 3);
 
         let restored = restore_workspace_archive_safe(
             &archive_path.display().to_string(),
             &dst.display().to_string(),
         )
         .expect("restore archive");
-        assert_eq!(restored.file_count, 2);
+        assert_eq!(restored.file_count, 3);
         assert_eq!(
             std::fs::read_to_string(dst.join("notes.md")).expect("read restored notes"),
             "# Restored notes"
+        );
+        let reopened = super::DesktopWorkspace::open(&dst, &super::WorkspaceCatalog::default())
+            .expect("open restored workspace");
+        assert_eq!(reopened.name, "Restored project");
+        assert_eq!(
+            reopened
+                .store
+                .get_kv("workspace_test")
+                .expect("read restored database")
+                .as_deref(),
+            Some("source value")
+        );
+        drop(reopened);
+        assert!(
+            restore_workspace_archive_safe(
+                &archive_path.display().to_string(),
+                &occupied.display().to_string(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("notes.md")).expect("read occupied notes"),
+            "Keep these notes"
         );
 
         // Reject empty, whitespace, NUL, parent traversal
@@ -6686,6 +7348,8 @@ mod tests {
                 endpoint_url: format!("http://{addr}/hook"),
                 min_severity: "medium".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
             AlertChannelConfig {
                 id: "ch-denied".to_string(),
@@ -6694,6 +7358,8 @@ mod tests {
                 endpoint_url: "https://ops.internal.corp/hook".to_string(),
                 min_severity: "low".to_string(),
                 enabled: true,
+                vulnclass_include: Vec::new(),
+                vulnclass_exclude: Vec::new(),
             },
         ];
         store
@@ -7058,6 +7724,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
+    /// What the Custom Tools Execute button runs: a saved HTTP tool by id, against a real
+    /// local server, with the approval rules matching the tool name or its rendered URL.
+    #[tokio::test]
+    async fn execute_saved_http_custom_tool_by_id_against_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream = listener.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+                    line.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let dir = unique_test_dir("custom-tool-http");
+        let store = WorkspaceStore::open_in_memory().expect("open store");
+        let blobs = BlobStore::open(dir.join("blobs")).expect("open blobs");
+        let bus = EventBus::new();
+        let scope = ScopePolicy::new(vec![upstream.to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+        store
+            .upsert_custom_tool(&CustomToolRecord {
+                id: "ct-1700000000000".to_string(),
+                name: "Check Invoice API".to_string(),
+                description: "http template".to_string(),
+                kind: "http".to_string(),
+                schema_json: "{}".to_string(),
+                template_json: serde_json::json!({
+                    "method": "GET",
+                    "target": format!("http://{upstream}/api/invoices/{{{{id}}}}"),
+                    "body": ""
+                })
+                .to_string(),
+                enabled: true,
+                updated_at_ms: 1,
+            })
+            .expect("save http tool");
+        let ctx = CustomToolExecContext {
+            workspace_dir: &dir,
+            store: &store,
+            blobs: &blobs,
+            bus: &bus,
+            scope: &scope,
+            pacer: &pacer,
+            proxy_url: None,
+        };
+        let args = serde_json::json!({ "id": "101" });
+        let result = execute_custom_tool_in_workspace(&ctx, "ct-1700000000000", &args, None, false)
+            .await
+            .expect("run saved http tool");
+        assert!(result.stdout.starts_with("HTTP 200"), "{}", result.stdout);
+        assert!(
+            result.stdout.contains("GET /api/invoices/101 HTTP/1.1"),
+            "{}",
+            result.stdout
+        );
+
+        store
+            .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+                id: "invoices".to_string(),
+                name: "invoices".to_string(),
+                enabled: true,
+                match_kind: "regex".to_string(),
+                pattern: r"/api/invoices/\d+".to_string(),
+                action: "ask".to_string(),
+                created_at_ms: 1,
+            })
+            .expect("save rule");
+        let asked = execute_custom_tool_in_workspace(&ctx, "ct-1700000000000", &args, None, false)
+            .await
+            .expect_err("ask rule holds the run");
+        assert!(asked.contains("needs your approval"), "{asked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn execute_custom_tool_runs_sandboxed_command_and_caps_output() {
         let dir = unique_test_dir("custom-tool-exec");
@@ -7105,6 +7858,7 @@ mod tests {
             "echo_check",
             &serde_json::json!({ "msg": "ok" }),
             None,
+            false,
         )
         .await
         .expect("execute safe custom command tool");
@@ -7112,6 +7866,47 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert!(result.stdout.contains("penta-ok"));
         assert!(!result.truncated);
+
+        // Saved approval rules gate the run: Ask needs the operator's approval, Deny never runs.
+        let save_rule = |action: &str| {
+            store
+                .upsert_approval_rule(&penta_core::ApprovalRuleRecord {
+                    id: "echo-rule".to_string(),
+                    name: "echo rule".to_string(),
+                    enabled: true,
+                    match_kind: "argv_prefix".to_string(),
+                    pattern: "echo".to_string(),
+                    action: action.to_string(),
+                    created_at_ms: 1,
+                })
+                .expect("save approval rule");
+        };
+        let msg_args = serde_json::json!({ "msg": "ok" });
+        let run = |approved: bool| {
+            execute_custom_tool_in_workspace(&ctx, "echo_check", &msg_args, None, approved)
+        };
+        save_rule("ask");
+        let asked = run(false).await.expect_err("ask rule holds the run");
+        assert!(asked.contains("needs your approval"), "{asked}");
+        assert!(
+            run(true)
+                .await
+                .expect("approved run")
+                .stdout
+                .contains("penta-ok")
+        );
+        save_rule("deny");
+        let denied = run(true)
+            .await
+            .expect_err("deny rule blocks even approved runs");
+        assert!(denied.contains("deny"), "{denied}");
+        let audits = store.list_command_audits(10).expect("command audits");
+        let decisions: Vec<&str> = audits
+            .iter()
+            .filter(|a| a.actor == "custom_tool")
+            .map(|a| a.decision.as_str())
+            .collect();
+        assert_eq!(decisions, ["deny", "allow", "ask", "allow"]);
 
         // Output capping strictly bounds to <= 256 KiB on UTF-8 char boundary
         let oversized = "🦀".repeat(70_000);
@@ -7279,5 +8074,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_entry_rejects_typo_outcomes_and_empty_surfaces() {
+        let entry = |surface: &str, outcome: &str| {
+            coverage_entry_from_input(
+                "c1".into(),
+                surface.into(),
+                "IDOR".into(),
+                outcome,
+                String::new(),
+                String::new(),
+            )
+        };
+        let err = entry("/api/users", "no-issue").expect_err("typo outcome");
+        assert!(err.contains("no_issue_found"), "{err}");
+        assert!(entry("  ", "ruled_out").is_err());
+        let ok = entry("/api/users", " Ruled_Out ").expect("canonical outcome");
+        assert_eq!(ok.outcome, "ruled_out");
     }
 }

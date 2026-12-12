@@ -1,5 +1,31 @@
-import { useEffect, useRef, useState } from "react";
-import { invokeNative, listTraffic } from "../lib/ipc";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { offerAgentAttachment } from "../lib/agentTasks";
+import { askInApp } from "../lib/ask";
+import {
+  type BenchRequestDraft,
+  benchDraftFrom,
+  getSampleActiveCheck,
+  isActiveTemplate,
+} from "../lib/extensions";
+import { findTraffic, invokeNative, isTauriRuntime, listTraffic } from "../lib/ipc";
+import {
+  groupIssues,
+  type IssueRecord,
+  issueLocation,
+  issueProofTrafficIds,
+  issuesFromFindings,
+  parseIssueSummary,
+  type ReportExchange,
+  type ReportFormat,
+  type ReportIssue,
+  renderReport,
+  reportFileName,
+  TRIAGE_STATES,
+  triageLabel,
+} from "../lib/issues";
+import { trafficMessage } from "../lib/messageActions";
+import { notify } from "../lib/notify";
+import { buildTrafficUrl, type HeaderLine, parseHttpUrl } from "../lib/rawHttp";
 import type {
   AuditTemplateItem,
   CoverageEntryItem,
@@ -7,32 +33,44 @@ import type {
   FindingEvidenceItem,
   FindingItem,
   FindingRetestItem,
-  FindingTriageItem,
   PassiveAlertItem,
   TemplateEvalItem,
   TrafficEntry,
 } from "../lib/types";
 import { useDirectionalSlide, useFlipIndicator } from "../lib/useFlipSlide";
 import { CodeViewer } from "./CodeViewer";
-import {
-  AddIcon,
-  ArrowRightUpIcon,
-  CopyIcon,
-  DownloadMinimalisticIcon,
-  RefreshIcon,
-} from "./PentaIcons";
+import { ActiveCheckBench } from "./checks/ActiveCheckBench";
+import { IssueEvidence } from "./findings/IssueEvidence";
+import { IssueGroupRows } from "./findings/IssueGroupRows";
+import { useMessageActions } from "./MessageContextMenu";
+import { AddIcon, CopyIcon, DownloadMinimalisticIcon, RefreshIcon } from "./PentaIcons";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
-import { SlidingSeg } from "./SlidingSeg";
+import {
+  Button,
+  Checkbox,
+  Pressable,
+  SegmentedControl,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  TextArea,
+  TextInput,
+} from "./ui";
 
 interface Props {
   findings: FindingItem[];
   onSendToTerminal: (cmd: string) => void;
-  onOpenInRepeater: (method: string, url: string) => void;
   onStartLab: () => void;
   onRefreshFindings?: () => void;
   trafficHistory?: TrafficEntry[];
   initialView?: FindingsView;
+  /** Opens the agent pane after a finding is attached to its composer. */
+  onOpenAgent?: () => void;
 }
 
 export interface FormattedTrafficTemplateTest {
@@ -40,33 +78,16 @@ export interface FormattedTrafficTemplateTest {
   method: string;
   url: string;
   statusCode: number;
-  headers: Record<string, string>;
+  headers: HeaderLine[];
   bodyPreview: string;
   requestSummary: string;
 }
 
 const MAX_TEMPLATE_BODY_PREVIEW_CHARS = 8_192;
 
-function parseHeadersRecord(rawJson: string): Record<string, string> | null {
-  const trimmed = rawJson.trim();
-  if (!trimmed.startsWith("{")) {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
-    }
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (k.trim()) {
-        headers[k.trim()] = typeof v === "string" ? v : String(v);
-      }
-    }
-    return headers;
-  } catch {
-    return null;
-  }
+/** How a recorded exchange reads in the YAML template test picker. */
+export function templateTrafficLabel(entry: TrafficEntry): string {
+  return `#${entry.id} ${entry.method} ${entry.host}${entry.path} (${entry.statusCode})`;
 }
 
 export function formatTrafficEntryForTemplateTest(
@@ -100,33 +121,15 @@ export function formatTrafficEntryForTemplateTest(
         ? ""
         : normalizedResp;
 
-  let headers: Record<string, string> = {};
-  const fromJsonProp = entry.headersJson ? parseHeadersRecord(entry.headersJson) : null;
-  if (fromJsonProp) {
-    headers = fromJsonProp;
-  } else {
-    const headLines = headSection.split("\n");
-    const headerLines =
-      headLines.length > 0 && /^HTTP\b/i.test(headLines[0]?.trim() ?? "")
-        ? headLines.slice(1)
-        : headLines;
-    const joined = headerLines.join("\n").trim();
-    const fromInlineJson = parseHeadersRecord(joined);
-    if (fromInlineJson) {
-      headers = fromInlineJson;
-    } else {
-      for (const line of headerLines) {
-        const colon = line.indexOf(":");
-        if (colon > 0) {
-          const name = line.slice(0, colon).trim();
-          const value = line.slice(colon + 1).trim();
-          if (name) {
-            headers[name] = value;
-          }
-        }
-      }
-    }
-  }
+  const headLines = headSection.split("\n");
+  const headerLines = /^HTTP\b/i.test(headLines[0]?.trim() ?? "") ? headLines.slice(1) : headLines;
+  const headers: HeaderLine[] =
+    entry.responseHeaders ??
+    headerLines.flatMap((line): HeaderLine[] => {
+      const colon = line.indexOf(":");
+      const name = colon > 0 ? line.slice(0, colon).trim() : "";
+      return name ? [[name, line.slice(colon + 1).trim()]] : [];
+    });
 
   const bodyPreview =
     rawBody.length > MAX_TEMPLATE_BODY_PREVIEW_CHARS
@@ -171,7 +174,7 @@ matchers:
       - "Werkzeug Debugger"
 `;
 
-function severityDotClass(sev: FindingItem["severity"]): string {
+function severityDotClass(sev: string): string {
   switch (sev) {
     case "critical":
       return "wb-dot err";
@@ -187,22 +190,25 @@ function severityDotClass(sev: FindingItem["severity"]): string {
 export function FindingsPane({
   findings,
   onSendToTerminal,
-  onOpenInRepeater,
   onStartLab,
   onRefreshFindings,
   trafficHistory,
   initialView = "findings",
+  onOpenAgent,
 }: Props) {
+  const { bind, openMenu } = useMessageActions();
   const [view, setView] = useState<FindingsView>(initialView);
   const [sevFilter, setSevFilter] = useState<SevLevel>("all");
   const [selectedId, setSelectedId] = useState<string>("");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [retests, setRetests] = useState<FindingRetestItem[]>([]);
   const [retestBusy, setRetestBusy] = useState(false);
   const [fingerprint, setFingerprint] = useState<string | null>(null);
   const [passiveAlerts, setPassiveAlerts] = useState<PassiveAlertItem[]>([]);
-  const [triages, setTriages] = useState<Record<string, FindingTriageItem>>({});
+  const [issues, setIssues] = useState<IssueRecord[]>(() => issuesFromFindings(findings));
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [reportHosts, setReportHosts] = useState<Set<string>>(new Set());
+  const [reportBusy, setReportBusy] = useState(false);
   const [evidenceList, setEvidenceList] = useState<FindingEvidenceItem[]>([]);
   const [bindTrafficId, setBindTrafficId] = useState("1");
   const [bindPoeLevel, setBindPoeLevel] = useState("L2");
@@ -211,11 +217,13 @@ export function FindingsPane({
   const [tplYaml, setTplYaml] = useState(DEFAULT_TEMPLATE_YAML);
   const [tplSampleBody, setTplSampleBody] = useState("HTTP 500: Werkzeug Debugger active");
   const [tplStatusCode, setTplStatusCode] = useState<number>(500);
-  const [tplHeaders, setTplHeaders] = useState<Record<string, string>>({});
+  const [tplHeaders, setTplHeaders] = useState<HeaderLine[]>([]);
   const [tplRequestSummary, setTplRequestSummary] = useState<string>("");
   const [selectedTrafficId, setSelectedTrafficId] = useState<string>("");
   const [fetchedTraffic, setFetchedTraffic] = useState<TrafficEntry[]>([]);
   const [tplEvalResult, setTplEvalResult] = useState<TemplateEvalItem | null>(null);
+  const [tplBenchSeed, setTplBenchSeed] = useState<BenchRequestDraft | null>(null);
+  const tplActive = isActiveTemplate(tplYaml);
 
   const availableTraffic = trafficHistory ?? fetchedTraffic;
 
@@ -235,15 +243,30 @@ export function FindingsPane({
   const detailPaneRef = useRef<HTMLDivElement | null>(null);
 
   const counts = {
-    all: findings.length,
-    critical: findings.filter((f) => f.severity === "critical").length,
-    high: findings.filter((f) => f.severity === "high").length,
-    medium: findings.filter((f) => f.severity === "medium").length,
-    low: findings.filter((f) => f.severity === "low").length,
+    all: issues.length,
+    critical: issues.filter((f) => f.severity === "critical").length,
+    high: issues.filter((f) => f.severity === "high").length,
+    medium: issues.filter((f) => f.severity === "medium").length,
+    low: issues.filter((f) => f.severity === "low").length,
   };
 
-  const visible = sevFilter === "all" ? findings : findings.filter((f) => f.severity === sevFilter);
-  const selected = visible.find((f) => f.id === selectedId) ?? visible[0] ?? null;
+  const visible = sevFilter === "all" ? issues : issues.filter((f) => f.severity === sevFilter);
+  const groups = useMemo(() => groupIssues(visible), [visible]);
+  const ordered = groups.flatMap((g) => g.issues);
+  const selected = ordered.find((f) => f.id === selectedId) ?? ordered[0] ?? null;
+  const selectedFields = selected ? parseIssueSummary(selected.summary) : null;
+  const hosts = useMemo(
+    () => [...new Set(issues.map((i) => issueLocation(i).host))].sort(),
+    [issues],
+  );
+
+  const reloadIssues = async () => {
+    const rows = await invokeNative<IssueRecord[]>("list_issues");
+    if (rows) {
+      setIssues(rows);
+      setChecked((prev) => new Set(rows.filter((r) => prev.has(r.id)).map((r) => r.id)));
+    }
+  };
 
   useDirectionalSlide(viewBodyRef, view, ["findings", "passive", "templates", "coverage"], 28, 240);
 
@@ -271,7 +294,7 @@ export function FindingsPane({
   useDirectionalSlide(
     detailPaneRef,
     selected?.id ?? "",
-    visible.map((f) => f.id),
+    ordered.map((f) => f.id),
     22,
     220,
   );
@@ -282,7 +305,7 @@ export function FindingsPane({
       setFingerprint(null);
       return;
     }
-    const pocReq = extractRequestFromPoc(selected.pocCurl);
+    const pocReq = extractRequestFromPoc(selected.poc_script ?? "");
     void invokeNative<FindingRetestItem[]>("list_finding_retests", { findingId: selected.id }).then(
       (res) => {
         if (res) {
@@ -291,8 +314,8 @@ export function FindingsPane({
       },
     );
     void invokeNative<string>("compute_finding_fingerprint_cmd", {
-      vulnClass: selected.vulnClass,
-      asset: selected.assetId,
+      vulnClass: selected.vuln_class,
+      asset: selected.asset_id ?? "",
       pathOrUrl: pocReq?.url ?? selected.title,
     }).then((fp) => setFingerprint(fp));
     void invokeNative<FindingEvidenceItem[]>("list_finding_evidence_cmd", {
@@ -304,16 +327,16 @@ export function FindingsPane({
     });
   }, [selected]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload whenever the app's findings change
   useEffect(() => {
-    void invokeNative<FindingTriageItem[]>("list_finding_triages_cmd").then((res) => {
-      if (res) {
-        const map: Record<string, FindingTriageItem> = {};
-        for (const t of res) {
-          map[t.finding_id] = t;
-        }
-        setTriages(map);
-      }
-    });
+    if (isTauriRuntime()) {
+      void reloadIssues();
+    } else {
+      setIssues(issuesFromFindings(findings));
+    }
+  }, [findings]);
+
+  useEffect(() => {
     void invokeNative<PassiveAlertItem[]>("list_passive_alerts_cmd", { limit: 200 }).then((res) => {
       if (res) {
         setPassiveAlerts(res);
@@ -367,6 +390,16 @@ export function FindingsPane({
     setTplHeaders(formatted.headers);
     setTplSampleBody(formatted.bodyPreview);
     setTplRequestSummary(formatted.requestSummary);
+    setTplBenchSeed(
+      entry.requestRaw
+        ? { raw: entry.requestRaw, target: parseHttpUrl(buildTrafficUrl(entry))?.origin ?? "" }
+        : benchDraftFrom({
+            method: entry.method,
+            url: buildTrafficUrl(entry),
+            headers: entry.requestHeaders ?? [],
+            body: entry.requestBody ?? "",
+          }),
+    );
     setTplEvalResult(null);
   };
 
@@ -374,9 +407,9 @@ export function FindingsPane({
     if (!selected || retestBusy) {
       return;
     }
-    const req = extractRequestFromPoc(selected.pocCurl);
+    const req = extractRequestFromPoc(selected.poc_script ?? "");
     if (!req) {
-      setExportNotice("Finding has no HTTP PoC URL to retest automatically.");
+      notify("Finding has no HTTP PoC URL to retest automatically.", "error");
       return;
     }
     setRetestBusy(true);
@@ -388,13 +421,13 @@ export function FindingsPane({
       });
       if (rec) {
         setRetests((prev) => [rec, ...prev]);
-        setExportNotice(`Retest verdict: ${rec.verdict.toUpperCase()} — ${rec.summary}`);
+        notify(`Retest verdict: ${rec.verdict.toUpperCase()} — ${rec.summary}`, "info");
         onRefreshFindings?.();
       } else {
-        setExportNotice("Live HTTP finding retests execute inside Penta.app.");
+        notify("Live HTTP finding retests execute inside Penta.app.", "info");
       }
     } catch (err) {
-      setExportNotice(`Retest failed: ${String(err)}`);
+      notify(`Retest failed: ${String(err)}`, "error");
     } finally {
       setRetestBusy(false);
     }
@@ -429,72 +462,161 @@ export function FindingsPane({
     setCovReason("");
   };
 
-  const handleExport = async (format: "md" | "sarif" | "csv" | "json" | "html") => {
+  const handleExport = async (format: "md" | "sarif" | "csv") => {
     const out = await invokeNative<string>("export_findings_multi_cmd", { format });
     const content =
       out ??
-      (format === "html"
-        ? `<!doctype html><html><body><h1>Penta Security Report</h1><p>Findings: ${findings.length}</p></body></html>`
-        : format === "sarif"
-          ? JSON.stringify(
-              {
-                version: "2.1.0",
-                runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
-              },
-              null,
-              2,
-            )
-          : format === "json"
-            ? JSON.stringify({ schema: "penta.findings.v1", findings }, null, 2)
-            : format === "csv"
-              ? [
-                  "id,title,severity,vuln_class,status",
-                  ...findings.map(
-                    (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
-                  ),
-                ].join("\n")
-              : findings
-                  .map(
-                    (f) =>
-                      `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
-                  )
-                  .join("\n\n"));
-
-    if (format === "html" && typeof window !== "undefined") {
-      const blob = new Blob([content], { type: "text/html" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "penta-executive-report.html";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } else if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(content);
-    }
-    setExportNotice(
-      format === "html"
-        ? `Exported print-ready HTML Executive Report (${content.length} bytes).`
-        : `Copied ${format.toUpperCase()} report (${findings.length} findings, ${content.length} bytes).`,
+      (format === "sarif"
+        ? JSON.stringify(
+            {
+              version: "2.1.0",
+              runs: [{ tool: { driver: { name: "Penta" } }, results: findings }],
+            },
+            null,
+            2,
+          )
+        : format === "csv"
+          ? [
+              "id,title,severity,vuln_class,status",
+              ...findings.map(
+                (f) => `${f.id},"${f.title}",${f.severity},${f.vulnClass},${f.status}`,
+              ),
+            ].join("\n")
+          : findings
+              .map(
+                (f) => `## ${f.id}: ${f.title}\n\n${f.summary}\n\n\`\`\`bash\n${f.pocCurl}\n\`\`\``,
+              )
+              .join("\n\n"));
+    await navigator.clipboard.writeText(content);
+    notify(
+      `Copied ${format.toUpperCase()} export (${findings.length} findings, ${content.length} bytes).`,
+      "info",
     );
   };
 
-  const handleUpdateTriage = async (findingId: string, triageStatus: string, poeLevel: string) => {
-    const draft: FindingTriageItem = {
-      finding_id: findingId,
-      fingerprint: fingerprint ?? "",
-      poe_level: poeLevel,
-      triage_status: triageStatus,
-      verification_note: triages[findingId]?.verification_note ?? "",
-      updated_at_ms: Date.now(),
-    };
-    const saved = await invokeNative<FindingTriageItem>("upsert_finding_triage_cmd", {
-      findingId,
-      poeLevel,
-      triageStatus,
-      verificationNote: draft.verification_note,
+  /** Issues a report covers: the checked ones, else every issue on the chosen hosts. */
+  const reportScope =
+    checked.size > 0
+      ? issues.filter((i) => checked.has(i.id))
+      : issues.filter((i) => reportHosts.has(issueLocation(i).host));
+
+  const handleReport = async (format: ReportFormat) => {
+    if (reportScope.length === 0 || reportBusy) {
+      return;
+    }
+    setReportBusy(true);
+    try {
+      const cache = new Map<number, ReportExchange | null>();
+      const items: ReportIssue[] = [];
+      for (const issue of reportScope) {
+        const exchanges: ReportExchange[] = [];
+        for (const id of issueProofTrafficIds(issue)) {
+          if (!cache.has(id)) {
+            const entry = await findTraffic(id);
+            cache.set(
+              id,
+              entry && {
+                id,
+                method: entry.method,
+                url: buildTrafficUrl(entry),
+                statusCode: entry.statusCode,
+                request: entry.requestRaw,
+                response: entry.responseRaw,
+              },
+            );
+          }
+          const exchange = cache.get(id);
+          if (exchange) exchanges.push(exchange);
+        }
+        items.push({ issue, exchanges });
+      }
+      const info = await invokeNative<{ workspace_name: string }>("get_workspace_info");
+      const now = new Date();
+      const content = renderReport(format, items, {
+        title: "Penta security issues report",
+        workspace: info?.workspace_name ?? "workspace",
+        generatedAt: now,
+      });
+      const path = await invokeNative<string>("save_issue_report", {
+        fileName: reportFileName(format, now),
+        content,
+      });
+      notify(
+        path
+          ? `Saved ${format.toUpperCase()} report with ${items.length} issue(s) to ${path}`
+          : "Reports are written to the workspace reports/ folder by the desktop app.",
+        "info",
+      );
+    } catch (err) {
+      notify(`Report failed: ${String(err)}`, "error");
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
+  const handleBulkTriage = async (state: string) => {
+    const ids = [...checked];
+    try {
+      const changed = await invokeNative<number>("set_issues_triage_state", {
+        ids,
+        triageState: state,
+      });
+      await reloadIssues();
+      notify(`Marked ${changed ?? 0} issue(s) as ${triageLabel(state)}.`, "info");
+    } catch (err) {
+      notify(`Triage failed: ${String(err)}`, "error");
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = [...checked];
+    const confirmed = await askInApp(document.body, {
+      message: `Delete ${ids.length} issue(s)? Their recorded traffic is kept.`,
+      confirmLabel: "Delete",
     });
-    setTriages((prev) => ({ ...prev, [findingId]: saved ?? draft }));
-    setExportNotice(`Updated triage to ${triageStatus} (${poeLevel}).`);
+    if (!confirmed) {
+      return;
+    }
+    try {
+      const deleted = await invokeNative<number>("delete_issues", { ids });
+      setChecked(new Set());
+      await reloadIssues();
+      onRefreshFindings?.();
+      notify(`Deleted ${deleted ?? 0} issue(s).`, "info");
+    } catch (err) {
+      notify(`Delete failed: ${String(err)}`, "error");
+    }
+  };
+
+  const toggleChecked = (ids: string[], on: boolean) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (on) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const handleUpdateTriage = async (issue: IssueRecord, triageStatus: string, poeLevel: string) => {
+    const findingId = issue.id;
+    try {
+      await invokeNative<unknown>("upsert_finding_triage_cmd", {
+        findingId,
+        poeLevel,
+        triageStatus,
+        verificationNote: issue.verification_note,
+      });
+      setIssues((prev) =>
+        prev.map((i) =>
+          i.id === findingId ? { ...i, triage_state: triageStatus, poe_level: poeLevel } : i,
+        ),
+      );
+      notify(`Updated triage to ${triageLabel(triageStatus)} (${poeLevel}).`, "info");
+    } catch (err) {
+      notify(`Triage failed: ${String(err)}`, "error");
+    }
   };
 
   const handleBindEvidence = async () => {
@@ -529,7 +651,7 @@ export function FindingsPane({
         a.id === alert.id ? { ...a, promoted_finding_id: promoted?.id ?? `passive-${a.id}` } : a,
       ),
     );
-    setExportNotice(`Promoted passive alert '${alert.title}' to Findings.`);
+    notify(`Promoted passive alert '${alert.title}' to Findings.`, "info");
     onRefreshFindings?.();
   };
 
@@ -565,104 +687,47 @@ export function FindingsPane({
     <div className="wb-pane" style={{ flex: 1 }}>
       <div className="wb-toolbar">
         <div className="wb-toolbar-group">
-          <SlidingSeg activeKey={view}>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "findings" ? "active" : ""}`}
-              onClick={() => setView("findings")}
-            >
-              Findings ({findings.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "passive" ? "active" : ""}`}
-              onClick={() => setView("passive")}
-            >
-              Passive ({passiveAlerts.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "templates" ? "active" : ""}`}
-              onClick={() => setView("templates")}
-            >
-              YAML Rules ({templates.length})
-            </button>
-            <button
-              type="button"
-              className={`wb-seg-btn ${view === "coverage" ? "active" : ""}`}
-              onClick={() => setView("coverage")}
-            >
-              Coverage ({coverage.length})
-            </button>
-          </SlidingSeg>
+          <SegmentedControl
+            label="Findings view"
+            value={view}
+            options={[
+              { value: "findings", label: `Findings (${issues.length})` },
+              { value: "passive", label: `Passive (${passiveAlerts.length})` },
+              { value: "templates", label: `YAML Rules (${templates.length})` },
+              { value: "coverage", label: `Coverage (${coverage.length})` },
+            ]}
+            onChange={setView}
+          />
 
           {view === "findings" && (
-            <SlidingSeg activeKey={sevFilter}>
-              {(["all", "critical", "high", "medium", "low"] as const).map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  className={`wb-seg-btn ${sevFilter === level ? "active" : ""}`}
-                  onClick={() => setSevFilter(level)}
-                >
-                  {level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`}
-                </button>
-              ))}
-            </SlidingSeg>
+            <SegmentedControl
+              label="Severity filter"
+              value={sevFilter}
+              options={(["all", "critical", "high", "medium", "low"] as const).map((level) => ({
+                value: level,
+                label:
+                  level === "all" ? "All" : `${level[0]?.toUpperCase() ?? ""}${level.slice(1)}`,
+              }))}
+              onChange={setSevFilter}
+            />
           )}
         </div>
 
         <div className="wb-toolbar-group">
-          <button type="button" className="wb-btn" onClick={() => void handleExport("html")}>
-            <DownloadMinimalisticIcon size={14} />
-            HTML
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("csv")}
-          >
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("csv")}>
+            <CopyIcon size={14} />
             CSV
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("json")}
-          >
-            JSON
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("md")}
-          >
-            <DownloadMinimalisticIcon size={14} />
+          </Button>
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("md")}>
+            <CopyIcon size={14} />
             Markdown
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            disabled={findings.length === 0}
-            onClick={() => void handleExport("sarif")}
-          >
+          </Button>
+          <Button disabled={findings.length === 0} onClick={() => void handleExport("sarif")}>
             <CopyIcon size={14} />
             SARIF
-          </button>
+          </Button>
         </div>
       </div>
-
-      {exportNotice && (
-        <div style={{ padding: "var(--space-sm) var(--space-md) 0" }}>
-          <RuneCallout
-            tone="ok"
-            description={exportNotice}
-            onDismiss={() => setExportNotice(null)}
-          />
-        </div>
-      )}
 
       <div ref={viewBodyRef} className="wb-pane" style={{ flex: 1 }}>
         {view === "passive" ? (
@@ -678,21 +743,21 @@ export function FindingsPane({
               </div>
             ) : (
               <div className="wb-scroll">
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Severity</th>
-                      <th>Rule</th>
-                      <th>Alert</th>
-                      <th>Host &amp; Path</th>
-                      <th>Evidence</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Severity</TableHeaderCell>
+                      <TableHeaderCell>Rule</TableHeaderCell>
+                      <TableHeaderCell>Alert</TableHeaderCell>
+                      <TableHeaderCell>Host &amp; Path</TableHeaderCell>
+                      <TableHeaderCell>Evidence</TableHeaderCell>
+                      <TableHeaderCell />
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {passiveAlerts.map((a) => (
-                      <tr key={a.id}>
-                        <td>
+                      <TableRow key={a.id}>
+                        <TableCell>
                           <RuneBadge
                             variant={
                               a.severity === "high"
@@ -705,35 +770,33 @@ export function FindingsPane({
                           >
                             {a.severity}
                           </RuneBadge>
-                        </td>
-                        <td className="mono">{a.rule_id}</td>
-                        <td style={{ fontWeight: 500 }}>{a.title}</td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                        </TableCell>
+                        <TableCell className="mono">{a.rule_id}</TableCell>
+                        <TableCell style={{ fontWeight: 500 }}>{a.title}</TableCell>
+                        <TableCell className="mono" style={{ fontSize: "var(--text-xs)" }}>
                           {a.host}
                           {a.path}
-                        </td>
-                        <td style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}>
+                        </TableCell>
+                        <TableCell
+                          style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
+                        >
                           {a.evidence}
-                        </td>
-                        <td>
+                        </TableCell>
+                        <TableCell>
                           {a.promoted_finding_id ? (
                             <RuneBadge variant="ok" mono>
                               promoted
                             </RuneBadge>
                           ) : (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => void handlePromotePassive(a)}
-                            >
+                            <Button size="sm" onClick={() => void handlePromotePassive(a)}>
                               Promote
-                            </button>
+                            </Button>
                           )}
-                        </td>
-                      </tr>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             )}
           </div>
@@ -749,39 +812,54 @@ export function FindingsPane({
           >
             <div className="wb-toolbar-group" style={{ justifyContent: "space-between" }}>
               <strong style={{ fontSize: "var(--text-sm)" }}>
-                Declarative YAML Passive Audit Templates
+                Declarative YAML Audit Templates
               </strong>
               <div className="wb-toolbar-group">
-                <button
-                  type="button"
-                  className="wb-btn"
-                  onClick={async () => {
-                    try {
-                      const res = await invokeNative<TemplateEvalItem>("test_audit_template_cmd", {
-                        yamlText: tplYaml,
-                        statusCode: tplStatusCode,
-                        respHeaders: tplHeaders,
-                        respBody: tplSampleBody,
-                      });
-                      setTplEvalResult(
-                        res ?? {
-                          template_id: "exposed-debug-banner",
-                          name: "Debug Mode Indicator",
-                          severity: "medium",
-                          matched: tplSampleBody.includes("Werkzeug"),
-                          evidence: "Matched word Werkzeug Debugger",
-                        },
-                      );
-                    } catch (err) {
-                      setExportNotice(`Template error: ${String(err)}`);
-                    }
-                  }}
+                <Button
+                  onClick={() =>
+                    void getSampleActiveCheck().then(
+                      (yaml) => {
+                        setTplYaml(yaml);
+                        setTplEvalResult(null);
+                      },
+                      (err) => notify(String(err), "error"),
+                    )
+                  }
                 >
-                  Test Template
-                </button>
-                <button
-                  type="button"
-                  className="wb-btn wb-btn-primary"
+                  Insert active sample
+                </Button>
+                {!tplActive && (
+                  <Button
+                    onClick={async () => {
+                      try {
+                        const res = await invokeNative<TemplateEvalItem>(
+                          "test_audit_template_cmd",
+                          {
+                            yamlText: tplYaml,
+                            statusCode: tplStatusCode,
+                            respHeaders: tplHeaders,
+                            respBody: tplSampleBody,
+                          },
+                        );
+                        setTplEvalResult(
+                          res ?? {
+                            template_id: "exposed-debug-banner",
+                            name: "Debug Mode Indicator",
+                            severity: "medium",
+                            matched: tplSampleBody.includes("Werkzeug"),
+                            evidence: "Matched word Werkzeug Debugger",
+                          },
+                        );
+                      } catch (err) {
+                        notify(`Template error: ${String(err)}`, "error");
+                      }
+                    }}
+                  >
+                    Test Template
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
                   onClick={async () => {
                     try {
                       const saved = await invokeNative<AuditTemplateItem>(
@@ -797,122 +875,125 @@ export function FindingsPane({
                         updated_at_ms: Date.now(),
                       };
                       setTemplates((prev) => [rec, ...prev.filter((t) => t.id !== rec.id)]);
-                      setExportNotice(`Saved active YAML template ${rec.name}.`);
+                      notify(`Saved active YAML template ${rec.name}.`, "info");
                     } catch (err) {
-                      setExportNotice(`Invalid YAML: ${String(err)}`);
+                      notify(`Invalid YAML: ${String(err)}`, "error");
                     }
                   }}
                 >
                   <AddIcon size={13} />
                   Save Template
-                </button>
+                </Button>
               </div>
             </div>
             <div
               style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "var(--space-sm)" }}
             >
-              <textarea
+              <TextArea
+                className="mono"
                 aria-label="YAML audit template editor"
-                className="wb-textarea mono"
                 rows={11}
                 value={tplYaml}
                 onChange={(e) => setTplYaml(e.target.value)}
               />
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-xs)" }}>
-                <select
-                  aria-label="Select recorded traffic entry for template test"
-                  className="wb-input mono"
+                <Select
+                  label="Select recorded traffic entry for template test"
                   value={selectedTrafficId}
-                  disabled={availableTraffic.length === 0}
-                  onChange={(e) => handleSelectTrafficForTemplate(e.target.value)}
-                >
-                  {availableTraffic.length === 0 ? (
-                    <option value="">No recorded traffic history available</option>
-                  ) : (
-                    <>
-                      <option value="">Select recorded traffic entry…</option>
-                      {availableTraffic.map((entry) => (
-                        <option key={entry.id} value={String(entry.id)}>
-                          #{entry.id} {entry.method} {entry.host}
-                          {entry.path} ({entry.statusCode})
-                        </option>
-                      ))}
-                    </>
-                  )}
-                </select>
+                  options={
+                    availableTraffic.length === 0
+                      ? [{ value: "", label: "No recorded traffic history available" }]
+                      : [
+                          { value: "", label: "Select recorded traffic entry…" },
+                          ...availableTraffic.map((entry) => ({
+                            value: String(entry.id),
+                            label: templateTrafficLabel(entry),
+                          })),
+                        ]
+                  }
+                  onChange={handleSelectTrafficForTemplate}
+                />
                 {tplRequestSummary && (
                   <div
                     className="mono"
                     style={{ fontSize: "var(--text-xs)", color: "var(--ink-secondary)" }}
                   >
-                    {tplRequestSummary} · {Object.keys(tplHeaders).length} header(s)
+                    {tplRequestSummary} · {tplHeaders.length} header(s)
                   </div>
                 )}
-                <textarea
-                  aria-label="Sample HTTP response body for template test"
-                  className="wb-textarea mono"
-                  rows={5}
-                  value={tplSampleBody}
-                  onChange={(e) => setTplSampleBody(e.target.value)}
-                />
-                {tplEvalResult && (
-                  <RuneCallout
-                    tone={tplEvalResult.matched ? "warn" : "info"}
-                    title={`${tplEvalResult.template_id}: ${tplEvalResult.matched ? "MATCHED" : "NO MATCH"}`}
-                    description={tplEvalResult.evidence}
-                  />
+                {tplActive ? (
+                  <ActiveCheckBench yamlText={tplYaml} seed={tplBenchSeed} />
+                ) : (
+                  <>
+                    <TextArea
+                      className="mono"
+                      aria-label="Sample HTTP response body for template test"
+                      rows={5}
+                      value={tplSampleBody}
+                      onChange={(e) => setTplSampleBody(e.target.value)}
+                    />
+                    {tplEvalResult && (
+                      <RuneCallout
+                        tone={tplEvalResult.matched ? "warn" : "info"}
+                        title={`${tplEvalResult.template_id}: ${tplEvalResult.matched ? "MATCHED" : "NO MATCH"}`}
+                        description={tplEvalResult.evidence}
+                      />
+                    )}
+                  </>
                 )}
               </div>
             </div>
             {templates.length > 0 && (
-              <table className="wb-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Name</th>
-                    <th>Severity</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>ID</TableHeaderCell>
+                    <TableHeaderCell>Name</TableHeaderCell>
+                    <TableHeaderCell>Severity</TableHeaderCell>
+                    <TableHeaderCell />
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {templates.map((t) => (
-                    <tr key={t.id}>
-                      <td className="mono">{t.id}</td>
-                      <td>{t.name}</td>
-                      <td>
+                    <TableRow key={t.id}>
+                      <TableCell className="mono">{t.id}</TableCell>
+                      <TableCell>
+                        {t.name}{" "}
+                        {isActiveTemplate(t.yaml_text) && (
+                          <RuneBadge variant="accent" mono>
+                            Active
+                          </RuneBadge>
+                        )}
+                      </TableCell>
+                      <TableCell>
                         <RuneBadge variant="warn" mono>
                           {t.severity}
                         </RuneBadge>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-xs"
-                          onClick={() => setTplYaml(t.yaml_text)}
-                        >
+                      </TableCell>
+                      <TableCell>
+                        <Button size="sm" onClick={() => setTplYaml(t.yaml_text)}>
                           Edit
-                        </button>
-                      </td>
-                    </tr>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             )}
           </div>
         ) : view === "coverage" ? (
           <div className="wb-pane" style={{ flex: 1 }}>
             <div className="wb-toolbar" style={{ gap: "var(--space-xs)" }}>
-              <input
+              <TextInput
+                mono
                 aria-label="Tested surface or endpoint"
-                className="wb-input mono"
                 style={{ flex: 1, minWidth: 180 }}
                 value={covSurface}
                 onChange={(e) => setCovSurface(e.target.value)}
                 placeholder="/api/v1/orders/{id}"
               />
-              <input
+              <TextInput
                 aria-label="Risk area"
-                className="wb-input"
                 style={{ width: 170 }}
                 value={covRisk}
                 onChange={(e) => setCovRisk(e.target.value)}
@@ -930,23 +1011,21 @@ export function FindingsPane({
                 ]}
                 onChange={setCovOutcome}
               />
-              <input
+              <TextInput
                 aria-label="Coverage reason"
-                className="wb-input"
                 style={{ flex: 1, minWidth: 160 }}
                 value={covReason}
                 onChange={(e) => setCovReason(e.target.value)}
                 placeholder="Evidence / note…"
               />
-              <button
-                type="button"
-                className="wb-btn wb-btn-primary"
+              <Button
+                variant="primary"
                 disabled={!covSurface.trim()}
                 onClick={() => void handleAddCoverage()}
               >
                 <AddIcon size={13} />
                 Record
-              </button>
+              </Button>
             </div>
 
             {coverage.length === 0 ? (
@@ -959,23 +1038,23 @@ export function FindingsPane({
               </div>
             ) : (
               <div className="wb-scroll">
-                <table className="wb-table">
-                  <thead>
-                    <tr>
-                      <th>Surface</th>
-                      <th>Risk Area</th>
-                      <th>Outcome</th>
-                      <th>Note</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Surface</TableHeaderCell>
+                      <TableHeaderCell>Risk Area</TableHeaderCell>
+                      <TableHeaderCell>Outcome</TableHeaderCell>
+                      <TableHeaderCell>Note</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
                     {coverage.map((c) => (
-                      <tr key={c.id}>
-                        <td className="mono" style={{ color: "var(--ink-bright)" }}>
+                      <TableRow key={c.id}>
+                        <TableCell className="mono" style={{ color: "var(--ink-bright)" }}>
                           {c.surface}
-                        </td>
-                        <td>{c.risk_area}</td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        </TableCell>
+                        <TableCell>{c.risk_area}</TableCell>
+                        <TableCell style={{ whiteSpace: "nowrap" }}>
                           <RuneBadge
                             variant={
                               c.outcome === "reported"
@@ -989,12 +1068,12 @@ export function FindingsPane({
                           >
                             {c.outcome.replace(/_/g, " ")}
                           </RuneBadge>
-                        </td>
-                        <td style={{ color: "var(--ink-secondary)" }}>{c.reason}</td>
-                      </tr>
+                        </TableCell>
+                        <TableCell style={{ color: "var(--ink-secondary)" }}>{c.reason}</TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
             )}
           </div>
@@ -1003,9 +1082,8 @@ export function FindingsPane({
             <div ref={statStripRef} className="wb-stat-strip">
               <span ref={statSliderRef} aria-hidden="true" className="wb-stat-slider" />
               {statItems.map((item) => (
-                <button
+                <Pressable
                   key={item.key}
-                  type="button"
                   className={`wb-stat-card ${sevFilter === item.key ? "active" : ""}`}
                   onClick={() => setSevFilter(item.key)}
                 >
@@ -1023,20 +1101,90 @@ export function FindingsPane({
                   <span className="wb-stat-value" style={{ color: item.valueColor }}>
                     {counts[item.key]}
                   </span>
-                </button>
+                </Pressable>
               ))}
             </div>
 
-            {findings.length === 0 ? (
+            {issues.length > 0 && (
+              <div className="wb-toolbar" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
+                <div className="wb-toolbar-group">
+                  <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+                    {checked.size} selected
+                  </span>
+                  {TRIAGE_STATES.filter((s) => s.value !== "duplicate").map((s) => (
+                    <Button
+                      size="sm"
+                      key={s.value}
+                      disabled={checked.size === 0}
+                      onClick={() => void handleBulkTriage(s.value)}
+                    >
+                      {s.label}
+                    </Button>
+                  ))}
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={checked.size === 0}
+                    onClick={() => void handleBulkDelete()}
+                  >
+                    Delete
+                  </Button>
+                  {checked.size > 0 && (
+                    <Button size="sm" variant="ghost" onClick={() => setChecked(new Set())}>
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                <div className="wb-toolbar-group" style={{ flexWrap: "wrap" }}>
+                  {checked.size === 0 && (
+                    <>
+                      <span className="wb-muted" style={{ fontSize: "var(--text-xs)" }}>
+                        Report hosts:
+                      </span>
+                      {hosts.map((host) => (
+                        <Checkbox
+                          key={host}
+                          checked={reportHosts.has(host)}
+                          onChange={(on) =>
+                            setReportHosts((prev) => {
+                              const next = new Set(prev);
+                              if (on) next.add(host);
+                              else next.delete(host);
+                              return next;
+                            })
+                          }
+                        >
+                          <span className="mono">{host}</span>
+                        </Checkbox>
+                      ))}
+                    </>
+                  )}
+                  {(["html", "xml", "json"] as const).map((format) => (
+                    <Button
+                      size="sm"
+                      key={format}
+                      disabled={reportScope.length === 0 || reportBusy}
+                      title={`Save a ${format.toUpperCase()} report of ${reportScope.length} issue(s) to the workspace reports/ folder`}
+                      onClick={() => void handleReport(format)}
+                    >
+                      <DownloadMinimalisticIcon size={12} />
+                      {format.toUpperCase()} report
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {issues.length === 0 ? (
               <div className="wb-empty">
                 <strong>No verified findings in this workspace</strong>
                 <span>
                   Findings appear here only after concrete proof-of-concept verification by the
                   scanner or autonomous agent.
                 </span>
-                <button type="button" className="wb-btn wb-btn-primary" onClick={onStartLab}>
+                <Button variant="primary" onClick={onStartLab}>
                   Start Practice Lab
-                </button>
+                </Button>
               </div>
             ) : (
               <div className="wb-split-master">
@@ -1048,66 +1196,49 @@ export function FindingsPane({
                       className="tern-row-hover-slider"
                     />
                     <span ref={rowSliderRef} aria-hidden="true" className="tern-row-slider" />
-                    <table className="wb-table" onMouseLeave={() => setHoveredId(null)}>
-                      <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>Severity</th>
-                          <th>Title</th>
-                          <th>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {visible.map((f) => (
-                          <tr
-                            key={f.id}
-                            ref={(node) => {
+                    <Table onMouseLeave={() => setHoveredId(null)}>
+                      <TableHead>
+                        <TableRow>
+                          <TableHeaderCell>
+                            <Checkbox
+                              aria-label="Select all shown issues"
+                              checked={
+                                ordered.length > 0 && ordered.every((i) => checked.has(i.id))
+                              }
+                              onChange={(on) =>
+                                toggleChecked(
+                                  ordered.map((i) => i.id),
+                                  on,
+                                )
+                              }
+                            />
+                          </TableHeaderCell>
+                          <TableHeaderCell>Severity</TableHeaderCell>
+                          <TableHeaderCell>Issue</TableHeaderCell>
+                          <TableHeaderCell>Triage</TableHeaderCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {groups.map((group) => (
+                          <IssueGroupRows
+                            key={group.type}
+                            group={group}
+                            checked={checked}
+                            selectedId={selected?.id ?? null}
+                            onToggle={toggleChecked}
+                            onSelect={setSelectedId}
+                            onHover={setHoveredId}
+                            rowRef={(id, node) => {
                               if (node) {
-                                rowRefs.current.set(f.id, node);
+                                rowRefs.current.set(id, node);
                               } else {
-                                rowRefs.current.delete(f.id);
+                                rowRefs.current.delete(id);
                               }
                             }}
-                            className={selected?.id === f.id ? "selected" : ""}
-                            onMouseEnter={() => setHoveredId(f.id)}
-                            onClick={() => setSelectedId(f.id)}
-                          >
-                            <td
-                              className="mono"
-                              style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}
-                            >
-                              {f.id}
-                            </td>
-                            <td style={{ whiteSpace: "nowrap" }}>
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "var(--space-xs)",
-                                }}
-                              >
-                                <span className={severityDotClass(f.severity)} />
-                                {f.severity}
-                              </span>
-                            </td>
-                            <td style={{ fontWeight: 500 }}>{f.title}</td>
-                            <td style={{ whiteSpace: "nowrap" }}>
-                              <RuneBadge
-                                variant={
-                                  f.status === "fixed"
-                                    ? "ok"
-                                    : f.status === "verified"
-                                      ? "info"
-                                      : "neutral"
-                                }
-                              >
-                                {f.status}
-                              </RuneBadge>
-                            </td>
-                          </tr>
+                          />
                         ))}
-                      </tbody>
-                    </table>
+                      </TableBody>
+                    </Table>
                   </div>
                 </div>
 
@@ -1137,46 +1268,53 @@ export function FindingsPane({
                             {selected.severity}
                           </RuneBadge>
                           <RuneBadge variant="subtle" mono>
-                            {selected.vulnClass}
+                            {selected.vuln_class}
+                          </RuneBadge>
+                          <RuneBadge variant="neutral">
+                            Confidence: {selectedFields?.confidence ?? "not stated"}
+                          </RuneBadge>
+                          <RuneBadge variant={selected.status === "fixed" ? "ok" : "neutral"}>
+                            reported: {selected.status}
                           </RuneBadge>
                           <RuneBadge
                             variant={
-                              selected.status === "fixed"
+                              selected.triage_state === "fixed"
                                 ? "ok"
-                                : selected.status === "verified"
-                                  ? "info"
+                                : selected.triage_state === "confirmed"
+                                  ? "danger"
                                   : "neutral"
                             }
                           >
-                            {selected.status}
+                            {triageLabel(selected.triage_state)}
                           </RuneBadge>
                         </div>
-                        {selected.pocCurl && extractRequestFromPoc(selected.pocCurl) && (
-                          <div className="wb-toolbar-group">
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
+                        <div className="wb-toolbar-group">
+                          {onOpenAgent && (
+                            <Button
+                              size="sm"
+                              onClick={() => {
+                                offerAgentAttachment({
+                                  kind: "finding",
+                                  id: selected.id,
+                                  label: selected.title,
+                                });
+                                onOpenAgent();
+                              }}
+                            >
+                              Send to agent
+                            </Button>
+                          )}
+                          {selected.poc_script && extractRequestFromPoc(selected.poc_script) && (
+                            <Button
+                              size="sm"
                               disabled={retestBusy}
                               onClick={() => void handleRetestSelected()}
                             >
                               <RefreshIcon size={12} />
                               {retestBusy ? "Retesting…" : "Retest"}
-                            </button>
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => {
-                                const req = extractRequestFromPoc(selected.pocCurl);
-                                if (req) {
-                                  onOpenInRepeater(req.method, req.url);
-                                }
-                              }}
-                            >
-                              <ArrowRightUpIcon size={12} />
-                              Repeater
-                            </button>
-                          </div>
-                        )}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                       <h2 style={{ fontSize: "var(--text-lg)", fontWeight: 600 }}>
                         {selected.title}
@@ -1185,7 +1323,8 @@ export function FindingsPane({
                         className="mono"
                         style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}
                       >
-                        Asset: {selected.assetId}
+                        {selected.id} · {issueLocation(selected).host}
+                        {issueLocation(selected).path}
                         {fingerprint ? ` · fp:${fingerprint.slice(0, 12)}` : ""}
                       </div>
                       <p
@@ -1204,9 +1343,13 @@ export function FindingsPane({
                         })}
                       </p>
 
-                      {selected.pocCurl && (
+                      <div className="pro-card" style={{ padding: "var(--space-sm)" }}>
+                        <IssueEvidence issue={selected} />
+                      </div>
+
+                      {selected.poc_script && (
                         <CodeViewer
-                          code={selected.pocCurl}
+                          code={selected.poc_script}
                           language="bash"
                           label="Replayable PoC"
                           onPasteToTerminal={onSendToTerminal}
@@ -1232,35 +1375,24 @@ export function FindingsPane({
                           <div className="wb-toolbar-group">
                             <ProSelect
                               ariaLabel="Triage status"
-                              value={triages[selected.id]?.triage_status ?? "pending"}
-                              options={[
-                                { value: "pending", label: "Pending" },
-                                { value: "confirmed", label: "Confirmed" },
-                                { value: "fixed", label: "Fixed" },
-                                { value: "false_positive", label: "False positive" },
-                                { value: "duplicate", label: "Duplicate" },
-                              ]}
+                              value={selected.triage_state}
+                              options={TRIAGE_STATES.map((s) => ({
+                                value: s.value,
+                                label: s.label,
+                              }))}
                               onChange={(st) =>
-                                void handleUpdateTriage(
-                                  selected.id,
-                                  st,
-                                  triages[selected.id]?.poe_level ?? "L2",
-                                )
+                                void handleUpdateTriage(selected, st, selected.poe_level)
                               }
                             />
                             <ProSelect
                               ariaLabel="PoE level"
-                              value={triages[selected.id]?.poe_level ?? "L2"}
+                              value={selected.poe_level}
                               options={["L0", "L1", "L2", "L3", "L4"].map((lvl) => ({
                                 value: lvl,
                                 label: `PoE ${lvl}`,
                               }))}
                               onChange={(lvl) =>
-                                void handleUpdateTriage(
-                                  selected.id,
-                                  triages[selected.id]?.triage_status ?? "pending",
-                                  lvl,
-                                )
+                                void handleUpdateTriage(selected, selected.triage_state, lvl)
                               }
                             />
                           </div>
@@ -1273,9 +1405,9 @@ export function FindingsPane({
                             gap: "var(--space-xs)",
                           }}
                         >
-                          <input
+                          <TextInput
+                            mono
                             aria-label="Traffic ID to bind"
-                            className="wb-input mono"
                             value={bindTrafficId}
                             onChange={(e) => setBindTrafficId(e.target.value)}
                             placeholder="#ID"
@@ -1289,30 +1421,38 @@ export function FindingsPane({
                             }))}
                             onChange={setBindPoeLevel}
                           />
-                          <input
+                          <TextInput
                             aria-label="Traffic evidence note"
-                            className="wb-input"
                             value={bindNote}
                             onChange={(e) => setBindNote(e.target.value)}
                             placeholder="Evidence note for traffic binding"
                           />
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => void handleBindEvidence()}
-                          >
+                          <Button size="sm" onClick={() => void handleBindEvidence()}>
                             <AddIcon size={12} />
                             Bind
-                          </button>
+                          </Button>
                         </div>
 
                         {evidenceList.length > 0 && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                            {evidenceList.map((ev) => (
-                              <RuneBadge key={ev.id} variant="accent" mono>
-                                Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
-                              </RuneBadge>
-                            ))}
+                            {evidenceList.map((ev) => {
+                              const evidence = {
+                                ...trafficMessage(ev.traffic_id, "response"),
+                                analysisOnly: true,
+                              };
+                              return (
+                                <Button
+                                  size="sm"
+                                  className="mono"
+                                  key={ev.id}
+                                  title="Message actions"
+                                  {...bind(evidence)}
+                                  onClick={(event) => openMenu(event, evidence)}
+                                >
+                                  Traffic #{ev.traffic_id} ({ev.poe_level}) {ev.note}
+                                </Button>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

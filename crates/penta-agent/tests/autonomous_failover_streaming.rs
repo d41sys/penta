@@ -981,9 +981,14 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
     let store = WorkspaceStore::open_in_memory()?;
     let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
 
-    let pooled =
-        answer_side_question_with_pool("What findings do we have so far?", &store, &scope, &pool)
-            .await;
+    let pooled = answer_side_question_with_pool(
+        "What findings do we have so far?",
+        &[],
+        &store,
+        &scope,
+        &pool,
+    )
+    .await;
 
     assert!(pooled.response.used_llm);
     assert_eq!(

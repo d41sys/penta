@@ -1,20 +1,19 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use penta_core::{BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
+use penta_core::{BlobStore, EventBus, EventKind, HeaderList, SessionCookieRecord, WorkspaceStore};
 use penta_policy::{
     AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, AssetMatchKind, EgressPacer,
     PaceConfig, PinnedResolver, ScopePolicy, StatefulLeaseRegistry,
 };
 use penta_proxy::{
-    HookHttpRequest, HookHttpResponse, ProxyConfig, ProxyPipelineControls, ReplayError,
-    ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter, SuiteLogger,
-    ToolSource, UpstreamProxyEntry, UpstreamProxySelector, analyze_response, replay_with_pipeline,
-    start_proxy_with_pipeline,
+    HookHttpRequest, HookHttpResponse, InterceptResolution, ProxyConfig, ProxyPipelineControls,
+    ReplayError, ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter,
+    SuiteLogger, ToolSource, UpstreamProxyEntry, UpstreamProxySelector, analyze_response,
+    replay_with_pipeline, start_proxy, start_proxy_with_pipeline,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,18 +38,95 @@ async fn send_raw_http_via_proxy(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[tokio::test]
+async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await?;
+        let mut buf = [0; 1024];
+        let _request_len = socket.read(&mut buf).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+    });
+
+    let dir = unique_temp_dir("live-scope");
+    let bus = EventBus::new();
+    let running = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::default(),
+        WorkspaceStore::open_in_memory()?,
+        BlobStore::open(dir.join("blobs"))?,
+        bus.clone(),
+        "live-scope",
+    )
+    .await?;
+    let addr = running.addr;
+    let request = format!(
+        "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    );
+    let send = || {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            send_raw_http_via_proxy(addr, &request),
+        )
+    };
+
+    assert!(send().await??.starts_with("HTTP/1.1 403"));
+    let allowed = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+    running.update_scope(allowed.clone());
+    assert!(send().await??.starts_with("HTTP/1.1 200"));
+    server.await??;
+
+    for revoked in [
+        ScopePolicy::default(),
+        ScopePolicy::new(vec![upstream_addr.to_string()], vec![], false),
+    ] {
+        running.update_scope(allowed.clone());
+        running.intercept.set_enabled(true);
+        let mut events = bus.subscribe();
+        let pending_request = send();
+        tokio::pin!(pending_request);
+        tokio::select! {
+            response = &mut pending_request => panic!("request did not pause: {response:?}"),
+            event = events.recv() => assert_eq!(event?.kind, EventKind::TrafficExchangeStarted),
+        }
+        assert_eq!(events.recv().await?.kind, EventKind::TrafficInterceptPaused);
+
+        running.update_scope(revoked);
+        let pending = running.intercept.list_pending();
+        running
+            .intercept
+            .resolve(pending[0].id, InterceptResolution::FORWARD)?;
+        assert!(pending_request.await??.starts_with("HTTP/1.1 403"));
+
+        running.intercept.set_enabled(false);
+        assert!(send().await??.starts_with("HTTP/1.1 403"));
+        assert_eq!(running.addr, addr);
+    }
+
+    running.shutdown();
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct HeaderTamperHook;
 
 impl RequestResponseHook for HeaderTamperHook {
     fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
         req.headers
-            .insert("X-Hook-Request".to_string(), "injected-by-hook".to_string());
+            .push("X-Hook-Request".to_string(), "injected-by-hook".to_string());
         Ok(())
     }
 
     fn on_response(&self, resp: &mut HookHttpResponse) -> Result<(), String> {
-        resp.headers.insert(
+        resp.headers.push(
             "X-Hook-Response".to_string(),
             "tampered-by-hook".to_string(),
         );
@@ -118,7 +194,7 @@ async fn asset_intercept_rules_block_before_upstream_dial_in_proxy_and_replay()
     let replay_req = ReplayRequest {
         method: "GET".to_string(),
         url: format!("http://{upstream_addr}/secret"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     let replay_err = replay_with_pipeline(
@@ -271,7 +347,7 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
     let dead_req = ReplayRequest {
         method: "GET".to_string(),
         url: format!("http://{dead_addr}/unreachable"),
-        headers: BTreeMap::new(),
+        headers: HeaderList::new(),
         body: Vec::new(),
     };
     let err = replay_with_pipeline(
@@ -363,8 +439,8 @@ async fn assessment_identity_ua_injects_only_on_matching_origin()
     assert!(!resp_b.contains("Penta-Assessment/1.0"));
 
     // Replay also scopes UA to Origin A only
-    let mut hdrs = BTreeMap::new();
-    hdrs.insert("User-Agent".to_string(), "ReplayClient/1.0".to_string());
+    let mut hdrs = HeaderList::new();
+    hdrs.push("User-Agent".to_string(), "ReplayClient/1.0".to_string());
     let rep_a = replay_with_pipeline(
         &ReplayRequest {
             method: "GET".to_string(),
@@ -569,7 +645,7 @@ async fn request_response_hooks_and_suite_logger_sitemap_wire_live()
         &ReplayRequest {
             method: "POST".to_string(),
             url: format!("http://{upstream_addr}/api/v1/orders"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: br#"{"sku":"abc"}"#.to_vec(),
         },
         &policy,
@@ -581,10 +657,7 @@ async fn request_response_hooks_and_suite_logger_sitemap_wire_live()
     .await?;
     assert!(replay_resp.body_utf8.contains("injected-by-hook"));
     assert_eq!(
-        replay_resp
-            .headers
-            .get("X-Hook-Response")
-            .map(String::as_str),
+        replay_resp.headers.get("X-Hook-Response"),
         Some("tampered-by-hook")
     );
 
@@ -702,7 +775,7 @@ async fn streaming_sse_never_closing_server_returns_bounded_frames_without_hangi
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/events"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,
@@ -772,7 +845,7 @@ async fn upstream_proxy_selector_routes_http_and_masks_credentials()
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{target_addr}/via-pool"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,
@@ -800,8 +873,8 @@ async fn upstream_proxy_selector_routes_http_and_masks_credentials()
 #[test]
 fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_policies() {
     // 1. Missing Referrer-Policy on HTML -> flagged
-    let mut html_missing = BTreeMap::new();
-    html_missing.insert(
+    let mut html_missing = HeaderList::new();
+    html_missing.push(
         "Content-Type".to_string(),
         "text/html; charset=utf-8".to_string(),
     );
@@ -813,8 +886,8 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
     );
 
     // 2. Missing Referrer-Policy on JSON -> flagged
-    let mut json_missing = BTreeMap::new();
-    json_missing.insert("Content-Type".to_string(), "application/json".to_string());
+    let mut json_missing = HeaderList::new();
+    json_missing.push("Content-Type".to_string(), "application/json".to_string());
     let alerts_json_missing =
         analyze_response(Some(2), "app.local", "/api/me", &json_missing, "{}", 1000);
     assert!(
@@ -825,7 +898,7 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
 
     // 3. `unsafe-url` on HTML -> flagged
     let mut html_unsafe = html_missing.clone();
-    html_unsafe.insert("Referrer-Policy".to_string(), "unsafe-url".to_string());
+    html_unsafe.push("Referrer-Policy".to_string(), "unsafe-url".to_string());
     let alerts_unsafe = analyze_response(Some(3), "app.local", "/home", &html_unsafe, "", 1000);
     assert!(
         alerts_unsafe.iter().any(
@@ -835,7 +908,7 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
 
     // 4. `strict-origin-when-cross-origin` -> silent
     let mut html_strict = html_missing.clone();
-    html_strict.insert(
+    html_strict.push(
         "Referrer-Policy".to_string(),
         "strict-origin-when-cross-origin".to_string(),
     );
@@ -848,7 +921,7 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
 
     // 5. `no-referrer` -> silent
     let mut json_no_ref = json_missing;
-    json_no_ref.insert("Referrer-Policy".to_string(), "no-referrer".to_string());
+    json_no_ref.push("Referrer-Policy".to_string(), "no-referrer".to_string());
     let alerts_no_ref = analyze_response(Some(5), "app.local", "/api/me", &json_no_ref, "{}", 1000);
     assert!(
         !alerts_no_ref
@@ -857,8 +930,8 @@ fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_poli
     );
 
     // 6. Static asset (image/png) without Referrer-Policy -> skipped (no false positive)
-    let mut static_asset = BTreeMap::new();
-    static_asset.insert("Content-Type".to_string(), "image/png".to_string());
+    let mut static_asset = HeaderList::new();
+    static_asset.push("Content-Type".to_string(), "image/png".to_string());
     let alerts_static =
         analyze_response(Some(6), "app.local", "/logo.png", &static_asset, "", 1000);
     assert!(
@@ -909,7 +982,7 @@ impl RequestResponseHook for CrlfHeaderHook {
     fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
         if self.on_req {
             req.headers
-                .insert("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
+                .push("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
         }
         Ok(())
     }
@@ -917,7 +990,7 @@ impl RequestResponseHook for CrlfHeaderHook {
     fn on_response(&self, resp: &mut HookHttpResponse) -> Result<(), String> {
         if !self.on_req {
             resp.headers
-                .insert("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
+                .push("X-Evil".to_string(), "ok\r\nX-Smuggled: 1".to_string());
         }
         Ok(())
     }
@@ -1047,7 +1120,7 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{localhost_target}/check"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &policy,
@@ -1132,7 +1205,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/items/1"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &passive_policy,
@@ -1183,7 +1256,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
             &ReplayRequest {
                 method: "GET".to_string(),
                 url: format!("http://{upstream_addr}/items/1"),
-                headers: BTreeMap::new(),
+                headers: HeaderList::new(),
                 body: Vec::new(),
             },
             &normal_policy,
@@ -1234,7 +1307,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/items/1"),
-            headers: BTreeMap::new(),
+            headers: HeaderList::new(),
             body: Vec::new(),
         },
         &normal_policy,
@@ -1256,8 +1329,8 @@ fn adversarial_session_jar_enforces_rfc6265_domain_matching_and_rejects_crlf() {
     let jar = SessionJarStore::new();
 
     // 1. IP origin setting Domain=1 MUST NOT be ingested or leaked to 10.0.0.1
-    let mut ip_attack = BTreeMap::new();
-    ip_attack.insert(
+    let mut ip_attack = HeaderList::new();
+    ip_attack.push(
         "Set-Cookie".to_string(),
         "sid=ip-leak; Domain=1; Path=/".to_string(),
     );
@@ -1268,8 +1341,8 @@ fn adversarial_session_jar_enforces_rfc6265_domain_matching_and_rejects_crlf() {
     assert_eq!(jar.cookie_header_for_url("http://10.0.0.1/"), None);
 
     // 2. Host setting single-label TLD Domain=com MUST NOT be ingested or leaked to victim.com
-    let mut tld_attack = BTreeMap::new();
-    tld_attack.insert(
+    let mut tld_attack = HeaderList::new();
+    tld_attack.push(
         "Set-Cookie".to_string(),
         "sid=tld-leak; Domain=com; Path=/".to_string(),
     );
@@ -1280,8 +1353,8 @@ fn adversarial_session_jar_enforces_rfc6265_domain_matching_and_rejects_crlf() {
     assert_eq!(jar.cookie_header_for_url("https://victim.com/"), None);
 
     // 3. CRLF / NUL in Set-Cookie or direct upsert MUST be rejected
-    let mut crlf_attack = BTreeMap::new();
-    crlf_attack.insert(
+    let mut crlf_attack = HeaderList::new();
+    crlf_attack.push(
         "Set-Cookie".to_string(),
         "sid=good\rX-Evil: 1; Path=/\nbad\0name=val; Path=/".to_string(),
     );
@@ -1328,8 +1401,8 @@ fn adversarial_session_jar_enforces_rfc6265_domain_matching_and_rejects_crlf() {
     assert_eq!(preseeded.cookie_header_for_url("https://victim.com/"), None);
 
     // 5. Legitimate multi-label parent domain still works for subdomains only
-    let mut valid_parent = BTreeMap::new();
-    valid_parent.insert(
+    let mut valid_parent = HeaderList::new();
+    valid_parent.push(
         "Set-Cookie".to_string(),
         "sid=sub-ok; Domain=example.com; Path=/".to_string(),
     );

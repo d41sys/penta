@@ -1,0 +1,217 @@
+//! Every metric and surface colour of the interface. Pane code reads these and never writes a
+//! raw size, gap, radius or colour of its own.
+//!
+//! The Appearance settings reach here through the theme: [`spacing`] is what `theme::penta`
+//! gives the theme for a density, and [`Tokens::of`] reads the density and the text scale back
+//! from it, so a component needs nothing but the theme.
+
+use weft::{Color, ColorExt, Density, Scheme, Spacing, TextSize, Theme};
+
+/// The spacing scale. Nothing is placed off it.
+pub mod space {
+    pub const XXS: f32 = 2.0;
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 8.0;
+    pub const MD: f32 = 12.0;
+    pub const LG: f32 = 16.0;
+    pub const XL: f32 = 24.0;
+    pub const XXL: f32 = 40.0;
+}
+
+/// The two weights.
+pub const REGULAR: u16 = 400;
+pub const SEMIBOLD: u16 = 600;
+
+/// The type scale at the 13 px body: (size, line height) of each role.
+const CAPTION: (f32, f32) = (11.0, 14.0);
+const LABEL: (f32, f32) = (12.0, 16.0);
+const BODY: (f32, f32) = (13.0, 18.0);
+const TITLE: (f32, f32) = (15.0, 20.0);
+const HEADING: (f32, f32) = (17.0, 24.0);
+const DISPLAY: (f32, f32) = (22.0, 28.0);
+/// The body size the scale is drawn for; the UI font size setting scales from it.
+pub const BODY_SIZE: f32 = BODY.0;
+
+/// One step of the type scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub size: f32,
+    pub line: f32,
+}
+
+/// The type scale, scaled by the UI font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Type {
+    pub caption: Step,
+    pub label: Step,
+    pub body: Step,
+    pub title: Step,
+    pub heading: Step,
+    pub display: Step,
+}
+
+/// Corner radii, one per level, concentric.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radius {
+    pub island: f32,
+    pub control: f32,
+    pub tag: f32,
+}
+
+/// The metrics a pane lays out with, for the theme's density and text scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tokens {
+    /// From an island's inside edge to every row's first thing, left and right.
+    pub inset: f32,
+    /// Between the controls of a row, and between the rows of a toolbar block.
+    pub gap: f32,
+    /// Between blocks.
+    pub block: f32,
+    /// Every button, field, select, segmented control and chip in a pane body.
+    pub control_h: f32,
+    /// Controls in the window's top bar and an island's header.
+    pub chrome_h: f32,
+    /// The top bar and an island's header.
+    pub bar_h: f32,
+    pub tag_h: f32,
+    /// A row of a grid or a list.
+    pub row_h: f32,
+    /// An icon in a control.
+    pub icon: f32,
+    pub radius: Radius,
+    pub text: Type,
+}
+
+/// The theme's spacing for a density: Default is the scale, Compact one step down, Comfortable
+/// one step up where the room is (gaps and blocks).
+pub fn spacing(density: Density) -> Spacing {
+    let s = |s1, s2, s3, s4, s5, s6| Spacing {
+        s1,
+        s2,
+        s3,
+        s4,
+        s5,
+        s6,
+        s7: space::XXL,
+        s8: space::XXL,
+    };
+    use space::*;
+    match density {
+        Density::Compact => s(XXS, XS, SM, MD, LG, XL),
+        Density::Default => s(XS, SM, MD, LG, XL, XXL),
+        Density::Comfortable => s(XS, MD, LG, LG, XL, XXL),
+    }
+}
+
+/// The theme's text sizes for a UI font size of `px`: the scale's roles on Weft's steps.
+pub fn type_steps(px: f32) -> [TextSize; 5] {
+    let k = px / BODY_SIZE;
+    let step = |(size, line): (f32, f32)| TextSize {
+        size: size * k,
+        line: line * k,
+    };
+    [
+        step(CAPTION),
+        step(BODY),
+        step(TITLE),
+        step(HEADING),
+        step(DISPLAY),
+    ]
+}
+
+impl Tokens {
+    pub fn of(t: &Theme) -> Tokens {
+        let k = t.text.sm.size / BODY_SIZE;
+        let step = |(size, line): (f32, f32)| Step {
+            size: size * k,
+            line: line * k,
+        };
+        let gap = t.spacing.s2;
+        // 28, 32 or 36: four steps of the gap above the gap.
+        let control_h = 24.0 + gap;
+        Tokens {
+            inset: t.spacing.s4,
+            gap,
+            block: t.spacing.s3,
+            control_h,
+            chrome_h: 28.0,
+            bar_h: 40.0,
+            tag_h: 20.0,
+            row_h: control_h,
+            icon: 16.0,
+            radius: Radius {
+                island: t.radii.large,
+                control: t.radii.medium,
+                tag: t.radii.small,
+            },
+            text: Type {
+                caption: step(CAPTION),
+                label: step(LABEL),
+                body: step(BODY),
+                title: step(TITLE),
+                heading: step(HEADING),
+                display: step(DISPLAY),
+            },
+        }
+    }
+}
+
+/// The surface ladder and the few colours that are not data colours.
+pub mod color {
+    use super::*;
+
+    /// An island's surface.
+    pub fn island(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::hex(0x151820),
+            Scheme::Light => Color::hex(0xFFFFFF),
+        }
+    }
+
+    /// An island's 1 px edge when it does not have focus.
+    pub fn island_line(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.055),
+            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.12),
+        }
+    }
+
+    /// The focused island's edge: the accent, 1 px.
+    pub fn island_focus(t: &Theme) -> Color {
+        t.colors.focus_ring
+    }
+
+    /// The line between regions, rows and headers.
+    pub fn hairline(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.075),
+            Scheme::Light => Color::new(0.059, 0.09, 0.165, 0.09),
+        }
+    }
+
+    /// The tinted well an editor or code sits in: no border, edge to edge in its region.
+    pub fn well(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::new(1.0, 1.0, 1.0, 0.024),
+            Scheme::Light => Color::hex(0xF7F8FA),
+        }
+    }
+
+    /// The one selection: a selected row, the active tab, the page in a nav.
+    pub fn selection(t: &Theme) -> Color {
+        t.colors.accent.with_alpha(match t.scheme {
+            Scheme::Dark => 0.14,
+            Scheme::Light => 0.10,
+        })
+    }
+
+    /// Under the pointer.
+    pub fn hover(t: &Theme) -> Color {
+        t.colors.text_strong.with_alpha(0.06)
+    }
+
+    /// Held down.
+    pub fn pressed(t: &Theme) -> Color {
+        t.colors.text_strong.with_alpha(0.1)
+    }
+}

@@ -44,9 +44,9 @@ pub fn generate_request_snippet(
             let val = if redact_auth && is_sensitive_header(k) {
                 "<REDACTED>".to_string()
             } else {
-                v.clone()
+                v.to_string()
             };
-            (k.clone(), val)
+            (k.to_string(), val)
         })
         .collect();
 
@@ -304,13 +304,13 @@ fn js_string_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use penta_core::HeaderList;
 
     #[test]
     fn generates_snippets_across_all_five_languages_with_redaction() {
-        let mut headers = BTreeMap::new();
-        headers.insert("Authorization".to_string(), "Bearer secret-jwt".to_string());
-        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let mut headers = HeaderList::new();
+        headers.push("Authorization".to_string(), "Bearer secret-jwt".to_string());
+        headers.push("Content-Type".to_string(), "application/json".to_string());
         let req = ReplayRequest {
             method: "POST".to_string(),
             url: "http://127.0.0.1:3000/api/invoices".to_string(),
@@ -348,7 +348,7 @@ mod tests {
             let req = ReplayRequest {
                 method: malicious.to_string(),
                 url: "-K /etc/passwd".to_string(),
-                headers: BTreeMap::new(),
+                headers: HeaderList::new(),
                 body: Vec::new(),
             };
             let curl = generate_request_snippet(&req, SnippetLang::Curl, true);
@@ -365,8 +365,8 @@ mod tests {
 
     #[test]
     fn escapes_unicode_without_rust_braced_syntax_and_omits_unused_go_strings_import() {
-        let mut headers = BTreeMap::new();
-        headers.insert("X-Note".to_string(), "café 🔥\nline2".to_string());
+        let mut headers = HeaderList::new();
+        headers.push("X-Note".to_string(), "café 🔥\nline2".to_string());
         let get_req = ReplayRequest {
             method: "GET".to_string(),
             url: "https://example.com/search?q=🔥".to_string(),
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn redacts_expanded_sensitive_headers_and_url_userinfo() {
-        let mut headers = BTreeMap::new();
+        let mut headers = HeaderList::new();
         for (k, v) in [
             ("Proxy-Authorization", "Basic cHJveHk6cGFzcw=="),
             ("Set-Cookie", "sid=supersecret"),
@@ -412,7 +412,7 @@ mod tests {
             ("Session-ID", "sess-777"),
             ("Accept", "application/json"),
         ] {
-            headers.insert(k.to_string(), v.to_string());
+            headers.push(k.to_string(), v.to_string());
         }
         let req = ReplayRequest {
             method: "GET".to_string(),

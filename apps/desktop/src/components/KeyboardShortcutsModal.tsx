@@ -1,12 +1,22 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type CommandId,
+  chordKeycaps,
+  KEY_COMMANDS,
+  type ResolvedKeymap,
+  resolveKeymap,
+} from "../lib/keymap";
+import { PANE_CATALOG } from "../lib/splitTree";
 import { CloseIcon, InfoCircleIcon, MagnifierIcon } from "./PentaIcons";
+import { Button, IconButton, TextInput } from "./ui";
 
-export type ShortcutCategory = "workbench" | "proxy" | "agent" | "terminal" | "static_re";
+export type ShortcutCategory = "workbench" | "views" | "messages" | "editors";
 
 export interface KeyboardShortcutItem {
   id: string;
   category: ShortcutCategory;
-  keys: readonly string[];
+  /** Each chord that runs it, as keycaps: `[["Cmd", "K"]]`. */
+  chords: readonly (readonly string[])[];
   label: string;
   description: string;
 }
@@ -17,116 +27,121 @@ export interface ShortcutCategoryGroup {
   items: KeyboardShortcutItem[];
 }
 
-export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
+const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   "workbench",
-  "proxy",
-  "agent",
-  "terminal",
-  "static_re",
+  "views",
+  "messages",
+  "editors",
 ];
 
-export const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
+const SHORTCUT_CATEGORY_LABELS: Readonly<Record<ShortcutCategory, string>> = {
   workbench: "Workbench",
-  proxy: "Proxy & Traffic",
-  agent: "Agent & Mentor",
-  terminal: "Terminal",
-  static_re: "Static RE",
+  views: "Open views",
+  messages: "HTTP messages",
+  editors: "Editors",
 };
 
-export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = [
+/** Keys handled inside panes and editors, which the keymap does not cover. */
+const PANE_SHORTCUTS: readonly KeyboardShortcutItem[] = [
   {
-    id: "workbench-command-palette",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "K"],
-    label: "Command Palette",
-    description: "Open the command palette to search views, splits, daemons, and actions.",
+    id: "messages-send-repeater",
+    category: "messages",
+    chords: [["Cmd/Ctrl", "R"]],
+    label: "Send to Repeater",
+    description: "Send the selected request from History, Intercept or a viewer to Repeater.",
   },
   {
-    id: "workbench-keyboard-shortcuts",
-    category: "workbench",
-    keys: ["?"],
-    label: "Keyboard Shortcuts",
-    description: "Open this keyboard shortcuts reference modal.",
+    id: "messages-send-intruder",
+    category: "messages",
+    chords: [["Cmd/Ctrl", "I"]],
+    label: "Send to Intruder",
+    description: "Send the selected request from History, Intercept or a viewer to Intruder.",
   },
   {
-    id: "workbench-split-pane",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "D"],
-    label: "Split Pane",
-    description: "Split the focused workspace pane horizontally (add Shift for vertical split).",
+    id: "messages-actions-menu",
+    category: "messages",
+    chords: [["Shift", "F10"]],
+    label: "Message actions menu",
+    description: "Open the send-to menu for the selected message (or the context-menu key).",
   },
   {
-    id: "workbench-focus-pane",
-    category: "workbench",
-    keys: ["Cmd/Ctrl", "1..8"],
-    label: "Focus Pane",
-    description:
-      "Jump directly to a numbered workbench pane or close focused pane with Cmd/Ctrl+W.",
+    id: "editors-repeater-send",
+    category: "editors",
+    chords: [["Cmd/Ctrl", "Enter"]],
+    label: "Send request",
+    description: "Send the request in the Repeater editor.",
   },
   {
-    id: "proxy-repeater-send",
-    category: "proxy",
-    keys: ["Cmd/Ctrl", "Enter"],
-    label: "Repeater Send",
-    description: "Send the active HTTP Repeater request and inspect the response.",
+    id: "editors-history-filter",
+    category: "editors",
+    chords: [["Cmd/Ctrl", "F"]],
+    label: "Filter history",
+    description: "Focus the HTTP History filter; Escape clears it.",
   },
   {
-    id: "proxy-intercept-toggle",
-    category: "proxy",
-    keys: ["Cmd/Ctrl", "I"],
-    label: "Proxy Intercept Toggle",
-    description: "Toggle live HTTP proxy request interception on or off.",
-  },
-  {
-    id: "proxy-intruder-launch",
-    category: "proxy",
-    keys: ["Cmd/Ctrl", "Shift", "I"],
-    label: "Intruder Launch",
-    description: "Launch the configured Intruder fuzzing campaign against in-scope targets.",
-  },
-  {
-    id: "agent-quick-side-question",
-    category: "agent",
-    keys: ["/btw"],
-    label: "Quick Side Question",
-    description: "Open the context-isolated read-only /btw side-question drawer from the palette.",
-  },
-  {
-    id: "agent-focus-mentor",
-    category: "agent",
-    keys: ["Cmd/Ctrl", "6"],
-    label: "Focus Agent Mentor",
-    description: "Switch focus to the autonomous Agent & Mentor pane.",
-  },
-  {
-    id: "terminal-clear",
-    category: "terminal",
-    keys: ["Cmd/Ctrl", "L"],
-    label: "Terminal Clear",
-    description: "Clear the active terminal viewport.",
-  },
-  {
-    id: "terminal-new-tab",
-    category: "terminal",
-    keys: ["Cmd/Ctrl", "T"],
-    label: "Terminal New Tab",
-    description: "Open a new integrated shell tab in the workspace.",
-  },
-  {
-    id: "static-re-triage-filter",
-    category: "static_re",
-    keys: ["Cmd/Ctrl", "F"],
-    label: "Static RE Triage Filter",
-    description: "Filter functions, strings, and findings in the Static RE Triage pane.",
-  },
-  {
-    id: "static-re-copy-yara-x",
-    category: "static_re",
-    keys: ["Cmd/Ctrl", "Shift", "Y"],
-    label: "Copy YARA-X",
-    description: "Copy the generated YARA-X signature from Static RE Triage to the clipboard.",
+    id: "editors-save-note",
+    category: "editors",
+    chords: [["Cmd/Ctrl", "S"]],
+    label: "Save note",
+    description: "Save the open note in Notes & Files.",
   },
 ];
+
+const COMMAND_DESCRIPTIONS: Readonly<Partial<Record<CommandId, string>>> = {
+  "palette.toggle": "Search views, settings, actions and workspaces.",
+  "shortcuts.toggle": "Show this list. Its unmodified key works outside text fields.",
+  "pane.close": "Close the focused pane, or its tab when it is the last pane.",
+  "split.right":
+    "Open a shell beside or below the focused pane, as Settings › General › ⌘D splits says.",
+  "split.down": "Open a shell beside or below the focused pane, the other way from Split terminal.",
+  "pane.focus.left": "Focus the pane to the left; past the edge, as Settings › General says.",
+  "pane.focus.right": "Focus the pane to the right; past the edge, as Settings › General says.",
+  "pane.focus.up": "Focus the pane above; past the edge, as Settings › General says.",
+  "pane.focus.down": "Focus the pane below; past the edge, as Settings › General says.",
+  "font.bigger": "Make terminal text larger.",
+  "font.smaller": "Make terminal text smaller.",
+  "font.reset": "Return terminal text to its set size.",
+  "intercept.toggle":
+    "Start or stop holding proxied messages at Intercept; works while the message editor has focus.",
+  "intercept.forward":
+    "Send the selected held message on, with any edits; works while the message editor has focus.",
+  "intercept.drop":
+    "Drop the selected held message; the client gets a 502 page and History marks it dropped.",
+};
+
+const PANE_DESCRIPTIONS: ReadonlyMap<string, string> = new Map(
+  PANE_CATALOG.map((pane) => [`open.${pane.kind}`, pane.desc]),
+);
+
+/**
+ * The shortcuts that really exist: every keymap command with a chord (the user's own from
+ * Settings → Keyboard included), then the keys panes and editors handle themselves.
+ */
+export function buildKeyboardShortcuts(
+  keymap: ResolvedKeymap,
+  mac?: boolean,
+): KeyboardShortcutItem[] {
+  const items: KeyboardShortcutItem[] = [];
+  for (const command of KEY_COMMANDS) {
+    const chords = keymap.chordsOf(command.id);
+    if (chords.length === 0) continue;
+    items.push({
+      id: `command-${command.id}`,
+      category: command.group === "views" ? "views" : "workbench",
+      chords: chords.map((chord) => chordKeycaps(chord, mac)),
+      label: command.label,
+      description:
+        COMMAND_DESCRIPTIONS[command.id] ??
+        PANE_DESCRIPTIONS.get(command.id) ??
+        "Also in the command palette.",
+    });
+  }
+  return [...items, ...PANE_SHORTCUTS];
+}
+
+export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcutItem[] = buildKeyboardShortcuts(
+  resolveKeymap({}),
+);
 
 /**
  * Filter keyboard shortcuts by optional category and case-insensitive search query
@@ -146,16 +161,17 @@ export function filterKeyboardShortcuts(
       return true;
     }
     const categoryLabel = SHORTCUT_CATEGORY_LABELS[item.category].toLowerCase();
-    const joinedPlus = item.keys.join("+").toLowerCase();
-    const joinedSpace = item.keys.join(" ").toLowerCase();
+    const keycaps = item.chords.flat();
+    const joinedPlus = item.chords.map((keys) => keys.join("+").toLowerCase());
+    const joinedSpace = item.chords.map((keys) => keys.join(" ").toLowerCase());
     return (
       item.label.toLowerCase().includes(normalizedQuery) ||
       item.description.toLowerCase().includes(normalizedQuery) ||
       item.category.toLowerCase().includes(normalizedQuery) ||
       categoryLabel.includes(normalizedQuery) ||
-      joinedPlus.includes(normalizedQuery) ||
-      joinedSpace.includes(normalizedQuery) ||
-      item.keys.some((keycap) => keycap.toLowerCase().includes(normalizedQuery))
+      joinedPlus.some((joined) => joined.includes(normalizedQuery)) ||
+      joinedSpace.some((joined) => joined.includes(normalizedQuery)) ||
+      keycaps.some((keycap) => keycap.toLowerCase().includes(normalizedQuery))
     );
   });
 }
@@ -355,19 +371,16 @@ export function KeyboardShortcutsModal({
                   margin: "2px 0 0",
                 }}
               >
-                Browse and filter Penta workbench, proxy, agent, terminal, and static reversing
-                shortcuts. Press Escape to close.
+                Every shortcut Penta handles, your own from Settings → Keyboard included. Press
+                Escape to close.
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
             aria-label="Close keyboard shortcuts"
             onClick={onClose}
-          >
-            <CloseIcon size={14} aria-hidden="true" />
-          </button>
+            icon={<CloseIcon size={14} aria-hidden="true" />}
+          />
         </div>
 
         <div
@@ -380,11 +393,10 @@ export function KeyboardShortcutsModal({
               aria-hidden="true"
               style={{ color: "var(--ink-muted)", flexShrink: 0 }}
             />
-            <input
+            <TextInput
               ref={searchInputRef}
               type="search"
               aria-label="Filter keyboard shortcuts"
-              className="wb-input"
               style={{ flex: 1 }}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -413,9 +425,6 @@ export function KeyboardShortcutsModal({
             aria-label="Shortcut categories"
             className="wb-toolbar-group"
             style={{
-              border: 0,
-              margin: 0,
-              padding: 0,
               flexWrap: "wrap",
               gap: "var(--space-xs)",
             }}
@@ -423,15 +432,15 @@ export function KeyboardShortcutsModal({
             {categoryButtons.map((cat) => {
               const pressed = selectedCategory === cat.id;
               return (
-                <button
+                <Button
                   key={cat.id}
-                  type="button"
                   aria-pressed={pressed}
-                  className={`wb-btn wb-btn-xs ${pressed ? "wb-btn-primary" : "wb-btn-ghost"}`}
+                  size="sm"
+                  variant={pressed ? "primary" : "ghost"}
                   onClick={() => setSelectedCategory(cat.id)}
                 >
                   {cat.label}
-                </button>
+                </Button>
               );
             })}
           </fieldset>
@@ -468,16 +477,16 @@ export function KeyboardShortcutsModal({
                     : "No keyboard shortcuts are available in this category."}
                 </span>
                 {hasActiveFilter && (
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-ghost"
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     onClick={() => {
                       setQuery("");
                       setSelectedCategory("all");
                     }}
                   >
                     Reset filters
-                  </button>
+                  </Button>
                 )}
               </div>
             ) : (
@@ -546,11 +555,23 @@ export function KeyboardShortcutsModal({
                               {item.description}
                             </div>
                           </div>
-                          <span className="rune-keybind neutral" style={{ flexShrink: 0 }}>
-                            {buildKeycapTokens(item.id, item.keys).map((token) => (
-                              <kbd key={token.id} className="rune-keycap">
-                                {token.keycap}
-                              </kbd>
+                          <span
+                            className="rune-keybind neutral"
+                            style={{ flexShrink: 0, gap: "var(--space-xs)" }}
+                          >
+                            {item.chords.map((keys, index) => (
+                              <span key={keys.join("+")} className="rune-keybind">
+                                {index > 0 && (
+                                  <span style={{ color: "var(--ink-muted)" }} aria-hidden="true">
+                                    or
+                                  </span>
+                                )}
+                                {buildKeycapTokens(item.id, keys).map((token) => (
+                                  <kbd key={token.id} className="rune-keycap">
+                                    {token.keycap}
+                                  </kbd>
+                                ))}
+                              </span>
                             ))}
                           </span>
                         </li>
@@ -576,9 +597,9 @@ export function KeyboardShortcutsModal({
             <kbd className="rune-keycap">Esc</kbd>
             <span>to dismiss</span>
           </span>
-          <button type="button" className="wb-btn wb-btn-ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose}>
             Done
-          </button>
+          </Button>
         </div>
       </div>
     </div>

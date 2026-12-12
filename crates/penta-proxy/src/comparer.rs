@@ -1,6 +1,8 @@
-//! Visual Comparer / Diff engine (Burp Comparer / Caido Diff parity).
+//! Comparer diff engine: line, word and byte diffs with bounded alignment cost.
 //!
-//! Computes LCS line diffs with optional whitespace normalization plus byte/line/word delta stats.
+//! All modes trim the common prefix and suffix first, then align the middle with an LCS table
+//! of at most [`MAX_LCS_CELLS`] cells. Larger middles fall back to a positional comparison
+//! (equal lengths) or one replaced block, flagged as `coarse`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -8,6 +10,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 const MAX_DIFF_LINES: usize = 2000;
+const MAX_DIFF_TOKENS: usize = 50_000;
+const MAX_DIFF_BYTES: usize = 1024 * 1024;
+const MAX_LCS_CELLS: usize = 4_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,101 +42,152 @@ pub struct DiffResult {
     pub lines: Vec<DiffLine>,
 }
 
-/// Compute a clean LCS line diff between `left` and `right` (bounded at 2000 lines per side).
+/// A run of words (and the whitespace or punctuation between them) with one diff op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSpan {
+    pub op: DiffOp,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordDiffResult {
+    pub added_words: usize,
+    pub removed_words: usize,
+    pub equal_words: usize,
+    pub left_bytes: usize,
+    pub right_bytes: usize,
+    pub truncated: bool,
+    pub coarse: bool,
+    pub spans: Vec<DiffSpan>,
+}
+
+/// A contiguous byte range with one diff op. `Removed` ranges point into the left input and
+/// give the right-hand insertion point; `Added` ranges the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteDiffRange {
+    pub op: DiffOp,
+    pub left_offset: usize,
+    pub right_offset: usize,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteDiffResult {
+    pub left_len: usize,
+    pub right_len: usize,
+    pub equal_bytes: usize,
+    pub added_bytes: usize,
+    pub removed_bytes: usize,
+    pub truncated: bool,
+    pub coarse: bool,
+    pub ranges: Vec<ByteDiffRange>,
+}
+
+/// Edit script turning `a` into `b`, plus whether the middle was too large to align exactly.
+fn diff_sequences<T: PartialEq>(a: &[T], b: &[T]) -> (Vec<DiffOp>, bool) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let am = &a[prefix..a.len() - suffix];
+    let bm = &b[prefix..b.len() - suffix];
+    let (n, m) = (am.len(), bm.len());
+
+    let mut ops = Vec::with_capacity(a.len().max(b.len()) + n.min(m));
+    ops.extend(std::iter::repeat_n(DiffOp::Equal, prefix));
+    let coarse = n.saturating_mul(m) > MAX_LCS_CELLS;
+    if coarse && n == m {
+        for (x, y) in am.iter().zip(bm) {
+            if x == y {
+                ops.push(DiffOp::Equal);
+            } else {
+                ops.extend([DiffOp::Removed, DiffOp::Added]);
+            }
+        }
+    } else if coarse {
+        ops.extend(std::iter::repeat_n(DiffOp::Removed, n));
+        ops.extend(std::iter::repeat_n(DiffOp::Added, m));
+    } else {
+        let cols = m + 1;
+        let mut dp = vec![0_u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if am[i] == bm[j] {
+                    dp[(i + 1) * cols + j + 1] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if am[i] == bm[j] {
+                ops.push(DiffOp::Equal);
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                ops.push(DiffOp::Removed);
+                i += 1;
+            } else {
+                ops.push(DiffOp::Added);
+                j += 1;
+            }
+        }
+        ops.extend(std::iter::repeat_n(DiffOp::Removed, n - i));
+        ops.extend(std::iter::repeat_n(DiffOp::Added, m - j));
+    }
+    ops.extend(std::iter::repeat_n(DiffOp::Equal, suffix));
+    (ops, coarse)
+}
+
+/// Compute a line diff between `left` and `right` (bounded at 2000 lines per side).
 #[must_use]
 pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> DiffResult {
     let mut left_iter = left.lines();
     let a: Vec<&str> = left_iter.by_ref().take(MAX_DIFF_LINES).collect();
     let left_truncated = left_iter.next().is_some();
-
     let mut right_iter = right.lines();
     let b: Vec<&str> = right_iter.by_ref().take(MAX_DIFF_LINES).collect();
     let right_truncated = right_iter.next().is_some();
 
-    let truncated = left_truncated || right_truncated;
-    let n = a.len();
-    let m = b.len();
-
-    // Intern normalized lines into compact u32 IDs so the O(N*M) LCS DP compares integers
-    // rather than scanning full line strings on every cell.
-    let mut interner: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(n + m);
+    // Intern normalized lines into compact IDs so the alignment compares integers.
+    let mut interner: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(a.len() + b.len());
     let mut next_id = 0_u32;
     let a_ids = intern_lines(&a, ignore_whitespace, &mut interner, &mut next_id);
     let b_ids = intern_lines(&b, ignore_whitespace, &mut interner, &mut next_id);
+    let (ops, _) = diff_sequences(&a_ids, &b_ids);
 
-    // Single contiguous flattened DP table
-    let cols = m + 1;
-    let mut dp = vec![0_u32; (n + 1) * cols];
-    for i in (0..n).rev() {
-        let row = i * cols;
-        let next_row = (i + 1) * cols;
-        let a_id = a_ids[i];
-        for j in (0..m).rev() {
-            if a_id == b_ids[j] {
-                dp[row + j] = dp[next_row + j + 1] + 1;
-            } else {
-                dp[row + j] = dp[next_row + j].max(dp[row + j + 1]);
+    let mut lines = Vec::with_capacity(ops.len());
+    let (mut i, mut j) = (0, 0);
+    let (mut added_lines, mut removed_lines, mut equal_lines) = (0, 0, 0);
+    for op in ops {
+        let (left_line, right_line, text) = match op {
+            DiffOp::Equal => {
+                equal_lines += 1;
+                i += 1;
+                j += 1;
+                (Some(i), Some(j), b[j - 1])
             }
-        }
-    }
-
-    let mut lines = Vec::with_capacity(n.max(m));
-    let mut i = 0;
-    let mut j = 0;
-    let mut added_lines = 0;
-    let mut removed_lines = 0;
-    let mut equal_lines = 0;
-
-    while i < n && j < m {
-        if a_ids[i] == b_ids[j] {
-            equal_lines += 1;
-            lines.push(DiffLine {
-                op: DiffOp::Equal,
-                left_line: Some(i + 1),
-                right_line: Some(j + 1),
-                text: b[j].to_string(),
-            });
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
-            removed_lines += 1;
-            lines.push(DiffLine {
-                op: DiffOp::Removed,
-                left_line: Some(i + 1),
-                right_line: None,
-                text: a[i].to_string(),
-            });
-            i += 1;
-        } else {
-            added_lines += 1;
-            lines.push(DiffLine {
-                op: DiffOp::Added,
-                left_line: None,
-                right_line: Some(j + 1),
-                text: b[j].to_string(),
-            });
-            j += 1;
-        }
-    }
-    while i < n {
-        removed_lines += 1;
+            DiffOp::Removed => {
+                removed_lines += 1;
+                i += 1;
+                (Some(i), None, a[i - 1])
+            }
+            DiffOp::Added => {
+                added_lines += 1;
+                j += 1;
+                (None, Some(j), b[j - 1])
+            }
+        };
         lines.push(DiffLine {
-            op: DiffOp::Removed,
-            left_line: Some(i + 1),
-            right_line: None,
-            text: a[i].to_string(),
+            op,
+            left_line,
+            right_line,
+            text: text.to_string(),
         });
-        i += 1;
-    }
-    while j < m {
-        added_lines += 1;
-        lines.push(DiffLine {
-            op: DiffOp::Added,
-            left_line: None,
-            right_line: Some(j + 1),
-            text: b[j].to_string(),
-        });
-        j += 1;
     }
 
     DiffResult {
@@ -140,7 +196,7 @@ pub fn compute_text_diff(left: &str, right: &str, ignore_whitespace: bool) -> Di
         equal_lines,
         left_bytes: left.len(),
         right_bytes: right.len(),
-        truncated,
+        truncated: left_truncated || right_truncated,
         lines,
     }
 }
@@ -169,6 +225,160 @@ fn intern_lines<'a>(
             }
         })
         .collect()
+}
+
+/// Split text into word runs, whitespace runs and single punctuation characters.
+fn tokenize(text: &str) -> Vec<&str> {
+    #[derive(PartialEq)]
+    enum Class {
+        Word,
+        Space,
+        Other,
+    }
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            Class::Word
+        } else if c.is_whitespace() {
+            Class::Space
+        } else {
+            Class::Other
+        }
+    };
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<Class> = None;
+    for (idx, c) in text.char_indices() {
+        let cls = class(c);
+        let split = match &prev {
+            None => false,
+            Some(p) => *p != cls || cls == Class::Other,
+        };
+        if split {
+            tokens.push(&text[start..idx]);
+            start = idx;
+        }
+        prev = Some(cls);
+    }
+    if start < text.len() {
+        tokens.push(&text[start..]);
+    }
+    tokens
+}
+
+/// Word-level diff: words, whitespace runs and punctuation are aligned as units, and runs
+/// with the same op are merged into spans. With `ignore_whitespace`, any two whitespace runs
+/// compare equal.
+#[must_use]
+pub fn compute_word_diff(left: &str, right: &str, ignore_whitespace: bool) -> WordDiffResult {
+    let mut a = tokenize(left);
+    let mut b = tokenize(right);
+    let truncated = a.len() > MAX_DIFF_TOKENS || b.len() > MAX_DIFF_TOKENS;
+    a.truncate(MAX_DIFF_TOKENS);
+    b.truncate(MAX_DIFF_TOKENS);
+    let blank = |t: &str| ignore_whitespace && t.chars().all(char::is_whitespace);
+    let ka: Vec<&str> = a.iter().map(|&t| if blank(t) { " " } else { t }).collect();
+    let kb: Vec<&str> = b.iter().map(|&t| if blank(t) { " " } else { t }).collect();
+    let (ops, coarse) = diff_sequences(&ka, &kb);
+
+    let is_word = |t: &str| !t.chars().all(char::is_whitespace);
+    let mut spans: Vec<DiffSpan> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let (mut added_words, mut removed_words, mut equal_words) = (0, 0, 0);
+    for op in ops {
+        let token = match op {
+            DiffOp::Equal => {
+                i += 1;
+                j += 1;
+                let t = a[i - 1];
+                if is_word(t) {
+                    equal_words += 1;
+                }
+                t
+            }
+            DiffOp::Removed => {
+                i += 1;
+                let t = a[i - 1];
+                if is_word(t) {
+                    removed_words += 1;
+                }
+                t
+            }
+            DiffOp::Added => {
+                j += 1;
+                let t = b[j - 1];
+                if is_word(t) {
+                    added_words += 1;
+                }
+                t
+            }
+        };
+        match spans.last_mut() {
+            Some(last) if last.op == op => last.text.push_str(token),
+            _ => spans.push(DiffSpan {
+                op,
+                text: token.to_string(),
+            }),
+        }
+    }
+    WordDiffResult {
+        added_words,
+        removed_words,
+        equal_words,
+        left_bytes: left.len(),
+        right_bytes: right.len(),
+        truncated,
+        coarse,
+        spans,
+    }
+}
+
+/// Byte-level diff (bounded at 1 MiB per side) reporting the changed byte ranges.
+#[must_use]
+pub fn compute_byte_diff(left: &[u8], right: &[u8]) -> ByteDiffResult {
+    let truncated = left.len() > MAX_DIFF_BYTES || right.len() > MAX_DIFF_BYTES;
+    let a = &left[..left.len().min(MAX_DIFF_BYTES)];
+    let b = &right[..right.len().min(MAX_DIFF_BYTES)];
+    let (ops, coarse) = diff_sequences(a, b);
+
+    let mut ranges: Vec<ByteDiffRange> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let (mut equal_bytes, mut added_bytes, mut removed_bytes) = (0, 0, 0);
+    for op in ops {
+        match ranges.last_mut() {
+            Some(last) if last.op == op => last.len += 1,
+            _ => ranges.push(ByteDiffRange {
+                op,
+                left_offset: i,
+                right_offset: j,
+                len: 1,
+            }),
+        }
+        match op {
+            DiffOp::Equal => {
+                equal_bytes += 1;
+                i += 1;
+                j += 1;
+            }
+            DiffOp::Removed => {
+                removed_bytes += 1;
+                i += 1;
+            }
+            DiffOp::Added => {
+                added_bytes += 1;
+                j += 1;
+            }
+        }
+    }
+    ByteDiffResult {
+        left_len: left.len(),
+        right_len: right.len(),
+        equal_bytes,
+        added_bytes,
+        removed_bytes,
+        truncated,
+        coarse,
+        ranges,
+    }
 }
 
 #[cfg(test)]
@@ -202,7 +412,6 @@ mod tests {
         assert_eq!(diff.equal_lines, 1);
         assert_eq!(diff.removed_lines, MAX_DIFF_LINES - 1);
 
-        // Many long lines with shared prefix must intern cleanly without O(N*M*L) blowup
         let prefix = "X".repeat(8192);
         let a = (0..200)
             .map(|i| format!("{prefix}-{i}"))
@@ -217,5 +426,68 @@ mod tests {
         assert_eq!(fast.equal_lines, 199);
         assert_eq!(fast.removed_lines, 1);
         assert_eq!(fast.added_lines, 1);
+    }
+
+    #[test]
+    fn word_diff_marks_changed_words_inside_a_line() {
+        let diff = compute_word_diff(
+            r#"{"owner": "alice", "role": "user"}"#,
+            r#"{"owner": "alice", "role": "admin"}"#,
+            false,
+        );
+        assert_eq!(diff.removed_words, 1);
+        assert_eq!(diff.added_words, 1);
+        let changed: Vec<(DiffOp, &str)> = diff
+            .spans
+            .iter()
+            .filter(|s| s.op != DiffOp::Equal)
+            .map(|s| (s.op, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            changed,
+            vec![(DiffOp::Removed, "user"), (DiffOp::Added, "admin")]
+        );
+
+        let ws = compute_word_diff("a  b\tc", "a b c", true);
+        assert!(ws.spans.iter().all(|s| s.op == DiffOp::Equal));
+    }
+
+    #[test]
+    fn byte_diff_reports_changed_offsets() {
+        let left = [0x00, 0x01, 0x02, 0x03, 0xff, 0x05];
+        let right = [0x00, 0x01, 0xaa, 0x03, 0xff, 0x05, 0x06];
+        let diff = compute_byte_diff(&left, &right);
+        let changed: Vec<(DiffOp, usize, usize, usize)> = diff
+            .ranges
+            .iter()
+            .filter(|r| r.op != DiffOp::Equal)
+            .map(|r| (r.op, r.left_offset, r.right_offset, r.len))
+            .collect();
+        assert_eq!(
+            changed,
+            vec![
+                (DiffOp::Removed, 2, 2, 1),
+                (DiffOp::Added, 3, 2, 1),
+                (DiffOp::Added, 6, 6, 1),
+            ]
+        );
+        assert_eq!(diff.equal_bytes, 5);
+
+        // Equal-length inputs too large to align still report exact positional changes.
+        let big_left = vec![7_u8; 3000];
+        let mut big_right = big_left.clone();
+        big_right[0] = 1;
+        big_right[2999] = 2;
+        let mut middle_left = big_left.clone();
+        middle_left[1] = 9;
+        let coarse = compute_byte_diff(&middle_left, &big_right);
+        assert!(coarse.coarse);
+        let removed: Vec<usize> = coarse
+            .ranges
+            .iter()
+            .filter(|r| r.op == DiffOp::Removed)
+            .map(|r| r.left_offset)
+            .collect();
+        assert_eq!(removed, vec![0, 1, 2999]);
     }
 }

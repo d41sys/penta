@@ -15,10 +15,11 @@
 //! - Pure linear-time bounded extractors for HTML links/forms/hidden links, `robots.txt`,
 //!   `sitemap.xml`, SPA `#/...` fragment routes, and JavaScript API endpoints.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use penta_core::HeaderList;
 use penta_policy::{
     ActionRisk, AssessmentIdentity, DnsPinError, EgressPacer, PinnedResolver, PolicyDecision,
     ScopePolicy,
@@ -28,6 +29,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
+use crate::intruder::AttackControl;
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
 
 /// Default maximum link traversal depth from seed URLs.
@@ -45,10 +47,11 @@ pub const DEFAULT_CRAWL_MAX_HIDDEN_LINKS: usize = 64;
 /// Hard upper bound for hidden links extracted per page.
 pub const MAX_CRAWL_HIDDEN_LINKS: usize = 512;
 
-/// Default maximum response body bytes read per fetched URL (512 KiB).
-pub const DEFAULT_CRAWL_MAX_BODY_BYTES: usize = 512 * 1024;
-/// Hard upper bound for response body bytes read per fetched URL (2 MiB).
-pub const MAX_CRAWL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum response body bytes read per fetched URL (4 MiB). Single-page apps ship their
+/// API paths in one script bundle that is often well past 1 MiB; reading less hides them.
+pub const DEFAULT_CRAWL_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Hard upper bound for response body bytes read per fetched URL (16 MiB).
+pub const MAX_CRAWL_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default per-request HTTP timeout in milliseconds.
 pub const DEFAULT_CRAWL_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -179,6 +182,8 @@ pub struct CrawlOptions {
     pub identity_rules: Vec<AssessmentIdentity>,
     pub site_map: Option<Arc<Mutex<SiteMapTree>>>,
     pub suite_logger: Option<Arc<Mutex<SuiteLogger>>>,
+    /// Pause/stop control shared with the owning scan task; checked before each page.
+    pub control: Option<Arc<AttackControl>>,
 }
 
 impl CrawlOptions {
@@ -190,7 +195,14 @@ impl CrawlOptions {
             identity_rules: pipeline.identity_rules.clone(),
             site_map: pipeline.site_map.clone(),
             suite_logger: pipeline.suite_logger.clone(),
+            control: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_control(mut self, control: Arc<AttackControl>) -> Self {
+        self.control = Some(control);
+        self
     }
 
     #[must_use]
@@ -325,6 +337,12 @@ pub async fn crawl_targets(
     }
 
     while let Some((url, depth)) = state.pop_next() {
+        if let Some(control) = &options.control
+            && !control.proceed().await
+        {
+            state.truncated = true;
+            break;
+        }
         if state.pages_crawled >= cfg.max_pages {
             state.truncated = true;
             break;
@@ -527,7 +545,7 @@ impl<'a> CrawlState<'a> {
             {
                 FetchOutcome::Response(resp) => {
                     if is_redirect_status(resp.status_code)
-                        && let Some(location) = header_ci(&resp.headers, "location")
+                        && let Some(location) = resp.headers.get("location")
                     {
                         if hop >= MAX_CRAWL_REDIRECT_HOPS {
                             return FetchOutcome::RedirectBlocked;
@@ -675,7 +693,7 @@ impl<'a> CrawlState<'a> {
             match self.fetch_single_hop(&current_url, note).await {
                 FetchOutcome::Response(resp) => {
                     if is_redirect_status(resp.status_code)
-                        && let Some(location) = header_ci(&resp.headers, "location")
+                        && let Some(location) = resp.headers.get("location")
                     {
                         if hop >= MAX_CRAWL_REDIRECT_HOPS {
                             return FetchOutcome::RedirectBlocked;
@@ -741,11 +759,9 @@ impl<'a> CrawlState<'a> {
             pacer.acquire(&host_key).await;
         }
 
-        let mut req_headers = BTreeMap::new();
-        req_headers.insert(
-            "User-Agent".to_string(),
-            DEFAULT_CRAWLER_USER_AGENT.to_string(),
-        );
+        let mut req_headers: HeaderList = [("User-Agent", DEFAULT_CRAWLER_USER_AGENT)]
+            .into_iter()
+            .collect();
         apply_assessment_identity_ua(
             &mut req_headers,
             current_url.as_str(),
@@ -765,7 +781,7 @@ impl<'a> CrawlState<'a> {
 
         let mut req_builder = client.get(current_url.as_str());
         for (k, v) in &req_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
+            req_builder = req_builder.header(k, v);
         }
 
         let started = Instant::now();
@@ -786,19 +802,7 @@ impl<'a> CrawlState<'a> {
         };
 
         let status_code = resp.status().as_u16();
-        let mut resp_headers = BTreeMap::new();
-        for (name, val) in resp.headers() {
-            if let Ok(val_str) = val.to_str() {
-                let key = name.as_str().to_string();
-                resp_headers
-                    .entry(key)
-                    .and_modify(|existing: &mut String| {
-                        existing.push('\n');
-                        existing.push_str(val_str);
-                    })
-                    .or_insert_with(|| val_str.to_string());
-            }
-        }
+        let resp_headers = crate::capture_headers(resp.headers());
 
         let mut body = Vec::new();
         let mut body_truncated = false;
@@ -884,7 +888,9 @@ impl<'a> CrawlState<'a> {
     }
 
     fn process_response(&mut self, resp: &FetchedResponse, depth: usize) {
-        let content_type = header_ci(&resp.headers, "content-type")
+        let content_type = resp
+            .headers
+            .get("content-type")
             .unwrap_or("")
             .to_ascii_lowercase();
         let path_lower = resp.final_url.path().to_ascii_lowercase();
@@ -960,7 +966,7 @@ impl<'a> CrawlState<'a> {
 struct FetchedResponse {
     final_url: Url,
     status_code: u16,
-    headers: BTreeMap<String, String>,
+    headers: HeaderList,
     body: Vec<u8>,
     body_truncated: bool,
 }
@@ -1029,13 +1035,6 @@ fn url_path_and_query(url: &Url) -> String {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
     }
-}
-
-fn header_ci<'a>(headers: &'a BTreeMap<String, String>, target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_str())
 }
 
 fn looks_like_html(body: &[u8]) -> bool {
@@ -2032,6 +2031,11 @@ pub fn extract_js_endpoints(js: &str, max_endpoints: usize) -> Vec<String> {
     for token in scan_js_strings(js) {
         let normalized = normalize_template_exprs(&token.value);
         let trimmed = normalized.trim();
+        // `${this.hostServer}/rest/...`: a leading expression is the API base URL.
+        let trimmed = trimmed
+            .strip_prefix("{param}")
+            .filter(|rest| rest.starts_with('/') && !rest.starts_with("//"))
+            .unwrap_or(trimmed);
         if !is_plausible_endpoint_path(trimmed) {
             continue;
         }
@@ -2052,11 +2056,16 @@ struct JsStringToken {
     prefix_context: String,
 }
 
+/// String literals of `js` with the code just before each. Template literals may span lines and
+/// nest `${...}` expressions, and regex literals are skipped, so a quote inside either does not
+/// flip the scanner into reading code as strings for the rest of a minified bundle.
 fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
     let mut out = Vec::new();
     let bytes = js.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    // Last significant byte outside strings and comments; tells a regex from a division.
+    let mut prev = 0u8;
 
     while i < len {
         // Skip single-line comments `// ...`
@@ -2074,6 +2083,11 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                 i += 1;
             }
             i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'/' && regex_may_start_after(prev) {
+            i = skip_regex_literal(bytes, i);
+            prev = b'/';
             continue;
         }
 
@@ -2103,7 +2117,15 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                     i += 1;
                     break;
                 }
-                if b == b'\n' || b == b'\r' {
+                if quote == b'`' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    let end = skip_template_expr(bytes, i + 2, 0);
+                    if val.len() + (end - i) <= 512 {
+                        val.push_str(&js[i..end]);
+                    }
+                    i = end;
+                    continue;
+                }
+                if quote != b'`' && (b == b'\n' || b == b'\r') {
                     break;
                 }
                 let Some(ch) = js.get(i..).and_then(|s| s.chars().next()) else {
@@ -2121,13 +2143,89 @@ fn scan_js_strings(js: &str) -> Vec<JsStringToken> {
                     prefix_context,
                 });
             }
+            prev = quote;
             continue;
         }
 
+        if !bytes[i].is_ascii_whitespace() {
+            prev = bytes[i];
+        }
         i += 1;
     }
 
     out
+}
+
+/// Nesting depth past which template expressions are no longer followed (hostile input).
+const MAX_TEMPLATE_NESTING: usize = 32;
+
+/// Whether a `/` after the significant byte `prev` opens a regex literal rather than dividing.
+fn regex_may_start_after(prev: u8) -> bool {
+    prev == 0 || b"(,=:[!&|?{};+-*%<>~^".contains(&prev)
+}
+
+/// Index just past the regex literal whose opening `/` is at `start` (or the end of its line).
+fn skip_regex_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => return i + 1,
+            b'\n' | b'\r' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Index just past the `}` closing the template expression whose body starts at `start`.
+fn skip_template_expr(bytes: &[u8], start: usize, nesting: usize) -> usize {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i = skip_js_quoted(bytes, i, quote, nesting + 1);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Index just past the string literal opened by `quote` at `start`.
+fn skip_js_quoted(bytes: &[u8], start: usize, quote: u8, nesting: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b if b == quote => return i + 1,
+            b'$' if quote == b'`'
+                && nesting < MAX_TEMPLATE_NESTING
+                && bytes.get(i + 1) == Some(&b'{') =>
+            {
+                i = skip_template_expr(bytes, i + 2, nesting);
+                continue;
+            }
+            b'\n' | b'\r' if quote != b'`' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn adjust_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -2414,5 +2512,22 @@ mod tests {
         assert!(eps.contains(&"/custom/healthz".to_string()));
         assert!(!eps.contains(&"/api/should-not-match".to_string()));
         assert!(!eps.contains(&"/api/nope".to_string()));
+    }
+
+    #[test]
+    fn js_endpoint_harvester_survives_multiline_templates_and_regex_quotes() {
+        // Shapes from a minified Angular bundle: component CSS in a multi-line template, a regex
+        // literal holding quotes and backticks, nested template expressions, then API paths.
+        let js = "styles:[`.a {\n  color: red;\n}`],v=/^[a-z'`{]+$/.test(x),\
+            t=`${a?`x${\"}\"}`:'y'}`;host=this.hostServer+`/api/Products`;\
+            search(e){return this.http.get(`${this.hostServer}/rest/products/search?q=${e}`)}\
+            n=a/2,m='/api/Quantitys';";
+        let eps = extract_js_endpoints(js, 64);
+        assert!(eps.contains(&"/api/Products".to_string()), "{eps:?}");
+        assert!(eps.contains(&"/api/Quantitys".to_string()), "{eps:?}");
+        assert!(
+            eps.iter().any(|e| e.contains("/rest/products/search")),
+            "{eps:?}"
+        );
     }
 }

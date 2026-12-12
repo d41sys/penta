@@ -1,0 +1,1125 @@
+/*
+ * Text and code kinds: text, md, code, diff, math
+ * (https://docs.stencil.so/tern/elements/text.html). Penta's own sheet, written from the documented
+ * DOM contract and omp's terminal look.
+ */
+
+/* Highlight tokens (shared by md fences, code, diff and editors). */
+.sf-surface .tk-comment {
+  color: var(--tk-comment);
+  font-style: italic;
+}
+.sf-surface .tk-doc {
+  color: var(--tk-doc);
+  font-style: italic;
+}
+.sf-surface .tk-keyword {
+  color: var(--tk-keyword);
+}
+.sf-surface .tk-function {
+  color: var(--tk-function);
+}
+.sf-surface .tk-macro {
+  color: var(--tk-macro);
+}
+.sf-surface .tk-variable {
+  color: var(--tk-variable);
+}
+.sf-surface .tk-property {
+  color: var(--tk-property);
+}
+.sf-surface .tk-string {
+  color: var(--tk-string);
+}
+.sf-surface .tk-escape {
+  color: var(--tk-escape);
+}
+.sf-surface .tk-number {
+  color: var(--tk-number);
+}
+.sf-surface .tk-constant {
+  color: var(--tk-constant);
+}
+.sf-surface .tk-type {
+  color: var(--tk-type);
+}
+.sf-surface .tk-tag {
+  color: var(--tk-tag);
+}
+.sf-surface .tk-heading {
+  color: var(--tk-heading);
+  font-weight: 600;
+}
+.sf-surface .tk-link {
+  color: var(--tk-link);
+}
+.sf-surface .tk-operator {
+  color: var(--tk-operator);
+}
+.sf-surface .tk-punct {
+  color: var(--tk-punct);
+}
+.sf-surface .tk-inserted {
+  color: var(--tk-inserted);
+}
+.sf-surface .tk-deleted {
+  color: var(--tk-deleted);
+}
+
+/* Span details every kind shares. */
+.sf-surface .sf-t-icon.gap {
+  margin-right: 0.35em;
+}
+.sf-surface .sf-t-path .ln {
+  color: var(--sf-c-muted);
+}
+.sf-surface a.sf-link {
+  cursor: pointer;
+}
+.sf-surface a.sf-link:hover {
+  text-decoration: underline;
+}
+
+/* text */
+.sf-surface .sf-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.sf-surface .sf-text.char {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.sf-surface .sf-text.nowrap {
+  white-space: pre;
+  overflow: hidden;
+}
+.sf-surface .sf-text.prose {
+  max-width: calc(80 * var(--sf-cw));
+}
+
+/* Citations. */
+.sf-surface .sf-cite .cp {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.sf-surface .sf-cite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 0.6em;
+  padding-top: 0.5em;
+  border-top: 1px solid var(--l2);
+  font-size: 0.92em;
+  white-space: normal;
+}
+.sf-surface .sf-cite-list .src {
+  display: flex;
+  gap: 0.6em;
+  align-items: baseline;
+  min-width: 0;
+  color: var(--t2);
+  text-decoration: none;
+  cursor: pointer;
+}
+.sf-surface .sf-cite-list .n {
+  flex: none;
+  min-width: 1.4em;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-cite-list .url {
+  flex: none;
+  color: var(--t3);
+}
+.sf-surface .sf-cite-list .ttl {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-cite-list .src:hover .ttl {
+  color: var(--t1);
+  text-decoration: underline;
+}
+.sf-surface .sf-cite .mk {
+  user-select: none;
+}
+.sf-surface .sf-cite .n {
+  display: inline-block;
+  min-width: 1.35em;
+  margin-left: 0.2em;
+  padding: 0 0.3em;
+  border-radius: var(--r-chip);
+  color: var(--accent);
+  background: rgb(from var(--accent) r g b / 14%);
+  font-size: 0.78em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  text-align: center;
+  text-decoration: none;
+  vertical-align: 0.12em;
+  cursor: pointer;
+}
+.sf-surface .sf-cite .n:hover {
+  background: rgb(from var(--accent) r g b / 24%);
+}
+.sf-surface .cite-note .sf-cite .run {
+  color: inherit;
+  text-decoration: underline dotted var(--t3);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.sf-surface .cite-note .sf-cite .n {
+  min-width: 0;
+  margin-left: 0.1em;
+  padding: 0;
+  background: none;
+  font-size: 0.7em;
+  vertical-align: super;
+  line-height: 0;
+}
+.sf-surface .sf-cite .pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  margin-left: 0.35em;
+  padding: 0 0.55em;
+  border-radius: 999px;
+  color: var(--t2);
+  background: var(--chip-bg);
+  box-shadow: inset 0 0 0 1px var(--l2);
+  font-size: 0.82em;
+  line-height: 1.55;
+  text-decoration: none;
+  vertical-align: 0.06em;
+  cursor: pointer;
+}
+.sf-surface .sf-cite .pill:hover {
+  color: var(--t1);
+}
+.sf-surface .sf-cite .pill .dot {
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.sf-surface .sf-cite .pill .dot[data-c="1"] {
+  background: var(--ok);
+}
+.sf-surface .sf-cite .pill .dot[data-c="2"] {
+  background: var(--warn);
+}
+.sf-surface .sf-cite .pill .dot[data-c="3"] {
+  background: var(--sf-info);
+}
+.sf-surface .sf-cite .pill .dot[data-c="4"] {
+  background: var(--live);
+}
+.sf-surface .sf-cite .pill .dot[data-c="5"] {
+  background: var(--bad);
+}
+.sf-surface .sf-cite .pill .more {
+  color: var(--t3);
+}
+
+/* md */
+.sf-surface .sf-md {
+  display: flex;
+  flex-direction: column;
+  gap: calc(0.5 * var(--sf-lh, 1.5em));
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.sf-surface .sf-md .md {
+  min-width: 0;
+}
+.sf-surface .sf-md .md > :first-child {
+  margin-top: 0;
+}
+.sf-surface .sf-md .md > :last-child {
+  margin-bottom: 0;
+}
+.sf-surface .sf-md p {
+  margin: 0;
+}
+.sf-surface .sf-md .br {
+  white-space: pre;
+}
+.sf-surface .sf-md :is(h1, h2, h3, h4) {
+  margin: 0;
+  color: var(--t1);
+  font-size: 1em;
+  font-weight: 600;
+  line-height: inherit;
+}
+/* Annotated headings (Tern's default): body size after a quiet `#` marker. */
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"])
+  .sf-md
+  :is(h1, h2, h3, h4)::before {
+  margin-right: 0.5ch;
+  color: var(--t4);
+  font-family: var(--mono);
+  font-weight: 400;
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h1::before {
+  content: "#";
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h2::before {
+  content: "##";
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h3::before {
+  content: "###";
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h4::before {
+  content: "####";
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h4.h5::before {
+  content: "#####";
+}
+.sf-surface:is([data-headings="auto"], [data-headings="annotated"]) .sf-md h4.h6::before {
+  content: "######";
+}
+/* Sized headings: h1–h3 as sans titles. */
+.sf-surface[data-headings="sized"] .sf-md :is(h1, h2, h3) {
+  font-family: var(--sans);
+  letter-spacing: -0.012em;
+  line-height: 1.3;
+}
+.sf-surface[data-headings="sized"] .sf-md h1 {
+  font-size: 20px;
+}
+.sf-surface[data-headings="sized"] .sf-md h2 {
+  font-size: 17px;
+}
+.sf-surface[data-headings="sized"] .sf-md h3 {
+  font-size: 15px;
+}
+
+.sf-surface .sf-md strong {
+  color: var(--t1);
+  font-weight: 600;
+}
+.sf-surface .sf-md del {
+  color: var(--t3);
+}
+.sf-surface .sf-md :not(pre) > code {
+  padding: 0.05em 0.35em;
+  border-radius: var(--r-chip);
+  color: var(--t1);
+  background: var(--chip-bg);
+  box-shadow: inset 0 0 0 1px var(--l1);
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+.sf-surface .sf-md .swatch {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: 0.3em;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px var(--l3);
+  vertical-align: -0.05em;
+}
+.sf-surface .sf-md .sf-t-path > .dir {
+  color: var(--t3);
+}
+.sf-surface .sf-md .sf-t-path {
+  color: var(--t1);
+}
+.sf-surface .sf-md hr {
+  margin: 0.25em 0;
+  border: 0;
+  border-top: 1px solid var(--l3);
+}
+.sf-surface .sf-md :is(ul, ol) {
+  margin: 0;
+  padding-left: 1.6em;
+}
+.sf-surface .sf-md li {
+  margin: 0.1em 0;
+}
+.sf-surface .sf-md li::marker {
+  color: var(--t3);
+}
+/* Markdown colors: Theme (and Automatic in Console) paints headings, inline code and bullets in omp's keys. */
+.sf-surface:is([data-md-colors="theme"], [data-md-colors="auto"][data-chat="console"])
+  .sf-md
+  :is(h1, h2, h3, h4) {
+  color: var(--omp-mdHeading, var(--t1));
+}
+.sf-surface:is([data-md-colors="theme"], [data-md-colors="auto"][data-chat="console"])
+  .sf-md
+  :not(pre)
+  > code {
+  color: var(--omp-mdCode, var(--t1));
+}
+.sf-surface:is([data-md-colors="theme"], [data-md-colors="auto"][data-chat="console"])
+  .sf-md
+  li::marker {
+  color: var(--omp-mdListBullet, var(--t3));
+}
+.sf-surface .sf-md li > :is(p, ul, ol, .code, .tbl) {
+  margin: 0.3em 0;
+}
+.sf-surface .sf-md ul.tasks {
+  padding-left: 0.2em;
+  list-style: none;
+}
+.sf-surface .sf-md li.task {
+  display: flex;
+  gap: 0.55em;
+  align-items: baseline;
+}
+.sf-surface .sf-md li.task.done > .task-body {
+  color: var(--t3);
+  text-decoration: line-through;
+}
+.sf-surface .sf-md .cb {
+  flex: none;
+  appearance: none;
+  position: relative;
+  width: 0.95em;
+  height: 0.95em;
+  margin: 0;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--t3);
+  vertical-align: -0.12em;
+}
+.sf-surface .sf-md .cb.on {
+  background: var(--accent);
+  box-shadow: none;
+}
+.sf-surface .sf-md .cb.on::after {
+  content: "";
+  position: absolute;
+  left: 31%;
+  top: 12%;
+  width: 28%;
+  height: 52%;
+  border: solid var(--grad-ink, #fff);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.sf-surface .sf-md blockquote {
+  margin: 0;
+  padding: 0 0 0 0.9em;
+  border-left: 2px solid var(--l4);
+  color: var(--t2);
+}
+.sf-surface .sf-md .callout {
+  --co: var(--accent);
+  display: flex;
+  gap: 0.6em;
+  padding: 0.55em 0.8em;
+  border-radius: var(--r-ctl);
+  background: rgb(from var(--co) r g b / 8%);
+  box-shadow: inset 2px 0 0 var(--co);
+}
+.sf-surface .sf-md .callout:is(.warning, .caution) {
+  --co: var(--warn);
+}
+.sf-surface .sf-md .co-ic {
+  flex: none;
+  width: 1.05em;
+  height: 1.05em;
+  margin-top: 0.2em;
+  color: var(--co);
+}
+.sf-surface .sf-md .co-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4em;
+  min-width: 0;
+}
+.sf-surface .sf-md .tbl {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.sf-surface .sf-md table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.sf-surface .sf-md :is(th, td) {
+  padding: 0.25em 0.9em 0.25em 0;
+  border-bottom: 1px solid var(--l2);
+  text-align: left;
+  vertical-align: top;
+}
+.sf-surface .sf-md th {
+  color: var(--t2);
+  font-weight: 600;
+  border-bottom-color: var(--l3);
+}
+.sf-surface .sf-md tbody tr:last-child td {
+  border-bottom: 0;
+}
+.sf-surface .sf-md .sev {
+  --sv: var(--t3);
+  display: inline-flex;
+  gap: 0.4em;
+  align-items: center;
+  padding: 0 0.55em;
+  border-radius: 999px;
+  color: var(--sv);
+  background: rgb(from var(--sv) r g b / 12%);
+  font-size: 0.88em;
+  text-transform: lowercase;
+}
+.sf-surface .sf-md .sev i {
+  width: 0.45em;
+  height: 0.45em;
+  border-radius: 50%;
+  background: currentColor;
+}
+.sf-surface .sf-md .sev.high {
+  --sv: var(--bad);
+}
+.sf-surface .sf-md .sev.medium {
+  --sv: var(--warn);
+}
+.sf-surface .sf-md .sev.low {
+  --sv: var(--ok);
+}
+.sf-surface .sf-md .md-html {
+  color: var(--t3);
+  font-family: var(--mono);
+  white-space: pre-wrap;
+}
+.sf-surface .sf-md .md-img {
+  display: block;
+  max-width: 100%;
+  border-radius: var(--r-ctl);
+}
+.sf-surface .sf-md .md-img-alt {
+  display: inline-flex;
+  gap: 0.35em;
+  align-items: center;
+  padding: 0 0.45em;
+  border-radius: var(--r-chip);
+  color: var(--t3);
+  background: var(--chip-bg);
+}
+.sf-surface .sf-md .ico {
+  width: 1em;
+  height: 1em;
+}
+.sf-surface .sf-md .footnote {
+  display: flex;
+  gap: 0.5em;
+  color: var(--t3);
+  font-size: 0.92em;
+}
+.sf-surface .sf-md .fn-ref {
+  font-size: 0.72em;
+}
+
+/* Fleet chips (an `agent://` / `job://` mark). */
+.sf-surface .sf-fleet {
+  --fc: var(--sf-c-info);
+  display: inline-flex;
+  gap: 0.3em;
+  align-items: baseline;
+  padding: 0 0.45em;
+  border: 0;
+  border-radius: var(--r-chip);
+  color: var(--fc);
+  background: rgb(from var(--fc) r g b / 12%);
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+.sf-surface .sf-fleet:hover {
+  background: rgb(from var(--fc) r g b / 20%);
+}
+.sf-surface .sf-fleet[data-status="failed"] {
+  --fc: var(--bad);
+}
+.sf-surface .sf-fleet[data-status="queued"],
+.sf-surface .sf-fleet[data-status="stopped"] {
+  --fc: var(--t3);
+}
+.sf-surface .sf-fleet[data-status="running"] {
+  --fc: var(--live);
+}
+.sf-surface .sf-fleet[data-status="done"] {
+  --fc: var(--ok);
+}
+.sf-surface .sf-fleet .st {
+  font-size: 0.85em;
+}
+
+/* The streamed tail. */
+.sf-surface .sf-md .md.streaming > :last-child {
+  opacity: 0.86;
+}
+.sf-surface .sf-md .md.streaming > :is(p, h1, h2, h3, h4):last-child::after,
+.sf-surface .sf-md .md.streaming > :is(ul, ol):last-child > li:last-child > .li-t::after {
+  content: "";
+  display: inline-block;
+  width: 0.5em;
+  height: 1em;
+  margin-left: 0.15em;
+  border-radius: 1px;
+  background: var(--accent);
+  vertical-align: -0.15em;
+  animation: sf-md-caret 1.1s ease-in-out infinite;
+}
+@keyframes sf-md-caret {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+/* Code fences. */
+.sf-surface .sf-md .code {
+  position: relative;
+  border-radius: var(--r-ctl);
+  background: var(--code-bg);
+  box-shadow: inset 0 0 0 1px var(--l1);
+}
+.sf-surface .sf-md .code-head {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 2px 2px 8px;
+  border-radius: 7px;
+  color: var(--t3);
+  background: var(--code-bg);
+  font-family: var(--sans);
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity 120ms var(--ease);
+}
+.sf-surface .sf-md .code:is(:hover, :focus-within) .code-head,
+.sf-surface .sf-md .code.head-shown .code-head {
+  opacity: 1;
+}
+.sf-surface .sf-md .code.head-shown .code-head {
+  position: static;
+  justify-content: space-between;
+  padding: 4px 4px 0 12px;
+  background: none;
+}
+.sf-surface .sf-md .code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--t2);
+  background: var(--l2);
+  font: inherit;
+  cursor: pointer;
+}
+.sf-surface .sf-md .code-copy:hover {
+  color: var(--t1);
+  background: var(--l3);
+}
+.sf-surface .sf-md .code-copy.code-icon {
+  padding: 3px;
+}
+.sf-surface .sf-md .code-copy.copied {
+  color: var(--ok);
+}
+.sf-surface .sf-md pre {
+  margin: 0;
+  padding: 0.6em 0.9em;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.94em;
+  line-height: 1.5;
+  tab-size: var(--sf-tab, 3);
+}
+.sf-surface .sf-md .code.wrap pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Math. */
+.sf-surface :is(.sf-md, .sf-math) .math-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  color: var(--t1);
+  text-align: center;
+}
+.sf-surface :is(.sf-md, .sf-math) .math {
+  color: var(--t1);
+}
+.sf-surface :is(.sf-md, .sf-math) .math-display .katex-display {
+  margin: 0.2em 0;
+}
+.sf-surface :is(.sf-md, .sf-math) code.math-err {
+  color: var(--bad);
+  font-family: var(--mono);
+}
+.sf-surface .sf-math .md p {
+  margin: 0;
+}
+
+/* A thought's body: steps on a rail. */
+.sf-surface .sf-md.sf-rail {
+  gap: 0;
+}
+.sf-surface .sf-rail .sf-step {
+  position: relative;
+  padding: 0 0 0.35em 1.2em;
+}
+.sf-surface .sf-rail .sf-step::before {
+  content: "";
+  position: absolute;
+  left: 0.3em;
+  top: calc(0.5 * var(--sf-lh, 1.5em) - 0.2em);
+  width: 0.4em;
+  height: 0.4em;
+  border-radius: 50%;
+  background: var(--t4);
+}
+.sf-surface .sf-rail .sf-step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: calc(0.5em - 0.5px);
+  top: calc(0.5 * var(--sf-lh, 1.5em) + 0.4em);
+  bottom: -0.1em;
+  width: 1px;
+  background: var(--l3);
+}
+.sf-surface .sf-rail .sf-step-head {
+  display: flex;
+  gap: 0.5em;
+  align-items: baseline;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  text-align: left;
+  user-select: text;
+  cursor: pointer;
+}
+.sf-surface .sf-rail .sf-step-head > .md {
+  min-width: 0;
+}
+.sf-surface .sf-rail .sf-step:not(.sf-step-open) .sf-step-head > .md {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--sf-thought-lines, 1);
+  overflow: hidden;
+}
+.sf-surface .sf-rail .sf-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4em;
+  margin-top: 0.2em;
+}
+.sf-surface .sf-rail .sf-step:not(.sf-step-open) .sf-step-body {
+  display: none;
+}
+.sf-surface .sf-rail .sf-step-rep {
+  flex: none;
+  display: inline-flex;
+  gap: 0.3em;
+  align-items: center;
+  color: var(--t3);
+  font-size: 0.8em;
+}
+.sf-surface .sf-rail .sf-step-rep::before {
+  content: "";
+  width: 0.7em;
+  height: 0.7em;
+  border: 1.5px solid var(--l4);
+  border-top-color: var(--t3);
+  border-radius: 50%;
+}
+.sf-surface .sf-rail .sf-step-rep.spin::before {
+  animation: sf-step-spin 0.9s linear infinite;
+}
+@keyframes sf-step-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* code */
+.sf-surface .sf-code {
+  --sf-gw: 3ch;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--r-ctl);
+  background: var(--code-bg);
+  box-shadow: inset 0 0 0 1px var(--l1);
+  font-family: var(--mono);
+  font-size: 0.94em;
+  line-height: 1.5;
+  tab-size: var(--sf-tab, 3);
+}
+.sf-surface .sf-code-head {
+  display: flex;
+  gap: 0.5em;
+  align-items: center;
+  padding: 0.35em 0.9em;
+  border-bottom: 1px solid var(--l1);
+  color: var(--t2);
+  font-family: var(--sans);
+  font-size: 12px;
+}
+.sf-surface .sf-code-head .ico {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--t3);
+}
+.sf-surface .sf-code-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-code-head .sf-code-path .dir {
+  color: var(--t3);
+}
+.sf-surface .sf-code-path .name {
+  color: var(--t1);
+  font-weight: 550;
+}
+.sf-surface .sf-code-body {
+  position: relative;
+  padding: 0.5em 0;
+  overflow-x: auto;
+}
+.sf-surface .sf-code.clamped > .sf-code-body {
+  box-sizing: content-box;
+  max-height: var(--sf-clamp);
+  overflow-y: hidden;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent);
+}
+.sf-surface .sf-code-lines {
+  min-width: max-content;
+}
+.sf-surface .sf-code.wrap .sf-code-lines {
+  min-width: 0;
+}
+.sf-surface .sf-code .sf-ln {
+  display: flex;
+  min-height: 1.5em;
+  padding: 0 0.9em 0 0;
+  background: var(--wash, transparent);
+  box-shadow: inset 2px 0 0 transparent;
+}
+.sf-surface .sf-code:not(.numbers) .sf-ln {
+  padding-left: 0.9em;
+}
+.sf-surface .sf-code .sf-gut {
+  flex: none;
+  box-sizing: content-box;
+  width: var(--sf-gw);
+  padding: 0 1.2ch 0 0.9em;
+  color: var(--t4);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+.sf-surface .sf-code .sf-lt {
+  flex: 1;
+  min-width: 0;
+  white-space: pre;
+}
+.sf-surface .sf-code.wrap .sf-lt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sf-surface .sf-code .sf-ln.mk {
+  box-shadow: inset 2px 0 0 var(--tc);
+}
+.sf-surface .sf-code .mk > .sf-gut {
+  color: var(--tc);
+}
+.sf-surface .sf-code .sf-ln.mk:not([data-tone="accent"]):not(.wash) {
+  background: rgb(from var(--tc) r g b / 9%);
+}
+.sf-surface .sf-code .sf-ln.mk[data-tone="accent"] {
+  --tc: var(--t3);
+}
+.sf-surface .sf-code .sf-ln.mk .sf-em {
+  border-radius: 2px;
+  background: rgb(from var(--tc) r g b / 28%);
+}
+.sf-surface .sf-code .sf-ln.sf-gap {
+  color: var(--t4);
+}
+.sf-surface .sf-code .sf-ln.folded {
+  background: var(--wash, var(--sf-shade));
+}
+.sf-surface .sf-code .sf-elided {
+  margin-left: 0.5ch;
+  color: var(--t4);
+  font-style: italic;
+}
+.sf-surface .sf-code .sf-fold {
+  display: flex;
+  width: 100%;
+  min-height: 1.5em;
+  padding: 0 0.9em 0 0;
+  border: 0;
+  color: var(--t3);
+  background: var(--sf-shade);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sf-surface .sf-code:not(.numbers) .sf-fold {
+  padding-left: 0.9em;
+}
+.sf-surface .sf-code .sf-fold:hover {
+  color: var(--t2);
+  background: var(--l1);
+}
+.sf-surface .sf-code .sf-fold[data-tone="error"] {
+  background: rgb(from var(--bad) r g b / 8%);
+}
+.sf-surface .sf-code .sf-fold .sf-gut {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.sf-surface .sf-code:not(.numbers) .sf-fold .sf-gut {
+  display: none;
+}
+.sf-surface .sf-fold .chev {
+  width: 0.9em;
+  height: 0.9em;
+  transform: rotate(-90deg);
+  transition: transform 160ms var(--ease);
+}
+.sf-surface .sf-fold.open .chev {
+  transform: none;
+}
+.sf-surface .sf-code .sf-fold .sf-lt {
+  display: inline-flex;
+  gap: 1ch;
+  align-items: center;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sf-surface .sf-code .sf-fold .note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--tc, var(--t3));
+  font-family: var(--sans);
+}
+.sf-surface .sf-code.matches .sf-ln:not(.mk):not(.sf-gap) > .sf-lt,
+.sf-surface .sf-code.matches .sf-ln:not(.mk):not(.sf-gap) > .sf-gut {
+  opacity: 0.5;
+}
+.sf-surface .sf-code .sf-fold:not([data-tone]) .note {
+  color: var(--t3);
+}
+.sf-surface .sf-code .spark {
+  display: inline-flex;
+  gap: 1px;
+  align-items: flex-end;
+  height: 0.9em;
+}
+.sf-surface .sf-code .spark i {
+  width: 2px;
+  background: color-mix(in srgb, var(--bad) 60%, var(--warn));
+}
+.sf-surface .sf-code-map {
+  position: relative;
+  height: 26px;
+  margin: 0.4em 0.9em 0;
+  cursor: pointer;
+}
+.sf-surface .sf-code-map .bars {
+  display: flex;
+  gap: 1px;
+  align-items: flex-end;
+  height: 20px;
+}
+.sf-surface .sf-code-map .bars i {
+  flex: 1;
+  min-width: 0;
+  background: color-mix(in srgb, var(--bad) 55%, var(--warn));
+}
+.sf-surface .sf-code-map .bars i[data-tone]:not([data-tone="accent"]) {
+  background: var(--tc);
+}
+.sf-surface .sf-code-map .band {
+  display: flex;
+  height: 3px;
+  margin-top: 2px;
+}
+.sf-surface .sf-code-map .band i {
+  flex: 1;
+}
+.sf-surface .sf-code-map .band i.on {
+  background: var(--l3);
+}
+.sf-surface .sf-code-map .bracket {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  border: 1px solid var(--t3);
+  border-radius: 3px;
+  pointer-events: none;
+}
+.sf-surface .sf-code-more {
+  display: inline-flex;
+  gap: 0.35em;
+  align-items: center;
+  align-self: flex-start;
+  margin: 0 0 0.4em 0.9em;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--t3);
+  background: none;
+  font-family: var(--sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+.sf-surface .sf-code-more:hover {
+  color: var(--t1);
+  background: var(--l2);
+}
+.sf-surface .sf-code .sf-code-more .chev {
+  width: 12px;
+  height: 12px;
+}
+.sf-surface .sf-code .sf-code-more.open .chev {
+  transform: rotate(180deg);
+}
+
+/* diff */
+.sf-surface .sf-diff {
+  --sf-gw: 4ch;
+  min-width: 0;
+  border-radius: var(--r-ctl);
+  background: var(--code-bg);
+  box-shadow: inset 0 0 0 1px var(--l1);
+  font-family: var(--mono);
+  font-size: 0.94em;
+  line-height: 1.5;
+  tab-size: var(--sf-tab, 3);
+}
+.sf-surface :is(.sf-card, .sf-tool, .sf-section) .sf-diff {
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.sf-surface .sf-diff-body {
+  padding: 0.35em 0;
+}
+.sf-surface .sf-diff-empty {
+  padding: 0.2em 0.9em;
+  color: var(--t3);
+  font-family: var(--sans);
+}
+.sf-surface .sf-diff .sf-dl {
+  --dc: transparent;
+  display: flex;
+  min-width: 0;
+  background: rgb(from var(--dc) r g b / 9%);
+}
+.sf-surface .sf-diff .sf-dl.add {
+  --dc: var(--omp-toolDiffAdded, var(--ok));
+}
+.sf-surface .sf-diff .sf-dl.del {
+  --dc: var(--omp-toolDiffRemoved, var(--bad));
+}
+.sf-surface .sf-diff .sf-dl.ctx {
+  color: var(--omp-toolDiffContext, var(--t2));
+  background: none;
+}
+.sf-surface .sf-diff .sf-dg {
+  flex: none;
+  box-sizing: content-box;
+  width: var(--sf-gw);
+  padding: 0 1ch 0 0.9em;
+  color: var(--t4);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+.sf-surface .sf-diff .sf-dl:is(.add, .del) .sf-dg {
+  color: rgb(from var(--dc) r g b / 75%);
+}
+.sf-surface .sf-diff .sf-dm {
+  flex: none;
+  width: 2ch;
+  color: var(--dc);
+  user-select: none;
+}
+.sf-surface .sf-diff .sf-dt {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  padding-right: 0.9em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sf-surface .sf-diff .sf-dl .sf-dt .sf-em {
+  border-radius: 2px;
+  background: rgb(from var(--dc) r g b / 26%);
+}
+.sf-surface .sf-diff .ind {
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--l2) 0 1px,
+    transparent 1px calc(var(--ind-unit) * var(--sf-cw))
+  );
+  background-repeat: no-repeat;
+  background-size: calc(var(--ind) * var(--sf-cw)) 100%;
+}
+.sf-surface .sf-diff.nowrap .sf-dt {
+  overflow: hidden;
+  white-space: pre;
+}
+.sf-surface .sf-diff.nowrap .sf-dx {
+  display: inline-block;
+  transform: translateX(calc(-1 * var(--sf-dx, 0px)));
+}
+.sf-surface .sf-diff .sf-dsep {
+  display: flex;
+  gap: 1.5ch;
+  margin: 0.25em 0;
+  padding: 0 0.9em;
+  color: var(--t4);
+  background: var(--sf-shade);
+}
+.sf-surface .sf-diff .sf-dsep .fn {
+  overflow: hidden;
+  color: var(--t3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-surface .sf-diff .sf-dr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.sf-surface .sf-diff .sf-dl.half + .sf-dl.half {
+  box-shadow: inset 1px 0 0 var(--l2);
+}
+.sf-surface .sf-diff .sf-dl.nil {
+  background: var(--sf-shade);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-surface .sf-md .md.streaming > :is(p, h1, h2, h3, h4):last-child::after,
+  .sf-surface .sf-md .md.streaming > :is(ul, ol):last-child > li:last-child > .li-t::after,
+  .sf-surface .sf-rail .sf-step-rep.spin::before {
+    animation: none;
+  }
+}

@@ -1,0 +1,208 @@
+//! The Appearance settings: what React's `Appearance` keeps for the window chrome, saved as JSON
+//! in the workspace's `weft_appearance` key and applied to the themes and the shell's layout.
+
+use serde::{Deserialize, Serialize};
+use weft::{Act, CornerStyle, Density, Scheme, SchemeChoice, Theme};
+
+use crate::theme::{self, Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE, Look};
+
+/// React's `appearance.theme`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemePref {
+    pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Dark, ThemePref::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePref::System => "System",
+            ThemePref::Dark => "Dark Glass",
+            ThemePref::Light => "Kami Light",
+        }
+    }
+
+    fn choice(self) -> SchemeChoice {
+        match self {
+            ThemePref::System => SchemeChoice::System,
+            ThemePref::Dark => SchemeChoice::Dark,
+            ThemePref::Light => SchemeChoice::Light,
+        }
+    }
+}
+
+/// React's `appearance.layout`: floating islands, or flush panes with no gap, corner or edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Islands,
+    Flush,
+}
+
+/// React's `appearance.tabsPosition`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabsPlace {
+    #[default]
+    Top,
+    Side,
+}
+
+pub const DENSITIES: [(Density, &str); 3] = [
+    (Density::Compact, "Compact"),
+    (Density::Default, "Default"),
+    (Density::Comfortable, "Comfortable"),
+];
+
+pub const CORNERS: [(CornerStyle, &str); 3] = [
+    (CornerStyle::Sharp, "Sharp"),
+    (CornerStyle::Soft, "Soft"),
+    (CornerStyle::Round, "Round"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Appearance {
+    pub theme: ThemePref,
+    pub look: Look,
+    pub layout: Layout,
+    pub tabs: TabsPlace,
+}
+
+impl Default for Appearance {
+    fn default() -> Appearance {
+        Appearance {
+            theme: ThemePref::System,
+            look: Look::default(),
+            layout: Layout::Islands,
+            tabs: TabsPlace::Top,
+        }
+    }
+}
+
+/// The saved form: ids as React writes them, so a hand-edited value reads plainly.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    theme: ThemePref,
+    accent: Option<String>,
+    layout: Layout,
+    density: Option<String>,
+    corners: Option<String>,
+    ui_font_size: Option<f32>,
+    tabs_position: TabsPlace,
+}
+
+fn density_id(d: Density) -> &'static str {
+    match d {
+        Density::Compact => "compact",
+        Density::Default => "default",
+        Density::Comfortable => "comfortable",
+    }
+}
+
+fn corners_id(c: CornerStyle) -> &'static str {
+    match c {
+        CornerStyle::Sharp => "sharp",
+        CornerStyle::Soft => "soft",
+        CornerStyle::Round => "round",
+    }
+}
+
+impl Appearance {
+    /// The saved JSON; anything unreadable keeps its default.
+    pub fn parse(raw: &str) -> Appearance {
+        let saved: Saved = serde_json::from_str(raw).unwrap_or_default();
+        let base = Appearance::default();
+        Appearance {
+            theme: saved.theme,
+            look: Look {
+                accent: saved
+                    .accent
+                    .as_deref()
+                    .and_then(Accent::from_id)
+                    .unwrap_or(base.look.accent),
+                density: DENSITIES
+                    .iter()
+                    .find(|(d, _)| saved.density.as_deref() == Some(density_id(*d)))
+                    .map_or(base.look.density, |(d, _)| *d),
+                corners: CORNERS
+                    .iter()
+                    .find(|(c, _)| saved.corners.as_deref() == Some(corners_id(*c)))
+                    .map_or(base.look.corners, |(c, _)| *c),
+                font_size: saved.ui_font_size.map_or(BASE_FONT_SIZE, |px| {
+                    px.clamp(FONT_SIZE_RANGE.0, FONT_SIZE_RANGE.1)
+                }),
+            },
+            layout: saved.layout,
+            tabs: saved.tabs_position,
+        }
+    }
+
+    pub fn to_json(self) -> String {
+        let saved = Saved {
+            theme: self.theme,
+            accent: Some(self.look.accent.id().to_string()),
+            layout: self.layout,
+            density: Some(density_id(self.look.density).to_string()),
+            corners: Some(corners_id(self.look.corners).to_string()),
+            ui_font_size: (self.look.font_size != BASE_FONT_SIZE).then_some(self.look.font_size),
+            tabs_position: self.tabs,
+        };
+        serde_json::to_string(&saved).unwrap_or_default()
+    }
+
+    pub fn themes(self) -> (Theme, Theme) {
+        theme::penta_pair(self.look)
+    }
+
+    /// Apply the themes and the scheme choice to the window now.
+    pub fn apply(self, act: &mut Act) {
+        let (light, dark) = self.themes();
+        act.set_themes(light, dark);
+        act.set_scheme(self.theme.choice());
+    }
+
+    /// The theme the top bar's sun/moon switches to from `now`.
+    pub fn flipped(now: Scheme) -> ThemePref {
+        match now {
+            Scheme::Dark => ThemePref::Light,
+            Scheme::Light => ThemePref::Dark,
+        }
+    }
+
+    pub fn flush(self) -> bool {
+        self.layout == Layout::Flush
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_appearance_reads_back_and_bad_values_fall_back() {
+        let mut a = Appearance {
+            theme: ThemePref::Light,
+            ..Appearance::default()
+        };
+        a.look.accent = Accent::Rose;
+        a.look.density = Density::Compact;
+        a.look.corners = CornerStyle::Soft;
+        a.look.font_size = 15.0;
+        a.layout = Layout::Flush;
+        a.tabs = TabsPlace::Side;
+        assert_eq!(Appearance::parse(&a.to_json()), a);
+
+        let odd = Appearance::parse(r#"{"accent":"plaid","ui_font_size":99,"theme":"dark"}"#);
+        assert_eq!(odd.look.accent, Look::default().accent);
+        assert_eq!(odd.look.font_size, FONT_SIZE_RANGE.1);
+        assert_eq!(odd.theme, ThemePref::Dark);
+        assert_eq!(Appearance::parse("not json"), Appearance::default());
+    }
+}

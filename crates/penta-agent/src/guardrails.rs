@@ -1,10 +1,14 @@
-//! Anti-polling loop detector & stagnation guardrails inspired by ARTEX (`agent/antipoll.go`).
+//! Anti-polling loop detector & stagnation guardrails ported from ARTEX (`agent/antipoll.go`).
 //!
-//! Detects repetitive identical tool invocations (after JSON key/whitespace canonicalization),
-//! A-B-A-B period-2 oscillation, and A-B-C-A-B-C period-3 oscillation, escalating repeated
-//! warnings so autonomous runs never burn token budgets polling unchanged state.
+//! A call counts as a repeat only when the same read-only call (tool + canonical arguments)
+//! returned the same result: polling something that keeps changing is progress, not a loop.
+//! Calls that change state (non-GET/HEAD HTTP methods, shell commands that send data) reset the
+//! detector, and bare `sleep` commands are not calls at all. On top of that signature it detects
+//! three identical repeats, A-B-A-B and A-B-C-A-B-C oscillation, escalating repeated warnings.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -210,12 +214,28 @@ impl AntiPollDetector {
         self.consecutive_warnings >= self.escalation_threshold
     }
 
-    /// Record a tool invocation signature (`name + canonicalized args`) and return a corrective
-    /// steering warning (escalating after repeated consecutive violations) if a polling or
-    /// oscillation loop is detected.
-    pub fn observe(&mut self, tool_name: &str, raw_args: &str) -> Option<String> {
+    /// Record a finished tool call and its result, and return a corrective steering warning
+    /// (escalating after repeated consecutive violations) when the agent is polling an unchanged
+    /// result or oscillating between calls whose results do not change.
+    pub fn observe(&mut self, tool_name: &str, raw_args: &str, output: &str) -> Option<String> {
+        let args: Option<Value> = serde_json::from_str(raw_args).ok();
+        let command = args
+            .as_ref()
+            .and_then(|a| a.get("command"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if command.is_some_and(is_sleep_only) {
+            return None;
+        }
+        if is_mutating_call(args.as_ref(), command) {
+            self.reset();
+            return None;
+        }
         let canonical = canonicalize_json_args(raw_args);
-        let sig = format!("{tool_name}:{canonical}");
+        let sig = format!(
+            "{tool_name}:{canonical}#{:016x}",
+            result_fingerprint(output)
+        );
         if self.recent.len() >= self.max_window {
             self.recent.pop_front();
         }
@@ -228,7 +248,7 @@ impl AntiPollDetector {
             && self.recent[len - 3] == sig
         {
             Some(format!(
-                "Anti-poll guardrail: '{tool_name}' was called 3 times in a row with identical arguments. Pivot to a new hypothesis, inspect a different endpoint, or conclude."
+                "Anti-poll guardrail: '{tool_name}' was called 3 times in a row with identical arguments and got the same result each time. Pivot to a new hypothesis, inspect a different endpoint, or conclude."
             ))
         } else if len >= 4
             && self.recent[len - 1] == self.recent[len - 3]
@@ -272,6 +292,97 @@ impl AntiPollDetector {
             }
         }
     }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.consecutive_warnings = 0;
+    }
+}
+
+/// Per-call `key=value` tokens that change on every call even when the result does not (the
+/// recorded traffic row id, timings). They are left out of the result fingerprint.
+const VOLATILE_RESULT_KEYS: &[&str] = &["traffic_id", "duration_ms"];
+
+/// Hash of a tool result with per-call volatile tokens removed, so `http_request` results that
+/// differ only in `traffic_id`/`duration_ms` count as the same result (status + body).
+fn result_fingerprint(output: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for token in output.split_whitespace() {
+        let volatile = token
+            .split_once('=')
+            .is_some_and(|(key, _)| VOLATILE_RESULT_KEYS.contains(&key));
+        if !volatile {
+            token.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// `sleep 5`, `sleep 5; sleep 2`: waiting is not a call (ARTEX `bashOnlySleepRe`).
+fn is_sleep_only(command: &str) -> bool {
+    let mut saw_sleep = false;
+    for part in command
+        .split([';', '&', '|'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let mut words = part.split_whitespace();
+        let is_sleep = words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("sleep"))
+            && words
+                .next()
+                .is_some_and(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            && words.next().is_none();
+        if !is_sleep {
+            return false;
+        }
+        saw_sleep = true;
+    }
+    saw_sleep
+}
+
+/// Calls that change state reset the detector (ARTEX `bashMutateHintRe` and the WebFetch method
+/// check): an HTTP method other than GET/HEAD, or a shell command that sends a body or form.
+fn is_mutating_call(args: Option<&Value>, command: Option<&str>) -> bool {
+    let method = args
+        .and_then(|a| a.get("method"))
+        .and_then(Value::as_str)
+        .map(|m| m.trim().to_ascii_uppercase());
+    if method.is_some_and(|m| !m.is_empty() && m != "GET" && m != "HEAD") {
+        return true;
+    }
+    let Some(command) = command else {
+        return false;
+    };
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let w = w.trim_matches(['"', '\'']);
+        let request_flag = w == "-X" || w == "--request";
+        let inline_method = w
+            .strip_prefix("-X")
+            .or_else(|| w.strip_prefix("--request="))
+            .filter(|m| !m.is_empty());
+        let method_word = if request_flag {
+            words.get(i + 1).map(|m| m.trim_matches(['"', '\'']))
+        } else {
+            inline_method
+        };
+        method_word.is_some_and(|m| {
+            ["POST", "PUT", "PATCH", "DELETE"]
+                .iter()
+                .any(|x| m.eq_ignore_ascii_case(x))
+        }) || [
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "-F",
+            "--form",
+        ]
+        .iter()
+        .any(|flag| w == *flag || w.starts_with(&format!("{flag}=")))
+    })
 }
 
 #[cfg(test)]
@@ -279,17 +390,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_consecutive_repeats_and_ab_oscillation() {
+    fn identical_results_warn_but_changing_results_do_not() {
         let mut d = AntiPollDetector::new(8);
-        assert!(d.observe("list_assets", "{}").is_none());
-        assert!(d.observe("list_assets", "{}").is_none());
-        assert!(d.observe("list_assets", "{}").is_some());
+        assert!(d.observe("list_assets", "{}", "3 assets").is_none());
+        assert!(d.observe("list_assets", "{}", "3 assets").is_none());
+        assert!(d.observe("list_assets", "{}", "3 assets").is_some());
 
-        let mut d2 = AntiPollDetector::new(8);
-        assert!(d2.observe("http_request", "a").is_none());
-        assert!(d2.observe("search_traffic", "b").is_none());
-        assert!(d2.observe("http_request", "a").is_none());
-        assert!(d2.observe("search_traffic", "b").is_some());
+        // Polling a job whose status keeps changing is progress, not a loop.
+        let mut d = AntiPollDetector::new(8);
+        for status in [
+            "queued",
+            "running 10%",
+            "running 60%",
+            "running 90%",
+            "done",
+        ] {
+            assert!(
+                d.observe("scan_status", r#"{"id":7}"#, status).is_none(),
+                "warned on changing result {status}"
+            );
+        }
+
+        // A-B-A-B with unchanged results warns; the same calls with changing results do not.
+        let mut d = AntiPollDetector::new(8);
+        assert!(d.observe("http_request", "a", "x").is_none());
+        assert!(d.observe("search_traffic", "b", "y").is_none());
+        assert!(d.observe("http_request", "a", "x").is_none());
+        assert!(d.observe("search_traffic", "b", "y").is_some());
+        let mut d = AntiPollDetector::new(8);
+        for i in 0..4 {
+            assert!(d.observe("http_request", "a", &format!("x{i}")).is_none());
+            assert!(d.observe("search_traffic", "b", "y").is_none());
+        }
+    }
+
+    #[test]
+    fn state_changing_calls_reset_and_bare_sleeps_are_not_calls() {
+        let get = r#"{"method":"GET","url":"http://127.0.0.1:3000/api/orders"}"#;
+        let mut d = AntiPollDetector::new(8);
+        assert!(d.observe("http_request", get, "[]").is_none());
+        assert!(d.observe("http_request", get, "[]").is_none());
+        // A POST in between resets the run of repeats.
+        let post = r#"{"method":"POST","url":"http://127.0.0.1:3000/api/orders"}"#;
+        assert!(d.observe("http_request", post, "201").is_none());
+        assert!(d.observe("http_request", get, "[]").is_none());
+        assert!(d.observe("http_request", get, "[]").is_none());
+        // `sleep` between polls is not a call, so it does not break the run.
+        assert!(d.observe("shell", r#"{"command":"sleep 5"}"#, "").is_none());
+        assert!(d.observe("http_request", get, "[]").is_some());
+
+        let mut d = AntiPollDetector::new(8);
+        let curl_post = r#"{"command":"curl -s -X POST http://127.0.0.1:3000/api/x"}"#;
+        let curl_data = r#"{"command":"curl -s --data a=1 http://127.0.0.1:3000/api/x"}"#;
+        for _ in 0..4 {
+            assert!(d.observe("shell", curl_post, "ok").is_none());
+            assert!(d.observe("shell", curl_data, "ok").is_none());
+        }
+        assert!(is_sleep_only("sleep 5; sleep 2"));
+        assert!(!is_sleep_only("sleep 5; curl http://a"));
+    }
+
+    #[test]
+    fn http_request_results_differing_only_in_traffic_id_and_duration_are_repeats() {
+        let get = r#"{"method":"GET","url":"http://127.0.0.1:3000/api/orders"}"#;
+        let out = |id: u32, ms: u32, body: &str| {
+            format!("traffic_id={id} status=200 duration_ms={ms}\n<untrusted>{body}</untrusted>")
+        };
+        let mut d = AntiPollDetector::new(8);
+        assert!(d.observe("http_request", get, &out(11, 40, "[]")).is_none());
+        assert!(d.observe("http_request", get, &out(12, 37, "[]")).is_none());
+        assert!(d.observe("http_request", get, &out(13, 52, "[]")).is_some());
+
+        // A changing body is progress, whatever the ids do.
+        let mut d = AntiPollDetector::new(8);
+        for (i, body) in ["[]", "[1]", "[1,2]", "[1,2,3]"].into_iter().enumerate() {
+            let id = u32::try_from(i).unwrap_or(0);
+            assert!(d.observe("http_request", get, &out(id, 40, body)).is_none());
+        }
+        // A changing status is progress too.
+        let mut d = AntiPollDetector::new(8);
+        for status in [200, 404, 500] {
+            let text = format!("traffic_id=1 status={status} duration_ms=1\n[]");
+            assert!(d.observe("http_request", get, &text).is_none());
+        }
     }
 
     #[test]
@@ -301,40 +484,42 @@ mod tests {
         );
 
         let mut d = AntiPollDetector::new(8).with_escalation_threshold(2);
+        let out = "HTTP 200";
         assert!(
-            d.observe("http_request", r#"{"url":"https://a","method":"GET"}"#)
+            d.observe("http_request", r#"{"url":"https://a","method":"GET"}"#, out)
                 .is_none()
         );
         assert!(
             d.observe(
                 "http_request",
-                r#" { "method" : "GET" , "url" : "https://a" } "#
+                r#" { "method" : "GET" , "url" : "https://a" } "#,
+                out
             )
             .is_none()
         );
-        let w1 = d.observe("http_request", r#"{"method":"GET","url":"https://a"}"#);
+        let w1 = d.observe("http_request", r#"{"method":"GET","url":"https://a"}"#, out);
         assert!(w1.is_some());
         assert!(!d.is_escalated());
         assert_eq!(d.consecutive_warnings(), 1);
 
         // Next consecutive repeat escalates
-        let w2 = d.observe("http_request", r#"{"url":"https://a","method":"GET"}"#);
+        let w2 = d.observe("http_request", r#"{"url":"https://a","method":"GET"}"#, out);
         assert!(w2.as_deref().is_some_and(|s| s.contains("[ESCALATED x2]")));
         assert!(d.is_escalated());
 
         // A genuinely new call resets consecutive warning escalation
-        assert!(d.observe("list_assets", "{}").is_none());
+        assert!(d.observe("list_assets", "{}", "[]").is_none());
         assert_eq!(d.consecutive_warnings(), 0);
         assert!(!d.is_escalated());
 
         // Period-3 oscillation: A-B-C-A-B-C
         let mut d3 = AntiPollDetector::new(8);
-        assert!(d3.observe("http_request", r#"{"id":1}"#).is_none());
-        assert!(d3.observe("search_traffic", r#"{"q":"x"}"#).is_none());
-        assert!(d3.observe("list_assets", "{}").is_none());
-        assert!(d3.observe("http_request", r#"{"id": 1}"#).is_none());
-        assert!(d3.observe("search_traffic", r#"{"q": "x"}"#).is_none());
-        let p3 = d3.observe("list_assets", " { } ");
+        assert!(d3.observe("http_request", r#"{"id":1}"#, "a").is_none());
+        assert!(d3.observe("search_traffic", r#"{"q":"x"}"#, "b").is_none());
+        assert!(d3.observe("list_assets", "{}", "c").is_none());
+        assert!(d3.observe("http_request", r#"{"id": 1}"#, "a").is_none());
+        assert!(d3.observe("search_traffic", r#"{"q": "x"}"#, "b").is_none());
+        let p3 = d3.observe("list_assets", " { } ", "c");
         assert!(p3.as_deref().is_some_and(|s| s.contains("period-3")));
     }
 

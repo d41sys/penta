@@ -20,16 +20,11 @@ Keep the Rust core strictly modular and UI-agnostic:
 ## Local Checks Before Opening a PR
 
 ```bash
-# Rust formatting, strict clippy, and workspace tests
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# Desktop UI lint, typecheck, unit tests, and build
-cd apps/desktop
-npm ci
-npm run check
+(cd apps/desktop && npm ci)   # once
+make check
 ```
+
+`make check` is the gate CI runs: `fmt`, `rust`, `ui`, `tauri` and `spec`. Run one target alone while iterating.
 
 ## Design Rules
 

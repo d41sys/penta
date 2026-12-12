@@ -1,0 +1,714 @@
+//! The Rules sub-tab (`InterceptRulesTab`): the rule form on top, then the ordered rules with
+//! their switches, moves, edit and delete. Rules are saved to `intercept-rules.json` and applied
+//! to the running proxy, so the Penta app reads the same list.
+
+use penta_proxy::{
+    InterceptRule, InterceptRuleAction, InterceptRuleScope, STATIC_FILE_EXTENSIONS,
+    STATIC_FILES_RULE_ID,
+};
+use weft::kit::{Checkbox, Switch, SwitchSize, Tone};
+use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
+
+use super::{W, cell, control_w, data, empty, fit, hint, table_head, table_row, words};
+use crate::App;
+use crate::ui::{self, Kind, Size, Tokens, grid, space};
+
+/// The editable text form of a rule; lists are comma-separated (`InterceptRuleDraft`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    action: InterceptRuleAction,
+    applies_to: InterceptRuleScope,
+    host_regex: String,
+    methods: String,
+    path_regex: String,
+    extensions: String,
+    has_params: Option<bool>,
+    content_type_regex: String,
+    status_codes: String,
+    only_in_scope: bool,
+    request_intercepted: Option<bool>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Draft {
+            action: InterceptRuleAction::Include,
+            applies_to: InterceptRuleScope::Both,
+            host_regex: String::new(),
+            methods: String::new(),
+            path_regex: String::new(),
+            extensions: String::new(),
+            has_params: None,
+            content_type_regex: String::new(),
+            status_codes: String::new(),
+            only_in_scope: false,
+            request_intercepted: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Form {
+    draft: Draft,
+    /// The rule the form edits; `None` adds a new one.
+    editing: Option<String>,
+    /// The select whose menu is open.
+    open: Option<&'static str>,
+    /// Ids handed out this session, so two rules added in one millisecond differ.
+    next_id: u64,
+}
+
+fn blank_to_none(value: &str) -> Option<String> {
+    let v = value.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+fn split_list(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// `ruleFromDraft`.
+pub fn rule_from_draft(draft: &Draft, id: String, enabled: bool) -> InterceptRule {
+    InterceptRule {
+        id,
+        enabled,
+        action: draft.action,
+        applies_to: draft.applies_to,
+        host_regex: blank_to_none(&draft.host_regex),
+        methods: split_list(&draft.methods)
+            .map(str::to_ascii_uppercase)
+            .collect(),
+        path_regex: blank_to_none(&draft.path_regex),
+        extensions: split_list(&draft.extensions)
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .collect(),
+        has_params: draft.has_params,
+        content_type_regex: blank_to_none(&draft.content_type_regex),
+        status_codes: blank_to_none(&draft.status_codes),
+        only_in_scope: draft.only_in_scope,
+        request_intercepted: draft.request_intercepted,
+    }
+}
+
+/// `draftFromRule`.
+pub fn draft_from_rule(rule: &InterceptRule) -> Draft {
+    Draft {
+        action: rule.action,
+        applies_to: rule.applies_to,
+        host_regex: rule.host_regex.clone().unwrap_or_default(),
+        methods: rule.methods.join(", "),
+        path_regex: rule.path_regex.clone().unwrap_or_default(),
+        extensions: rule.extensions.join(", "),
+        has_params: rule.has_params,
+        content_type_regex: rule.content_type_regex.clone().unwrap_or_default(),
+        status_codes: rule.status_codes.clone().unwrap_or_default(),
+        only_in_scope: rule.only_in_scope,
+        request_intercepted: rule.request_intercepted,
+    }
+}
+
+/// One-line description of what a rule matches (`describeRule`).
+pub fn describe(rule: &InterceptRule) -> String {
+    let mut parts = Vec::new();
+    if let Some(h) = &rule.host_regex {
+        parts.push(format!("host ~ {h}"));
+    }
+    if !rule.methods.is_empty() {
+        parts.push(rule.methods.join("/"));
+    }
+    if let Some(p) = &rule.path_regex {
+        parts.push(format!("path ~ {p}"));
+    }
+    if !rule.extensions.is_empty() {
+        parts.push(format!(".{}", rule.extensions.join(" .")));
+    }
+    if let Some(p) = rule.has_params {
+        parts.push(if p { "has parameters" } else { "no parameters" }.to_string());
+    }
+    if let Some(ct) = &rule.content_type_regex {
+        parts.push(format!("type ~ {ct}"));
+    }
+    if let Some(s) = &rule.status_codes {
+        parts.push(format!("status {s}"));
+    }
+    if rule.only_in_scope {
+        parts.push("in scope".to_string());
+    }
+    if let Some(r) = rule.request_intercepted {
+        parts.push(
+            if r {
+                "request was intercepted"
+            } else {
+                "request not intercepted"
+            }
+            .to_string(),
+        );
+    }
+    if parts.is_empty() {
+        "every message".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Move the rule at `index` by `delta` places; out-of-range moves leave the list as it is.
+pub fn move_rule<T: Clone>(rules: &[T], index: usize, delta: isize) -> Vec<T> {
+    let mut next = rules.to_vec();
+    if let Some(target) = index.checked_add_signed(delta)
+        && index < next.len()
+        && target < next.len()
+    {
+        let r = next.remove(index);
+        next.insert(target, r);
+    }
+    next
+}
+
+/// The list with the default static-files exclude rule back on top (`withStaticFilesRule`).
+pub fn with_static_files_rule(rules: &[InterceptRule]) -> Vec<InterceptRule> {
+    if rules.iter().any(|r| r.id == STATIC_FILES_RULE_ID) {
+        return rules.to_vec();
+    }
+    let draft = Draft {
+        action: InterceptRuleAction::Exclude,
+        extensions: STATIC_FILE_EXTENSIONS.join(", "),
+        ..Draft::default()
+    };
+    let mut next = vec![rule_from_draft(
+        &draft,
+        STATIC_FILES_RULE_ID.to_string(),
+        true,
+    )];
+    next.extend_from_slice(rules);
+    next
+}
+
+fn scope_word(scope: InterceptRuleScope) -> &'static str {
+    match scope {
+        InterceptRuleScope::Request => "request",
+        InterceptRuleScope::Response => "response",
+        InterceptRuleScope::Both => "both",
+    }
+}
+
+/// Save and apply `rules`; the list shows them at once and is read again after.
+fn save(app: &mut App, rules: Vec<InterceptRule>) {
+    let Some(host) = app.host.clone() else { return };
+    app.intercept.rules.clone_from(&rules);
+    app.spawn(host.save_intercept_rules(rules), |app, _, result| {
+        if let Err(e) = result {
+            app.toast(Tone::Danger, e);
+        }
+        super::refresh(app);
+    });
+}
+
+fn reset_form(app: &mut App) {
+    let f = &mut app.intercept.rule_form;
+    f.editing = None;
+    f.draft = Draft::default();
+}
+
+fn submit(app: &mut App) {
+    let f = &mut app.intercept.rule_form;
+    let rules = &app.intercept.rules;
+    let next = match &f.editing {
+        Some(id) => rules
+            .iter()
+            .map(|r| {
+                if &r.id == id {
+                    rule_from_draft(&f.draft, r.id.clone(), r.enabled)
+                } else {
+                    r.clone()
+                }
+            })
+            .collect(),
+        None => {
+            f.next_id += 1;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let mut next = rules.clone();
+            next.push(rule_from_draft(
+                &f.draft,
+                format!("rule-{stamp}-{}", f.next_id),
+                true,
+            ));
+            next
+        }
+    };
+    reset_form(app);
+    save(app, next);
+}
+
+/// A select of `options` bound to one draft field, as wide as its longest option.
+fn select<T: Copy + PartialEq + 'static>(
+    app: &App,
+    cx: &Cx,
+    key: &'static str,
+    label: &str,
+    options: &'static [(T, &'static str)],
+    value: T,
+    set: fn(&mut Draft, T),
+) -> El<App> {
+    ui::select(key, label)
+        .options(options.iter().map(|(_, words)| *words))
+        .selected(options.iter().position(|(v, _)| *v == value))
+        .open(app.intercept.rule_form.open == Some(key))
+        .on_open(move |s: &mut App, open| {
+            s.intercept.rule_form.open = open.then_some(key);
+        })
+        .on_choose(move |s: &mut App, i| {
+            if let Some((v, _)) = options.get(i) {
+                set(&mut s.intercept.rule_form.draft, *v);
+            }
+        })
+        .build(cx)
+}
+
+/// A text field as wide as its placeholder.
+fn input(
+    cx: &Cx,
+    key: &'static str,
+    label: &str,
+    placeholder: &str,
+    value: &str,
+    set: fn(&mut Draft, String),
+) -> El<App> {
+    ui::field(cx, key, label, value.to_string())
+        .placeholder(placeholder.to_string())
+        .on_change(move |s: &mut App, _, v| set(&mut s.intercept.rule_form.draft, v))
+        .on_submit(|s: &mut App, _| submit(s))
+        .build(cx)
+        .w(control_w(cx.theme(), placeholder, false))
+        .shrink(0.0)
+}
+
+const ACTIONS: &[(InterceptRuleAction, &str)] = &[
+    (InterceptRuleAction::Include, "Hold (include)"),
+    (InterceptRuleAction::Exclude, "Pass (exclude)"),
+];
+const SCOPES: &[(InterceptRuleScope, &str)] = &[
+    (InterceptRuleScope::Both, "Requests and responses"),
+    (InterceptRuleScope::Request, "Requests"),
+    (InterceptRuleScope::Response, "Responses"),
+];
+const PARAMS: &[(Option<bool>, &str)] = &[
+    (None, "Parameters: any"),
+    (Some(true), "Has parameters"),
+    (Some(false), "No parameters"),
+];
+const HELD: &[(Option<bool>, &str)] = &[
+    (None, "Request held: any"),
+    (Some(true), "Request was intercepted"),
+    (Some(false), "Request was not intercepted"),
+];
+
+fn form(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let f = &app.intercept.rule_form;
+    let d = &f.draft;
+    let mut fields = vec![
+        select(
+            app,
+            cx,
+            "intercept-rule-action",
+            "Rule action",
+            ACTIONS,
+            d.action,
+            |d, v| d.action = v,
+        ),
+        select(
+            app,
+            cx,
+            "intercept-rule-applies",
+            "Rule applies to",
+            SCOPES,
+            d.applies_to,
+            |d, v| d.applies_to = v,
+        ),
+        input(
+            cx,
+            "intercept-rule-host",
+            "Host regex",
+            "Host regex",
+            &d.host_regex,
+            |d, v| d.host_regex = v,
+        ),
+        input(
+            cx,
+            "intercept-rule-methods",
+            "Methods",
+            "Methods: GET, POST",
+            &d.methods,
+            |d, v| d.methods = v,
+        ),
+        input(
+            cx,
+            "intercept-rule-path",
+            "Path regex",
+            "Path regex: ^/api",
+            &d.path_regex,
+            |d, v| d.path_regex = v,
+        ),
+        input(
+            cx,
+            "intercept-rule-extensions",
+            "File extensions",
+            "Extensions: png, css",
+            &d.extensions,
+            |d, v| d.extensions = v,
+        ),
+        select(
+            app,
+            cx,
+            "intercept-rule-params",
+            "Request parameters",
+            PARAMS,
+            d.has_params,
+            |d, v| d.has_params = v,
+        ),
+    ];
+    if d.applies_to != InterceptRuleScope::Request {
+        fields.push(input(
+            cx,
+            "intercept-rule-content-type",
+            "Response content type regex",
+            "Content type: json",
+            &d.content_type_regex,
+            |d, v| d.content_type_regex = v,
+        ));
+        fields.push(input(
+            cx,
+            "intercept-rule-status",
+            "Response status codes",
+            "Status: 302, 4xx, 500-599",
+            &d.status_codes,
+            |d, v| d.status_codes = v,
+        ));
+        fields.push(select(
+            app,
+            cx,
+            "intercept-rule-held",
+            "Request was intercepted",
+            HELD,
+            d.request_intercepted,
+            |d, v| d.request_intercepted = v,
+        ));
+    }
+    fields.push(
+        row().h(tk.control_h).align(Align::Center).child(
+            Checkbox::new("intercept-rule-in-scope", "Only in scope")
+                .state(d.only_in_scope)
+                .on_change(|s: &mut App, _, c| {
+                    s.intercept.rule_form.draft.only_in_scope = c.is_on();
+                })
+                .build(cx),
+        ),
+    );
+
+    let editing = f.editing.is_some();
+    fields.push(
+        ui::button(
+            cx,
+            "intercept-rule-submit",
+            if editing { "Save rule" } else { "Add rule" },
+            Kind::Primary,
+        )
+        .icon(if editing {
+            Builtin::Check
+        } else {
+            Builtin::Plus
+        })
+        .on_press(|s: &mut App, _| submit(s))
+        .build(cx),
+    );
+    if editing {
+        fields.push(
+            ui::button(cx, "intercept-rule-cancel", "Cancel", Kind::Quiet)
+                .icon(Builtin::Close)
+                .on_press(|s: &mut App, _| reset_form(s))
+                .build(cx),
+        );
+    }
+    if !app
+        .intercept
+        .rules
+        .iter()
+        .any(|r| r.id == STATIC_FILES_RULE_ID)
+    {
+        fields.push(
+            ui::button(cx, "intercept-rule-static", "Restore static-files rule", Kind::Quiet)
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| {
+                    let next = with_static_files_rule(&s.intercept.rules);
+                    save(s, next);
+                })
+                .build(cx)
+                .tooltip("Put the default rule that passes images, fonts, scripts, styles and media back on top"),
+        );
+    }
+    col()
+        .key("intercept-rules-top")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, tk.block)
+        .gap(tk.gap)
+        .child(
+            row().w_full().child(hint(
+                "intercept-rules-hint",
+                "Rules run top to bottom; the first enabled match decides. With no match, a message is held unless an include rule exists for its phase.",
+                cx,
+            )),
+        )
+        .child(
+            wrap_row()
+                .key("intercept-rule-form")
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .children(fields),
+        )
+}
+
+/// The columns for a pane of `size`: # and Applies to leave a compact pane.
+fn columns(t: &weft::Theme, ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
+    let tk = Tokens::of(t);
+    let mut cols = Vec::new();
+    if size != Size::Compact {
+        cols.push(("num", "#", "99"));
+    }
+    cols.extend([("on", "On", "Switch"), ("action", "Action", "Exclude")]);
+    if size != Size::Compact {
+        cols.push(("applies", "Applies to", "Applies to"));
+    }
+    let mut out: Vec<(&str, &str, W)> = cols
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, title, widest))| (id, title, fit(ink, i, widest)))
+        .collect();
+    out.push(("match", "Match", W::Share(1.0)));
+    out.push((
+        "tools",
+        "",
+        W::Px(3.0 * tk.control_h + control_w(t, "Edit", false) + 3.0 * space::XS + 2.0 * ink.pad),
+    ));
+    out
+}
+
+fn rule_row(app: &App, cx: &Cx, index: usize, rule: &InterceptRule, size: Size) -> El<App> {
+    let t = cx.theme();
+    let c = &t.colors;
+    let ink = grid::Ink::of(t);
+    let n = index + 1;
+    let last = app.intercept.rules.len().saturating_sub(1);
+    let id = rule.id.clone();
+    let on = rule.enabled;
+    let toggle_id = id.clone();
+    let edit_id = id.clone();
+    let tools = row()
+        .gap(space::XS)
+        .align(Align::Center)
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("intercept-rule-{n}-up"),
+                &format!("Move rule {n} up"),
+                Builtin::ArrowUp,
+            )
+            .disabled(index == 0)
+            .on_press(move |s: &mut App, _| {
+                let next = move_rule(&s.intercept.rules, index, -1);
+                save(s, next);
+            })
+            .build(cx),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("intercept-rule-{n}-down"),
+                &format!("Move rule {n} down"),
+                Builtin::ArrowDown,
+            )
+            .disabled(index == last)
+            .on_press(move |s: &mut App, _| {
+                let next = move_rule(&s.intercept.rules, index, 1);
+                save(s, next);
+            })
+            .build(cx),
+        )
+        .child(
+            ui::button(cx, &format!("intercept-rule-{n}-edit"), "Edit", Kind::Ghost)
+                .on_press(move |s: &mut App, _| {
+                    if let Some(r) = s.intercept.rules.iter().find(|r| r.id == edit_id) {
+                        s.intercept.rule_form.draft = draft_from_rule(r);
+                        s.intercept.rule_form.editing = Some(edit_id.clone());
+                    }
+                })
+                .build(cx),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("intercept-rule-{n}-delete"),
+                &format!("Delete rule {n}"),
+                Builtin::Trash,
+            )
+            .on_press(move |s: &mut App, _| {
+                if s.intercept.rule_form.editing.as_deref() == Some(id.as_str()) {
+                    reset_form(s);
+                }
+                let next = s
+                    .intercept
+                    .rules
+                    .iter()
+                    .filter(|r| r.id != id)
+                    .cloned()
+                    .collect();
+                save(s, next);
+            })
+            .build(cx),
+        );
+    let action = match rule.action {
+        InterceptRuleAction::Include => "Hold",
+        InterceptRuleAction::Exclude => "Pass",
+    };
+    let mut tools = Some(tools);
+    let cells = columns(t, &ink, size)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (col, _, w))| {
+            let inner = match col {
+                "num" => data(&ink, n.to_string(), c.text_muted),
+                "on" => Switch::new(format!("intercept-rule-{n}-on"), format!("Enable rule {n}"))
+                    .on(on)
+                    .size(SwitchSize::Small)
+                    .hide_label()
+                    .on_change({
+                        let toggle_id = toggle_id.clone();
+                        move |s: &mut App, _, _| {
+                            let next = s
+                                .intercept
+                                .rules
+                                .iter()
+                                .map(|r| {
+                                    let mut r = r.clone();
+                                    if r.id == toggle_id {
+                                        r.enabled = !r.enabled;
+                                    }
+                                    r
+                                })
+                                .collect();
+                            save(s, next);
+                        }
+                    })
+                    .build(cx),
+                "action" => words(&ink, action, c.text_body),
+                "applies" => words(&ink, scope_word(rule.applies_to), c.text_body),
+                "match" => {
+                    data(&ink, describe(rule), c.text_body).key(format!("intercept-rule-{n}-match"))
+                }
+                _ => tools.take().unwrap_or_else(el),
+            };
+            cell(&ink, i, w, inner)
+        })
+        .collect::<Vec<_>>();
+    table_row(format!("intercept-rule-{n}"), &ink, false, cells).opacity(if on {
+        1.0
+    } else {
+        0.55
+    })
+}
+
+pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let ink = grid::Ink::of(t);
+    let pane = col()
+        .key("intercept-rules")
+        .w_full()
+        .h_full()
+        .child(form(app, cx))
+        .child(ui::divider(t));
+    let rules = &app.intercept.rules;
+    if rules.is_empty() {
+        return pane.child(empty(
+            "intercept-rules-empty",
+            "No intercept rules",
+            "Every proxied message pauses while its phase is switched on.",
+            cx,
+        ));
+    }
+    let cols: Vec<(&str, W)> = columns(t, &ink, size)
+        .into_iter()
+        .map(|(_, title, w)| (title, w))
+        .collect();
+    let mut body = col().key("intercept-rules-rows").w_full();
+    for (i, rule) in rules.iter().enumerate() {
+        body = body.child(rule_row(app, cx, i, rule, size));
+    }
+    pane.child(table_head("intercept-rules-head", cx, &ink, &cols))
+        .child(
+            col()
+                .key("intercept-rules-scroll")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .scroll_y()
+                .child(body),
+        )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_becomes_the_rule_react_saves_and_back() {
+        let draft = Draft {
+            action: InterceptRuleAction::Exclude,
+            applies_to: InterceptRuleScope::Response,
+            host_regex: "  ".to_string(),
+            methods: "get, post put".to_string(),
+            path_regex: "^/api".to_string(),
+            extensions: ".PNG, css".to_string(),
+            has_params: Some(false),
+            content_type_regex: "json".to_string(),
+            status_codes: "4xx".to_string(),
+            only_in_scope: true,
+            request_intercepted: Some(true),
+        };
+        let rule = rule_from_draft(&draft, "r".to_string(), false);
+        assert_eq!(rule.host_regex, None);
+        assert_eq!(rule.methods, ["GET", "POST", "PUT"]);
+        assert_eq!(rule.extensions, ["png", "css"]);
+        assert!(!rule.enabled);
+        assert_eq!(
+            describe(&rule),
+            "GET/POST/PUT · path ~ ^/api · .png .css · no parameters · type ~ json · status 4xx · in scope · request was intercepted"
+        );
+        let back = draft_from_rule(&rule);
+        assert_eq!(back.methods, "GET, POST, PUT");
+        assert_eq!(rule_from_draft(&back, "r".to_string(), false), rule);
+        assert_eq!(
+            describe(&rule_from_draft(&Draft::default(), "x".to_string(), true)),
+            "every message"
+        );
+    }
+
+    #[test]
+    fn moves_stay_in_range_and_the_static_rule_goes_on_top_once() {
+        assert_eq!(move_rule(&[1, 2, 3], 0, -1), [1, 2, 3]);
+        assert_eq!(move_rule(&[1, 2, 3], 0, 1), [2, 1, 3]);
+        assert_eq!(move_rule(&[1, 2, 3], 2, 1), [1, 2, 3]);
+        let mine = rule_from_draft(&Draft::default(), "mine".to_string(), true);
+        let with = with_static_files_rule(std::slice::from_ref(&mine));
+        assert_eq!(with[0].id, STATIC_FILES_RULE_ID);
+        assert_eq!(with[0], penta_proxy::default_intercept_rules()[0]);
+        assert_eq!(with_static_files_rule(&with), with);
+    }
+}

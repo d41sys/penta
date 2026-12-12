@@ -2,6 +2,7 @@
 //! Credential Vault, PoC Verifier Gate, Minimal Mentor Lens, and ACP client.
 
 pub mod acp;
+pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
 pub mod fingerprint;
@@ -17,9 +18,10 @@ pub mod skills;
 pub mod vault;
 pub mod verifier;
 
-pub use acp::{
-    AcpFrame, AcpProvider, AcpSession, build_prompt_frame, build_steering_frame,
-    evaluate_acp_permission, redact_acp_payload,
+pub use acp::{evaluate_acp_permission, redact_acp_payload};
+pub use acp_client::{
+    AcpClient, AcpError, AcpEvent, AcpLaunch, AcpModel, AcpPermissionOption, AcpPermissionRequest,
+    AcpSessionInfo, evaluate_acp_tool_call, tool_call_command,
 };
 pub use attack_chain::{
     AttackChainConfig, AttackChainReport, AttackPathChain, AttackPathStep, MAX_CHAIN_DEPTH,
@@ -27,14 +29,16 @@ pub use attack_chain::{
     SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
 };
 pub use autonomous::{
-    AgentLoopError, AgentMessage, AutonomousAgent, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, AutonomousRunSummary, CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome,
-    DEFAULT_REMOTE_MCP_TIMEOUT_SECS, HttpLlmBackend, LlmBackend, LlmTurnResponse,
-    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
-    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
-    RemoteMcpToolPin, ReplayLlmBackend, TokenUsage, ToolCall, ToolSchema, agent_tool_schemas,
+    AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
+    CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
+    FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmTurnResponse, MAX_REMOTE_MCP_ARGS_BYTES,
+    MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS, RemoteMcpEndpointConfig, RemoteMcpError,
+    RemoteMcpInvocationResult, RemoteMcpRegistry, RemoteMcpToolPin, ReplayLlmBackend, StopReason,
+    TokenUsage, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, frame_untrusted_mcp_output, qualified_remote_mcp_tool_name,
     run_autonomous_loop, run_autonomous_loop_with_options, run_autonomous_loop_with_vault,
+    tool_reaches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
@@ -52,7 +56,7 @@ pub use pool::{
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
 pub use side_question::{
-    PooledSideQuestionResponse, SideQuestionResponse, answer_side_question,
+    PooledSideQuestionResponse, SideQuestionExchange, SideQuestionResponse, answer_side_question,
     answer_side_question_with_pool, build_side_question_snapshot,
 };
 pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};

@@ -1,0 +1,612 @@
+//! The pane over a live proxy: a local server, the proxy on a free loopback port, clients in
+//! background threads, and the app driven by weft script steps between them. A `.weft` file run
+//! by the binary cannot wait for traffic that arrives on the wall clock, so the steps live here.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use penta_core::{WorkspaceStore, init_workspace};
+use weft::Runtime;
+use weft::script::{Options, run};
+
+use crate::App;
+
+/// A server that answers `hello <path>` and keeps the request line of each request.
+fn server() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().unwrap().push(line);
+                let body = format!("hello {path}");
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A fresh workspace whose proxy listens on a free loopback port and whose scope is the
+/// server.
+fn workspace(server: SocketAddr, name: &str) -> PathBuf {
+    let folder = std::env::temp_dir()
+        .join("penta-weft-intercept-live")
+        .join(name);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    store
+        .set_kv(
+            "proxy_listener_json",
+            &format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#),
+            0,
+        )
+        .unwrap();
+    store
+        .set_kv(
+            "desktop_scope",
+            &format!(r#"{{"allow":["{server}"],"deny":[],"allow_loopback_lab":true}}"#),
+            0,
+        )
+        .unwrap();
+    folder
+}
+
+/// One GET through the proxy from its own thread; the receiver gets the raw response.
+fn get(proxy: SocketAddr, server: SocketAddr, path: &str) -> Receiver<String> {
+    let (tx, rx) = channel();
+    let request = format!(
+        "GET http://{server}{path} HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\n\r\n"
+    );
+    thread::spawn(move || {
+        let mut stream = TcpStream::connect(proxy).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn reply(rx: &Receiver<String>) -> String {
+    rx.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+fn still_waiting(rx: &Receiver<String>) {
+    thread::sleep(Duration::from_millis(100));
+    assert!(rx.try_recv().is_err(), "the client was answered while held");
+}
+
+/// Deliver what the proxy and the bus sent the app until `done` holds.
+fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.run_proxied();
+        if done(rt.state()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
+    let mut opts = Options::new("intercept-live", shots);
+    opts.pictures = std::env::var_os("WEFT_NO_GPU").is_none();
+    if let Err(e) = run(rt, source, &opts) {
+        panic!("{e}\nin:\n{source}");
+    }
+}
+
+/// Steps that look at the pane in its state `name`: alone at 1512x949, 1280x800 and 900x600,
+/// then split beside Repeater at 1280x800 and 900x600, dark and light each. Each look writes a
+/// picture and a tree (`trees/<name>[-split]-<W>x<H>-<theme>.json`, for the layout lint's
+/// `trees` test); the pane is back alone at 1512x949 in light after.
+fn shots_of(shots: &Path, name: &str) -> String {
+    let trees = shots.join("trees");
+    let look = |state: &str, sizes: &[(u32, u32)]| {
+        let mut s = String::new();
+        for (w, h) in sizes {
+            for theme in ["dark", "light"] {
+                let on = if theme == "dark" { "on" } else { "off" };
+                s.push_str(&format!(
+                    "size {w} {h}\ndark {on}\ntick 300\nsettle\ntree {}\nshot {}\n",
+                    trees
+                        .join(format!("{state}-{w}x{h}-{theme}.json"))
+                        .display(),
+                    shots
+                        .join(format!("intercept-{state}-{w}x{h}-{theme}.png"))
+                        .display(),
+                ));
+            }
+        }
+        s
+    };
+    if name.contains("dialog") {
+        return format!(
+            "{}size 1512 949\ndark off\ntick 300\nsettle",
+            look(name, &[(1512, 949), (1280, 800), (900, 600)])
+        );
+    }
+    format!(
+        "{}press shell-add\ntick 100\nsettle\npress shell-add:right-repeater\ntick 100\nsettle\n\
+         {}press shell-island-repeater-close\ntick 100\nsettle\n\
+         size 1512 949\ndark off\ntick 300\nsettle",
+        look(name, &[(1512, 949), (1280, 800), (900, 600)]),
+        look(&format!("{name}-split"), &[(1280, 800), (900, 600)]),
+    )
+}
+
+fn saved_rules(folder: &Path) -> String {
+    std::fs::read_to_string(folder.join(".penta/workspace/intercept-rules.json"))
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_queue_over_a_live_proxy() {
+    let (server, seen) = server();
+    let folder = workspace(server, "queue");
+    let shots = folder.parent().unwrap().join("shots");
+    std::fs::create_dir_all(shots.join("trees")).unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+
+    // Proxy off: the queue says so; the header starts it.
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
+         expect intercept-empty label = Proxy is off\n\
+         expect intercept-enabled-label text = Intercept off\n\
+         press shell-proxy\ntick 100\nsettle\n\
+         expect intercept-empty label = Intercept is off\n\
+         expect intercept-requests checked = true\n\
+         expect intercept-responses checked = false\n\
+         expect intercept-in-scope checked = true\n\
+         expect intercept-tab-rules-count text = 1\n\
+         press intercept-enabled\ntick 100\nsettle\n\
+         expect intercept-enabled checked = true\n\
+         expect intercept-enabled-label text = Intercept on\n\
+         expect intercept-empty label = Waiting for matching messages",
+    );
+    let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
+    assert_ne!(proxy.port(), 8788);
+
+    // Items appear; the first is selected and stays selected while more arrive.
+    let a = get(proxy, server, "/a");
+    until(&mut rt, "one held", |app| app.intercept.held == 1);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect intercept-count text = 1 held\n\
+         expect intercept-tab-queue-count text = 1\n\
+         expect intercept-r1-path text = /a\n\
+         expect intercept-r1-phase text = Request\n\
+         expect-a11y intercept-queue:r1 states contains selected",
+    );
+    let b = get(proxy, server, "/b");
+    until(&mut rt, "two held", |app| app.intercept.held == 2);
+    let c = get(proxy, server, "/c.json");
+    until(&mut rt, "three held", |app| app.intercept.held == 3);
+    still_waiting(&a);
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "settle\nexpect intercept-count text = 3 held\n\
+             expect intercept-r3-path text = /c.json\n\
+             expect intercept-r2-method text = GET\n\
+             expect intercept-r2-host text = {server}\n\
+             expect intercept-target-url text = http://{server}/a\n\
+             expect-a11y intercept-queue:r1 states contains selected\n\
+             press intercept-editor:copy\n\
+             expect-clipboard GET /a HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
+             expect-missing intercept-skip-ext\n\
+             focus intercept-queue\nkey ArrowDown\ntick 100\nsettle\n\
+             expect-a11y intercept-queue:r2 states contains selected\n\
+             key End\ntick 100\nsettle\n\
+             expect-a11y intercept-queue:r3 states contains selected\n\
+             expect intercept-skip-ext label = Skip .json\n\
+             key Home\ntick 100\nsettle\n\
+             expect-a11y intercept-queue:r1 states contains selected\n\
+             {}",
+            shots_of(&shots, "queue")
+        ),
+    );
+
+    // Forward releases exactly the selected one; the next becomes selected.
+    step(&mut rt, &shots, "press intercept-forward\ntick 100\nsettle");
+    assert!(reply(&a).ends_with("hello /a"));
+    until(&mut rt, "two left", |app| app.intercept.held == 2);
+    still_waiting(&b);
+    still_waiting(&c);
+    assert_eq!(*seen.lock().unwrap(), ["GET /a HTTP/1.1"]);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect intercept-count text = 2 held\nexpect-missing intercept-queue:r1\n\
+         expect-a11y intercept-queue:r2 states contains selected",
+    );
+
+    // An edited path reaches the server edited; ⌘⇧F forwards from inside the editor.
+    step(
+        &mut rt,
+        &shots,
+        "focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+         type GET /b-edited HTTP/1.1\ntick 100\nsettle\n\
+         expect intercept-editor:input value contains GET /b-edited HTTP/1.1\n\
+         key f cmd shift\ntick 100\nsettle",
+    );
+    assert!(reply(&b).ends_with("hello /b-edited"));
+    until(&mut rt, "one left", |app| app.intercept.held == 1);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        "GET /b-edited HTTP/1.1"
+    );
+
+    // An edit aimed at another host is named under the editor and cannot be forwarded.
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect-a11y intercept-queue:r3 states contains selected\n\
+         focus intercept-editor:input\nclick-letter 0 left\nkey End shift\n\
+         type GET http://elsewhere.example/ HTTP/1.1\ntick 100\nsettle\n\
+         expect intercept-forward disabled = true\n\
+         expect intercept-forward-hold disabled = true\n\
+         expect intercept-target-error w > 10\n\
+         key f cmd shift\ntick 100\nsettle\n\
+         expect intercept-count text = 1 held",
+    );
+    still_waiting(&c);
+    let tree = format!("{:?}", rt.tree());
+    assert!(
+        tree.contains("the edit points it at http://elsewhere.example/"),
+        "no target error"
+    );
+
+    // Drop (⌘⇧X) answers the client with an error.
+    step(
+        &mut rt,
+        &shots,
+        "focus intercept-queue\nkey x cmd shift\ntick 100\nsettle",
+    );
+    let dropped = reply(&c);
+    assert!(dropped.starts_with("HTTP/1.1 502"), "{dropped}");
+    until(&mut rt, "none left", |app| app.intercept.held == 0);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    // "Forward, hold response" holds the response while Responses is off; the held response
+    // shows the request it answers.
+    let pair = get(proxy, server, "/pair");
+    until(&mut rt, "the request held", |app| app.intercept.held == 1);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect intercept-responses checked = false\n\
+         press intercept-forward-hold\ntick 100\nsettle",
+    );
+    until(&mut rt, "the response held", |app| {
+        app.intercept
+            .queue
+            .items
+            .first()
+            .is_some_and(|h| h.item.request.is_some())
+    });
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "settle\nexpect intercept-r5-phase text = Response 200\n\
+             expect intercept-held-by-you w > 10\n\
+             expect-missing intercept-forward-hold\n\
+             press intercept-sent-request:copy\n\
+             expect-clipboard GET /pair HTTP/1.1\\nhost: {server}\\nconnection: close\\n\\n\n\
+             press intercept-editor:copy\n\
+             expect-clipboard HTTP/1.1 200 OK\\ncontent-type: text/plain\\ncontent-length: 11\\nconnection: close\\n\\nhello /pair\n\
+             {}\n\
+             press intercept-forward\ntick 100\nsettle",
+            shots_of(&shots, "pair")
+        ),
+    );
+    assert!(reply(&pair).ends_with("hello /pair"));
+    until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
+
+    // Forward all releases every held message unchanged; Drop all answers each with a 502.
+    let f = get(proxy, server, "/f");
+    let g = get(proxy, server, "/g");
+    until(&mut rt, "two held", |app| app.intercept.held == 2);
+    step(
+        &mut rt,
+        &shots,
+        "settle\npress intercept-forward-all\ntick 100\nsettle",
+    );
+    assert!(reply(&f).ends_with("hello /f"));
+    assert!(reply(&g).ends_with("hello /g"));
+    until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
+    let h = get(proxy, server, "/h");
+    let i = get(proxy, server, "/i");
+    until(&mut rt, "two held", |app| app.intercept.held == 2);
+    step(
+        &mut rt,
+        &shots,
+        "settle\npress intercept-drop-all\ntick 100\nsettle",
+    );
+    assert!(reply(&h).starts_with("HTTP/1.1 502"));
+    assert!(reply(&i).starts_with("HTTP/1.1 502"));
+    until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
+
+    // "Skip .json" adds an exclude rule on top, saves it and forwards; the next .json passes.
+    let j = get(proxy, server, "/j.json");
+    until(&mut rt, "j held", |app| app.intercept.held == 1);
+    step(
+        &mut rt,
+        &shots,
+        "settle\npress intercept-skip-ext\ntick 100\nsettle",
+    );
+    assert!(reply(&j).ends_with("hello /j.json"));
+    assert!(reply(&get(proxy, server, "/k.json")).ends_with("hello /k.json"));
+    until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
+    assert!(
+        saved_rules(&folder).contains("\"json\""),
+        "{}",
+        saved_rules(&folder)
+    );
+
+    // The Rules tab lists it first; deleting it saves the list without it.
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "press intercept-tab-rules\ntick 100\nsettle\n\
+             expect intercept-tab-rules-count text = 2\n\
+             expect intercept-rule-1-match text = .json\n\
+             expect intercept-rule-2-match text = .gif .jpg .jpeg .png .svg .ico .webp .css .js .mjs .map .woff .woff2 .ttf .otf .eot .mp4 .webm\n\
+             {}\n\
+             press intercept-rule-1-delete\ntick 100\nsettle\n\
+             expect intercept-tab-rules-count text = 1",
+            shots_of(&shots, "rules")
+        ),
+    );
+    assert!(!saved_rules(&folder).contains("\"json\""));
+
+    // The History tab lists every decision, newest first.
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "press intercept-tab-history\ntick 100\nsettle\n\
+             expect intercept-decision-0-outcome text = Forwarded\n\
+             expect intercept-decision-0-url text = http://{server}/j.json\n\
+             expect intercept-decision-1-outcome text = Dropped\n\
+             {}\n\
+             press intercept-tab-queue\ntick 100\nsettle",
+            shots_of(&shots, "history")
+        ),
+    );
+
+    // Switching intercept off releases everything still held.
+    let d = get(proxy, server, "/d");
+    let e = get(proxy, server, "/e");
+    until(&mut rt, "two held again", |app| app.intercept.held == 2);
+    step(
+        &mut rt,
+        &shots,
+        "settle\npress intercept-enabled\ntick 100\nsettle",
+    );
+    assert!(reply(&d).ends_with("hello /d"));
+    assert!(reply(&e).ends_with("hello /e"));
+    until(&mut rt, "the queue empty", |app| app.intercept.held == 0);
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect-missing shell-held\n\
+         expect intercept-empty label = Intercept is off\n\
+         press shell-proxy\ntick 100\nsettle\n\
+         expect intercept-empty label = Proxy is off",
+    );
+}
+
+/// Frames, events and a hook as the proxy and the Penta app leave them in the store.
+fn seed_captures(folder: &Path) {
+    use penta_core::{LuauHookRecord, SseEventRecord, WebSocketFrameRecord};
+    let store = WorkspaceStore::open(folder.join(".penta/workspace/workspace.sqlite")).unwrap();
+    for (direction, opcode, payload) in [
+        ("client", "text", r#"{"op":"subscribe","topic":"orders"}"#),
+        ("server", "text", r#"{"op":"ack","id":7}"#),
+        ("server", "binary", "00 01 02 03"),
+    ] {
+        store
+            .record_ws_frame(&WebSocketFrameRecord {
+                id: 0,
+                traffic_id: None,
+                timestamp_ms: 1_700_000_000_000,
+                direction: direction.to_string(),
+                opcode: opcode.to_string(),
+                payload_preview: payload.to_string(),
+                payload_blob_hash: None,
+                connection_id: None,
+                payload_len: Some(payload.len() as i64),
+                edited: false,
+            })
+            .unwrap();
+    }
+    for (kind, id, data) in [("message", "1", "tick 1"), ("update", "2", r#"{"n":2}"#)] {
+        store
+            .record_sse_event(&SseEventRecord {
+                id: 0,
+                traffic_id: None,
+                timestamp_ms: 1_700_000_000_000,
+                event_type: kind.to_string(),
+                event_id: id.to_string(),
+                data_preview: data.to_string(),
+            })
+            .unwrap();
+    }
+    store
+        .upsert_luau_hook(&LuauHookRecord {
+            id: "tag-requests".to_string(),
+            name: "Tag requests".to_string(),
+            phase: "request".to_string(),
+            enabled: false,
+            version: 1,
+            script:
+                "function on_request(req)\n  req.headers[\"x-tag\"] = \"penta\"\n  return req\nend"
+                    .to_string(),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+}
+
+#[test]
+fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
+    let (server, seen) = server();
+    let folder = workspace(server, "tabs");
+    seed_captures(&folder);
+    let shots = folder.parent().unwrap().join("shots");
+    std::fs::create_dir_all(shots.join("trees")).unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+
+    // A variable, then a rule that uses it, both from the Rewrite tab.
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\n\
+         press intercept-tab-rewrite\ntick 100\nsettle\n\
+         expect intercept-rewrite-empty label = No match & replace rules\n\
+         expect intercept-var-save disabled = true\n\
+         press intercept-var-add\ntick 50\nsettle\n\
+         focus intercept-var-1-name:input\ntype token\n\
+         focus intercept-var-1-value:input\ntype abc\ntick 50\nsettle\n\
+         press intercept-var-save\ntick 100\nsettle\n\
+         expect intercept-var-save disabled = true\n\
+         press intercept-rewrite-add\ntick 100\nsettle\n\
+         focus intercept-rewrite-name:input\ntype Rename path\n\
+         press intercept-rewrite-kind\ntick 50\nsettle\n\
+         press intercept-rewrite-kind:list:4\ntick 50\nsettle\n\
+         focus intercept-rewrite-target:input\ntype ^/before\n\
+         focus intercept-rewrite-value:input\ntype /after-{{token}}\ntick 50\nsettle\n\
+         press intercept-rewrite-save\ntick 100\nsettle\n\
+         expect-missing intercept-rewrite-dialog\n\
+         expect intercept-rewrite-1-name text = Rename path\n\
+         expect intercept-rewrite-1-match text = any\n\
+         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}\n\
+         expect intercept-tab-rewrite-count text = 1",
+    );
+    until(&mut rt, "the rule stored", |app| {
+        app.intercept.rewrite.rules.len() == 1
+    });
+    let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
+    assert!(reply(&get(proxy, server, "/before?q=1")).ends_with("hello /after-abc?q=1"));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        "GET /after-abc?q=1 HTTP/1.1"
+    );
+
+    // A second rule; moving it up renumbers both; switching it off and deleting it is saved.
+    step(
+        &mut rt,
+        &shots,
+        "press intercept-rewrite-add\ntick 100\nsettle\n\
+         focus intercept-rewrite-name:input\ntype Tag\n\
+         focus intercept-rewrite-target:input\ntype X-Tag\n\
+         focus intercept-rewrite-value:input\ntype penta\ntick 50\nsettle\n\
+         press intercept-rewrite-save\ntick 100\nsettle",
+    );
+    until(&mut rt, "both rules stored", |app| {
+        app.intercept.rewrite.rules.len() == 2
+    });
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "tick 100\nsettle\n\
+             expect intercept-rewrite-2-name text = Tag\n\
+             press intercept-rewrite-2-up\ntick 100\nsettle\n\
+             expect intercept-rewrite-1-name text = Tag\n\
+             expect intercept-rewrite-1-action text = Set X-Tag: penta\n\
+             expect intercept-rewrite-2-name text = Rename path\n\
+             {}\n\
+             press intercept-rewrite-2-edit\ntick 100\nsettle\n\
+             expect intercept-rewrite-target:input value = ^/before\n\
+             {}\n\
+             press intercept-rewrite-cancel\ntick 100\nsettle\n\
+             press intercept-rewrite-1-on\ntick 100\nsettle\n\
+             expect intercept-rewrite-1-on checked = false\n\
+             press intercept-rewrite-1-delete\ntick 100\nsettle\n\
+             expect intercept-tab-rewrite-count text = 1\n\
+             expect intercept-rewrite-1-name text = Rename path",
+            shots_of(&shots, "rewrite"),
+            shots_of(&shots, "rewrite-dialog"),
+        ),
+    );
+    until(&mut rt, "the delete stored", |app| {
+        app.intercept.rewrite.rules.len() == 1
+    });
+
+    // Captured frames and events, then the saved hook, read only.
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "press intercept-tab-ws\ntick 100\nsettle\n\
+             expect intercept-tab-ws-count text = 3\n\
+             expect intercept-ws-1-direction text = client\n\
+             expect intercept-ws-1-payload text = {{\"op\":\"subscribe\",\"topic\":\"orders\"}}\n\
+             expect intercept-sse-2-type text = update\n\
+             {}\n\
+             press intercept-tab-luau\ntick 100\nsettle\n\
+             expect intercept-hook-tag-requests w > 10\n\
+             expect intercept-hooks-note w > 10\n\
+             {}",
+            shots_of(&shots, "websockets"),
+            shots_of(&shots, "luau"),
+        ),
+    );
+    step(&mut rt, &shots, "press shell-proxy\ntick 100\nsettle");
+}

@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { UiLocale } from "../lib/appearance";
 import { tr } from "../lib/i18n";
 import { invokeNative } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type { ApprovalRuleItem, PendingApproval } from "../lib/types";
 import { CodeViewer } from "./CodeViewer";
 import { CloseIcon, ShieldCheckIcon, ShieldWarningIcon } from "./PentaIcons";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
+import { Button, IconButton } from "./ui";
 
 interface Props {
   approval: PendingApproval | null;
@@ -29,7 +31,7 @@ interface AlwaysAllowCheckPayload {
  * Mirrors Rust `crates/penta-policy/src/approval_rules.rs::ALWAYS_ALLOW_DENYLIST`
  * so the UI provides immediate fail-closed feedback even before the native check resolves.
  */
-export const ALWAYS_ALLOW_DENYLIST: ReadonlySet<string> = new Set([
+const ALWAYS_ALLOW_DENYLIST: ReadonlySet<string> = new Set([
   "sh",
   "bash",
   "zsh",
@@ -212,11 +214,9 @@ export function ApprovalModal({
   );
   const [nativePrefixCheck, setNativePrefixCheck] = useState<AlwaysAllowPrefixResult | null>(null);
   const [savingRule, setSavingRule] = useState(false);
-  const [ruleError, setRuleError] = useState<string | null>(null);
 
   useEffect(() => {
     setNativePrefixCheck(null);
-    setRuleError(null);
     setSavingRule(false);
     if (!isOpen || !commandPreview) {
       return;
@@ -322,7 +322,6 @@ export function ApprovalModal({
       return;
     }
     setSavingRule(true);
-    setRuleError(null);
     const prefix = effectiveCheck.prefix;
     try {
       await invokeNative<ApprovalRuleItem>("upsert_approval_rule", {
@@ -336,7 +335,7 @@ export function ApprovalModal({
       onAlwaysAllowSaved?.(prefix);
       onApprove();
     } catch (err) {
-      setRuleError(String(err));
+      notify(String(err), "error");
     } finally {
       setSavingRule(false);
     }
@@ -359,14 +358,11 @@ export function ApprovalModal({
               {tr(locale, "approval.title")}
             </h2>
           </div>
-          <button
-            type="button"
-            className="wb-term-icon-btn"
+          <IconButton
             aria-label={tr(locale, "approval.closeDialog")}
             onClick={onDeny}
-          >
-            <CloseIcon size={14} />
-          </button>
+            icon={<CloseIcon size={14} />}
+          />
         </div>
 
         <div className="rune-dialog-body">
@@ -415,23 +411,13 @@ export function ApprovalModal({
               description={effectiveCheck.reason}
             />
           )}
-
-          {ruleError && (
-            <RuneCallout
-              tone="danger"
-              description={ruleError}
-              onDismiss={() => setRuleError(null)}
-            />
-          )}
         </div>
 
         <div className="rune-dialog-footer" style={{ flexWrap: "wrap", gap: "var(--space-xs)" }}>
-          <button ref={cancelBtnRef} type="button" className="wb-btn wb-btn-ghost" onClick={onDeny}>
+          <Button ref={cancelBtnRef} variant="ghost" onClick={onDeny}>
             {tr(locale, "action.cancel")}
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
+          </Button>
+          <Button
             disabled={!effectiveCheck.eligible || savingRule}
             aria-label={
               effectiveCheck.eligible
@@ -451,10 +437,10 @@ export function ApprovalModal({
               : effectiveCheck.eligible
                 ? `${tr(locale, "approval.alwaysAllowPrefix")} (${effectiveCheck.prefix})`
                 : tr(locale, "approval.alwaysAllowPrefix")}
-          </button>
-          <button type="button" className="wb-btn wb-btn-primary" onClick={onApprove}>
+          </Button>
+          <Button variant="primary" onClick={onApprove}>
             {tr(locale, "approval.pasteToTerminal")}
-          </button>
+          </Button>
         </div>
       </div>
     </div>

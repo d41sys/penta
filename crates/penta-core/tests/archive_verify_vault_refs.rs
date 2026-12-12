@@ -393,6 +393,8 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
             endpoint_url: "https://api.telegram.org/•••".to_string(),
             min_severity: "high".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         },
         webhook_vault_ref: Some("vault://alerts/telegram-bot".to_string()),
     };
@@ -418,6 +420,8 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
         endpoint_url: "{{vault:alerts/discord-hook}}".to_string(),
         min_severity: "medium".to_string(),
         enabled: true,
+        vulnclass_include: Vec::new(),
+        vulnclass_exclude: Vec::new(),
     };
     assert_eq!(inline_ch.masked_target(), "vault:alerts/discord-hook");
     let resolved_inline = inline_ch.resolve_webhook_url_with(|key| -> Result<String, String> {
@@ -459,6 +463,8 @@ fn alert_channel_vault_refs_masking_debug_serde_and_resolution()
             endpoint_url: bad_url.to_string(),
             min_severity: "high".to_string(),
             enabled: true,
+            vulnclass_include: Vec::new(),
+            vulnclass_exclude: Vec::new(),
         };
         assert!(
             masked_ch

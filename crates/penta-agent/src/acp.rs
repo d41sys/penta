@@ -1,81 +1,16 @@
-//! Agent Client Protocol (ACP) client allowing operators to run existing Claude Code,
-//! Codex, or GitHub Copilot sessions inside Penta under `penta-policy`, Zero-Trust
-//! `AgentVaultBroker` secret brokering, stripped subprocess environments, bounded RPC I/O,
-//! and deep secret-redacted logs.
+//! Safety around Agent Client Protocol (ACP) agents: `penta-policy` gating of the tool calls they
+//! ask to run, Zero-Trust `AgentVaultBroker` secret brokering, and secret-redacted payloads. The
+//! transport itself is [`crate::acp_client`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use penta_core::EventBus;
-use penta_plugins::mcp::{
-    MAX_RPC_LINE_BYTES, McpSecretBroker, ResolvedMcpSecrets, build_sanitized_subprocess_env,
-};
+use penta_plugins::mcp::{McpSecretBroker, ResolvedMcpSecrets};
 use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use penta_protect::{AgentVaultBroker, SecretScanner, extract_vault_handles};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
-
-const DEFAULT_ACP_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Supported external Agent Client Protocol (ACP) adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AcpProvider {
-    ClaudeCode,
-    Codex,
-    GitHubCopilot,
-}
-
-impl AcpProvider {
-    #[must_use]
-    pub const fn adapter_package(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "@agentclientprotocol/claude-agent-acp",
-            Self::Codex => "@agentclientprotocol/codex-acp",
-            Self::GitHubCopilot => "github-copilot-cli",
-        }
-    }
-}
-
-/// Outbound ACP JSON-RPC 2.0 request frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcpFrame {
-    pub jsonrpc: String,
-    pub id: u64,
-    pub method: String,
-    pub params: Value,
-}
-
-/// Build a standard ACP `session/prompt` frame with workspace scope context.
-#[must_use]
-pub fn build_prompt_frame(id: u64, session_id: &str, prompt: &str) -> AcpFrame {
-    AcpFrame {
-        jsonrpc: "2.0".to_string(),
-        id,
-        method: "session/prompt".to_string(),
-        params: json!({
-            "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": prompt }]
-        }),
-    }
-}
-
-/// Build an ACP `session/steering` frame to redirect an in-flight agent without killing the run.
-#[must_use]
-pub fn build_steering_frame(id: u64, session_id: &str, instruction: &str) -> AcpFrame {
-    AcpFrame {
-        jsonrpc: "2.0".to_string(),
-        id,
-        method: "session/steering".to_string(),
-        params: json!({
-            "sessionId": session_id,
-            "instruction": instruction
-        }),
-    }
-}
+use serde_json::Value;
 
 /// Gate an incoming ACP tool/command permission request through `penta-policy`.
 #[must_use]
@@ -346,200 +281,13 @@ fn percent_encode_with_case(s: &str, uppercase: bool) -> String {
     out
 }
 
-/// Live stdio JSON-RPC 2.0 Agent Client Protocol (ACP) subprocess session.
-pub struct AcpSession {
-    child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
-    next_id: u64,
-    read_timeout: Duration,
-}
-
-impl std::fmt::Debug for AcpSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AcpSession")
-            .field("next_id", &self.next_id)
-            .field("read_timeout", &self.read_timeout)
-            .finish_non_exhaustive()
-    }
-}
-
-impl AcpSession {
-    /// Spawn an ACP adapter subprocess with stripped environment, stdio JSON-RPC pipes,
-    /// and `kill_on_drop(true)`.
-    pub fn spawn(
-        program: &str,
-        args: &[String],
-        working_dir: &std::path::Path,
-        proxy_url: Option<&str>,
-    ) -> Result<Self, std::io::Error> {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            .current_dir(working_dir)
-            .env_clear()
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        for (k, v) in build_sanitized_subprocess_env(std::env::vars(), proxy_url) {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ACP stdin")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ACP stdout")
-        })?;
-        Ok(Self {
-            child,
-            stdin,
-            stdout: tokio::io::BufReader::new(stdout),
-            next_id: 1,
-            read_timeout: DEFAULT_ACP_READ_TIMEOUT,
-        })
-    }
-
-    /// Override the per-line JSON-RPC read timeout (defaults to 30 seconds).
-    #[must_use]
-    pub const fn with_read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = timeout;
-        self
-    }
-
-    /// Send an ACP `session/prompt` frame over newline-delimited JSON-RPC 2.0.
-    pub async fn send_prompt(
-        &mut self,
-        session_id: &str,
-        prompt: &str,
-    ) -> Result<u64, std::io::Error> {
-        use tokio::io::AsyncWriteExt;
-        let id = self.next_id;
-        self.next_id += 1;
-        let frame = build_prompt_frame(id, session_id, prompt);
-        let line = serde_json::to_string(&frame)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(id)
-    }
-
-    /// Send an ACP `session/steering` frame to redirect an active external agent session.
-    pub async fn send_steering(
-        &mut self,
-        session_id: &str,
-        instruction: &str,
-    ) -> Result<u64, std::io::Error> {
-        use tokio::io::AsyncWriteExt;
-        let id = self.next_id;
-        self.next_id += 1;
-        let frame = build_steering_frame(id, session_id, instruction);
-        let line = serde_json::to_string(&frame)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(id)
-    }
-
-    /// Read the next bounded JSON-RPC line from the ACP adapter under timeout, returning its
-    /// deeply redacted payload.
-    pub async fn read_next_redacted(&mut self) -> Result<Option<Value>, std::io::Error> {
-        let Some(line) = read_bounded_acp_line_with_timeout(
-            &mut self.stdout,
-            MAX_RPC_LINE_BYTES,
-            self.read_timeout,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        let parsed: Value = serde_json::from_str(line.trim())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok(Some(redact_acp_payload(&parsed)))
-    }
-
-    /// Terminate the underlying ACP adapter process cleanly.
-    pub async fn terminate(&mut self) -> Result<(), std::io::Error> {
-        let _ = self.child.kill().await;
-        Ok(())
-    }
-}
-
-async fn read_bounded_acp_line_with_timeout<R>(
-    reader: &mut R,
-    max_bytes: usize,
-    timeout: Duration,
-) -> Result<Option<String>, std::io::Error>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let timed = tokio::time::timeout(timeout, read_bounded_acp_line_bytes(reader, max_bytes)).await;
-    match timed {
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "ACP JSON-RPC read timed out after {}s",
-                timeout.as_secs().max(1)
-            ),
-        )),
-        Ok(Ok(Some(bytes))) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-        Ok(Ok(None)) => Ok(None),
-        Ok(Err(err)) => Err(err),
-    }
-}
-
-async fn read_bounded_acp_line_bytes<R>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, std::io::Error>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(buf));
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if buf.len().saturating_add(take) > max_bytes {
-                reader.consume(take);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("ACP JSON-RPC line exceeded {max_bytes} byte safety cap"),
-                ));
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            return Ok(Some(buf));
-        }
-        let avail_len = available.len();
-        if buf.len().saturating_add(avail_len) > max_bytes {
-            reader.consume(avail_len);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("ACP JSON-RPC line exceeded {max_bytes} byte safety cap"),
-            ));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(avail_len);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use penta_plugins::mcp::McpStdioClient;
     use penta_protect::{AccessBundle, SecretVault};
+    use serde_json::json;
     #[cfg(unix)]
     use std::sync::Arc;
 
@@ -768,70 +516,6 @@ mod tests {
                 .contains("<untrusted_data nonce=\"http-nonce-99\"")
         );
         assert!(res.framed_output.contains("[REDACTED_VAULT_SECRET]"));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn acp_session_strips_host_env_enforces_bounded_line_and_timeout()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let wd = std::env::temp_dir();
-
-        // 1. Subprocess environment strips host Cargo env vars and injects proxy
-        let mut env_session = AcpSession::spawn(
-            "/bin/sh",
-            &[
-                "-c".to_string(),
-                r#"printf '{"cargo_pkg":"%s","proxy":"%s","text":"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"}\n' "${CARGO_PKG_NAME:-}" "${HTTP_PROXY:-}""#.to_string(),
-            ],
-            &wd,
-            Some("http://127.0.0.1:8788"),
-        )?;
-        let msg = env_session
-            .read_next_redacted()
-            .await?
-            .ok_or_else(|| std::io::Error::other("expected ACP response"))?;
-        assert_eq!(msg["cargo_pkg"], "");
-        assert_eq!(msg["proxy"], "http://127.0.0.1:8788");
-        assert!(
-            !msg["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
-        );
-        env_session.terminate().await?;
-
-        // 2. Oversized stdout line (> 2 MiB) fails cleanly without unbounded buffering
-        let mut big_session = AcpSession::spawn(
-            "/bin/sh",
-            &[
-                "-c".to_string(),
-                "head -c 2200000 /dev/zero | tr '\\0' 'a'; printf '\\n'".to_string(),
-            ],
-            &wd,
-            None,
-        )?;
-        let big_err = big_session.read_next_redacted().await;
-        assert!(matches!(
-            big_err,
-            Err(ref e) if e.kind() == std::io::ErrorKind::InvalidData
-        ));
-        big_session.terminate().await?;
-
-        // 3. Stalled ACP subprocess times out cleanly
-        let mut slow_session = AcpSession::spawn(
-            "/bin/sh",
-            &["-c".to_string(), "sleep 5".to_string()],
-            &wd,
-            None,
-        )?
-        .with_read_timeout(Duration::from_millis(120));
-        let timeout_err = slow_session.read_next_redacted().await;
-        assert!(matches!(
-            timeout_err,
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut
-        ));
-        slow_session.terminate().await?;
         Ok(())
     }
 }

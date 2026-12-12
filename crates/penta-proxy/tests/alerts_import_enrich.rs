@@ -74,6 +74,8 @@ async fn alert_retry_succeeds_on_transient_503_and_429_and_never_retries_400_or_
         endpoint_url: format!("http://{flaky_addr}/hook"),
         min_severity: "low".to_string(),
         enabled: true,
+        vulnclass_include: Vec::new(),
+        vulnclass_exclude: Vec::new(),
     };
     let report =
         deliver_alert_with_retry(&flaky_channel, &alert, true, &fast_policy, Some(&store)).await;
@@ -108,6 +110,8 @@ async fn alert_retry_succeeds_on_transient_503_and_429_and_never_retries_400_or_
         endpoint_url: format!("http://{bad_req_addr}/hook"),
         min_severity: "low".to_string(),
         enabled: true,
+        vulnclass_include: Vec::new(),
+        vulnclass_exclude: Vec::new(),
     };
     let bad_req_report =
         deliver_alert_with_retry(&bad_req_channel, &alert, true, &fast_policy, Some(&store)).await;
@@ -130,6 +134,8 @@ async fn alert_retry_succeeds_on_transient_503_and_429_and_never_retries_400_or_
         endpoint_url: "http://169.254.169.254/latest/meta-data/".to_string(),
         min_severity: "low".to_string(),
         enabled: true,
+        vulnclass_include: Vec::new(),
+        vulnclass_exclude: Vec::new(),
     };
     let ssrf_report =
         deliver_alert_with_retry(&ssrf_channel, &alert, false, &fast_policy, Some(&store)).await;

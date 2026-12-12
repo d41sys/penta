@@ -1,6 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { FindingsPane, formatTrafficEntryForTemplateTest } from "./components/FindingsPane";
+import {
+  FindingsPane,
+  formatTrafficEntryForTemplateTest,
+  templateTrafficLabel,
+} from "./components/FindingsPane";
 import { ProtectionPane } from "./components/ProtectionPane";
 import { buildWorkflowCliCommand, WorkflowPane } from "./components/WorkflowPane";
 import { LAB_SAMPLE_TRAFFIC } from "./lib/ipc";
@@ -109,12 +113,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
 
   it("renders FindingsPane cleanly for empty state and for fixed findings", () => {
     const emptyHtml = renderToStaticMarkup(
-      <FindingsPane
-        findings={[]}
-        onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
-        onStartLab={() => {}}
-      />,
+      <FindingsPane findings={[]} onSendToTerminal={() => {}} onStartLab={() => {}} />,
     );
     assertCspSafeMarkup(emptyHtml, "FindingsPane (empty)");
     expect(emptyHtml).toContain("No verified findings in this workspace");
@@ -130,12 +129,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       pocCurl: "curl -sS -i 'http://127.0.0.1:3000/api/invoices/102'",
     };
     const filledHtml = renderToStaticMarkup(
-      <FindingsPane
-        findings={[fixedFinding]}
-        onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
-        onStartLab={() => {}}
-      />,
+      <FindingsPane findings={[fixedFinding]} onSendToTerminal={() => {}} onStartLab={() => {}} />,
     );
     assertCspSafeMarkup(filledHtml, "FindingsPane (fixed)");
     expect(filledHtml).toContain("F-009");
@@ -150,7 +144,6 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
         initialView="templates"
         trafficHistory={[]}
         onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
         onStartLab={() => {}}
       />,
     );
@@ -167,15 +160,19 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
         initialView="templates"
         trafficHistory={LAB_SAMPLE_TRAFFIC}
         onSendToTerminal={() => {}}
-        onOpenInRepeater={() => {}}
         onStartLab={() => {}}
       />,
     );
     assertNoTailwindOrBrokenTokens(populatedTemplatesHtml, "FindingsPane (templates populated)");
     assertCspSafeMarkup(populatedTemplatesHtml, "FindingsPane (templates populated)");
     expect(populatedTemplatesHtml).toContain("Select recorded traffic entry…");
-    expect(populatedTemplatesHtml).toContain("#1 GET 127.0.0.1:3000/api/invoices/101 (200)");
-    expect(populatedTemplatesHtml).toContain("#3 GET 127.0.0.1:3000/api/products/search?q=apple");
+    // The picker lists entries in a popover; the label format is checked on the helper.
+    expect(LAB_SAMPLE_TRAFFIC.map(templateTrafficLabel)).toEqual(
+      expect.arrayContaining([
+        "#1 GET 127.0.0.1:3000/api/invoices/101 (200)",
+        expect.stringContaining("#3 GET 127.0.0.1:3000/api/products/search?q=apple"),
+      ]),
+    );
 
     const firstSample = LAB_SAMPLE_TRAFFIC[0];
     expect(firstSample).toBeDefined();
@@ -185,7 +182,7 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       expect(formattedRaw.method).toBe("GET");
       expect(formattedRaw.url).toBe("http://127.0.0.1:3000/api/invoices/101");
       expect(formattedRaw.statusCode).toBe(200);
-      expect(formattedRaw.headers["Content-Type"]).toBe("application/json");
+      expect(formattedRaw.headers).toContainEqual(["Content-Type", "application/json"]);
       expect(formattedRaw.bodyPreview).toContain('"owner":"alice"');
       expect(formattedRaw.requestSummary).toBe(
         "GET http://127.0.0.1:3000/api/invoices/101 -> HTTP 200",
@@ -199,15 +196,20 @@ describe("Desktop component rendering, native styling & CSP hygiene", () => {
       path: "v2/debug",
       statusCode: 500,
       requestRaw: "POST /v2/debug\n{}",
-      responseRaw:
-        'HTTP 500\n{"server":"Werkzeug/3.0","x-debug":"true"}\n\nWerkzeug Debugger active',
-      headersJson: '{"server":"Werkzeug/3.0","x-debug":"true"}',
+      responseRaw: "HTTP 500\nserver: Werkzeug/3.0\n\nWerkzeug Debugger active",
+      responseHeaders: [
+        ["server", "Werkzeug/3.0"],
+        ["x-debug", "true"],
+      ],
     };
     const formattedJson = formatTrafficEntryForTemplateTest(jsonHeaderEntry);
     expect(formattedJson.method).toBe("POST");
     expect(formattedJson.url).toBe("https://api.example.test:443/v2/debug");
     expect(formattedJson.statusCode).toBe(500);
-    expect(formattedJson.headers).toEqual({ server: "Werkzeug/3.0", "x-debug": "true" });
+    expect(formattedJson.headers).toEqual([
+      ["server", "Werkzeug/3.0"],
+      ["x-debug", "true"],
+    ]);
     expect(formattedJson.bodyPreview).toBe("Werkzeug Debugger active");
   });
 });

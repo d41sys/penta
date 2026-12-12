@@ -2,7 +2,6 @@
 
 pub mod doctor;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
@@ -24,7 +23,7 @@ use penta_agent::{
 };
 use penta_core::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
-    FindingRetestInput, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
+    FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
     enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
     export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
@@ -666,8 +665,8 @@ fn is_rfc9110_tchar(byte: u8) -> bool {
         )
 }
 
-fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut map = BTreeMap::new();
+fn parse_cli_headers(raw_headers: &[String]) -> Result<HeaderList, String> {
+    let mut map = HeaderList::new();
     for raw in raw_headers {
         if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
             return Err(format!(
@@ -687,10 +686,7 @@ fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>,
                 "invalid --header {raw:?}: header name '{name}' contains invalid RFC 9110 §5.6.2 token character(s)"
             ));
         }
-        map.insert(
-            name.to_string(),
-            value.trim_matches([' ', '\t']).to_string(),
-        );
+        map.push(name, value.trim_matches([' ', '\t']));
     }
     Ok(map)
 }
@@ -2742,6 +2738,7 @@ mod tests {
             response_blob_hash: Some(resp_hash),
             request_headers_json: "{}".to_string(),
             response_headers_json: r#"{"content-type":"application/octet-stream"}"#.to_string(),
+            ..penta_core::TrafficRecord::default()
         })?;
 
         // 3. Export ALL 6 formats through the redaction gate and assert zero leakage + deduplication
@@ -2810,11 +2807,8 @@ mod tests {
                 action: WorkflowCommands::Race { headers, .. },
             } => {
                 let map = parse_cli_headers(&headers).map_err(io::Error::other)?;
-                assert_eq!(
-                    map.get("Authorization").map(String::as_str),
-                    Some("Bearer tok")
-                );
-                assert_eq!(map.get("X-Test").map(String::as_str), Some("1"));
+                assert_eq!(map.get("Authorization"), Some("Bearer tok"));
+                assert_eq!(map.get("X-Test"), Some("1"));
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
@@ -2833,15 +2827,9 @@ mod tests {
             "X-Empty:".to_string(),
         ])
         .map_err(io::Error::other)?;
-        assert_eq!(
-            valid.get("Authorization").map(String::as_str),
-            Some("Bearer tok:123")
-        );
-        assert_eq!(
-            valid.get("X-Token_!#$%&'*+-.^_`|~9").map(String::as_str),
-            Some("val")
-        );
-        assert_eq!(valid.get("X-Empty").map(String::as_str), Some(""));
+        assert_eq!(valid.get("Authorization"), Some("Bearer tok:123"));
+        assert_eq!(valid.get("X-Token_!#$%&'*+-.^_`|~9"), Some("val"));
+        assert_eq!(valid.get("X-Empty"), Some(""));
 
         let invalid_cases = [
             "MissingColon",

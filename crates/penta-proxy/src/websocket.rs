@@ -1,11 +1,28 @@
 //! Pure-Rust RFC 6455 WebSocket frame parser with strict DoS bounds and fragmented message
-//! reassembly for passive frame capture during proxied upgrades.
+//! reassembly, plus the frame-level proxy relay that records each connection, applies
+//! WebSocket rewrite rules, and holds frames for the operator when interception is on.
 
-use penta_core::{Actor, BlobStore, EventBus, EventKind, WebSocketFrameRecord, WorkspaceStore};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use penta_core::{
+    Actor, BlobStore, EventBus, EventKind, NewWsConnection, TrafficTool, WebSocketFrameRecord,
+    WorkspaceStore,
+};
+use regex::bytes::{NoExpand, Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+use crate::ws_workbench::{WsDirection, WsOpcode};
 
 pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+/// Opcode label of the row recorded when the relay stops parsing a direction (e.g. a frame
+/// larger than [`DEFAULT_MAX_WS_FRAME_BYTES`]).
+pub const WS_NOTICE_OPCODE: &str = "notice";
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAME_HEADER_BYTES: usize = 14;
 
@@ -161,6 +178,19 @@ impl WsFrameDecoder {
         Ok(frames)
     }
 
+    /// Feed one already-parsed wire frame: control frames come straight back, fragments are
+    /// buffered and the complete message is returned with its final frame.
+    pub fn assemble(
+        &mut self,
+        frame: ParsedWsFrame,
+    ) -> Result<Option<ParsedWsFrame>, WsDecodeError> {
+        if self.poisoned {
+            return Err(WsDecodeError::Poisoned);
+        }
+        self.handle_parsed_frame(frame)
+            .map_err(|err| self.poison(err))
+    }
+
     fn handle_parsed_frame(
         &mut self,
         frame: ParsedWsFrame,
@@ -232,14 +262,46 @@ impl WsFrameDecoder {
     }
 }
 
+/// One RFC 6455 frame exactly as it crossed the wire, with its payload unmasked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireWsFrame {
+    pub fin: bool,
+    /// RSV1..RSV3 bits (`0b0111_0000` of the first byte); RSV1 marks a compressed message.
+    pub rsv: u8,
+    pub opcode: u8,
+    pub mask_key: Option<[u8; 4]>,
+    pub payload: Vec<u8>,
+    /// Bytes this frame occupied on the wire.
+    pub wire_len: usize,
+}
+
 fn parse_one_frame(
     data: &[u8],
     max_frame_bytes: usize,
 ) -> Result<Option<(ParsedWsFrame, usize)>, WsDecodeError> {
+    Ok(parse_wire_frame(data, max_frame_bytes)?.map(|wire| {
+        (
+            ParsedWsFrame {
+                fin: wire.fin,
+                opcode: wire.opcode,
+                masked: wire.mask_key.is_some(),
+                payload: wire.payload,
+            },
+            wire.wire_len,
+        )
+    }))
+}
+
+/// Parse the first complete frame in `data`; `Ok(None)` means more bytes are needed.
+pub fn parse_wire_frame(
+    data: &[u8],
+    max_frame_bytes: usize,
+) -> Result<Option<WireWsFrame>, WsDecodeError> {
     if data.len() < 2 {
         return Ok(None);
     }
     let fin = (data[0] & 0x80) != 0;
+    let rsv = data[0] & 0x70;
     let opcode = data[0] & 0x0F;
     let masked = (data[1] & 0x80) != 0;
     let len_byte = data[1] & 0x7F;
@@ -332,61 +394,813 @@ fn parse_one_frame(
 
     let mut payload = data[pos..total_len].to_vec();
     if let Some(key) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= key[i % 4];
-        }
+        apply_mask(&mut payload, key);
     }
 
-    Ok(Some((
-        ParsedWsFrame {
-            fin,
-            opcode,
-            masked,
-            payload,
-        },
-        total_len,
-    )))
+    Ok(Some(WireWsFrame {
+        fin,
+        rsv,
+        opcode,
+        mask_key,
+        payload,
+        wire_len: total_len,
+    }))
 }
 
-/// Persist a captured WebSocket frame into SQLite + BLAKE3 blobs and emit an `EventBus` event.
-pub fn persist_ws_frame(
+fn apply_mask(payload: &mut [u8], key: [u8; 4]) {
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b ^= key[i % 4];
+    }
+}
+
+/// Encode one RFC 6455 frame; `mask_key` is required client-to-server and absent otherwise.
+#[must_use]
+pub fn encode_ws_frame(
+    fin: bool,
+    rsv: u8,
+    opcode: u8,
+    mask_key: Option<[u8; 4]>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len().saturating_add(MAX_WS_FRAME_HEADER_BYTES));
+    out.push((if fin { 0x80 } else { 0 }) | (rsv & 0x70) | (opcode & 0x0F));
+    let mask_bit = if mask_key.is_some() { 0x80 } else { 0 };
+    let len = payload.len();
+    if len <= 125 {
+        out.push(mask_bit | len as u8);
+    } else if let Ok(len16) = u16::try_from(len) {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&len16.to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let start = out.len();
+    if let Some(key) = mask_key {
+        out.extend_from_slice(&key);
+        out.extend_from_slice(payload);
+        apply_mask(&mut out[start + 4..], key);
+    } else {
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+const fn opcode_label(opcode: u8) -> &'static str {
+    match WsOpcode::from_raw(opcode) {
+        Some(op) => op.as_str(),
+        None => "other",
+    }
+}
+
+/// Where a recorded frame belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsFrameOwner {
+    pub connection_id: Option<i64>,
+    /// Handshake exchange in traffic history, when the connection came through the proxy.
+    pub traffic_id: Option<i64>,
+}
+
+/// Store a Penta-authored note (opcode [`WS_NOTICE_OPCODE`]) among a connection's frames.
+pub(crate) fn record_ws_notice(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    owner: WsFrameOwner,
+    direction: &str,
+    text: &str,
+) {
+    let _ = store.record_ws_frame(&WebSocketFrameRecord {
+        id: 0,
+        traffic_id: owner.traffic_id,
+        timestamp_ms: now_ms(),
+        direction: direction.to_string(),
+        opcode: WS_NOTICE_OPCODE.to_string(),
+        payload_preview: text.chars().take(240).collect(),
+        payload_blob_hash: blobs.put(text.as_bytes()).ok(),
+        connection_id: owner.connection_id,
+        payload_len: i64::try_from(text.len()).ok(),
+        edited: false,
+    });
+}
+
+/// Persist one WebSocket message into SQLite + BLAKE3 blobs and announce it on the `EventBus`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_ws_frame(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     bus: &EventBus,
-    traffic_id: Option<i64>,
-    direction: &str,
-    frame: &ParsedWsFrame,
-    timestamp_ms: i64,
-) {
-    let preview_full = String::from_utf8_lossy(&frame.payload);
-    let preview: String = preview_full.chars().take(240).collect();
-    let blob_hash = if frame.payload.is_empty() {
+    owner: WsFrameOwner,
+    direction: WsDirection,
+    opcode: u8,
+    payload: &[u8],
+    edited: bool,
+) -> Option<i64> {
+    let preview: String = String::from_utf8_lossy(payload).chars().take(240).collect();
+    let blob_hash = if payload.is_empty() {
         None
     } else {
-        blobs.put(&frame.payload).ok()
+        blobs.put(payload).ok()
     };
+    let label = opcode_label(opcode);
     let rec = WebSocketFrameRecord {
         id: 0,
-        traffic_id,
-        timestamp_ms,
-        direction: direction.to_string(),
-        opcode: frame.opcode_name().to_string(),
-        payload_preview: preview.clone(),
+        traffic_id: owner.traffic_id,
+        timestamp_ms: now_ms(),
+        direction: direction.as_str().to_string(),
+        opcode: label.to_string(),
+        payload_preview: preview,
         payload_blob_hash: blob_hash,
+        connection_id: owner.connection_id,
+        payload_len: i64::try_from(payload.len()).ok(),
+        edited,
     };
-    if let Ok(frame_id) = store.record_ws_frame(&rec) {
-        bus.publish_with_payload(
+    let frame_id = store.record_ws_frame(&rec).ok()?;
+    bus.publish_with_payload(
+        Actor::System,
+        EventKind::WebSocketFrameCaptured,
+        format!(
+            "WS {} [{label}] {} bytes",
+            direction.as_str(),
+            payload.len()
+        ),
+        json!({
+            "frame_id": frame_id,
+            "connection_id": owner.connection_id,
+            "traffic_id": owner.traffic_id,
+            "direction": direction,
+            "opcode": label,
+            "bytes": payload.len(),
+            "edited": edited,
+        }),
+    );
+    Some(frame_id)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+// ============================================================================
+// Match & replace rules for frame payloads
+// ============================================================================
+
+/// Which frames a [`WsRewriteRule`] applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsRuleDirection {
+    ClientToServer,
+    ServerToClient,
+    Both,
+}
+
+impl WsRuleDirection {
+    const fn covers(self, direction: WsDirection) -> bool {
+        matches!(
+            (self, direction),
+            (Self::Both, _)
+                | (Self::ClientToServer, WsDirection::ClientToServer)
+                | (Self::ServerToClient, WsDirection::ServerToClient)
+        )
+    }
+}
+
+/// How a [`WsRewriteRule`] pattern is matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsMatchKind {
+    /// Exact bytes; the replacement is inserted verbatim.
+    Literal,
+    /// Regular expression over the payload bytes; `$1`/`${name}` expand capture groups.
+    Regex,
+}
+
+/// Operator rule rewriting text and binary message payloads; rules apply in list order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsRewriteRule {
+    pub id: String,
+    pub enabled: bool,
+    pub direction: WsRuleDirection,
+    pub kind: WsMatchKind,
+    pub pattern: String,
+    #[serde(default)]
+    pub replacement: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// A WebSocket rewrite rule that cannot be compiled or stored.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WsRuleError {
+    #[error("rule '{id}' has an empty pattern")]
+    EmptyPattern { id: String },
+    #[error("rule '{id}' has an invalid regex: {reason}")]
+    InvalidRegex { id: String, reason: String },
+    #[error("could not store WebSocket rules: {0}")]
+    Store(String),
+}
+
+#[derive(Debug)]
+struct CompiledWsRule {
+    direction: WsRuleDirection,
+    kind: WsMatchKind,
+    regex: Regex,
+    replacement: Vec<u8>,
+}
+
+const MAX_WS_RULE_REGEX_BYTES: usize = 1 << 20;
+
+fn compile_ws_rules(rules: &[WsRewriteRule]) -> Result<Vec<CompiledWsRule>, WsRuleError> {
+    let mut compiled = Vec::new();
+    for rule in rules {
+        if rule.pattern.is_empty() {
+            return Err(WsRuleError::EmptyPattern {
+                id: rule.id.clone(),
+            });
+        }
+        let source = match rule.kind {
+            WsMatchKind::Literal => regex::escape(&rule.pattern),
+            WsMatchKind::Regex => rule.pattern.clone(),
+        };
+        let regex = RegexBuilder::new(&source)
+            .size_limit(MAX_WS_RULE_REGEX_BYTES)
+            .build()
+            .map_err(|err| WsRuleError::InvalidRegex {
+                id: rule.id.clone(),
+                reason: err.to_string(),
+            })?;
+        if rule.enabled {
+            compiled.push(CompiledWsRule {
+                direction: rule.direction,
+                kind: rule.kind,
+                regex,
+                replacement: rule.replacement.as_bytes().to_vec(),
+            });
+        }
+    }
+    Ok(compiled)
+}
+
+fn apply_ws_rules(
+    rules: &[CompiledWsRule],
+    direction: WsDirection,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let mut current: Option<Vec<u8>> = None;
+    for rule in rules.iter().filter(|r| r.direction.covers(direction)) {
+        let input = current.as_deref().unwrap_or(payload);
+        let replaced = match rule.kind {
+            WsMatchKind::Literal => rule
+                .regex
+                .replace_all(input, NoExpand(rule.replacement.as_slice())),
+            WsMatchKind::Regex => rule.regex.replace_all(input, rule.replacement.as_slice()),
+        };
+        if let std::borrow::Cow::Owned(next) = replaced {
+            current = Some(next);
+        }
+    }
+    current.filter(|next| next.as_slice() != payload)
+}
+
+/// Ordered rules saved in the workspace; unreadable entries are skipped.
+#[must_use]
+pub fn load_ws_rewrite_rules(store: &WorkspaceStore) -> Vec<WsRewriteRule> {
+    store
+        .list_ws_rewrite_rules()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|raw| serde_json::from_str(raw).ok())
+        .collect()
+}
+
+/// Validate and save the full ordered rule list.
+pub fn save_ws_rewrite_rules(
+    store: &WorkspaceStore,
+    rules: &[WsRewriteRule],
+) -> Result<(), WsRuleError> {
+    compile_ws_rules(rules)?;
+    let encoded = rules
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| WsRuleError::Store(err.to_string()))?;
+    store
+        .replace_ws_rewrite_rules(&encoded)
+        .map_err(|err| WsRuleError::Store(err.to_string()))
+}
+
+// ============================================================================
+// Frame interception
+// ============================================================================
+
+/// Held frames beyond this count are forwarded unchanged instead of queued.
+pub const DEFAULT_MAX_HELD_WS_FRAMES: usize = 256;
+
+/// A text or binary message waiting for the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldWsFrame {
+    pub id: u64,
+    pub connection_id: Option<i64>,
+    pub url: String,
+    pub direction: WsDirection,
+    pub opcode: WsOpcode,
+    /// Payload after rewrite rules ran.
+    pub payload: Vec<u8>,
+    pub held_at_ms: i64,
+}
+
+/// Operator decision for a held frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsHoldDecision {
+    /// Send this payload (the held one, or the operator's edit).
+    Forward(Vec<u8>),
+    Drop,
+}
+
+struct HeldEntry {
+    frame: HeldWsFrame,
+    tx: oneshot::Sender<WsHoldDecision>,
+}
+
+#[derive(Default)]
+struct WsRuleSet {
+    rules: Vec<WsRewriteRule>,
+    compiled: Arc<Vec<CompiledWsRule>>,
+}
+
+struct WsControlInner {
+    intercept_to_server: AtomicBool,
+    intercept_to_client: AtomicBool,
+    next_id: AtomicU64,
+    held: Mutex<BTreeMap<u64, HeldEntry>>,
+    rules: RwLock<WsRuleSet>,
+    max_held: usize,
+    bus: EventBus,
+}
+
+/// Live WebSocket interception and rewrite settings shared by every proxied connection.
+#[derive(Clone)]
+pub struct WsInterceptController {
+    inner: Arc<WsControlInner>,
+}
+
+impl std::fmt::Debug for WsInterceptController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsInterceptController")
+            .field(
+                "to_server",
+                &self.is_intercepting(WsDirection::ClientToServer),
+            )
+            .field(
+                "to_client",
+                &self.is_intercepting(WsDirection::ServerToClient),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl WsInterceptController {
+    #[must_use]
+    pub fn new(bus: EventBus) -> Self {
+        Self {
+            inner: Arc::new(WsControlInner {
+                intercept_to_server: AtomicBool::new(false),
+                intercept_to_client: AtomicBool::new(false),
+                next_id: AtomicU64::new(1),
+                held: Mutex::new(BTreeMap::new()),
+                rules: RwLock::new(WsRuleSet::default()),
+                max_held: DEFAULT_MAX_HELD_WS_FRAMES,
+                bus,
+            }),
+        }
+    }
+
+    fn flag(&self, direction: WsDirection) -> &AtomicBool {
+        match direction {
+            WsDirection::ClientToServer => &self.inner.intercept_to_server,
+            WsDirection::ServerToClient => &self.inner.intercept_to_client,
+        }
+    }
+
+    #[must_use]
+    pub fn is_intercepting(&self, direction: WsDirection) -> bool {
+        self.flag(direction).load(Ordering::SeqCst)
+    }
+
+    /// Turn holding on or off for one direction; turning it off forwards that direction's
+    /// held frames unchanged.
+    pub fn set_intercept(&self, direction: WsDirection, enabled: bool) {
+        let released: Vec<HeldEntry> = {
+            let mut held = self.lock_held();
+            self.flag(direction).store(enabled, Ordering::SeqCst);
+            if enabled {
+                Vec::new()
+            } else {
+                let ids: Vec<u64> = held
+                    .iter()
+                    .filter(|(_, e)| e.frame.direction == direction)
+                    .map(|(id, _)| *id)
+                    .collect();
+                ids.iter().filter_map(|id| held.remove(id)).collect()
+            }
+        };
+        for entry in released {
+            self.finish(entry, None, Actor::System);
+        }
+    }
+
+    /// Stop holding in both directions and release everything held.
+    pub fn disable(&self) {
+        self.set_intercept(WsDirection::ClientToServer, false);
+        self.set_intercept(WsDirection::ServerToClient, false);
+    }
+
+    #[must_use]
+    pub fn held(&self) -> Vec<HeldWsFrame> {
+        self.lock_held().values().map(|e| e.frame.clone()).collect()
+    }
+
+    /// Forward a held frame, optionally with an edited payload. Returns `false` for an unknown ID.
+    pub fn forward(&self, id: u64, payload: Option<Vec<u8>>) -> bool {
+        let entry = self.lock_held().remove(&id);
+        entry.is_some_and(|entry| {
+            self.finish(entry, Some(payload), Actor::Operator);
+            true
+        })
+    }
+
+    /// Drop a held frame so it never reaches the peer. Returns `false` for an unknown ID.
+    pub fn drop_frame(&self, id: u64) -> bool {
+        let entry = self.lock_held().remove(&id);
+        entry.is_some_and(|entry| {
+            self.finish(entry, None, Actor::Operator);
+            true
+        })
+    }
+
+    /// Forward every held frame unchanged; returns how many were released.
+    pub fn forward_all(&self) -> usize {
+        let drained = std::mem::take(&mut *self.lock_held());
+        let count = drained.len();
+        for entry in drained.into_values() {
+            self.finish(entry, Some(None), Actor::Operator);
+        }
+        count
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> Vec<WsRewriteRule> {
+        self.inner
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rules
+            .clone()
+    }
+
+    /// Replace the live ordered rule list; the old list stays when any rule is invalid.
+    pub fn set_rules(&self, rules: Vec<WsRewriteRule>) -> Result<(), WsRuleError> {
+        let compiled = Arc::new(compile_ws_rules(&rules)?);
+        *self
+            .inner
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WsRuleSet { rules, compiled };
+        Ok(())
+    }
+
+    /// Payload after the enabled rules for `direction`, or `None` when nothing changed.
+    #[must_use]
+    pub fn rewrite(&self, direction: WsDirection, payload: &[u8]) -> Option<Vec<u8>> {
+        let compiled = Arc::clone(
+            &self
+                .inner
+                .rules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .compiled,
+        );
+        apply_ws_rules(&compiled, direction, payload)
+    }
+
+    /// Hold a message until the operator decides; forwards at once when holding is off for
+    /// `direction` or the queue is full.
+    pub async fn hold(
+        &self,
+        connection_id: Option<i64>,
+        url: &str,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+    ) -> WsHoldDecision {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut held = self.lock_held();
+            // Checked under the queue lock so a concurrent disable cannot strand this frame.
+            if !self.is_intercepting(direction) || held.len() >= self.inner.max_held {
+                return WsHoldDecision::Forward(payload);
+            }
+            let frame = HeldWsFrame {
+                id,
+                connection_id,
+                url: url.to_string(),
+                direction,
+                opcode,
+                payload,
+                held_at_ms: now_ms(),
+            };
+            held.insert(id, HeldEntry { frame, tx });
+        }
+        self.inner.bus.publish_with_payload(
             Actor::System,
-            EventKind::WebSocketFrameCaptured,
-            format!("WS {direction} [{}]: {preview}", frame.opcode_name()),
+            EventKind::TrafficInterceptPaused,
+            format!("WebSocket frame #{id} held ({})", direction.as_str()),
             json!({
-                "frame_id": frame_id,
-                "traffic_id": traffic_id,
+                "channel": "websocket",
+                "held_id": id,
+                "connection_id": connection_id,
                 "direction": direction,
-                "opcode": frame.opcode_name(),
-                "bytes": frame.payload.len(),
             }),
         );
+        // The sender only disappears together with the queue entry's controller.
+        rx.await.unwrap_or(WsHoldDecision::Drop)
+    }
+
+    fn lock_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, HeldEntry>> {
+        self.inner
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `forward == None` drops; `Some(None)` forwards the held payload; `Some(Some(p))` sends `p`.
+    fn finish(&self, entry: HeldEntry, forward: Option<Option<Vec<u8>>>, actor: Actor) {
+        let id = entry.frame.id;
+        let (decision, action) = match forward {
+            Some(edit) => (
+                WsHoldDecision::Forward(edit.unwrap_or(entry.frame.payload)),
+                "forward",
+            ),
+            None => (WsHoldDecision::Drop, "drop"),
+        };
+        let _ = entry.tx.send(decision);
+        self.inner.bus.publish_with_payload(
+            actor,
+            EventKind::TrafficInterceptResolved,
+            format!("WebSocket frame #{id} {action}ed"),
+            json!({ "channel": "websocket", "held_id": id, "action": action }),
+        );
+    }
+}
+
+// ============================================================================
+// Frame-level relay for proxied upgrades
+// ============================================================================
+
+/// Everything the relay needs to record and control one proxied WebSocket connection.
+#[derive(Debug, Clone)]
+pub struct WsRelayContext {
+    pub store: WorkspaceStore,
+    pub blobs: BlobStore,
+    pub bus: EventBus,
+    pub control: WsInterceptController,
+    /// Handshake exchange in traffic history.
+    pub traffic_id: Option<i64>,
+    /// `ws://` or `wss://` URL of the upgrade.
+    pub url: String,
+    pub request_headers_json: String,
+    /// False for connections the scope keeps out of history: frames are still rewritten and
+    /// intercepted, but neither the connection nor its frames are stored.
+    pub record: bool,
+}
+
+struct PumpState {
+    ctx: Arc<WsRelayContext>,
+    owner: WsFrameOwner,
+    direction: WsDirection,
+}
+
+enum FrameOutcome {
+    Original,
+    Replaced(Vec<u8>),
+    Dropped,
+}
+
+/// Relay an upgraded connection frame by frame until both sides finish. `upstream_initial`
+/// holds server bytes that arrived together with the 101 response.
+pub async fn relay_ws_connection<C, U>(
+    client: C,
+    upstream: U,
+    upstream_initial: Vec<u8>,
+    ctx: WsRelayContext,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let connection_id = if ctx.record {
+        ctx.store
+            .open_ws_connection(&NewWsConnection {
+                traffic_id: ctx.traffic_id,
+                url: ctx.url.clone(),
+                tool: TrafficTool::Proxy,
+                source_connection_id: None,
+                opened_ms: now_ms(),
+                request_headers_json: ctx.request_headers_json.clone(),
+            })
+            .ok()
+    } else {
+        None
+    };
+    let owner = WsFrameOwner {
+        connection_id,
+        traffic_id: ctx.traffic_id,
+    };
+    let ctx = Arc::new(ctx);
+    let (c_read, c_write) = tokio::io::split(client);
+    let (u_read, u_write) = tokio::io::split(upstream);
+    let to_server = PumpState {
+        ctx: Arc::clone(&ctx),
+        owner,
+        direction: WsDirection::ClientToServer,
+    };
+    let to_client = PumpState {
+        ctx: Arc::clone(&ctx),
+        owner,
+        direction: WsDirection::ServerToClient,
+    };
+    // The connection counts as closed as soon as either side is gone.
+    let mark_closed = || {
+        if let Some(id) = connection_id {
+            let _ = ctx.store.close_ws_connection(id, now_ms());
+        }
+    };
+    tokio::join!(
+        async {
+            pump(c_read, u_write, Vec::new(), to_server).await;
+            mark_closed();
+        },
+        async {
+            pump(u_read, c_write, upstream_initial, to_client).await;
+            mark_closed();
+        },
+    );
+}
+
+async fn pump<R, W>(mut reader: R, mut writer: W, mut buf: Vec<u8>, state: PumpState)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut assembler = WsFrameDecoder::new();
+    // Cleared once the stream stops parsing as RFC 6455 (or a frame exceeds the bound); the
+    // rest of the connection is then copied byte for byte.
+    let mut framing = true;
+    let mut chunk = vec![0_u8; 16 * 1024];
+    loop {
+        if framing {
+            loop {
+                match parse_wire_frame(&buf, DEFAULT_MAX_WS_FRAME_BYTES) {
+                    Ok(Some(frame)) => {
+                        let wire_len = frame.wire_len;
+                        let written = match state.process(frame, &mut assembler).await {
+                            FrameOutcome::Original => writer.write_all(&buf[..wire_len]).await,
+                            FrameOutcome::Replaced(bytes) => writer.write_all(&bytes).await,
+                            FrameOutcome::Dropped => Ok(()),
+                        };
+                        buf.drain(..wire_len);
+                        if written.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        state.record_framing_stopped(&err.to_string());
+                        framing = false;
+                        break;
+                    }
+                }
+            }
+            if !framing {
+                if writer.write_all(&buf).await.is_err() {
+                    return;
+                }
+                buf = Vec::new();
+            }
+        }
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if framing {
+            buf.extend_from_slice(&chunk[..n]);
+        } else if writer.write_all(&chunk[..n]).await.is_err() {
+            return;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+impl PumpState {
+    fn record(&self, opcode: u8, payload: &[u8], edited: bool) {
+        if !self.ctx.record {
+            return;
+        }
+        record_ws_frame(
+            &self.ctx.store,
+            &self.ctx.blobs,
+            &self.ctx.bus,
+            self.owner,
+            self.direction,
+            opcode,
+            payload,
+            edited,
+        );
+    }
+
+    /// Leave a `notice` row in the connection's message list (and an event) saying why the
+    /// rest of this direction is relayed raw, unrecorded and not interceptable.
+    fn record_framing_stopped(&self, reason: &str) {
+        let text = format!(
+            "Penta stopped reading {} messages on {}: {reason}. The rest of this direction is relayed unchanged and is not recorded, rewritten or intercepted.",
+            self.direction.as_str(),
+            self.ctx.url
+        );
+        self.ctx.bus.publish(
+            Actor::System,
+            EventKind::WebSocketFrameCaptured,
+            text.clone(),
+        );
+        if self.ctx.record {
+            record_ws_notice(
+                &self.ctx.store,
+                &self.ctx.blobs,
+                self.owner,
+                self.direction.as_str(),
+                &text,
+            );
+        }
+    }
+
+    async fn process(&self, frame: WireWsFrame, assembler: &mut WsFrameDecoder) -> FrameOutcome {
+        // Only whole, uncompressed text/binary messages can be rewritten or held; fragments,
+        // compressed (RSV1) and control frames pass through untouched and are still recorded.
+        let opcode = WsOpcode::from_raw(frame.opcode)
+            .filter(|op| matches!(op, WsOpcode::Text | WsOpcode::Binary));
+        let Some(opcode) = opcode.filter(|_| frame.fin && frame.rsv == 0) else {
+            let parsed = ParsedWsFrame {
+                fin: frame.fin,
+                opcode: frame.opcode,
+                masked: frame.mask_key.is_some(),
+                payload: frame.payload,
+            };
+            if !assembler.is_poisoned()
+                && let Ok(Some(message)) = assembler.assemble(parsed)
+            {
+                self.record(message.opcode, &message.payload, false);
+            }
+            return FrameOutcome::Original;
+        };
+
+        let original = frame.payload;
+        let rewritten = self.ctx.control.rewrite(self.direction, &original);
+        let decided = if self.ctx.control.is_intercepting(self.direction) {
+            let candidate = rewritten.unwrap_or_else(|| original.clone());
+            match self
+                .ctx
+                .control
+                .hold(
+                    self.owner.connection_id,
+                    &self.ctx.url,
+                    self.direction,
+                    opcode,
+                    candidate,
+                )
+                .await
+            {
+                WsHoldDecision::Forward(payload) => Some(payload).filter(|p| *p != original),
+                WsHoldDecision::Drop => return FrameOutcome::Dropped,
+            }
+        } else {
+            rewritten
+        };
+        match decided {
+            None => {
+                self.record(frame.opcode, &original, false);
+                FrameOutcome::Original
+            }
+            Some(payload) => {
+                self.record(frame.opcode, &payload, true);
+                FrameOutcome::Replaced(encode_ws_frame(
+                    true,
+                    0,
+                    frame.opcode,
+                    frame.mask_key,
+                    &payload,
+                ))
+            }
+        }
     }
 }
 

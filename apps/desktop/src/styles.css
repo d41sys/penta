@@ -36,14 +36,15 @@
   min-width: 0;
   flex: 1;
   height: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.tern-tabbar-left::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
+/* Only the tabs scroll; the workspace label before them and the add button after stay put. */
+.tern-tab-scroll {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
 }
 
 .tern-drag-spacer {
@@ -54,6 +55,7 @@
 
 .tern-session-badge {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: var(--space-xs);
   height: 26px;
@@ -79,6 +81,12 @@
 
 .tern-session-badge:active {
   background: var(--bg-active);
+}
+
+.tern-session-badge > span {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tern-vsep {
@@ -203,6 +211,7 @@
 .tern-add-wrap {
   position: relative;
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   margin-left: var(--space-2xs);
 }
@@ -282,7 +291,7 @@
   z-index: var(--z-modal);
   width: 292px;
   background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-tile);
   box-shadow: var(--shadow-popover);
   padding: var(--space-2xs);
@@ -408,7 +417,7 @@
 }
 
 .tern-tile-term {
-  background: var(--term-bg);
+  background: var(--term-bg-glass);
 }
 
 .tern-tile.focused {
@@ -426,6 +435,42 @@
   border-bottom: 1px solid var(--border-subtle);
   user-select: none;
   flex-shrink: 0;
+}
+
+/* Drag a pane by its header (Tern): the tint shows where it lands, gliding between zones. */
+.tern-pane-dragging,
+.tern-pane-dragging * {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.tern-drop-preview {
+  position: fixed;
+  z-index: 900;
+  pointer-events: none;
+  border-radius: var(--radius-tile);
+  background: color-mix(in oklab, var(--accent) 18%, transparent);
+  box-shadow: 0 8px 24px -12px color-mix(in oklab, var(--accent) 45%, transparent);
+  animation: tern-drop-in var(--dur-micro) var(--ease-out);
+  transition:
+    left var(--dur-micro) var(--ease-out),
+    top var(--dur-micro) var(--ease-out),
+    width var(--dur-micro) var(--ease-out),
+    height var(--dur-micro) var(--ease-out);
+}
+
+@keyframes tern-drop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tern-drop-preview {
+    animation: none;
+    transition: none;
+  }
 }
 
 .tern-pane-title {
@@ -454,14 +499,25 @@
   overflow: hidden;
 }
 
+/* The terminal grid with program surfaces (TSP) laid over it. */
+.tern-term-stack {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
 .tern-term-host {
   flex: 1;
   min-width: 0;
   min-height: 0;
   width: 100%;
   height: 100%;
-  padding: var(--space-xs) var(--space-md);
-  background: var(--term-bg);
+  padding: 0;
+  background: var(--term-bg-glass);
   overflow: hidden;
 }
 
@@ -477,19 +533,174 @@
 }
 
 .xterm-viewport {
-  background-color: var(--term-bg);
+  background-color: var(--term-bg-glass);
 }
 
-/* Completely hide ugly native terminal scrollbars while keeping smooth wheel/trackpad scroll */
-.tern-term-host .xterm .xterm-viewport {
+/* A pooled or preview terminal; its padding sits on `.xterm`, set from the terminal appearance */
+.penta-term {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/*
+ * Scrollbar (Settings › Terminal), in the gutter xterm.js reserves beside the grid; the only
+ * place a bar is ever drawn (base.css hides the rest). While scrolling: the thin system bar,
+ * which macOS shows only during a scroll. Always: a custom ::-webkit-scrollbar, which stays
+ * drawn (it needs `scrollbar-width: auto`). Never: the app-wide none.
+ */
+.penta-term .xterm .xterm-viewport {
   overflow-y: auto;
-  scrollbar-width: none;
 }
 
-.tern-term-host .xterm .xterm-viewport::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
+.penta-term[data-scrollbar="scrolling"] .xterm .xterm-viewport {
+  scrollbar-width: thin;
+}
+
+.penta-term[data-scrollbar="always"] .xterm .xterm-viewport {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+.penta-term[data-scrollbar="always"] .xterm .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+/* A solid mid grey reads on every terminal palette, dark or light */
+.penta-term[data-scrollbar="always"] .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  min-height: 28px;
+  border: 2px solid transparent;
+  border-radius: var(--radius-pill);
+  background-clip: content-box;
+  background-color: #7d8490;
+}
+
+/* Visual bell: a brief accent flash over the grid */
+.penta-term[data-bell]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  animation: penta-term-bell 360ms var(--ease-out) forwards;
+}
+
+@keyframes penta-term-bell {
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .penta-term[data-bell]::after {
+    animation-duration: 200ms;
+    animation-timing-function: steps(1, end);
+  }
+}
+
+/* Cursor trails, pulses and the bell's ripple (lib/terminal/cursorEffects.ts), over the grid */
+.penta-cursor-fx {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Bold, Italic and Bold italic fonts: their faces draw as they are, never synthesized */
+.penta-term[data-font-slots] .xterm {
+  font-synthesis: none;
+}
+
+/* Pointer shape (Settings): the arrow over terminals; links and column selection keep theirs */
+:root[data-term-pointer="arrow"] .penta-term .xterm:not(.xterm-cursor-pointer, .column-select) {
+  cursor: default;
+}
+
+/*
+ * Thicken text (Settings): heavier strokes for terminal and code text, never prose or chrome.
+ * macOS font smoothing (as Ghostty's font-thicken) plus a stroke scaled by the strength.
+ */
+:root[data-thicken="on"] :is(.penta-term .xterm-rows, pre, code, kbd, samp) {
+  -webkit-font-smoothing: subpixel-antialiased;
+  -webkit-text-stroke-width: var(--penta-thicken);
+}
+
+/*
+ * Unfocused dim (Settings): while a split shares the tab, panes without focus recede under a
+ * wash of the terminal background that takes that share of their contrast.
+ */
+.tern-split .tern-term-stack::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  background: var(--penta-term-wash, var(--term-bg));
+  opacity: 0;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.tern-split .tern-term-stack[data-focused="false"]::after {
+  opacity: var(--penta-unfocused-dim, 0);
+}
+
+/* An in-app confirmation (lib/ask.ts) over a terminal, or over the window from <body> */
+.penta-ask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-md);
+  background: rgba(0, 0, 0, 0.42);
+}
+
+body > .penta-ask {
+  position: fixed;
+  z-index: 1000;
+}
+
+.penta-ask-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  width: min(460px, 100%);
+  max-height: 100%;
+  padding: var(--space-md);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+}
+
+.penta-ask-message {
+  margin: 0;
+}
+
+.penta-ask-detail {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: var(--space-xs);
+  border-radius: 6px;
+  background: var(--surface-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.penta-ask-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-xs);
 }
 
 /* Draggable 8px Tile Gutters */
@@ -789,27 +1000,26 @@
   display: none;
 }
 
-/* ── Rune Button Variants (Neutral, Contrast w/ sheen, Danger, Ghost) ─ */
+/* ── Rune Button Variants (Neutral, Contrast, Danger, Ghost) ──────────
+ * Tone only, never outlined: the fill carries the control, hover deepens it. */
 .wb-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2xs);
-  height: 32px;
+  height: var(--control-h);
   padding: 0 var(--space-sm);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  border: 0;
+  background: var(--btn-bg);
   color: var(--ink-bright);
   font-size: var(--text-xs);
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  box-shadow: var(--shadow-btn);
   transition:
     background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out),
     color var(--dur-micro) var(--ease-out),
     transform var(--dur-micro) var(--ease-out);
 }
@@ -817,6 +1027,11 @@
 .wb-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.wb-btn[aria-pressed="true"] {
+  background: var(--sem-info-bg);
+  color: var(--sem-info);
 }
 
 .wb-btn.busy {
@@ -829,8 +1044,7 @@
 }
 
 .wb-btn:hover:not(:disabled) {
-  background: var(--bg-active);
-  border-color: var(--border-hover);
+  background: var(--btn-bg-hover);
 }
 
 .wb-btn:active:not(:disabled) {
@@ -840,7 +1054,6 @@
 .wb-btn-primary {
   background-color: var(--cta-bg);
   background-image: linear-gradient(180deg, var(--cta-sheen), transparent 55%);
-  border-color: var(--cta-bg);
   color: var(--cta-fg);
   font-weight: 600;
   box-shadow: var(--shadow-btn-primary);
@@ -848,38 +1061,42 @@
 
 .wb-btn-primary:hover:not(:disabled) {
   background-color: var(--cta-hover);
-  border-color: var(--cta-hover);
   color: var(--cta-fg);
 }
 
 .wb-btn-danger {
   color: var(--sem-err);
-  border-color: var(--sem-err-border);
 }
 
 .wb-btn-danger:hover:not(:disabled) {
   background: var(--sem-err-bg);
-  border-color: var(--sem-err-border);
   color: var(--sem-err);
 }
 
 .wb-btn-ghost {
-  border-color: transparent;
   background: transparent;
   color: var(--ink-secondary);
-  box-shadow: none;
 }
 
 .wb-btn-ghost:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: transparent;
   color: var(--ink-bright);
 }
 
 .wb-btn-xs {
-  height: 26px;
+  height: var(--control-h-sm);
   padding: 0 var(--space-xs);
   font-size: var(--text-2xs);
+}
+
+/* Icon-only: square at the control height, the glyph centred */
+.wb-btn-icon {
+  width: var(--control-h);
+  padding: 0;
+}
+
+.wb-btn-xs.wb-btn-icon {
+  width: var(--control-h-sm);
 }
 
 /* ── Rune Inputs, Select & SegmentedControl ───────────────────────── */
@@ -891,14 +1108,12 @@
   background: var(--input-bg);
   color: var(--ink-bright);
   font-size: var(--text-xs);
-  transition:
-    border-color var(--dur-micro) var(--ease-out),
-    box-shadow var(--dur-micro) var(--ease-out);
+  transition: border-color var(--dur-micro) var(--ease-out);
 }
 
 .wb-input,
 .wb-select {
-  height: 32px;
+  height: var(--control-h);
   padding: 0 var(--space-sm);
 }
 
@@ -912,7 +1127,8 @@
   cursor: pointer;
 }
 
-.wb-select:hover {
+.wb-select:hover,
+.wb-select[aria-expanded="true"] {
   border-color: var(--border-hover);
 }
 
@@ -934,13 +1150,14 @@
   position: fixed;
   z-index: var(--z-modal);
   background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-popover);
   padding: var(--space-2xs);
   display: flex;
   flex-direction: column;
   gap: var(--space-3xs);
+  overflow-y: auto;
   animation: ternPaletteIn var(--dur-micro) var(--ease-out);
 }
 
@@ -951,6 +1168,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-xs);
+  flex-shrink: 0;
   height: 28px;
   padding: 0 var(--space-xs);
   border: none;
@@ -978,12 +1196,13 @@
   resize: none;
 }
 
+/* Focus: the edge takes the accent at partial strength; no halo. A select (a button) shows it
+   only for the keyboard, an input whenever it takes typing. */
 .wb-input:focus,
-.wb-select:focus,
+.wb-select:focus-visible,
 .wb-textarea:focus {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-tint);
+  border-color: var(--accent-border);
 }
 
 .wb-input::placeholder,
@@ -995,12 +1214,11 @@
   position: relative;
   display: inline-flex;
   align-items: stretch;
-  height: 32px;
+  height: var(--control-h);
   gap: var(--space-3xs);
   padding: var(--space-3xs);
   border-radius: var(--radius-sm);
   background: var(--layer-02);
-  border: 1px solid var(--border-subtle);
 }
 
 .wb-seg-hover-pill {
@@ -1048,6 +1266,16 @@
   transition:
     background-color var(--dur-micro) var(--ease-out),
     color var(--dur-micro) var(--ease-out);
+}
+
+.protect-tab-strip {
+  height: auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.protect-tab-strip > .wb-seg-btn {
+  height: calc(var(--control-h) - 2 * var(--space-3xs));
 }
 
 .wb-seg-btn:hover {
@@ -1102,6 +1330,12 @@
   overflow: hidden;
 }
 
+/* A pane fills its tile. A root sized to its content left editors and empty
+   states stuck at the top of the tile. */
+.tern-tile-body > .wb-pane {
+  flex: 1;
+}
+
 .wb-pane-right-border {
   border-right: 1px solid var(--border-subtle);
 }
@@ -1125,6 +1359,13 @@
   white-space: nowrap;
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.wb-message-header {
+  height: auto;
+  min-height: 40px;
+  padding-block: var(--space-2xs);
+  flex-wrap: wrap;
 }
 
 .wb-pane-header .wb-seg {
@@ -1157,7 +1398,6 @@
   left: 0;
   border-radius: var(--radius-md);
   background: var(--bg-active);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
   pointer-events: none;
   z-index: 0;
   transform-origin: top left;
@@ -1226,7 +1466,6 @@
   top: 0;
   left: 0;
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
   pointer-events: none;
   z-index: 0;
   transform-origin: top left;
@@ -1272,12 +1511,29 @@
 
 .wb-table tbody tr.selected {
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* The grid's own sideways scroller: in a narrow pane the columns keep their minimum widths
+   and the header scrolls with the rows instead of the URL collapsing to nothing. */
+.wb-http-table {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.wb-http-table-inner {
+  flex: 1 0 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .wb-http-head {
   display: grid;
-  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px 72px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
   height: 32px;
@@ -1296,7 +1552,7 @@
   left: 0;
   width: 100%;
   display: grid;
-  grid-template-columns: 52px 60px 56px minmax(0, 1fr);
+  grid-template-columns: 52px 60px 56px 72px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-xs);
   padding: 0 var(--space-md);
@@ -1308,9 +1564,7 @@
   font-variant-numeric: tabular-nums;
   text-align: left;
   cursor: pointer;
-  transition:
-    background-color var(--dur-micro) var(--ease-out),
-    box-shadow var(--dur-micro) var(--ease-out);
+  transition: background-color var(--dur-micro) var(--ease-out);
 }
 
 .wb-http-row:hover {
@@ -1319,7 +1573,6 @@
 
 .wb-http-row.selected {
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .tern-table-wrap .wb-table {
@@ -1346,7 +1599,78 @@
 
 .tern-table-wrap .wb-http-row.selected {
   background: transparent;
-  box-shadow: none;
+}
+
+/* History/Logger grid: the listbox holds focus; the selected row's slider is the indicator. */
+.wb-http-grid {
+  outline: none;
+}
+
+/* Burp-style highlights: each name maps to a theme token, tinting the whole row. */
+[data-highlight="red"] {
+  --highlight: var(--sem-err);
+}
+[data-highlight="orange"] {
+  --highlight: var(--sem-high);
+}
+[data-highlight="yellow"] {
+  --highlight: var(--sem-warn);
+}
+[data-highlight="green"] {
+  --highlight: var(--sem-ok);
+}
+[data-highlight="cyan"] {
+  --highlight: var(--syn-key);
+}
+[data-highlight="blue"] {
+  --highlight: var(--sem-info);
+}
+[data-highlight="magenta"] {
+  --highlight: var(--syn-kw);
+}
+[data-highlight="gray"] {
+  --highlight: var(--ink-muted);
+}
+
+.tern-table-wrap .wb-http-row[data-highlight] {
+  background: color-mix(in oklab, var(--highlight) 14%, transparent);
+}
+
+.tern-table-wrap .wb-http-row[data-highlight]:hover {
+  background: color-mix(in oklab, var(--highlight) 20%, transparent);
+}
+
+.tern-table-wrap .wb-http-row[data-highlight].selected {
+  background: color-mix(in oklab, var(--highlight) 26%, transparent);
+}
+
+.wb-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--highlight);
+  vertical-align: middle;
+}
+
+/* Note editor laid over its row, in the Note column. */
+.wb-http-note-editor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  display: grid;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 0 var(--space-md);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.wb-http-note-editor .wb-input {
+  pointer-events: auto;
+  height: calc(100% - 4px);
+  min-width: 0;
 }
 
 .m-get {
@@ -1390,6 +1714,115 @@
   gap: var(--space-2xs);
   font-size: var(--text-xs);
   color: var(--ink-secondary);
+}
+
+.wb-field-label {
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.wb-field-hint {
+  color: var(--ink-muted);
+  font-size: var(--text-2xs);
+}
+
+.wb-field-error {
+  color: var(--sem-err);
+  font-size: var(--text-2xs);
+}
+
+/* Checkbox (components/ui/Checkbox): a filled tone box, accent when checked; no outline */
+.ui-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.ui-check.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ui-check-box {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: var(--radius-xs);
+  background: var(--layer-03);
+  color: var(--accent-fg);
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+
+.ui-check-box input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.ui-check-mark {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.ui-check-box:has(input:checked) {
+  background: var(--accent);
+}
+
+.ui-check-box:has(input:checked) .ui-check-mark {
+  opacity: 1;
+}
+
+.ui-check-box:has(input:focus-visible) {
+  outline: 1.5px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+.ui-check-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* RadioGroup (components/ui/RadioGroup): the checkbox box made round, a dot when chosen */
+.ui-radio-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs) var(--space-md);
+}
+
+.ui-radio-group.stacked {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.ui-check-box.round {
+  border-radius: var(--radius-pill);
+}
+
+.ui-radio-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-fg);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-micro) var(--ease-out);
+}
+
+.ui-check-box:has(input:checked) .ui-radio-dot {
+  opacity: 1;
 }
 
 /* ── Editorial Markdown ───────────────────────────────────────────── */
@@ -1445,6 +1878,50 @@
   border-radius: var(--radius-xs);
   background: var(--surface-code);
   color: var(--ink-bright);
+}
+
+/* Wide tables scroll inside this wrapper, never the pane */
+.penta-md-table {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: var(--space-2xs) 0 var(--space-sm);
+}
+
+.penta-md-table table {
+  border-collapse: collapse;
+  min-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.penta-md-table th,
+.penta-md-table td {
+  padding: var(--space-xs) var(--space-sm);
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.penta-md-table th {
+  font-weight: 600;
+  color: var(--ink-bright);
+  white-space: nowrap;
+}
+
+.penta-md-table td {
+  color: var(--ink-secondary);
+}
+
+.penta-md-table th:first-child,
+.penta-md-table td:first-child {
+  padding-left: 0;
+}
+
+.penta-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.penta-md-table td code {
+  white-space: nowrap;
 }
 
 .wb-empty {
@@ -1586,11 +2063,159 @@
 }
 
 /* ── Grouped Settings Cards & Rune Tactile Switch ─────────────────── */
-.pro-settings-wrap {
+/* Settings, after Tern's settings window: the pages listed down the side under a search field,
+   the open page scrolling beside them; a narrow pane keeps only the page icons. */
+.pro-settings {
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
+  display: flex;
+}
+
+.pro-settings-nav {
+  width: 236px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: 14px 12px;
+  overflow-y: auto;
+  background: var(--layer-01);
+  box-shadow: inset -1px 0 0 var(--border-subtle);
+}
+
+.pro-settings-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--ink-muted);
+  background: var(--layer-02);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  transition: box-shadow 0.15s ease;
+}
+
+.pro-settings-find:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.pro-settings-find input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-bright);
+}
+
+.pro-settings-find input::placeholder {
+  color: var(--ink-muted);
+}
+
+.pro-settings-groups {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.pro-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pro-settings-group-head {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.pro-settings-nav-row {
+  position: relative;
+  z-index: 1;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.pro-settings-nav-row svg {
+  flex: none;
+  color: var(--ink-muted);
+  transition: color 0.15s ease;
+}
+
+.pro-settings-nav-row:hover {
+  background: var(--bg-hover);
+  color: var(--ink-bright);
+  transition: none;
+}
+
+.pro-settings-nav-row:hover svg {
+  color: var(--ink-secondary);
+}
+
+/* The open page: the gliding card under it is its background. */
+.pro-settings-nav-row.active,
+.pro-settings-nav-row.active:hover {
+  background: transparent;
+  color: var(--ink-bright);
+}
+
+.pro-settings-nav-row.active svg {
+  color: var(--accent);
+}
+
+.pro-settings-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The open page's card: a tone, no outline (it glides under the rows) */
+.pro-settings-nav-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  visibility: hidden;
+  border-radius: 8px;
+  background: var(--bg-active);
+  pointer-events: none;
+}
+
+.pro-settings-wrap {
+  --pro-wrap-top: 40px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   overflow: auto;
-  padding: var(--space-lg) var(--space-lg) var(--space-2xl);
+  padding: var(--pro-wrap-top) var(--space-xl) 96px;
 }
 
 .pro-settings-inner {
@@ -1599,6 +2224,80 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-xl);
+}
+
+.pro-settings-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pro-settings-eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--accent);
+}
+
+.pro-settings-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--ink-bright);
+}
+
+.pro-settings-found {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: var(--space-2xs) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Narrow pane: the sidebar folds to a rail of page icons; search waits for room. */
+@container (max-width: 720px) {
+  .pro-settings-nav {
+    width: 56px;
+    padding: 14px 8px;
+    align-items: center;
+  }
+  .pro-settings-find,
+  .pro-settings-group-head,
+  .pro-settings-nav-label {
+    display: none;
+  }
+  .pro-settings-nav-row {
+    width: 36px;
+    justify-content: center;
+    padding: 0;
+  }
+  .pro-settings-wrap {
+    --pro-wrap-top: 32px;
+    padding-inline: var(--space-lg);
+  }
+}
+
+/* Settings motion. Scrolls the app starts (page switch, jump to a section) glide; a switched-to
+   page and its sections rise from the side of the sidebar it sits on (--pro-tab-dir, set by
+   SettingsShell) only while they appear, so a dropdown inside (position: fixed) is never trapped
+   by a lingering transform. The rise never touches opacity: a timeline that stalls (hidden tab,
+   throttled or headless renderer) leaves the page readable, a few pixels off at worst. */
+@media (prefers-reduced-motion: no-preference) {
+  .pro-settings-wrap {
+    scroll-behavior: smooth;
+  }
+  .pro-settings-head,
+  .pro-settings-inner [data-settings-section] {
+    animation: pro-settings-section-in var(--dur-glide) var(--ease-glide) backwards;
+  }
+}
+
+@keyframes pro-settings-section-in {
+  from {
+    transform: translateY(calc(6px + var(--pro-tab-dir, 0) * 14px));
+  }
 }
 
 .pro-section-head {
@@ -1619,6 +2318,20 @@
   font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--ink-secondary);
+}
+
+/* A section titled like its page drops the title under that page, and its description reads as
+   the page's lead; search results, mixing pages, keep both. */
+.pro-settings.browsing [data-repeats-tab] {
+  display: none;
+}
+
+.pro-settings.browsing .pro-section-head:has(> [data-repeats-tab]) {
+  margin-top: calc(var(--space-2xs) - var(--space-xl));
+}
+
+.pro-settings.browsing .pro-section-head:has(> [data-repeats-tab]) .pro-section-desc {
+  font-size: var(--text-sm);
 }
 
 .pro-card {
@@ -1675,6 +2388,20 @@
 
 .pro-row-control-fixed {
   width: min(320px, 54%);
+}
+
+.pro-text-input {
+  flex-shrink: 0;
+  width: min(240px, 46%);
+}
+
+.pro-num-input {
+  width: 88px;
+  text-align: right;
+}
+
+.pro-num-input:disabled {
+  opacity: 0.45;
 }
 
 .pro-row-footer {
@@ -1807,6 +2534,21 @@
   color: var(--ink-bright);
 }
 
+/* Settings › Terminal: a live sample terminal that stays in view while options scroll past */
+.pro-term-preview {
+  position: sticky;
+  /* flush with the scroller's top edge, its top padding pulled back in */
+  top: calc(-1 * var(--pro-wrap-top));
+  z-index: 2;
+  height: 200px;
+  margin-bottom: var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--term-bg);
+  box-shadow: 0 8px 24px -12px rgb(0 0 0 / 0.45);
+}
+
 /* Flush layout: edge-to-edge tiles with clean hairline divider */
 :root[data-layout="flush"] .tern-stage {
   padding: 0;
@@ -1855,6 +2597,21 @@
   flex-direction: column;
   min-height: 0;
   flex-shrink: 0;
+}
+
+/* `/btw` opened from the command palette: overlays the right edge of the window. */
+.codex-btw-floating {
+  position: fixed;
+  top: calc(var(--topbar-height) + var(--space-xs));
+  right: var(--space-sm);
+  bottom: var(--space-sm);
+  width: min(380px, 42vw);
+  z-index: var(--z-modal);
+  border-left: none;
+  border-radius: var(--radius-tile);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
 }
 
 .codex-btw-body {
@@ -2244,20 +3001,18 @@
   align-items: center;
   width: 36px;
   height: 20px;
-  padding: var(--space-3xs);
-  border: 1px solid var(--border-strong);
+  /* 3px inset keeps the 14px knob's 16px travel without an outline */
+  padding: 3px;
+  border: 0;
   border-radius: var(--radius-pill);
   background: var(--layer-03);
   cursor: pointer;
   flex-shrink: 0;
-  transition:
-    background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out);
+  transition: background-color var(--dur-micro) var(--ease-out);
 }
 
 .pro-switch.checked {
   background: var(--accent);
-  border-color: var(--accent);
 }
 
 .pro-switch-thumb {
@@ -2297,6 +3052,110 @@
   transition:
     border-color var(--dur-micro) var(--ease-out),
     box-shadow var(--dur-micro) var(--ease-out);
+}
+
+/* Repeater toolbar: the target URL and Send share the first row and the URL takes the free
+   width; secondary controls move to their own row and wrap there before the URL shrinks. */
+.rep-toolbar {
+  flex-wrap: wrap;
+  gap: 6px var(--space-xs);
+  height: auto;
+  min-height: var(--toolbar-h);
+  padding: 6px var(--space-md);
+}
+
+.rep-toolbar-primary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.rep-toolbar-primary .pro-request-bar {
+  min-width: 240px;
+}
+
+.rep-toolbar-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px var(--space-xs);
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Repeater Session & Macros: labelled fields wrap onto new lines and shrink before anything
+   overflows, so a narrow Request column never scrolls sideways and hides the first fields. */
+.rep-session {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+}
+
+.rep-session-title {
+  font-size: var(--text-xs);
+}
+
+.rep-session-title:not(:first-child) {
+  margin-top: var(--space-xs);
+}
+
+/* The fields wrap among themselves; the action stays at the row's end, level with the last line. */
+.rep-session-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-xs);
+}
+
+.rep-session-fields {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-xs);
+}
+
+.rep-session-fields > .wb-field {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.rep-session-fields > .rep-session-wide {
+  flex: 2 1 12rem;
+}
+
+.rep-session-fields .wb-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.rep-session-cookies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+  min-width: 0;
+}
+
+.rep-session-cookies > .rune-badge {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.rep-session-macro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.rep-session-macro > .mono {
+  min-width: 0;
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
 }
 
 .pro-request-bar:focus-within {
@@ -2357,7 +3216,6 @@
   left: 0;
   border-radius: var(--radius-xs);
   background: var(--bg-active);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
   pointer-events: none;
   z-index: 0;
   transform-origin: top left;
@@ -2373,7 +3231,7 @@
   height: 26px;
   padding: 0 var(--space-xs);
   border-radius: var(--radius-xs);
-  border: 1px solid transparent;
+  border: 0;
   background: transparent;
   color: var(--ink-secondary);
   font-family: var(--font-sans);
@@ -2395,13 +3253,11 @@
 .pro-chip:active,
 .pro-chip.active {
   background: var(--bg-active);
-  border-color: var(--border-strong);
   color: var(--ink-bright);
 }
 
 .pro-chip-group .pro-chip.active {
   background: transparent;
-  border-color: transparent;
 }
 
 /* ── Rune Floating Toast (`overlays/toast/mod.rs`) ────────────────── */
@@ -2469,6 +3325,75 @@
   flex-direction: column;
   overflow: hidden;
   box-shadow: var(--shadow-float);
+}
+
+/* A modal takes focus itself on open (so no control opens ringed); the frame needs no ring. */
+.wb-modal:focus {
+  outline: none;
+}
+
+/* `display: flex` above would otherwise keep a closed <dialog> on screen. */
+dialog.wb-modal:not([open]) {
+  display: none;
+}
+
+.workspace-path-dialog {
+  max-width: calc(100% - var(--space-md) * 2);
+  margin: auto;
+  padding: 0;
+  color: var(--ink-primary);
+}
+
+.workspace-path-dialog:not([open]) {
+  display: none;
+}
+
+/* Advanced proxy settings: the body scrolls, so its sections keep their height instead of
+   shrinking into each other when the dialog is short. */
+.proxy-advanced-body {
+  overflow-y: auto;
+}
+
+.proxy-advanced-body > * {
+  flex-shrink: 0;
+}
+
+.proxy-rules {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+/* One upstream rule: what it matches and where it goes on the first line, at one control
+   height; a proxied route adds its address and credentials on a second line under the host. */
+.proxy-rule {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.proxy-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3xs);
+}
+
+/* Three fixed slots, so the password field appearing does not move the other two. */
+.proxy-rule-upstream {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-xs);
+}
+
+.workspace-path-dialog::backdrop {
+  background: var(--scrim);
+}
+
+.workspace-path-dialog h2 {
+  margin: 0;
+  font-size: var(--text-sm);
 }
 
 .rune-dialog-head {
@@ -2569,7 +3494,6 @@
   position: relative;
   max-height: 320px;
   overflow-y: auto;
-  scrollbar-width: none;
   padding: var(--space-2xs);
   display: flex;
   flex-direction: column;
@@ -2591,12 +3515,6 @@
 
 .tern-list-slider.danger {
   background: var(--sem-err-bg);
-}
-
-.wb-palette-list::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
 }
 
 .wb-palette-item {
@@ -2662,12 +3580,24 @@
   padding: var(--space-2xs);
   border-radius: var(--radius-md);
   background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-float);
   display: flex;
   flex-direction: column;
   gap: var(--space-3xs);
+  /* taller than the window: scrolls inside (ContextMenu caps its height), no bar drawn */
+  overflow-y: auto;
   animation: ternPaletteIn var(--dur-micro) var(--ease-out);
+}
+
+.workspace-switcher-menu {
+  max-width: min(320px, calc(100vw - 16px));
+}
+
+.workspace-switcher-menu .tern-ctx-main > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tern-ctx-item {
@@ -2677,6 +3607,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-md);
+  flex-shrink: 0;
   height: 30px;
   padding: 0 var(--space-xs);
   border: none;
@@ -2688,6 +3619,12 @@
   cursor: pointer;
   text-align: left;
   transition: color var(--dur-micro) var(--ease-out);
+}
+
+/* A submenu row's chevron points to the side the submenu opens on */
+.tern-ctx-sub-chevron {
+  color: var(--ink-muted);
+  transform: rotate(-90deg);
 }
 
 .tern-ctx-item:disabled {
@@ -3271,6 +4208,9 @@
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  /* A fixed slot, so a row without an icon lines its label up with the rest. */
+  width: 16px;
 }
 
 .wb-palette-item.selected .wb-palette-icon {
@@ -3316,7 +4256,7 @@
   width: min(360px, calc(100% - 16px));
   border-radius: var(--radius-tile);
   background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-float);
   overflow: hidden;
   display: flex;
@@ -3669,30 +4609,27 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2xs);
-  height: 26px;
+  height: var(--control-h-sm);
   padding: 0 var(--space-sm);
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--layer-02);
+  border: 0;
+  background: var(--btn-bg);
   color: var(--ink-secondary);
   font-size: var(--text-2xs);
   font-weight: 500;
   cursor: pointer;
   transition:
     background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out),
     color var(--dur-micro) var(--ease-out);
 }
 
 .wb-chip:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-hover);
+  background: var(--btn-bg-hover);
   color: var(--ink-bright);
 }
 
 .wb-chip.active {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
   color: var(--accent);
 }
 
@@ -3701,4 +4638,468 @@
   font-size: var(--text-2xs);
   color: var(--accent);
   word-break: break-all;
+}
+
+/* Workspace chooser shown on launch, before the workbench. */
+.workspace-chooser {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--w-glass);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+}
+
+.workspace-chooser-drag {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--topbar-height);
+}
+
+.workspace-chooser-card {
+  width: min(560px, calc(100vw - 2 * var(--space-xl)));
+  display: grid;
+  gap: var(--space-md);
+  padding: var(--space-xl);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-tile);
+  background: var(--bg-elevated);
+}
+
+.workspace-chooser-card h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
+}
+
+.workspace-chooser-hint {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.workspace-chooser-list {
+  display: grid;
+  gap: var(--space-2xs);
+  max-height: 50vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.workspace-chooser-item {
+  display: grid;
+  gap: var(--space-3xs);
+  width: 100%;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-chooser-item:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+.workspace-chooser-item:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.workspace-chooser-item:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  background: var(--bg-hover);
+}
+
+.workspace-chooser-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+
+.workspace-chooser-badge {
+  padding: 0 var(--space-2xs);
+  border-radius: var(--radius-pill);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-size: var(--text-xs);
+}
+
+.workspace-chooser-path {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-chooser-error {
+  margin: 0;
+  color: var(--sem-err);
+  font-size: var(--text-sm);
+}
+
+.workspace-chooser-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Tabs and panes (Tern round 2) */
+/* A tile focused from the keyboard (the pane focus keys) shows it by its border alone. */
+[data-pane-id]:focus {
+  outline: none;
+}
+
+/* Terminal pane headers (Settings → Pane headers): a slimmer .tern-pane-bar */
+.tern-term-header {
+  height: 28px;
+  padding: 0 var(--space-xs) 0 var(--space-sm);
+}
+
+.tern-term-header .tern-pane-title {
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.tern-term-header-title,
+.tern-term-header-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tern-term-header-title {
+  flex-shrink: 0;
+}
+
+.tern-term-header-meta {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.tern-term-header-meta::before {
+  content: "·";
+  margin-right: var(--space-xs);
+}
+
+/* Side tabs (Settings → Tabs): the same tab list in a column at the window's left */
+.tern-side-tabs {
+  --side-tabs-width: 184px;
+  flex: 0 0 var(--side-tabs-width);
+  min-height: 0;
+  margin-right: var(--tile-gap);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  user-select: none;
+}
+
+.tern-tab-strip.side {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.tern-tab-strip.side .tern-tab {
+  flex-shrink: 0;
+  max-width: none;
+  justify-content: space-between;
+}
+
+.tern-tab-strip.side .tern-tab-label {
+  flex: 1;
+}
+
+/* Auto-hide: a thin strip at the left edge; the column slides out while the pointer rests on it */
+.tern-side-tabs.autohide {
+  --side-tabs-peek: max(var(--tile-gap), 6px);
+  position: absolute;
+  z-index: 40;
+  top: 0;
+  bottom: var(--tile-gap);
+  left: 0;
+  width: var(--side-tabs-width);
+  margin: 0;
+  padding: var(--space-xs);
+  background: var(--layer-01);
+  border: 1px solid var(--border-tile);
+  border-left: none;
+  border-radius: 0 var(--radius-tile) var(--radius-tile) 0;
+  box-shadow: var(--shadow-tile);
+  transform: translateX(calc(-100% + var(--side-tabs-peek)));
+}
+
+.tern-side-tabs.autohide:hover,
+.tern-side-tabs.autohide:focus-within {
+  transform: none;
+}
+
+.tern-side-tabs.autohide:not(:hover):not(:focus-within) .tern-tab-strip {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tern-side-tabs.autohide {
+    transition: transform var(--dur-panel) var(--ease-glide) 240ms;
+  }
+
+  .tern-side-tabs.autohide:hover,
+  .tern-side-tabs.autohide:focus-within {
+    transition-delay: 120ms;
+  }
+
+  .tern-side-tabs.autohide .tern-tab-strip {
+    transition: opacity var(--dur-short) var(--ease-out);
+  }
+}
+
+/* ── Intercept pane ───────────────────────────────────────────────────
+ * One toolbar (tabs, then the hold controls), a held-message list on top and the editor
+ * under it, Open Suite's layout. The body always fills what is left of the pane. */
+.icp-pane {
+  flex: 1;
+  container-type: inline-size;
+}
+
+.icp-toolbar {
+  min-height: 44px;
+  padding: var(--space-xs) var(--space-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.icp-tabs {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow-x: auto;
+}
+
+.icp-tab-count {
+  margin-left: var(--space-2xs);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-seg-btn.active .icp-tab-count {
+  color: var(--ink-secondary);
+}
+
+.icp-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  flex-shrink: 0;
+}
+
+.icp-master {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.icp-master.on {
+  color: var(--ink-bright);
+}
+
+.icp-phases {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3xs);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+
+/* Requests and Responses are independent toggles: on reads as an accent tint, off as plain text. */
+.icp-phases .wb-btn[aria-pressed="true"] {
+  background: var(--accent-tint);
+  color: var(--accent);
+}
+
+.icp-phases .wb-btn[aria-pressed="false"] {
+  color: var(--ink-muted);
+}
+
+/* Narrow panes: the labels go, the switches and toggles stay. */
+@container (max-width: 900px) {
+  .icp-master-label {
+    display: none;
+  }
+}
+
+.icp-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.icp-queue {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 96px;
+  max-height: 38%;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.icp-queue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-2xs) var(--space-md);
+  flex-shrink: 0;
+}
+
+.icp-row {
+  display: grid;
+  grid-template-columns: 28px 64px 104px 56px minmax(0, 0.6fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: 26px;
+  padding: 0 var(--space-md);
+  font-size: var(--text-xs);
+  color: var(--ink-primary);
+  cursor: default;
+}
+
+.icp-row-head {
+  min-height: 22px;
+  color: var(--ink-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.icp-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+  padding-bottom: var(--space-2xs);
+}
+
+.icp-list .icp-row:hover {
+  background: var(--bg-hover);
+}
+
+.icp-list .icp-row.selected {
+  background: var(--bg-active);
+  color: var(--ink-bright);
+}
+
+.icp-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icp-phase {
+  white-space: nowrap;
+}
+
+.icp-phase.response {
+  color: var(--accent);
+}
+
+.icp-editor {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-md);
+}
+
+.icp-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-sm);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.icp-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.icp-editor-target {
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.icp-target-method {
+  color: var(--ink-bright);
+  font-weight: 600;
+}
+
+.icp-editor-text {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.icp-editor-text .wb-textarea {
+  flex: 1;
+  min-height: 160px;
+  resize: none;
+}
+
+.icp-field-error {
+  font-size: var(--text-xs);
+  color: var(--sem-err);
+}
+
+.icp-pair {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-sm);
+}
+
+.icp-pair-side {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.icp-pair-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
 }

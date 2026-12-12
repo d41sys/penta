@@ -1,9 +1,16 @@
 //! Compiled HTTP match & rewrite rule engine with per-exchange execution traces.
+//!
+//! Header values and regex replacements may use `{{name}}` variables: workspace variables set by
+//! the operator, and built-ins computed per exchange: `{{timestamp}}` (Unix seconds),
+//! `{{timestamp_ms}}`, `{{uuid}}` (random v4), `{{random}}` (16 hex chars). Unknown names stay
+//! as written.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use regex::Regex;
+use penta_core::{HeaderList, WorkspaceStore};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -43,6 +50,8 @@ pub struct RewriteMatcher {
     pub status_code: Option<u16>,
 }
 
+/// One match & replace step. Pattern actions read `pattern` as a regex (replacement may use
+/// `$1`) unless `literal` is set, in which case both are plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RewriteAction {
@@ -56,10 +65,30 @@ pub enum RewriteAction {
     ReplaceBodyRegex {
         pattern: String,
         replacement: String,
+        #[serde(default)]
+        literal: bool,
     },
     ReplacePathRegex {
         pattern: String,
         replacement: String,
+        #[serde(default)]
+        literal: bool,
+    },
+    /// Runs over each header line as `Name: value`, ignoring case (names arrive lowercased);
+    /// a line replaced by nothing is removed.
+    ReplaceHeaderRegex {
+        pattern: String,
+        replacement: String,
+        #[serde(default)]
+        literal: bool,
+    },
+    /// Runs over the request line (`GET /path HTTP/1.1`) or the status line
+    /// (`HTTP/1.1 200 OK`); the method, target or status code are taken from the result.
+    ReplaceFirstLine {
+        pattern: String,
+        replacement: String,
+        #[serde(default)]
+        literal: bool,
     },
     SetStatus {
         code: u16,
@@ -91,12 +120,60 @@ pub struct RewriteTraceEntry {
     pub summary: String,
 }
 
+/// A compiled pattern action: the regex (escaped when literal) and its replacement.
+#[derive(Debug, Clone)]
+struct CompiledReplace {
+    regex: Regex,
+    replacement: String,
+    literal: bool,
+}
+
+impl CompiledReplace {
+    fn new(
+        rule_id: &str,
+        pattern: &str,
+        replacement: &str,
+        literal: bool,
+        ignore_case: bool,
+    ) -> Result<Self, RewriteError> {
+        let source = if literal {
+            regex::escape(pattern)
+        } else {
+            pattern.to_string()
+        };
+        let regex = RegexBuilder::new(&source)
+            .case_insensitive(ignore_case)
+            .build()
+            .map_err(|source| RewriteError::InvalidRegex {
+                rule_id: rule_id.to_string(),
+                source,
+            })?;
+        Ok(Self {
+            regex,
+            replacement: replacement.to_string(),
+            literal,
+        })
+    }
+
+    fn apply<'h>(&self, text: &'h str, vars: &BTreeMap<String, String>) -> Cow<'h, str> {
+        if self.literal {
+            let replacement = expand(&self.replacement, vars, false);
+            self.regex.replace_all(text, regex::NoExpand(&replacement))
+        } else {
+            let replacement = expand(&self.replacement, vars, true);
+            self.regex.replace_all(text, replacement.as_str())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum CompiledAction {
     SetHeader { name: String, value: String },
     RemoveHeader { name: String },
-    ReplaceBodyRegex { regex: Regex, replacement: String },
-    ReplacePathRegex { regex: Regex, replacement: String },
+    ReplaceBody(CompiledReplace),
+    ReplacePath(CompiledReplace),
+    ReplaceHeaderLines(CompiledReplace),
+    ReplaceFirstLine(CompiledReplace),
     SetStatus { code: u16 },
 }
 
@@ -108,72 +185,86 @@ struct CompiledRule {
     actions: Vec<CompiledAction>,
 }
 
+fn compile_matcher(rule_id: &str, pattern: Option<&String>) -> Result<Option<Regex>, RewriteError> {
+    match pattern {
+        Some(p) if !p.is_empty() => {
+            Regex::new(p)
+                .map(Some)
+                .map_err(|source| RewriteError::InvalidRegex {
+                    rule_id: rule_id.to_string(),
+                    source,
+                })
+        }
+        _ => Ok(None),
+    }
+}
+
 impl CompiledRule {
     fn compile(rule: RewriteRule) -> Result<Self, RewriteError> {
-        let host_re = match &rule.matcher.host_regex {
-            Some(p) if !p.is_empty() => {
-                Some(Regex::new(p).map_err(|source| RewriteError::InvalidRegex {
-                    rule_id: rule.id.clone(),
-                    source,
-                })?)
-            }
-            _ => None,
-        };
-        let path_re = match &rule.matcher.path_regex {
-            Some(p) if !p.is_empty() => {
-                Some(Regex::new(p).map_err(|source| RewriteError::InvalidRegex {
-                    rule_id: rule.id.clone(),
-                    source,
-                })?)
-            }
-            _ => None,
-        };
+        let host_re = compile_matcher(&rule.id, rule.matcher.host_regex.as_ref())?;
+        let path_re = compile_matcher(&rule.id, rule.matcher.path_regex.as_ref())?;
         let mut compiled_actions = Vec::with_capacity(rule.actions.len());
         for action in &rule.actions {
-            match action {
+            compiled_actions.push(match action {
                 RewriteAction::SetHeader { name, value } => {
                     validate_header_name(&rule.id, name)?;
                     validate_header_value(&rule.id, value)?;
-                    compiled_actions.push(CompiledAction::SetHeader {
+                    CompiledAction::SetHeader {
                         name: name.clone(),
                         value: value.clone(),
-                    });
+                    }
                 }
                 RewriteAction::RemoveHeader { name } => {
-                    compiled_actions.push(CompiledAction::RemoveHeader { name: name.clone() });
+                    validate_header_name(&rule.id, name)?;
+                    CompiledAction::RemoveHeader { name: name.clone() }
                 }
                 RewriteAction::ReplaceBodyRegex {
                     pattern,
                     replacement,
-                } => {
-                    let regex =
-                        Regex::new(pattern).map_err(|source| RewriteError::InvalidRegex {
-                            rule_id: rule.id.clone(),
-                            source,
-                        })?;
-                    compiled_actions.push(CompiledAction::ReplaceBodyRegex {
-                        regex,
-                        replacement: replacement.clone(),
-                    });
-                }
+                    literal,
+                } => CompiledAction::ReplaceBody(CompiledReplace::new(
+                    &rule.id,
+                    pattern,
+                    replacement,
+                    *literal,
+                    false,
+                )?),
                 RewriteAction::ReplacePathRegex {
                     pattern,
                     replacement,
-                } => {
-                    let regex =
-                        Regex::new(pattern).map_err(|source| RewriteError::InvalidRegex {
-                            rule_id: rule.id.clone(),
-                            source,
-                        })?;
-                    compiled_actions.push(CompiledAction::ReplacePathRegex {
-                        regex,
-                        replacement: replacement.clone(),
-                    });
-                }
-                RewriteAction::SetStatus { code } => {
-                    compiled_actions.push(CompiledAction::SetStatus { code: *code });
-                }
-            }
+                    literal,
+                } => CompiledAction::ReplacePath(CompiledReplace::new(
+                    &rule.id,
+                    pattern,
+                    replacement,
+                    *literal,
+                    false,
+                )?),
+                RewriteAction::ReplaceHeaderRegex {
+                    pattern,
+                    replacement,
+                    literal,
+                } => CompiledAction::ReplaceHeaderLines(CompiledReplace::new(
+                    &rule.id,
+                    pattern,
+                    replacement,
+                    *literal,
+                    // Header names are case-insensitive and arrive lowercased from the wire.
+                    true,
+                )?),
+                RewriteAction::ReplaceFirstLine {
+                    pattern,
+                    replacement,
+                    literal,
+                } => CompiledAction::ReplaceFirstLine(CompiledReplace::new(
+                    &rule.id,
+                    pattern,
+                    replacement,
+                    *literal,
+                    false,
+                )?),
+                RewriteAction::SetStatus { code } => CompiledAction::SetStatus { code: *code },
+            });
         }
         Ok(Self {
             raw: rule,
@@ -221,16 +312,152 @@ impl CompiledRule {
     }
 }
 
+/// Compile `rule` without installing it: the error a save would hit, with or without a proxy.
+pub fn validate_rewrite_rule(rule: &RewriteRule) -> Result<(), RewriteError> {
+    CompiledRule::compile(rule.clone()).map(drop)
+}
+
+/// Workspace KV key of the operator's rewrite variables (JSON object).
+pub const REWRITE_VARIABLES_KV: &str = "rewrite_variables_json";
+const MAX_VARIABLES: usize = 200;
+const MAX_VARIABLE_VALUE_BYTES: usize = 8 * 1024;
+const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
+
+/// Check names (`[A-Za-z_][A-Za-z0-9_]*`, at most 64, not a built-in), count and value sizes.
+pub fn validate_rewrite_variables(vars: &BTreeMap<String, String>) -> Result<(), String> {
+    if vars.len() > MAX_VARIABLES {
+        return Err(format!("At most {MAX_VARIABLES} variables"));
+    }
+    for (name, value) in vars {
+        let mut chars = name.chars();
+        let valid = name.len() <= 64
+            && chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!(
+                "Variable name '{name}' must be letters, digits and _, starting with a letter or _"
+            ));
+        }
+        if BUILTIN_VARIABLES.contains(&name.as_str()) {
+            return Err(format!("'{name}' is a built-in variable"));
+        }
+        if value.len() > MAX_VARIABLE_VALUE_BYTES {
+            return Err(format!(
+                "Variable '{name}' is longer than {MAX_VARIABLE_VALUE_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn load_rewrite_variables(store: &WorkspaceStore) -> BTreeMap<String, String> {
+    store
+        .get_kv(REWRITE_VARIABLES_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_rewrite_variables(
+    store: &WorkspaceStore,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_rewrite_variables(vars)?;
+    let raw = serde_json::to_string(vars).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    store
+        .set_kv(REWRITE_VARIABLES_KV, &raw, now)
+        .map_err(|e| e.to_string())
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0_u8; N];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut out);
+    out
+}
+
+/// Replace `{{name}}` with workspace or built-in values. With `escape_dollar`, substituted
+/// values have `$` doubled so a regex replacement treats them literally.
+fn expand(template: &str, vars: &BTreeMap<String, String>, escape_dollar: bool) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let value = match name {
+            "timestamp" => Some(now.as_secs().to_string()),
+            "timestamp_ms" => Some(now.as_millis().to_string()),
+            "uuid" => {
+                let mut b = random_bytes::<16>();
+                b[6] = (b[6] & 0x0f) | 0x40;
+                b[8] = (b[8] & 0x3f) | 0x80;
+                let h = hex::encode(b);
+                Some(format!(
+                    "{}-{}-{}-{}-{}",
+                    &h[..8],
+                    &h[8..12],
+                    &h[12..16],
+                    &h[16..20],
+                    &h[20..]
+                ))
+            }
+            "random" => Some(hex::encode(random_bytes::<8>())),
+            other => vars.get(other).cloned(),
+        };
+        match value {
+            Some(v) if escape_dollar => out.push_str(&v.replace('$', "$$")),
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Thread-safe compiled rewrite engine shared by the proxy server and Desktop/CLI controllers.
 #[derive(Debug, Clone, Default)]
 pub struct RewriteEngine {
     rules: Arc<RwLock<Vec<CompiledRule>>>,
+    variables: Arc<RwLock<BTreeMap<String, String>>>,
 }
 
 impl RewriteEngine {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replace the workspace variables used by `{{name}}` placeholders.
+    pub fn set_variables(&self, vars: BTreeMap<String, String>) {
+        *self
+            .variables
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = vars;
+    }
+
+    fn variables(&self) -> BTreeMap<String, String> {
+        self.variables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn upsert_rule(&self, rule: RewriteRule) -> Result<(), RewriteError> {
@@ -270,13 +497,37 @@ impl RewriteEngine {
             .collect()
     }
 
-    /// Apply matching request-phase rewrite rules in priority order.
+    /// Compile every rule saved in `store` into the engine. Returns one message per rule that
+    /// could not be loaded (unreadable JSON or a pattern that no longer compiles).
+    #[must_use]
+    pub fn load_from_store(&self, store: &WorkspaceStore) -> Vec<String> {
+        let rows = match store.list_rewrite_rules() {
+            Ok(rows) => rows,
+            Err(err) => return vec![format!("could not read match & replace rules: {err}")],
+        };
+        let mut failures = Vec::new();
+        for row in rows {
+            let loaded = serde_json::from_str::<RewriteRule>(&row.rule_json)
+                .map_err(|e| e.to_string())
+                .and_then(|rule| self.upsert_rule(rule).map_err(|e| e.to_string()));
+            if let Err(err) = loaded {
+                failures.push(format!(
+                    "match & replace rule '{}' was not loaded: {err}",
+                    row.name
+                ));
+            }
+        }
+        failures
+    }
+
+    /// Apply matching request-phase rewrite rules in priority order. First-line rules may
+    /// change `method` and `path`.
     pub fn apply_request(
         &self,
-        method: &str,
+        method: &mut String,
         host: &str,
         path: &mut String,
-        headers: &mut BTreeMap<String, String>,
+        headers: &mut HeaderList,
         body: &mut Vec<u8>,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
@@ -285,12 +536,20 @@ impl RewriteEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut trace = Vec::new();
+        let vars = self.variables();
         for rule in &rules {
             if !rule.matches(RewritePhase::Request, method, host, path, None) {
                 continue;
             }
             for action in &rule.actions {
-                if let Some(desc) = apply_action(action, path, headers, body, None) {
+                let message = Message {
+                    method: &mut *method,
+                    path: &mut *path,
+                    headers: &mut *headers,
+                    body: &mut *body,
+                    status: None,
+                };
+                if let Some(desc) = apply_action(action, &vars, message) {
                     trace.push(RewriteTraceEntry {
                         rule_id: rule.raw.id.clone(),
                         rule_name: rule.raw.name.clone(),
@@ -303,6 +562,28 @@ impl RewriteEngine {
         trace
     }
 
+    /// Whether an enabled response rule that reads or writes the body matches this exchange,
+    /// so the proxy must unpack a compressed body before [`Self::apply_response`].
+    #[must_use]
+    pub fn response_body_rule_applies(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: u16,
+    ) -> bool {
+        self.rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|rule| {
+                rule.actions
+                    .iter()
+                    .any(|a| matches!(a, CompiledAction::ReplaceBody(_)))
+                    && rule.matches(RewritePhase::Response, method, host, path, Some(status))
+            })
+    }
+
     /// Apply matching response-phase rewrite rules in priority order.
     pub fn apply_response(
         &self,
@@ -310,7 +591,7 @@ impl RewriteEngine {
         host: &str,
         path: &str,
         status: &mut u16,
-        headers: &mut BTreeMap<String, String>,
+        headers: &mut HeaderList,
         body: &mut Vec<u8>,
     ) -> Vec<RewriteTraceEntry> {
         let rules = self
@@ -319,15 +600,22 @@ impl RewriteEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut trace = Vec::new();
-        let mut dummy_path = path.to_string();
+        let vars = self.variables();
+        let mut method = method.to_string();
+        let mut path_copy = path.to_string();
         for rule in &rules {
-            if !rule.matches(RewritePhase::Response, method, host, path, Some(*status)) {
+            if !rule.matches(RewritePhase::Response, &method, host, path, Some(*status)) {
                 continue;
             }
             for action in &rule.actions {
-                if let Some(desc) =
-                    apply_action(action, &mut dummy_path, headers, body, Some(status))
-                {
+                let message = Message {
+                    method: &mut method,
+                    path: &mut path_copy,
+                    headers: &mut *headers,
+                    body: &mut *body,
+                    status: Some(&mut *status),
+                };
+                if let Some(desc) = apply_action(action, &vars, message) {
                     trace.push(RewriteTraceEntry {
                         rule_id: rule.raw.id.clone(),
                         rule_name: rule.raw.name.clone(),
@@ -341,64 +629,57 @@ impl RewriteEngine {
     }
 }
 
+/// The parts of one message an action may change; `status` is `Some` for responses.
+struct Message<'a> {
+    method: &'a mut String,
+    path: &'a mut String,
+    headers: &'a mut HeaderList,
+    body: &'a mut Vec<u8>,
+    status: Option<&'a mut u16>,
+}
+
 fn apply_action(
     action: &CompiledAction,
-    path: &mut String,
-    headers: &mut BTreeMap<String, String>,
-    body: &mut Vec<u8>,
-    status: Option<&mut u16>,
+    vars: &BTreeMap<String, String>,
+    msg: Message<'_>,
 ) -> Option<String> {
     match action {
         CompiledAction::SetHeader { name, value } => {
+            let value = &expand(value, vars, false);
             if !is_valid_header_name(name) || !is_valid_header_value(value) {
                 return None;
             }
-            // Remove case-insensitive duplicates first
-            let dup_keys: Vec<String> = headers
-                .keys()
-                .filter(|k| k.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            for k in dup_keys {
-                headers.remove(&k);
-            }
-            headers.insert(name.clone(), value.clone());
+            msg.headers.set(name, value.clone());
             Some(format!("set header {name}"))
         }
         CompiledAction::RemoveHeader { name } => {
-            let dup_keys: Vec<String> = headers
-                .keys()
-                .filter(|k| k.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            let removed = !dup_keys.is_empty();
-            for k in dup_keys {
-                headers.remove(&k);
-            }
-            removed.then(|| format!("removed header {name}"))
+            (msg.headers.remove(name) > 0).then(|| format!("removed header {name}"))
         }
-        CompiledAction::ReplacePathRegex { regex, replacement } => {
-            let updated = regex.replace_all(path, replacement.as_str());
-            if updated.as_ref() != path.as_str() {
-                *path = updated.into_owned();
-                Some(format!("rewrote path -> {path}"))
-            } else {
-                None
+        CompiledAction::ReplacePath(rep) => {
+            let updated = rep.apply(msg.path, vars);
+            if updated.as_ref() == msg.path.as_str() {
+                return None;
             }
+            *msg.path = updated.into_owned();
+            Some(format!("rewrote path -> {}", msg.path))
         }
-        CompiledAction::ReplaceBodyRegex { regex, replacement } => {
-            if let Ok(text) = std::str::from_utf8(body) {
-                let updated = regex.replace_all(text, replacement.as_str());
-                if updated.as_ref() != text {
-                    *body = updated.into_owned().into_bytes();
-                    update_content_length(headers, body.len());
-                    return Some("rewrote body via regex".to_string());
-                }
+        CompiledAction::ReplaceBody(rep) => {
+            let text = std::str::from_utf8(msg.body).ok()?;
+            let updated = rep.apply(text, vars);
+            if updated.as_ref() == text {
+                return None;
             }
-            None
+            *msg.body = updated.into_owned().into_bytes();
+            update_content_length(msg.headers, msg.body.len());
+            Some("rewrote body".to_string())
         }
+        CompiledAction::ReplaceHeaderLines(rep) => replace_header_lines(rep, vars, msg.headers),
+        CompiledAction::ReplaceFirstLine(rep) => match msg.status {
+            Some(status) => replace_status_line(rep, vars, status),
+            None => replace_request_line(rep, vars, msg.method, msg.path),
+        },
         CompiledAction::SetStatus { code } => {
-            if let Some(st) = status
+            if let Some(st) = msg.status
                 && *st != *code
             {
                 let old = *st;
@@ -408,6 +689,94 @@ fn apply_action(
             None
         }
     }
+}
+
+/// Run `rep` over every `Name: value` line, repeats included. An empty result drops the line;
+/// a result that is not a valid header line keeps the original.
+fn replace_header_lines(
+    rep: &CompiledReplace,
+    vars: &BTreeMap<String, String>,
+    headers: &mut HeaderList,
+) -> Option<String> {
+    let mut changed = 0_usize;
+    let mut out = HeaderList::new();
+    for (name, value) in headers.iter() {
+        let line = format!("{name}: {value}");
+        let updated = rep.apply(&line, vars);
+        if updated.as_ref() == line {
+            out.push(name, value);
+            continue;
+        }
+        let updated = updated.trim();
+        if updated.is_empty() {
+            changed += 1;
+            continue;
+        }
+        match updated.split_once(':') {
+            Some((new_name, new_value))
+                if is_valid_header_name(new_name.trim())
+                    && is_valid_header_value(new_value.trim()) =>
+            {
+                out.push(new_name.trim(), new_value.trim());
+                changed += 1;
+            }
+            _ => out.push(name, value),
+        }
+    }
+    if changed == 0 {
+        return None;
+    }
+    *headers = out;
+    Some(format!("rewrote {changed} header line(s)"))
+}
+
+/// Run `rep` over `METHOD target HTTP/1.1`; the new method and target apply when the result
+/// still has that shape.
+fn replace_request_line(
+    rep: &CompiledReplace,
+    vars: &BTreeMap<String, String>,
+    method: &mut String,
+    path: &mut String,
+) -> Option<String> {
+    let line = format!("{method} {path} HTTP/1.1");
+    let updated = rep.apply(&line, vars);
+    if updated.as_ref() == line {
+        return None;
+    }
+    let mut parts = updated.split_whitespace();
+    let (new_method, new_path) = (parts.next()?, parts.next()?);
+    if !is_valid_header_name(new_method) || !new_path.starts_with('/') {
+        return None;
+    }
+    *method = new_method.to_string();
+    *path = new_path.to_string();
+    Some(format!("rewrote request line -> {method} {path}"))
+}
+
+/// Run `rep` over `HTTP/1.1 <code> <reason>`; the status code applies when the result has one.
+fn replace_status_line(
+    rep: &CompiledReplace,
+    vars: &BTreeMap<String, String>,
+    status: &mut u16,
+) -> Option<String> {
+    let reason = hyper::StatusCode::from_u16(*status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("");
+    let line = format!("HTTP/1.1 {status} {reason}");
+    let updated = rep.apply(line.trim_end(), vars);
+    if updated.as_ref() == line.trim_end() {
+        return None;
+    }
+    let code = updated
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()
+        .filter(|c| (100..=999).contains(c))?;
+    let old = *status;
+    *status = code;
+    Some(format!("rewrote status line {old} -> {code}"))
 }
 
 fn is_valid_header_name(name: &str) -> bool {
@@ -444,29 +813,9 @@ fn validate_header_value(rule_id: &str, value: &str) -> Result<(), RewriteError>
     Ok(())
 }
 
-fn update_content_length(headers: &mut BTreeMap<String, String>, new_len: usize) {
-    let te_keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("transfer-encoding"))
-        .cloned()
-        .collect();
-    for k in te_keys {
-        headers.remove(&k);
-    }
-
-    let cl_keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("content-length"))
-        .cloned()
-        .collect();
-    let key = cl_keys
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "content-length".to_string());
-    for k in cl_keys {
-        headers.remove(&k);
-    }
-    headers.insert(key, new_len.to_string());
+fn update_content_length(headers: &mut HeaderList, new_len: usize) {
+    headers.remove("transfer-encoding");
+    headers.set("content-length", new_len.to_string());
 }
 
 #[cfg(test)]
@@ -486,6 +835,60 @@ mod tests {
                 value: value.to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn variables_expand_in_headers_and_replacements() -> Result<(), RewriteError> {
+        let engine = RewriteEngine::new();
+        engine.set_variables(BTreeMap::from([
+            ("token".to_string(), "abc$1".to_string()),
+            ("evil".to_string(), "x\r\ny".to_string()),
+        ]));
+        engine.upsert_rule(set_header_rule("h", "Authorization", "Bearer {{token}}"))?;
+        engine.upsert_rule(set_header_rule("u", "X-Request-Id", "{{uuid}}"))?;
+        engine.upsert_rule(set_header_rule("t", "X-Ts", "{{timestamp}} {{missing}}"))?;
+        engine.upsert_rule(set_header_rule("e", "X-Evil", "{{evil}}"))?;
+        engine.upsert_rule(RewriteRule {
+            actions: vec![RewriteAction::ReplaceBodyRegex {
+                pattern: "(user)=\\w+".to_string(),
+                replacement: "$1={{token}}".to_string(),
+                literal: false,
+            }],
+            ..set_header_rule("b", "X", "y")
+        })?;
+        let mut path = "/".to_string();
+        let mut headers = HeaderList::new();
+        let mut body = b"user=bob".to_vec();
+        engine.apply_request(
+            &mut "POST".to_string(),
+            "h",
+            &mut path,
+            &mut headers,
+            &mut body,
+        );
+        assert_eq!(headers.get("Authorization"), Some("Bearer abc$1"));
+        let id = headers.get("X-Request-Id").unwrap_or_default().to_string();
+        assert_eq!((id.len(), &id[14..15]), (36, "4"), "{id}");
+        let ts = headers.get("X-Ts").unwrap_or_default().to_string();
+        assert!(ts.ends_with(" {{missing}}") && ts.len() > 12, "{ts}");
+        assert!(
+            !headers.contains("X-Evil"),
+            "a CR/LF variable must not inject a header"
+        );
+        assert_eq!(
+            body, b"user=abc$1",
+            "variable $ is literal, $1 still expands"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variable_names_are_validated() {
+        let vars = |k: &str| BTreeMap::from([(k.to_string(), "v".to_string())]);
+        assert!(validate_rewrite_variables(&vars("api_key2")).is_ok());
+        assert!(validate_rewrite_variables(&vars("2x")).is_err());
+        assert!(validate_rewrite_variables(&vars("a-b")).is_err());
+        assert!(validate_rewrite_variables(&vars("uuid")).is_err());
     }
 
     #[test]
@@ -536,16 +939,16 @@ mod tests {
             actions: vec![RewriteAction::ReplaceBodyRegex {
                 pattern: "hi".to_string(),
                 replacement: "hello-expanded-world".to_string(),
+                literal: false,
             }],
         })?;
 
         // Request phase
         let mut req_path = "/submit".to_string();
-        let mut req_headers = BTreeMap::new();
-        req_headers.insert("Content-Length".to_string(), "2".to_string());
+        let mut req_headers: HeaderList = [("Content-Length", "2")].into_iter().collect();
         let mut req_body = b"hi".to_vec();
         let req_trace = engine.apply_request(
-            "POST",
+            &mut "POST".to_string(),
             "app.local",
             &mut req_path,
             &mut req_headers,
@@ -553,15 +956,11 @@ mod tests {
         );
         assert_eq!(req_trace.len(), 1);
         assert_eq!(req_body, b"hello-expanded-world");
-        assert_eq!(
-            req_headers.get("Content-Length").map(String::as_str),
-            Some("20")
-        );
+        assert_eq!(req_headers.get("Content-Length"), Some("20"));
 
         // Response phase (also strips Transfer-Encoding when setting Content-Length)
         let mut status = 200;
-        let mut resp_headers = BTreeMap::new();
-        resp_headers.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        let mut resp_headers: HeaderList = [("Transfer-Encoding", "chunked")].into_iter().collect();
         let mut resp_body = b"say hi!".to_vec();
         let resp_trace = engine.apply_response(
             "GET",
@@ -573,15 +972,11 @@ mod tests {
         );
         assert_eq!(resp_trace.len(), 1);
         assert_eq!(resp_body, b"say hello-expanded-world!");
-        assert!(!resp_headers.contains_key("Transfer-Encoding"));
-        assert_eq!(
-            resp_headers.get("content-length").map(String::as_str),
-            Some("25")
-        );
+        assert!(!resp_headers.contains("Transfer-Encoding"));
+        assert_eq!(resp_headers.get("content-length"), Some("25"));
 
         // Unmatched body does not alter headers
-        let mut untouched_headers = BTreeMap::new();
-        untouched_headers.insert("Content-Length".to_string(), "4".to_string());
+        let mut untouched_headers: HeaderList = [("Content-Length", "4")].into_iter().collect();
         let mut untouched_body = b"noop".to_vec();
         let no_trace = engine.apply_response(
             "GET",
@@ -592,10 +987,129 @@ mod tests {
             &mut untouched_body,
         );
         assert!(no_trace.is_empty());
-        assert_eq!(
-            untouched_headers.get("Content-Length").map(String::as_str),
-            Some("4")
+        assert_eq!(untouched_headers.get("Content-Length"), Some("4"));
+        Ok(())
+    }
+
+    fn action_rule(id: &str, phase: RewritePhase, action: RewriteAction) -> RewriteRule {
+        RewriteRule {
+            phase,
+            actions: vec![action],
+            ..set_header_rule(id, "X", "y")
+        }
+    }
+
+    #[test]
+    fn header_line_rule_rewrites_and_removes_every_repeat() -> Result<(), RewriteError> {
+        let engine = RewriteEngine::new();
+        engine.upsert_rule(action_rule(
+            "ua",
+            RewritePhase::Request,
+            RewriteAction::ReplaceHeaderRegex {
+                pattern: "^User-Agent: .*$".to_string(),
+                replacement: "User-Agent: penta".to_string(),
+                literal: false,
+            },
+        ))?;
+        engine.upsert_rule(action_rule(
+            "drop",
+            RewritePhase::Request,
+            RewriteAction::ReplaceHeaderRegex {
+                pattern: "X-Debug: on".to_string(),
+                replacement: String::new(),
+                literal: true,
+            },
+        ))?;
+        let mut headers: HeaderList = [
+            ("User-Agent", "a"),
+            ("x-debug", "on"),
+            ("Accept", "*/*"),
+            ("user-agent", "b"),
+            ("X-Debug", "on"),
+        ]
+        .into_iter()
+        .collect();
+        engine.apply_request(
+            &mut "GET".to_string(),
+            "h",
+            &mut "/".to_string(),
+            &mut headers,
+            &mut Vec::new(),
         );
+        let lines: Vec<(&str, &str)> = headers.iter().collect();
+        assert_eq!(
+            lines,
+            [
+                ("User-Agent", "penta"),
+                ("Accept", "*/*"),
+                ("User-Agent", "penta")
+            ],
+            "names match in any case; an empty result drops both X-Debug lines"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn literal_pattern_and_first_lines() -> Result<(), RewriteError> {
+        let engine = RewriteEngine::new();
+        engine.upsert_rule(action_rule(
+            "lit",
+            RewritePhase::Both,
+            RewriteAction::ReplaceBodyRegex {
+                pattern: "a.b(".to_string(),
+                replacement: "$0".to_string(),
+                literal: true,
+            },
+        ))?;
+        engine.upsert_rule(action_rule(
+            "line",
+            RewritePhase::Both,
+            RewriteAction::ReplaceFirstLine {
+                pattern: r"^GET /v1/|^HTTP/1\.1 403".to_string(),
+                replacement: "DELETE /v2/".to_string(),
+                literal: false,
+            },
+        ))?;
+        let (mut method, mut path, mut body) = (
+            "GET".to_string(),
+            "/v1/users?id=1".to_string(),
+            b"a.b( axb(".to_vec(),
+        );
+        engine.apply_request(
+            &mut method,
+            "h",
+            &mut path,
+            &mut HeaderList::new(),
+            &mut body,
+        );
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("DELETE", "/v2/users?id=1")
+        );
+        assert_eq!(body, b"$0 axb(");
+
+        let mut status = 403;
+        engine.apply_response(
+            "GET",
+            "h",
+            "/",
+            &mut status,
+            &mut HeaderList::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(status, 403, "a status line left without a code is ignored");
+        assert!(matches!(
+            validate_rewrite_rule(&action_rule(
+                "bad",
+                RewritePhase::Request,
+                RewriteAction::ReplaceHeaderRegex {
+                    pattern: "(".to_string(),
+                    replacement: String::new(),
+                    literal: false,
+                },
+            )),
+            Err(RewriteError::InvalidRegex { .. })
+        ));
         Ok(())
     }
 }

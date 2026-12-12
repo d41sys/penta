@@ -4,6 +4,7 @@ import {
   DEFAULT_APPEARANCE,
   loadAppearance,
   saveAppearance,
+  terminalFontStack,
 } from "./appearance";
 import { tr } from "./i18n";
 import { STARTER_PLUGINS } from "./ipc";
@@ -65,24 +66,44 @@ describe("appearance persistence & DOM sync", () => {
     vi.stubGlobal("window", { localStorage: storage });
 
     const loaded = loadAppearance();
-    expect(loaded.termFontSize).toBe(18);
+    expect(loaded.termFontSize).toBe(32);
     expect(loaded.locale).toBe("vi");
 
     storage.setItem("penta-appearance-v1", JSON.stringify({ termFontSize: Number.NaN }));
     expect(loadAppearance().termFontSize).toBe(DEFAULT_APPEARANCE.termFontSize);
   });
 
+  it("keeps the terminal font a single family that cannot break the font stack", () => {
+    const storage = createMemoryStorage({
+      "penta-appearance-v1": JSON.stringify({ termFontFamily: ' MesloLGS NF", serif; } ' }),
+    });
+    vi.stubGlobal("window", { localStorage: storage });
+
+    const family = loadAppearance().termFontFamily;
+    expect(family).toBe("MesloLGS NF serif");
+    expect(terminalFontStack(family, "Geist Mono, monospace")).toBe(
+      '"MesloLGS NF serif", "Penta Nerd Symbols", Geist Mono, monospace',
+    );
+    expect(terminalFontStack("", "Geist Mono, monospace")).toBe(
+      '"Penta Nerd Symbols", Geist Mono, monospace',
+    );
+
+    storage.setItem("penta-appearance-v1", JSON.stringify({ termFontFamily: 42 }));
+    expect(loadAppearance().termFontFamily).toBe("");
+  });
+
   it("persists appearance and updates documentElement.lang", () => {
     const storage = createMemoryStorage();
     vi.stubGlobal("window", { localStorage: storage });
-    const root = { dataset: {} as Record<string, string>, lang: "" };
+    const style = { setProperty: () => {}, removeProperty: () => {} };
+    const root = { dataset: {} as Record<string, string>, lang: "", style };
     vi.stubGlobal("document", { documentElement: root });
 
-    const next = { ...DEFAULT_APPEARANCE, theme: "light" as const, locale: "vi" as const };
+    const next = { ...DEFAULT_APPEARANCE, theme: "system" as const, locale: "vi" as const };
     saveAppearance(next);
-    applyAppearanceToDocument(next);
+    applyAppearanceToDocument(next, "light");
 
-    expect(loadAppearance().locale).toBe("vi");
+    expect(loadAppearance()).toEqual(next);
     expect(root.lang).toBe("vi");
     expect(root.dataset.theme).toBe("light");
   });

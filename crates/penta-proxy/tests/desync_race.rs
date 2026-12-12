@@ -1,0 +1,306 @@
+//! Last-byte synchronised races and request-smuggling probes against toy HTTP/1.1 servers that
+//! frame messages the way real front-end/back-end pairs disagree.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use penta_core::{HeaderList, WorkspaceStore};
+use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_proxy::desync::{DesyncEvent, DesyncOptions, run_desync_scan};
+use penta_proxy::intruder::{AttackContext, AttackControl};
+use penta_proxy::race::run_last_byte_race;
+use penta_proxy::replay::ReplayRequest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// RFC 9112: chunked wins, invalid chunk sizes are rejected.
+    Honest,
+    /// Front-end frames by Content-Length, back-end by chunks: an incomplete chunked body hangs.
+    ClTe,
+    /// Back-end ignores Content-Length: body bytes are parsed as the next request.
+    Cl0,
+}
+
+/// (first byte seen, request complete) per request.
+type Arrivals = Arc<Mutex<Vec<(Instant, Instant)>>>;
+
+async fn start(framing: Framing) -> Result<(SocketAddr, Arrivals), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let arrivals: Arrivals = Arc::default();
+    let log = arrivals.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream, framing, log.clone()));
+        }
+    });
+    Ok((addr, arrivals))
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
+}
+
+/// Length of a complete chunked body at the start of `buf`: `Some(Ok(n))` complete,
+/// `Some(Err(()))` malformed, `None` needs more bytes.
+fn chunked_len(buf: &[u8]) -> Option<Result<usize, ()>> {
+    let mut at = 0;
+    loop {
+        // A parser rejects a bad size digit as soon as it sees it, without waiting for CRLF.
+        let Some(line) = find(&buf[at..], b"\r\n") else {
+            let partial = &buf[at..];
+            return (!partial.iter().all(u8::is_ascii_hexdigit)).then_some(Err(()));
+        };
+        let text = std::str::from_utf8(&buf[at..at + line])
+            .map_err(|_| ())
+            .ok()?;
+        let Ok(size) = usize::from_str_radix(text.trim(), 16) else {
+            return Some(Err(()));
+        };
+        at += line + 2;
+        if size == 0 {
+            return (buf.len() >= at + 2).then_some(Ok(at + 2));
+        }
+        if buf.len() < at + size + 2 {
+            return None;
+        }
+        at += size + 2;
+    }
+}
+
+async fn serve(mut stream: TcpStream, framing: Framing, arrivals: Arrivals) {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut first_byte: Option<Instant> = None;
+    loop {
+        // Parse as many requests as the buffer holds, reading more when needed.
+        let Some(head_end) = find(&buf, b"\r\n\r\n").map(|i| i + 4) else {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    first_byte.get_or_insert_with(Instant::now);
+                    buf.extend_from_slice(&chunk[..n]);
+                    continue;
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        let path = head.split(' ').nth(1).unwrap_or("/").to_string();
+        let header = |name: &str| {
+            head.lines().find_map(|l| {
+                l.strip_prefix(&format!("{name}:"))
+                    .map(|v| v.trim().to_string())
+            })
+        };
+        let cl = header("content-length").and_then(|v| v.parse::<usize>().ok());
+        let te = header("transfer-encoding").is_some_and(|v| v.contains("chunked"));
+        let rest = &buf[head_end..];
+        let consumed = match (framing, te, cl) {
+            (Framing::Cl0, _, _) => Some(Ok(0)),
+            (Framing::ClTe, true, Some(len)) => {
+                if rest.len() < len {
+                    None
+                } else {
+                    match chunked_len(&rest[..len]) {
+                        Some(Ok(_)) => Some(Ok(len)),
+                        // The back-end waits for a chunk the front-end will never send.
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            (_, true, _) => chunked_len(rest),
+            (_, false, Some(len)) => (rest.len() >= len).then_some(Ok(len)),
+            (_, false, None) => Some(Ok(0)),
+        };
+        let consumed = match consumed {
+            None => match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    continue;
+                }
+            },
+            Some(Err(())) => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+            Some(Ok(n)) => n,
+        };
+        if let (Some(first), Ok(mut log)) = (first_byte.take(), arrivals.lock()) {
+            log.push((first, Instant::now()));
+        }
+        buf.drain(..head_end + consumed);
+        let (status, body) = if path == "/" || path.starts_with("/app") {
+            ("200 OK", "ok")
+        } else {
+            ("404 Not Found", "missing")
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        if stream.write_all(resp.as_bytes()).await.is_err() {
+            return;
+        }
+        if !buf.is_empty() {
+            first_byte = Some(Instant::now());
+        }
+    }
+}
+
+fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> ReplayRequest {
+    ReplayRequest {
+        method: method.into(),
+        url: format!("http://{addr}{path}"),
+        headers: HeaderList::from_iter([("Cookie".to_string(), "session=abc".to_string())]),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn last_byte_race_releases_every_request_together() -> TestResult {
+    let (addr, arrivals) = start(Framing::Honest).await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let store = WorkspaceStore::open_in_memory()?;
+    let requests: Vec<_> = (0..6)
+        .map(|i| request(addr, "POST", "/app/redeem", &format!("code=GIFT&n={i}")))
+        .collect();
+
+    let report = run_last_byte_race(
+        &requests,
+        &policy,
+        &store,
+        None,
+        None,
+        None,
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    assert_eq!(report.outcomes.len(), 6);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| o.status_code == Some(200) && o.traffic_id.is_some())
+    );
+    assert_eq!(report.status_histogram, BTreeMap::from([(200, 6)]));
+    assert_eq!(store.list_traffic(20)?.len(), 6);
+    let arrivals = arrivals.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(arrivals.len(), 6);
+    // Each request sat incomplete on the server until the release...
+    assert!(
+        arrivals
+            .iter()
+            .all(|(first, done)| done.duration_since(*first) >= Duration::from_millis(80))
+    );
+    // ...and all of them completed together.
+    let done: Vec<Instant> = arrivals.iter().map(|(_, d)| *d).collect();
+    let spread = done
+        .iter()
+        .max()
+        .zip(done.iter().min())
+        .map(|(a, b)| a.duration_since(*b));
+    assert!(
+        spread.is_some_and(|s| s < Duration::from_millis(30)),
+        "spread {spread:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_byte_race_refuses_out_of_scope_targets() -> TestResult {
+    let (addr, _) = start(Framing::Honest).await?;
+    let policy = ScopePolicy::new(vec!["other.test".into()], vec![], true);
+    let store = WorkspaceStore::open_in_memory()?;
+    let requests = vec![request(addr, "GET", "/", ""); 2];
+    let result = run_last_byte_race(
+        &requests,
+        &policy,
+        &store,
+        None,
+        None,
+        None,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(store.list_traffic(5)?.is_empty());
+    Ok(())
+}
+
+async fn scan(
+    framing: Framing,
+) -> Result<(Vec<String>, WorkspaceStore), Box<dyn std::error::Error>> {
+    let (addr, _) = start(framing).await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::new(PaceConfig {
+        requests_per_second: 10_000.0,
+        burst: 10_000.0,
+    });
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let mut found = Vec::new();
+    let report = run_desync_scan(
+        &[
+            request(addr, "GET", "/app", ""),
+            request(addr, "GET", "/app", ""),
+        ],
+        DesyncOptions {
+            timeout_ms: 1_000,
+            ..DesyncOptions::default()
+        },
+        ctx,
+        &AttackControl::default(),
+        |event| {
+            if let DesyncEvent::Finding { finding } = event {
+                found.push(finding.rule_id);
+            }
+        },
+    )
+    .await;
+    assert_eq!(report.items_done, 1, "duplicate items are probed once");
+    assert_eq!(report.findings, found.len());
+    Ok((found, store))
+}
+
+#[tokio::test]
+async fn cl_te_pair_is_reported_by_timing() -> TestResult {
+    let (found, store) = scan(Framing::ClTe).await?;
+    assert_eq!(found, ["desync-cl-te"]);
+    assert_eq!(store.list_findings()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn back_end_ignoring_content_length_is_reported_as_cl_0() -> TestResult {
+    let (found, _) = scan(Framing::Cl0).await?;
+    assert!(found.contains(&"desync-cl-0".to_string()), "{found:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_frames_correctly_reports_nothing() -> TestResult {
+    let (found, store) = scan(Framing::Honest).await?;
+    assert!(found.is_empty(), "{found:?}");
+    assert!(store.list_findings()?.is_empty());
+    assert!(!store.list_traffic(50)?.is_empty(), "probes are recorded");
+    Ok(())
+}

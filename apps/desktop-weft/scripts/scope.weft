@@ -1,0 +1,126 @@
+# Settings over the workspace tests/scripts.rs `scope` seeds: penta.yaml has the passive-only
+# lock, the saved scope has no hosts and two advanced rules (an exclude, a disabled include),
+# and the saved listener has fields this pane does not edit.
+size 1280 800
+a11y on
+settle
+key , cmd
+tick 100
+settle
+
+# Settings opens on Appearance, the page list down the side (the pane is wide).
+expect settings-eyebrow text = 02 · Workbench
+expect settings-title text = Appearance
+expect settings-nav w > 200
+press settings-nav-target
+tick 100
+settle
+expect settings-eyebrow text = 06 · Engagement
+expect settings-title text = Target
+
+# Read-only parts: the lock and the rules.
+expect settings-scope-lock w > 100
+expect settings-scope-rule-0 w > 100
+expect settings-scope-rule-1 w > 100
+expect settings-scope-count text = 0 allowed, 0 denied
+expect-a11y settings-scope-revert states contains disabled
+
+# Hosts typed as React's fields take them: comma separated, lower-cased, repeats dropped.
+focus settings-scope-allow:input
+type shop.example, API.Example
+tick 100
+focus settings-scope-deny:input
+type ads.example,tracker.example ads.example ,  cdn.example
+tick 100
+press settings-scope-loopback
+tick 100
+settle
+expect settings-scope-count text = 2 allowed, 3 denied
+expect settings-scope-loopback checked = true
+snapshot scope-target-light
+
+# Save; nothing is unsaved after it.
+press settings-scope-save
+tick 100
+settle
+expect-a11y settings-scope-revert states contains disabled
+
+# An edit, then Revert: back to what was saved.
+focus settings-scope-allow:input
+select-all
+type api.example, new.example, temp.example
+tick 100
+expect settings-scope-count text = 3 allowed, 3 denied
+press settings-scope-revert
+tick 100
+settle
+expect settings-scope-count text = 2 allowed, 3 denied
+
+# The edit made again without temp.example, and saved.
+focus settings-scope-allow:input
+select-all
+type api.example, new.example
+press settings-scope-save
+tick 100
+settle
+expect settings-scope-count text = 2 allowed, 3 denied
+expect-a11y settings-scope-revert states contains disabled
+expect settings-record-out-of-scope checked = false
+press settings-record-out-of-scope
+tick 100
+settle
+expect settings-record-out-of-scope checked = true
+
+# Proxy: the saved listener and the CA.
+press settings-nav-proxy
+tick 100
+settle
+expect settings-eyebrow text = 07 · Engagement
+expect settings-ca-fingerprint w > 100
+expect-a11y settings-listener-save states contains disabled
+
+# A new port saves.
+focus settings-port:input
+select-all
+type 18899
+press settings-listener-save
+tick 100
+settle
+expect-a11y settings-listener-save states contains disabled
+
+# All interfaces is refused with a toast, and nothing is saved.
+press settings-bind
+tick 100
+settle
+press settings-bind:list:1
+tick 100
+settle
+press settings-listener-save
+tick 100
+settle
+expect shell-toasts:4 label contains refused non-loopback proxy listen address
+
+# Advanced shows what this app does not apply.
+press settings-advanced
+tick 100
+settle
+expect settings-adv-invisible-value text = 443
+key Escape
+tick 100
+settle
+expect-missing settings-adv-invisible-value
+# No snapshot of this page: it shows the test's CA and a newly made key.
+
+# A narrow pane folds the page list into a rail: History split in beside Settings.
+press settings-nav-target
+tick 100
+press shell-split-right
+tick 100
+settle
+press shell-split-right:menu:0
+tick 100
+settle
+expect settings-nav w < 80
+dark on
+settle
+snapshot scope-target-dark

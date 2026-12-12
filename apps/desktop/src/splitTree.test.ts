@@ -12,24 +12,37 @@ import {
 } from "./lib/splitTree";
 import type { LeafPane, PaneKind, SplitNode } from "./lib/types";
 
-const ALL_PANE_KINDS: PaneKind[] = [
-  "terminal",
-  "history",
-  "intercept",
-  "repeater",
-  "decoder",
-  "intruder",
-  "comparer",
-  "findings",
-  "graph",
-  "agent",
-  "workflows",
-  "protect",
-  "dashboard",
-  "tools",
-  "notes",
-  "settings",
-];
+// A Record keyed by PaneKind fails typecheck when a new kind is not listed here.
+const PANE_KINDS: Record<PaneKind, true> = {
+  terminal: true,
+  history: true,
+  intercept: true,
+  websockets: true,
+  repeater: true,
+  decoder: true,
+  intruder: true,
+  comparer: true,
+  sequencer: true,
+  logger: true,
+  sitemap: true,
+  scans: true,
+  authz: true,
+  findings: true,
+  graph: true,
+  agent: true,
+  workflows: true,
+  protect: true,
+  dashboard: true,
+  tools: true,
+  notes: true,
+  settings: true,
+  poc: true,
+  organizer: true,
+  collaborator: true,
+  sessions: true,
+  extensions: true,
+};
+const ALL_PANE_KINDS = Object.keys(PANE_KINDS) as PaneKind[];
 
 function leaf(id: string, kind: PaneKind, title: string): SplitNode {
   return { type: "leaf", pane: { id, kind, title } };

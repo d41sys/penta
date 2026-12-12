@@ -1,3 +1,4 @@
+use penta_core::HeaderList;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,11 +20,8 @@ use tokio::sync::oneshot;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect()
+fn headers(pairs: &[(&str, &str)]) -> HeaderList {
+    pairs.iter().copied().collect()
 }
 
 fn encode_server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -333,9 +331,9 @@ fn debug_formatting_redacts_auth_cookies_api_keys_and_query_tokens() {
         r#"{"password":"raw-ws-payload-secret"}"#,
     );
     req.headers
-        .insert("Authorization".to_string(), "Bearer req-secret".to_string());
+        .push("Authorization".to_string(), "Bearer req-secret".to_string());
     req.headers
-        .insert("Cookie".to_string(), "sid=req-cookie-secret".to_string());
+        .push("Cookie".to_string(), "sid=req-cookie-secret".to_string());
     let req_dbg = format!("{req:?}");
     assert!(!req_dbg.contains("secret-jwt-val"));
     assert!(!req_dbg.contains("req-secret"));
@@ -469,7 +467,7 @@ fn passive_detects_cswsh_variants_and_respects_csrf_defenses() {
             ("Origin", "https://evil.example"),
         ]),
         response_status: 403,
-        response_headers: BTreeMap::new(),
+        response_headers: HeaderList::new(),
     };
     assert!(analyze_ws_security(&rejected, &[]).is_empty());
 }
@@ -583,9 +581,9 @@ fn passive_detects_query_tokens_cleartext_ws_deflate_bomb_and_server_leakage() {
     ] {
         let local_hs = WsHandshakeAudit {
             url: loopback_url.to_string(),
-            request_headers: BTreeMap::new(),
+            request_headers: HeaderList::new(),
             response_status: 101,
-            response_headers: BTreeMap::new(),
+            response_headers: HeaderList::new(),
         };
         assert!(
             analyze_ws_security(&local_hs, &[]).is_empty(),
@@ -612,9 +610,9 @@ fn passive_json_traversal_respects_depth_bound_without_overflow() {
     );
     let hs = WsHandshakeAudit {
         url: "wss://app.example.test/ws".to_string(),
-        request_headers: BTreeMap::new(),
+        request_headers: HeaderList::new(),
         response_status: 101,
-        response_headers: BTreeMap::new(),
+        response_headers: HeaderList::new(),
     };
     let findings = analyze_ws_security(&hs, &[frame]);
     assert!(
@@ -728,7 +726,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
         let mut bad_req = WsReplayRequest::text(&url, "hi");
         bad_req
             .headers
-            .insert(forbidden.to_string(), "override".to_string());
+            .push(forbidden.to_string(), "override".to_string());
         assert!(
             matches!(
                 execute_ws_replay_with_resolver(&bad_req, &allow_local, &resolver).await,
@@ -741,7 +739,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
     let mut bad_name = WsReplayRequest::text(&url, "hi");
     bad_name
         .headers
-        .insert("Bad Header Name".to_string(), "val".to_string());
+        .push("Bad Header Name".to_string(), "val".to_string());
     assert!(matches!(
         execute_ws_replay_with_resolver(&bad_name, &allow_local, &resolver).await,
         Err(WsWorkbenchError::InvalidHeaderName(_))
@@ -825,18 +823,18 @@ async fn replay_live_loopback_rfc6455_text_json_ping_pong_and_audit() -> TestRes
         r#"{"action":"subscribe"}"#,
     );
     req.origin = Some("https://evil.example".to_string());
-    req.headers.insert(
+    req.headers.push(
         "Cookie".to_string(),
         "sid=session-cookie-secret".to_string(),
     );
     req.headers
-        .insert("X-Trace-Id".to_string(), "trace-42".to_string());
+        .push("X-Trace-Id".to_string(), "trace-42".to_string());
 
     let resp = execute_ws_replay(&req, &scope).await?;
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
     assert_eq!(resp.handshake_status, 101);
     assert_eq!(
-        resp.handshake_headers.get("X-Server").map(String::as_str),
+        resp.handshake_headers.get("X-Server"),
         Some("penta-test-ws")
     );
     assert_eq!(resp.sent_frame.opcode, WsOpcode::Text);

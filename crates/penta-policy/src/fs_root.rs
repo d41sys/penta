@@ -1,7 +1,9 @@
 //! Capability-based workspace filesystem confinement via `cap-std` (anti-symlink & anti-traversal).
 
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
@@ -79,6 +81,36 @@ impl WorkspaceRoot {
         }
         self.dir.write(rel, data).map_err(|e| map_escape(rel, e))?;
         Ok(())
+    }
+
+    /// Like [`Self::write_bytes`], but readers never see a partly written file: the data goes to
+    /// a temporary sibling that is then renamed over `rel_path`.
+    pub fn write_bytes_atomic(
+        &self,
+        rel_path: impl AsRef<Path>,
+        data: &[u8],
+    ) -> Result<(), FsConfinementError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let rel = rel_path.as_ref();
+        validate_relative(rel)?;
+        let Some(name) = rel.file_name() else {
+            return Err(FsConfinementError::EscapeBlocked {
+                path: rel.display().to_string(),
+            });
+        };
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = rel.with_file_name(tmp_name);
+        self.write_bytes(&tmp, data)?;
+        self.dir.rename(&tmp, &self.dir, rel).map_err(|e| {
+            let _ = self.dir.remove_file(&tmp);
+            map_escape(rel, e)
+        })
     }
 }
 
@@ -196,6 +228,24 @@ mod tests {
             Err(FsConfinementError::TooLarge { limit: 64, .. })
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temporary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("atomic");
+        fs::create_dir_all(&dir)?;
+        let root = WorkspaceRoot::open(&dir)?;
+        root.write_bytes_atomic("sub/a.txt", b"one")?;
+        root.write_bytes_atomic("sub/a.txt", b"two")?;
+        assert_eq!(root.read_to_string("sub/a.txt")?, "two");
+        assert_eq!(fs::read_dir(dir.join("sub"))?.count(), 1);
+        assert!(matches!(
+            root.write_bytes_atomic("../a.txt", b"x"),
+            Err(FsConfinementError::EscapeBlocked { .. })
+        ));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

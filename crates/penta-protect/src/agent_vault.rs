@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use penta_core::{Actor, EventBus, EventKind};
+use penta_core::{Actor, EventBus, EventKind, HeaderList};
 use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ pub enum AgentVaultError {
 /// secrets cannot leak into logs or panic traces.
 pub struct InjectedHttpRequest {
     pub url: String,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderList,
     pub body: Vec<u8>,
     pub injected_handles: Vec<String>,
     pub redactor: ResponseRedactor,
@@ -65,7 +65,7 @@ pub struct InjectedHttpRequest {
 impl Zeroize for InjectedHttpRequest {
     fn zeroize(&mut self) {
         self.url.zeroize();
-        while let Some((mut k, mut v)) = self.headers.pop_first() {
+        for (mut k, mut v) in std::mem::take(&mut self.headers) {
             k.zeroize();
             v.zeroize();
         }
@@ -91,7 +91,10 @@ impl std::fmt::Debug for InjectedHttpRequest {
         let safe_url = redact_url_for_debug(&self.url);
         f.debug_struct("InjectedHttpRequest")
             .field("url", &safe_url)
-            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field(
+                "header_names",
+                &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
             .field("body_len", &self.body.len())
             .field("injected_handles", &self.injected_handles)
             .finish_non_exhaustive()
@@ -163,7 +166,7 @@ impl ResponseRedactor {
     /// Scrub both header NAMES (case-insensitively, preserving valid HTTP header token chars)
     /// and header VALUES.
     #[must_use]
-    pub fn redact_headers(&self, headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    pub fn redact_headers(&self, headers: &HeaderList) -> HeaderList {
         if self.secrets.is_empty() || headers.is_empty() {
             return headers.clone();
         }
@@ -171,7 +174,7 @@ impl ResponseRedactor {
         headers
             .iter()
             .map(|(k, v)| {
-                let mut clean_name = k.clone();
+                let mut clean_name = k.to_string();
                 for variant in &variants {
                     clean_name = replace_ascii_case_insensitive(
                         &clean_name,
@@ -179,7 +182,7 @@ impl ResponseRedactor {
                         REDACTED_HEADER_NAME_MARKER,
                     );
                 }
-                let mut clean_val = v.clone();
+                let mut clean_val = v.to_string();
                 for variant in &variants {
                     let needle = variant.as_str();
                     if clean_val.contains(needle) {
@@ -512,14 +515,14 @@ impl AgentVaultBroker {
         actor_label: &str,
         method: &str,
         url_str: &str,
-        headers: &BTreeMap<String, String>,
+        headers: &HeaderList,
         body: &[u8],
         policy: &ScopePolicy,
         bus: Option<&EventBus>,
     ) -> Result<InjectedHttpRequest, AgentVaultError> {
         let mut handles = BTreeSet::new();
         collect_handles(url_str, &mut handles);
-        for v in headers.values() {
+        for (_, v) in headers.iter() {
             collect_handles(v, &mut handles);
         }
         let body_utf8 = std::str::from_utf8(body).ok();
@@ -675,10 +678,10 @@ impl AgentVaultBroker {
 
         // Single-pass case-insensitive handle substitution (matches {{vault:Prod/API/Key}} verbatim)
         let out_url = replace_vault_handles(url_str, &resolved);
-        let mut out_headers = BTreeMap::new();
-        for (k, v) in headers {
-            out_headers.insert(k.clone(), replace_vault_handles(v, &resolved));
-        }
+        let out_headers: HeaderList = headers
+            .iter()
+            .map(|(k, v)| (k, replace_vault_handles(v, &resolved)))
+            .collect();
         let out_body = match body_utf8 {
             Some(txt) => replace_vault_handles(txt, &resolved).into_bytes(),
             None => body.to_vec(),
@@ -896,11 +899,9 @@ mod tests {
         );
         let bus = EventBus::new();
 
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert(
-            "Authorization".to_string(),
-            "Bearer {{vault:engagement/api/user_a}}".to_string(),
-        );
+        let hdrs: HeaderList = [("Authorization", "Bearer {{vault:engagement/api/user_a}}")]
+            .into_iter()
+            .collect();
 
         // 1. Prompt-injected exfil attempt to attacker.evil (even if somehow in scope) -> BLOCKED!
         let exfil = broker.inject_http_request(
@@ -961,7 +962,7 @@ mod tests {
             Some(&bus),
         )?;
         assert_eq!(
-            injected.headers.get("Authorization").map(String::as_str),
+            injected.headers.get("Authorization"),
             Some("Bearer REAL_SUPER_SECRET_JWT_998877")
         );
         let b64_echo = STANDARD.encode("REAL_SUPER_SECRET_JWT_998877");
@@ -989,8 +990,7 @@ mod tests {
         let broker = AgentVaultBroker::new(vault);
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Auth".to_string(), "{{vault:Prod/API/Key}}".to_string());
+        let hdrs: HeaderList = [("X-Auth", "{{vault:Prod/API/Key}}")].into_iter().collect();
         let injected = broker.inject_http_request(
             "worker",
             "POST",
@@ -1005,10 +1005,7 @@ mod tests {
             injected.url,
             format!("http://127.0.0.1:3000/api/data?token={secret}")
         );
-        assert_eq!(
-            injected.headers.get("X-Auth").map(String::as_str),
-            Some(secret)
-        );
+        assert_eq!(injected.headers.get("X-Auth"), Some(secret));
         assert_eq!(injected.body, format!("body={secret}").into_bytes());
 
         // Debug representation MUST redact URL path/query so secret never leaks in logs
@@ -1058,10 +1055,11 @@ mod tests {
         }
 
         // Header NAME scrubbing (including lowercase HTTP/1 header names)
-        let mut resp_hdrs = BTreeMap::new();
-        resp_hdrs.insert(format!("x-leak-{hex_lo}"), format!("val={secret}"));
+        let resp_hdrs: HeaderList = [(format!("x-leak-{hex_lo}"), format!("val={secret}"))]
+            .into_iter()
+            .collect();
         let clean_hdrs = injected.redactor.redact_headers(&resp_hdrs);
-        for (k, v) in &clean_hdrs {
+        for (k, v) in clean_hdrs.iter() {
             assert!(!k.contains(&hex_lo));
             assert!(!v.contains(secret));
         }

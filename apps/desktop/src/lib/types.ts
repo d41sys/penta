@@ -1,13 +1,25 @@
+import type { HeaderLine, RawRequest } from "./rawHttp";
+
 export type OperatingMode = "manual_copilot" | "guided_learn" | "autonomous" | "acp_agent";
 export type ThemeMode = "dark" | "light";
 export type PaneKind =
   | "terminal"
   | "history"
   | "intercept"
+  | "websockets"
   | "repeater"
   | "decoder"
   | "intruder"
   | "comparer"
+  | "sequencer"
+  | "logger"
+  | "sitemap"
+  | "scans"
+  | "authz"
+  | "poc"
+  | "organizer"
+  | "collaborator"
+  | "sessions"
   | "findings"
   | "graph"
   | "agent"
@@ -16,7 +28,8 @@ export type PaneKind =
   | "dashboard"
   | "tools"
   | "notes"
-  | "settings";
+  | "settings"
+  | "extensions";
 
 export interface LeafPane {
   id: string;
@@ -41,9 +54,7 @@ export interface WorkspaceTab {
   focusedPaneId: string;
 }
 
-export type WorkbenchView = Exclude<PaneKind, "terminal">;
-export type AcpProvider = "claude_code" | "codex" | "github_copilot";
-export type ActionRisk = "passive" | "active" | "intrusive";
+type ActionRisk = "passive" | "active" | "intrusive";
 
 export interface PluginItem {
   id: string;
@@ -58,6 +69,22 @@ export interface PluginItem {
   ephemeralSupported: boolean;
 }
 
+export type TrafficScheme = "http" | "https" | "unknown";
+/** Lifecycle of a History row (`penta_core::TrafficState`). */
+export type TrafficState = "pending" | "complete" | "failed" | "dropped" | "interrupted";
+export type TrafficTool =
+  | "proxy"
+  | "repeater"
+  | "intruder"
+  | "scanner"
+  | "crawler"
+  | "sequencer"
+  | "discovery"
+  | "import"
+  | "agent"
+  | "authz"
+  | "unknown";
+
 export interface TrafficExchangeItem {
   id: number;
   method: string;
@@ -66,10 +93,26 @@ export interface TrafficExchangeItem {
   statusCode: number;
   requestRaw: string;
   responseRaw: string;
-  headersJson?: string;
+  scheme?: TrafficScheme;
+  tool?: TrafficTool;
+  /** "HTTP/1.1", "HTTP/2", ...; "" when unknown. */
+  httpVersion?: string;
+  state?: TrafficState;
+  /** Why the exchange ended without a normal response; "" otherwise. */
+  stateReason?: string;
+  requestHeaders?: HeaderLine[];
+  /** Request body text; "" when none or binary. */
+  requestBody?: string;
+  /** Exact stored request body bytes, base64; "" when none. */
+  requestBodyB64?: string;
+  responseHeaders?: HeaderLine[];
+  /** Exact stored response body bytes, base64; "" when none. */
+  responseBodyB64?: string;
 }
 
 export type TrafficEntry = TrafficExchangeItem;
+
+export type RepeaterRequest = RawRequest;
 
 export interface FindingItem {
   id: string;
@@ -125,32 +168,55 @@ export interface ApprovalRecord {
   reason: string;
 }
 
-export interface AgentToolTrace {
-  id: string;
-  timestamp: number;
-  kind: string;
-  summary: string;
-  detail?: string;
-}
-
-export interface PendingInterceptItem {
+export type PendingInterceptItem = {
   id: number;
-  phase: "request" | "response";
   method: string;
+  scheme: "http" | "https";
+  /** `host:port` */
   host: string;
   path: string;
-  status_code?: number;
-  headers: Record<string, string>;
-  body_utf8: string;
+  headers: HeaderLine[];
+  /** Exact held body bytes, base64 (unpacked when the proxy decoded a compressed response). */
+  body_b64: string;
+  /** The body as text; null when it is binary. */
+  body_text: string | null;
+  /** Protocol of the held message: the browser's for a request, the upstream's for a response. */
+  http_version?: string;
+  /** When the proxy held it, Unix milliseconds. */
+  held_at_ms: number;
+} & (
+  | { phase: "request" }
+  | {
+      phase: "response";
+      status_code: number;
+      /** The request this response answers, as sent upstream (`method`/`host`/`path` are its). */
+      request: HeldRequestItem | null;
+    }
+);
+
+interface HeldRequestItem {
+  headers: HeaderLine[];
+  body_b64: string;
+  body_text: string | null;
+  /** The operator held (and possibly edited) the request before it went upstream. */
+  was_held: boolean;
 }
 
-export interface ReplayResponseItem {
-  traffic_id: number;
-  status_code: number;
-  headers: Record<string, string>;
-  body_utf8: string;
-  duration_ms: number;
-}
+export type InterceptResolution =
+  /** `intercept_response`: hold the response to this request even when Responses is off. */
+  | { action: "forward"; intercept_response?: boolean }
+  /** The client gets a 502 page naming Penta Intercept; History records it as dropped. */
+  | { action: "drop"; reason: string }
+  | {
+      action: "modify";
+      method?: string;
+      path?: string;
+      status_code?: number;
+      headers: HeaderLine[];
+      /** Edited body bytes, base64; null forwards the held bytes unchanged. */
+      body_b64: string | null;
+      intercept_response?: boolean;
+    };
 
 export interface RoleDiffResponseItem {
   baseline_role: string;
@@ -178,14 +244,18 @@ export interface RewriteRuleItem {
     method?: string;
     status_code?: number;
   };
-  actions: Array<
-    | { kind: "set_header"; name: string; value: string }
-    | { kind: "remove_header"; name: string }
-    | { kind: "replace_body_regex"; pattern: string; replacement: string }
-    | { kind: "replace_path_regex"; pattern: string; replacement: string }
-    | { kind: "set_status"; code: number }
-  >;
+  actions: RewriteActionItem[];
 }
+
+/** Pattern actions read `pattern` as a regex unless `literal` is set. */
+export type RewriteActionItem =
+  | { kind: "set_header"; name: string; value: string }
+  | { kind: "remove_header"; name: string }
+  | { kind: "replace_body_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_path_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_header_regex"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "replace_first_line"; pattern: string; replacement: string; literal?: boolean }
+  | { kind: "set_status"; code: number };
 
 export interface WsFrameItem {
   id: number;
@@ -209,11 +279,6 @@ export interface LlmConfig {
   apiKey: string;
 }
 
-export interface PolicyDecisionResult {
-  decision: "allow" | "require_approval" | "deny";
-  reason?: string;
-}
-
 export interface PtyOutputEvent {
   session_id: string;
   data: string;
@@ -223,10 +288,30 @@ export interface PtyEnsurePayload {
   session_id: string;
   replay_utf8: string;
   existed: boolean;
+  /** The nonce the shell's completion script echoes; null when the session has none. */
+  completion_token: string | null;
+}
+
+/** How `pty_ensure` starts a new session's shell (ignored when the session already runs). */
+export interface PtySpawnOptions {
+  /** The Shell setting; empty runs the login shell. */
+  shell: string;
+  nativePrompt: boolean;
+  nativeCompletion: boolean;
+  promptBlankLine: boolean;
+  promptCollapse: boolean;
+  /** The folder the terminal starts in as typed (`~` is home); null uses the workspace folder. */
+  cwd: string | null;
+}
+
+export interface WorkspaceCatalog {
+  current: string;
+  recent: { path: string; name: string; opened_at_ms: number }[];
 }
 
 export interface WorkspaceInfoPayload {
   workspace_dir: string;
+  workspace_name: string;
   allow_hosts: string[];
   deny_hosts: string[];
   allow_loopback_lab: boolean;
@@ -311,17 +396,6 @@ export interface SideQuestionAnswer {
   coverage_count: number;
 }
 
-export interface LlmPoolProfileItem {
-  id: string;
-  name: string;
-  provider: "anthropic" | "open_ai_compatible" | "ollama";
-  base_url: string;
-  model: string;
-  api_key?: string | null;
-  enabled: boolean;
-  priority: number;
-}
-
 export interface BreakerStatusItem {
   profile_id: string;
   consecutive_failures: number;
@@ -371,6 +445,10 @@ export interface AlertChannelItem {
   endpoint_url: string;
   min_severity: "critical" | "high" | "medium" | "low";
   enabled: boolean;
+  /** Alert only findings whose vuln class contains one of these (case-insensitive); empty = all. */
+  vulnclass_include?: string[];
+  /** Never alert findings whose vuln class contains one of these; wins over include. */
+  vulnclass_exclude?: string[];
 }
 
 export interface HypothesisItem {
@@ -444,15 +522,6 @@ export interface FindingEvidenceItem {
   created_at_ms: number;
 }
 
-export interface FindingTriageItem {
-  finding_id: string;
-  fingerprint: string;
-  poe_level: string;
-  triage_status: string;
-  verification_note: string;
-  updated_at_ms: number;
-}
-
 export interface PassiveAlertItem {
   id: number;
   traffic_id?: number | null;
@@ -507,31 +576,52 @@ export interface DecoderStepSpec {
   op:
     | "url_encode"
     | "url_decode"
+    | "html_encode"
+    | "html_decode"
     | "base64_encode"
     | "base64_decode"
     | "base64_url_encode"
     | "base64_url_decode"
+    | "base32_encode"
+    | "base32_decode"
     | "hex_encode"
     | "hex_decode"
-    | "html_encode"
-    | "html_decode"
+    | "ascii_hex_encode"
+    | "ascii_hex_decode"
+    | "gzip_compress"
+    | "gzip_decompress"
+    | "deflate_compress"
+    | "deflate_decompress"
     | "unicode_escape"
     | "unicode_unescape"
-    | "gzip_base64_compress"
-    | "gzip_base64_decompress"
-    | "sha256_hex"
-    | "hmac_sha256_hex";
+    | "md5"
+    | "sha1"
+    | "sha256"
+    | "sha512"
+    | "hmac_sha256";
   secret?: string;
 }
 
+/** Raw bytes crossing the native boundary as Base64; `printable` is valid UTF-8 text. */
+export interface DecoderBytesItem {
+  b64: string;
+  len: number;
+  printable: boolean;
+}
+
 export interface DecoderPipelineItem {
-  final_output: string;
+  final_output: DecoderBytesItem;
   steps: Array<{
     step_index: number;
     label: string;
-    output: string;
+    output: DecoderBytesItem;
     error?: string | null;
   }>;
+}
+
+export interface SmartDecodeItem {
+  detected: DecoderStepSpec[];
+  pipeline: DecoderPipelineItem;
 }
 
 export interface JwtInspectionItem {
@@ -544,24 +634,7 @@ export interface JwtInspectionItem {
   findings: Array<{ severity: string; code: string; message: string }>;
 }
 
-export interface IntruderRowItem {
-  index: number;
-  payloads: string[];
-  url: string;
-  status_code?: number | null;
-  response_bytes: number;
-  duration_ms: number;
-  traffic_id?: number | null;
-  anomaly: boolean;
-  error?: string | null;
-}
-
-export interface IntruderRunItem {
-  total_sent: number;
-  baseline_status?: number | null;
-  baseline_bytes: number;
-  rows: IntruderRowItem[];
-}
+type DiffOpItem = "equal" | "removed" | "added";
 
 export interface DiffResultItem {
   added_lines: number;
@@ -570,11 +643,33 @@ export interface DiffResultItem {
   left_bytes: number;
   right_bytes: number;
   lines: Array<{
-    op: "equal" | "removed" | "added";
+    op: DiffOpItem;
     left_line?: number | null;
     right_line?: number | null;
     text: string;
   }>;
+}
+
+export interface WordDiffItem {
+  added_words: number;
+  removed_words: number;
+  equal_words: number;
+  left_bytes: number;
+  right_bytes: number;
+  truncated: boolean;
+  coarse: boolean;
+  spans: Array<{ op: DiffOpItem; text: string }>;
+}
+
+export interface ByteDiffItem {
+  left_len: number;
+  right_len: number;
+  equal_bytes: number;
+  added_bytes: number;
+  removed_bytes: number;
+  truncated: boolean;
+  coarse: boolean;
+  ranges: Array<{ op: DiffOpItem; left_offset: number; right_offset: number; len: number }>;
 }
 
 export interface WorkspaceAnalyticsItem {
@@ -622,15 +717,6 @@ export interface RsiLessonItem {
   updated_at_ms: number;
 }
 
-export interface TrafficAnnotationItem {
-  traffic_id: number;
-  color: string;
-  bookmarked: boolean;
-  tags: string[];
-  note: string;
-  updated_at_ms: number;
-}
-
 export interface EntropyReportItem {
   sample_count: number;
   unique_count: number;
@@ -642,26 +728,52 @@ export interface EntropyReportItem {
   effective_bits: number;
   monobit_ones_ratio: number;
   grade: string;
+  verdict: string;
   findings: string[];
+  alphabet: string;
+  bits_per_symbol: number;
+  bit_stream_len: number;
+  fips: Array<{
+    test: "monobit" | "poker" | "runs" | "long_run";
+    status: "pass" | "fail" | "insufficient_data";
+    statistic: number;
+    bounds: string;
+    detail: string;
+  }>;
+  char_positions: Array<{
+    position: number;
+    present: number;
+    distinct: number;
+    entropy_bits: number;
+    max_bits: number;
+    top_char: string;
+    top_ratio: number;
+  }>;
+  bit_positions: Array<{
+    bit: number;
+    char_position: number;
+    observations: number;
+    ones_ratio: number;
+    expected_ratio: number;
+    entropy_bits: number;
+    biased: boolean;
+  }>;
 }
 
-export interface OastStatusItem {
-  running: boolean;
-  listen_addr?: string | null;
-  sample_url?: string | null;
-  hits_total: number;
-}
+export type TokenLocationSpec =
+  | { kind: "cookie"; name: string }
+  | { kind: "header"; name: string }
+  | { kind: "body_regex"; pattern: string };
 
-export interface OastCallbackItem {
-  id: number;
-  token: string;
-  label: string;
-  method: string;
-  path: string;
-  headers_json: string;
-  body_preview: string;
-  remote_addr: string;
-  timestamp_ms: number;
+export interface SequencerCaptureEvent {
+  capture_id: number;
+  sent: number;
+  tokens: number;
+  errors: number;
+  token?: string | null;
+  error?: string | null;
+  done: boolean;
+  stopped: boolean;
 }
 
 export type SnippetLang = "curl" | "python_requests" | "js_fetch" | "go_net_http" | "httpie";
@@ -731,6 +843,8 @@ export interface CustomToolExecutionRequest {
   tool_name: string;
   arguments?: Record<string, unknown>;
   workspace_path?: string;
+  /** The operator approved a run the approval rules ask about. */
+  approved?: boolean;
 }
 
 export interface CustomToolExecutionResult {
@@ -747,18 +861,6 @@ export interface ArchiveSummaryItem {
   file_count: number;
   total_bytes: number;
   archive_blake3: string;
-}
-
-export interface ProxyPoolItem {
-  id: string;
-  label: string;
-  scheme: string;
-  address: string;
-  enabled: boolean;
-  active: boolean;
-  last_check_ok: boolean;
-  egress_ip: string;
-  updated_at_ms: number;
 }
 
 export interface AssessmentIdentityItem {
@@ -795,11 +897,7 @@ export interface RedactExportResult {
   redacted_count: number;
 }
 
-export type HoneytokenKind =
-  | "generic_canary"
-  | "bearer_token"
-  | "aws_style_key"
-  | "oast_callback_url";
+type HoneytokenKind = "generic_canary" | "bearer_token" | "aws_style_key" | "oast_callback_url";
 
 export interface HoneytokenRecord {
   id: string;
@@ -827,7 +925,7 @@ export interface DomainSuiteMeta {
   default_passive_only: boolean;
 }
 
-export interface DataPackEntry {
+interface DataPackEntry {
   id: string;
   name: string;
   summary: string;
@@ -835,7 +933,7 @@ export interface DataPackEntry {
   air_gap_safe: boolean;
 }
 
-export interface RegistryPluginEntry {
+interface RegistryPluginEntry {
   id: string;
   name: string;
   version: string;
@@ -856,7 +954,7 @@ export interface PluginRegistryView {
   plugins: RegistryPluginEntry[];
 }
 
-export interface WorkflowNodeView {
+interface WorkflowNodeView {
   id: string;
   kind: string;
   title: string;
@@ -877,7 +975,7 @@ export interface WorkflowSpecView {
   nodes: WorkflowNodeView[];
 }
 
-export interface BenchmarkCheckView {
+interface BenchmarkCheckView {
   id: string;
   name: string;
   passed: boolean;
@@ -894,7 +992,7 @@ export interface BenchmarkReportView {
   checks: BenchmarkCheckView[];
 }
 
-export interface CbomAssetView {
+interface CbomAssetView {
   algorithm: string;
   posture: string;
   fips_target: string;

@@ -1,0 +1,673 @@
+generic #shell @0,0,1512,949 hov
+ generic #shell-topbar @0,0,1512,40
+  generic #shell-left @12,0,1003.8,40
+   generic @12,20,60,0
+   generic @80,6,104.05,28
+    button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
+     image @88,12,16,16 deco
+     text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @192.05,12,1,16
+   generic #shell-tab-scroll @201.05,0,99.71,40 sc=0,0,0,0 end
+    tablist #shell-tabs @201.05,6,99.71,28 lb="Workspace tabs"
+     tab #shell-tab-1 @201.05,6,99.71,28 lb="HTTP History" tab
+      text @213.05,12,75.71,16 t="HTTP History" tip="HTTP History"
+   generic @308.76,6,28,28
+    button #shell-add @308.76,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
+     image @314.76,12,16,16 deco
+   generic @344.76,0,671.04,40
+  toolbar #shell-tools @1023.8,0,476.2,40
+   generic @1023.8,6,28,28
+    button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
+     image @1029.8,12,16,16 deco
+   generic @1055.8,6,28,28
+    button #shell-split-down @1055.8,6,28,28 lb="Split down" tab tip="Split down"
+     image @1061.8,12,16,16 deco
+   button #shell-search @1087.8,6,28,28 lb="Open command palette" tab tip="Command palette (⌘K)"
+    image @1093.8,12,16,16 deco
+   generic @1119.8,12,1,16
+   button #shell-proxy @1124.8,6,82.77,28 lb="Proxy off. Start it" tab tip="Start the proxy"
+    image @1130.8,12,16,16 deco
+    text @1150.8,12,50.77,16 t="Proxy off"
+   button #shell-browser @1211.57,6,111.26,28 lb="Open browser" tab tip="Open a browser that goes through the proxy and trusts its certificate"
+    image @1217.57,12,16,16 deco
+    text @1237.57,12,79.26,16 t="Open browser"
+   generic @1326.83,6,109.17,28
+    button #shell-ca @1326.83,6,109.17,28 lb="CA certificate" tab tip="The proxy's CA certificate, for browsers Penta did not open"
+     image @1332.83,12,16,16 deco
+     text @1352.83,12,77.17,16 t="CA certificate"
+   generic @1440,6,28,28
+    button #shell-bell @1440,6,28,28 lb="Notifications" tab tip="Notifications"
+     image @1446,12,16,16 deco
+     generic #shell-bell-dot @1458,10,6,6
+   button #shell-theme @1472,6,28,28 lb="Switch to dark theme" tab tip="Switch to dark theme"
+    image @1478,12,16,16 deco
+ generic #shell-stage @0,40,1512,909 hov
+  generic @8,40,1496,901 hov
+   tabpanel #shell-tab-panel @8,40,1496,901 lb="HTTP History" hov
+    group #shell-island-history @8,40,1496,901 lb="HTTP History" hov
+     generic #shell-island-history-bar @9,41,1494,40
+      image @25,53,16,16 deco
+      text @49,52,1444,18 t="HTTP History" tip="HTTP History"
+     generic @9,81,1494,1
+     generic #shell-island-history-body @9,82,1494,858 hov
+      generic #history-pane @9,82,1494,858 hov
+       generic #history-toolbar @9,82,1494,144
+        toolbar #history-search-row @9,82,1494,48
+         generic @25,90,254,32
+          generic #history-search @25,90,254,32
+           generic #history-search:leading @29,94,24,24
+            image @34,99,14,14 deco
+           generic #history-search:body @55,91,214,30
+            textbox #history-search:input @55,91,214,30 lb="Search traffic text" v="" ph="Search URL, headers and bodies" tab sc=0,0,0,0 end
+         text #history-search-hint @287,99,148.03,14 t="⌘F / Ctrl+F focus · Esc clear"
+         generic @443.03,106,490.33,0
+         button #history-chip-2xx @941.36,90,45.25,32 lb="2xx" ck=false tab
+          text @953.36,98,21.25,16 t="2xx"
+         button #history-chip-3xx @994.61,90,45.56,32 lb="3xx" ck=false tab
+          text @1006.61,98,21.56,16 t="3xx"
+         button #history-chip-4xx @1048.17,90,45.71,32 lb="4xx" ck=false tab
+          text @1060.17,98,21.71,16 t="4xx"
+         button #history-chip-5xx @1101.88,90,45.44,32 lb="5xx" ck=false tab
+          text @1113.88,98,21.44,16 t="5xx"
+         button #history-chip-write @1155.32,90,87.23,32 lb="POST/PUT" ck=false tab
+          text @1167.32,98,63.23,16 t="POST/PUT"
+         button #history-chip-static @1250.55,90,88.94,32 lb="Hide static" ck=false tab
+          text @1262.55,98,64.94,16 t="Hide static"
+         button #history-chip-filter @1347.48,90,54.49,32 lb="Filter" ck=false tab
+          text @1359.48,98,30.49,16 t="Filter"
+         button #history-chip-columns @1409.97,90,77.03,32 lb="Columns" ck=false tab
+          text @1421.97,98,53.03,16 t="Columns"
+        toolbar #history-httpql-row @9,130,1494,48
+         button #history-httpql-help @25,138,75.34,32 lb="HTTPQL" ck=false tab
+          text @37,146,51.34,16 t="HTTPQL"
+         generic @108.34,138,998,32
+          generic #history-httpql @108.34,138,998,32
+           textbox #history-httpql:input @118.34,139,978,30 lb="HTTPQL filter" v="" ph="HTTPQL: method == \"POST\" and status >= 500 and resp.body matches /exception/i" tab sc=0,0,0,0 end
+         generic @1114.34,154,2.6,0
+         generic @1124.94,138,129.76,32
+          combobox #history-httpql-saved @1124.94,138,129.76,32 lb="Saved filters…" tab
+           generic #history-httpql-saved:body @1138.94,139,79.76,30
+            text @1138.94,146.5,79.76,15 t="Saved filters…"
+           generic #history-httpql-saved:chevron @1222.7,140,28,28
+            image @1229.7,147,14,14 deco
+          generic @1124.94,170,129.76,0
+           text @1138.94,170,79.76,16 t="Saved filters…"
+         generic #history-httpql-name @1262.7,138,92,32
+          textbox #history-httpql-name:input @1272.7,139,72,30 lb="Saved filter name" v="" ph="Filter name" tab sc=0,0,0,0 end
+         button #history-httpql-save @1362.7,138,53.12,32 lb="Save" dis
+          text @1374.7,146,29.12,16 t="Save" dis
+         button #history-httpql-delete @1423.82,138,63.18,32 lb="Delete" dis
+          text @1435.82,146,39.18,16 t="Delete" dis
+        toolbar #history-action-row @9,178,1494,48
+         generic @25,186,109.31,32
+          combobox #history-code-lang @25,186,109.31,32 lb="Python" tab
+           generic #history-code-lang:body @39,187,59.31,30
+            text @39,194.5,59.31,15 t="Python"
+           generic #history-code-lang:chevron @102.31,188,28,28
+            image @109.31,195,14,14 deco
+          generic @25,218,109.31,0
+           text @39,218,59.31,16 t="Code"
+           text @39,234,59.31,16 t="cURL"
+           text @39,250,59.31,16 t="Python"
+           text @39,266,59.31,16 t="JavaScript"
+           text @39,282,59.31,16 t="Go"
+           text @39,298,59.31,16 t="HTTPie"
+         button #history-copy-code @142.31,186,111.09,32 lb="Copy Code" tab
+          image @154.31,195,14,14 deco
+          text @174.31,194,67.09,16 t="Copy Code"
+         button #history-to-repeater @261.41,186,98.66,32 lb="Repeater" tab
+          image @273.41,195,14,14 deco
+          text @293.41,194,54.66,16 t="Repeater"
+         button #history-har @368.07,186,70.67,32 lb="HAR" tab
+          image @380.07,195,14,14 deco
+          text @400.07,194,26.67,16 t="HAR"
+         generic #history-purge-host @446.74,186,234,32 tip="Host to purge (e.g. 127.0.0.1:3000)"
+          textbox #history-purge-host:input @456.74,187,214,30 lb="Host to purge (e.g. 127.0.0.1:3000)" v="" ph="shop.example:443" tab sc=0,0,0,0 end
+         button #history-purge-one @688.74,186,111.64,32 lb="Purge Host" dis
+          image @700.74,195,14,14 deco dis
+          text @720.74,194,67.64,16 t="Purge Host" dis
+         button #history-purge-all @808.38,186,98.26,32 lb="Purge All" tab
+          image @820.38,195,14,14 deco
+          text @840.38,194,54.26,16 t="Purge All"
+         generic @914.64,202,512.43,0
+         text #history-count @1435.07,194,51.93,16 t="48 / 48"
+       generic @9,226,1494,1
+       generic @9,227,1494,713 hov
+        grid #history-grid @9,227,1494,313.28 lb="HTTP traffic exchanges" foc hov tab sc=0,0,0,1254.72 ls=49,0,16
+         row #history-grid:head @9,227,1494,32 i=0
+          columnheader #history-grid:h:id @9,227,72,32 lb="#"
+           text @25,235,32,16 t="#"
+           image @61,237,12,12 deco
+          columnheader #history-grid:h:tool @81,227,90,32 lb="Tool"
+           text @89,235,74,16 t="Tool"
+          columnheader #history-grid:h:host @171,227,168,32 lb="Host"
+           text @179,235,152,16 t="Host"
+          columnheader #history-grid:h:method @339,227,80,32 lb="Method"
+           text @347,235,64,16 t="Method"
+          columnheader #history-grid:h:url @419,227,348,32 lb="URL"
+           text @427,235,332,16 t="URL"
+          columnheader #history-grid:h:status @767,227,90,32 lb="Status"
+           text @775,235,74,16 t="Status"
+          columnheader #history-grid:h:length @857,227,80,32 lb="Length"
+           text @865,235,64,16 t="Length"
+          columnheader #history-grid:h:mime @937,227,80,32 lb="MIME"
+           text @945,235,64,16 t="MIME"
+          columnheader #history-grid:h:title @1017,227,140,32 lb="Title"
+           text @1025,235,124,16 t="Title"
+          columnheader #history-grid:h:version @1157,227,96,32 lb="Version"
+           text @1165,235,80,16 t="Version"
+          columnheader #history-grid:h:duration @1253,227,90,32 lb="Duration"
+           text @1261,235,74,16 t="Duration"
+          columnheader #history-grid:h:note @1343,227,160,32 lb="Note"
+           text @1351,235,144,16 t="Note"
+          generic @9,258,1494,1
+         row #history-grid:r48 @9,259,1494,32 i=1
+          cell @9,259,72,32
+           text #history-r48-id @25,267,48,16 t="#48" tip="#48"
+          cell @81,259,90,32
+           text #history-r48-tool @89,267,74,16 t="Proxy" tip="Proxy"
+          cell @171,259,168,32
+           text #history-r48-host @179,267,152,16 t="api.example:8080" tip="api.example:8080"
+          cell @339,259,80,32
+           text #history-r48-method @347,267,64,16 t="PATCH" tip="PATCH"
+          cell @419,259,348,32
+           text #history-r48-url @427,267,332,16 t="http://api.example:8080/rest/basket/41" tip="http://api.example:8080/rest/basket/41"
+          cell @767,259,90,32
+           text #history-r48-status @775,267,74,16 t="304" tip="304"
+          cell @857,259,80,32
+           text #history-r48-length @865,267,64,16 t="88" tip="88"
+          cell @937,259,80,32
+           text #history-r48-mime @945,267,64,16 t="json" tip="json"
+          cell @1017,259,140,32
+           text #history-r48-title @1025,267,124,16 t="" tip=""
+          cell @1157,259,96,32
+           text #history-r48-version @1165,267,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,259,90,32
+           text #history-r48-duration @1261,267,74,16 t="1.20 s" tip="1.20 s"
+          cell @1343,259,160,32
+           text #history-r48-note @1351,267,144,16 t="" tip=""
+          generic @9,290,1494,1
+         row #history-grid:r47 @9,291,1494,32 i=2
+          generic @9,291,1494,32
+          cell @9,291,72,32
+           text #history-r47-id @25,299,48,16 t="#47" tip="#47"
+          cell @81,291,90,32
+           text #history-r47-tool @89,299,74,16 t="Intruder" tip="Intruder"
+          cell @171,291,168,32
+           text #history-r47-host @179,299,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @339,291,80,32
+           text #history-r47-method @347,299,64,16 t="DELETE" tip="DELETE"
+          cell @419,291,348,32
+           text #history-r47-url @427,299,332,16 t="https://shop.example:443/api/items/40?page=2" tip="https://shop.example:443/api/items/40?page=2"
+          cell @767,291,90,32
+           text #history-r47-status @775,299,74,16 t="interrupted" tip="interrupted"
+          cell @857,291,80,32
+           text #history-r47-length @865,299,64,16 t="" tip=""
+          cell @937,291,80,32
+           text #history-r47-mime @945,299,64,16 t="" tip=""
+          cell @1017,291,140,32
+           text #history-r47-title @1025,299,124,16 t="" tip=""
+          cell @1157,291,96,32
+           text #history-r47-version @1165,299,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,291,90,32
+           text #history-r47-duration @1261,299,74,16 t="" tip=""
+          cell @1343,291,160,32
+           text #history-r47-note @1351,299,144,16 t="" tip=""
+          generic @9,322,1494,1
+         row #history-grid:r46 @9,323,1494,32 i=3
+          cell @9,323,72,32
+           text #history-r46-id @25,331,48,16 t="#46" tip="#46"
+          cell @81,323,90,32
+           text #history-r46-tool @89,331,74,16 t="Proxy" tip="Proxy"
+          cell @171,323,168,32
+           text #history-r46-host @179,331,152,16 t="127.0.0.1:3000" tip="127.0.0.1:3000"
+          cell @339,323,80,32
+           text #history-r46-method @347,331,64,16 t="PUT" tip="PUT"
+          cell @419,323,348,32
+           text #history-r46-url @427,331,332,16 t="http://127.0.0.1:3000/" tip="http://127.0.0.1:3000/"
+          cell @767,323,90,32
+           text #history-r46-status @775,331,74,16 t="301" tip="301"
+          cell @857,323,80,32
+           text #history-r46-length @865,331,64,16 t="63" tip="63"
+          cell @937,323,80,32
+           text #history-r46-mime @945,331,64,16 t="html" tip="html"
+          cell @1017,323,140,32
+           text #history-r46-title @1025,331,124,16 t="Page 39" tip="Page 39"
+          cell @1157,323,96,32
+           text #history-r46-version @1165,331,80,16 t="HTTP/2" tip="HTTP/2"
+          cell @1253,323,90,32
+           text #history-r46-duration @1261,331,74,16 t="5 ms" tip="5 ms"
+          cell @1343,323,160,32
+           text #history-r46-note @1351,331,144,16 t="" tip=""
+          generic @9,354,1494,1
+         row #history-grid:r45 @9,355,1494,32 i=4
+          cell @9,355,72,32
+           text #history-r45-id @25,363,48,16 t="#45" tip="#45"
+          cell @81,355,90,32
+           text #history-r45-tool @89,363,74,16 t="Repeater" tip="Repeater"
+          cell @171,355,168,32
+           text #history-r45-host @179,363,152,16 t="cdn.example:443" tip="cdn.example:443"
+          cell @339,355,80,32
+           text #history-r45-method @347,363,64,16 t="GET" tip="GET"
+          cell @419,355,348,32
+           text #history-r45-url @427,363,332,16 t="https://cdn.example:443/socket.io/?EIO=4&transport=polling" tip="https://cdn.example:443/socket.io/?EIO=4&transport=polling"
+          cell @767,355,90,32
+           text #history-r45-status @775,363,74,16 t="204" tip="204"
+          cell @857,355,80,32
+           text #history-r45-length @865,363,64,16 t="4" tip="4"
+          cell @937,355,80,32
+           text #history-r45-mime @945,363,64,16 t="other" tip="other"
+          cell @1017,355,140,32
+           text #history-r45-title @1025,363,124,16 t="" tip=""
+          cell @1157,355,96,32
+           text #history-r45-version @1165,363,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,355,90,32
+           text #history-r45-duration @1261,363,74,16 t="25.02 s" tip="25.02 s"
+          cell @1343,355,160,32
+           text #history-r45-note @1351,363,144,16 t="" tip=""
+          generic @9,386,1494,1
+         row #history-grid:r44 @9,387,1494,32 i=5
+          cell @9,387,72,32
+           text #history-r44-id @25,395,48,16 t="#44" tip="#44"
+          cell @81,387,90,32
+           text #history-r44-tool @89,395,74,16 t="Proxy" tip="Proxy"
+          cell @171,387,168,32
+           text #history-r44-host @179,395,152,16 t="api.example:8080" tip="api.example:8080"
+          cell @339,387,80,32
+           text #history-r44-method @347,395,64,16 t="POST" tip="POST"
+          cell @419,387,348,32
+           text #history-r44-url @427,395,332,16 t="http://api.example:8080/assets/img/logo37.png" tip="http://api.example:8080/assets/img/logo37.png"
+          cell @767,387,90,32
+           text #history-r44-status @775,395,74,16 t="201" tip="201"
+          cell @857,387,80,32
+           text #history-r44-length @865,395,64,16 t="1.1K" tip="1.1K"
+          cell @937,387,80,32
+           text #history-r44-mime @945,395,64,16 t="image" tip="image"
+          cell @1017,387,140,32
+           text #history-r44-title @1025,395,124,16 t="" tip=""
+          cell @1157,387,96,32
+           text #history-r44-version @1165,395,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,387,90,32
+           text #history-r44-duration @1261,395,74,16 t="11 ms" tip="11 ms"
+          cell @1343,387,160,32
+           text #history-r44-note @1351,395,144,16 t="" tip=""
+          generic @9,418,1494,1
+         row #history-grid:r43 @9,419,1494,32 i=6 hov
+          generic @9,419,1494,32
+          cell @9,419,72,32
+           text #history-r43-id @25,427,48,16 t="#43" tip="#43"
+          cell @81,419,90,32
+           text #history-r43-tool @89,427,74,16 t="Proxy" tip="Proxy"
+          cell @171,419,168,32
+           text #history-r43-host @179,427,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @339,419,80,32
+           text #history-r43-method @347,427,64,16 t="GET" tip="GET"
+          cell @419,419,348,32 hov
+           text #history-r43-url @427,427,332,16 t="https://shop.example:443/rest/basket/36" hov tip="https://shop.example:443/rest/basket/36"
+          cell @767,419,90,32
+           text #history-r43-status @775,427,74,16 t="200" tip="200"
+          cell @857,419,80,32
+           text #history-r43-length @865,427,64,16 t="88" tip="88"
+          cell @937,419,80,32
+           text #history-r43-mime @945,427,64,16 t="json" tip="json"
+          cell @1017,419,140,32
+           text #history-r43-title @1025,427,124,16 t="" tip=""
+          cell @1157,419,96,32
+           text #history-r43-version @1165,427,80,16 t="HTTP/2" tip="HTTP/2"
+          cell @1253,419,90,32
+           text #history-r43-duration @1261,427,74,16 t="1 ms" tip="1 ms"
+          cell @1343,419,160,32
+           text #history-r43-note @1351,427,144,16 t="csrf token" tip="csrf token"
+          generic @9,450,1494,1
+         row #history-grid:r42 @9,451,1494,32 i=7
+          cell @9,451,72,32
+           text #history-r42-id @25,459,48,16 t="#42" tip="#42"
+          cell @81,451,90,32
+           text #history-r42-tool @89,459,74,16 t="Proxy" tip="Proxy"
+          cell @171,451,168,32
+           text #history-r42-host @179,459,152,16 t="127.0.0.1:3000" tip="127.0.0.1:3000"
+          cell @339,451,80,32
+           text #history-r42-method @347,459,64,16 t="PATCH" tip="PATCH"
+          cell @419,451,348,32
+           text #history-r42-url @427,459,332,16 t="http://127.0.0.1:3000/api/items/35?page=2" tip="http://127.0.0.1:3000/api/items/35?page=2"
+          cell @767,451,90,32
+           text #history-r42-status @775,459,74,16 t="502" tip="502"
+          cell @857,451,80,32
+           text #history-r42-length @865,459,64,16 t="88" tip="88"
+          cell @937,451,80,32
+           text #history-r42-mime @945,459,64,16 t="json" tip="json"
+          cell @1017,451,140,32
+           text #history-r42-title @1025,459,124,16 t="" tip=""
+          cell @1157,451,96,32
+           text #history-r42-version @1165,459,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,451,90,32
+           text #history-r42-duration @1261,459,74,16 t="2 ms" tip="2 ms"
+          cell @1343,451,160,32
+           text #history-r42-note @1351,459,144,16 t="" tip=""
+          generic @9,482,1494,1
+         row #history-grid:r41 @9,483,1494,32 i=8
+          cell @9,483,72,32
+           text #history-r41-id @25,491,48,16 t="#41" tip="#41"
+          cell @81,483,90,32
+           text #history-r41-tool @89,491,74,16 t="Proxy" tip="Proxy"
+          cell @171,483,168,32
+           text #history-r41-host @179,491,152,16 t="cdn.example:443" tip="cdn.example:443"
+          cell @339,483,80,32
+           text #history-r41-method @347,491,64,16 t="DELETE" tip="DELETE"
+          cell @419,483,348,32
+           text #history-r41-url @427,491,332,16 t="https://cdn.example:443/" tip="https://cdn.example:443/"
+          cell @767,483,90,32
+           text #history-r41-status @775,491,74,16 t="500" tip="500"
+          cell @857,483,80,32
+           text #history-r41-length @865,491,64,16 t="63" tip="63"
+          cell @937,483,80,32
+           text #history-r41-mime @945,491,64,16 t="html" tip="html"
+          cell @1017,483,140,32
+           text #history-r41-title @1025,491,124,16 t="Page 34" tip="Page 34"
+          cell @1157,483,96,32
+           text #history-r41-version @1165,491,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,483,90,32
+           text #history-r41-duration @1261,491,74,16 t="1.20 s" tip="1.20 s"
+          cell @1343,483,160,32
+           text #history-r41-note @1351,491,144,16 t="" tip=""
+          generic @9,514,1494,1
+         row #history-grid:r40 @9,515,1494,32 i=9
+          cell @9,515,72,32
+           text #history-r40-id @25,523,48,16 t="#40" tip="#40"
+          cell @81,515,90,32
+           text #history-r40-tool @89,523,74,16 t="Intruder" tip="Intruder"
+          cell @171,515,168,32
+           text #history-r40-host @179,523,152,16 t="api.example:8080" tip="api.example:8080"
+          cell @339,515,80,32
+           text #history-r40-method @347,523,64,16 t="PUT" tip="PUT"
+          cell @419,515,348,32
+           text #history-r40-url @427,523,332,16 t="http://api.example:8080/socket.io/?EIO=4&transport=polling" tip="http://api.example:8080/socket.io/?EIO=4&transport=polling"
+          cell @767,515,90,32
+           text #history-r40-status @775,523,74,16 t="failed" tip="failed"
+          cell @857,515,80,32
+           text #history-r40-length @865,523,64,16 t="" tip=""
+          cell @937,515,80,32
+           text #history-r40-mime @945,523,64,16 t="" tip=""
+          cell @1017,515,140,32
+           text #history-r40-title @1025,523,124,16 t="" tip=""
+          cell @1157,515,96,32
+           text #history-r40-version @1165,523,80,16 t="HTTP/2" tip="HTTP/2"
+          cell @1253,515,90,32
+           text #history-r40-duration @1261,523,74,16 t="" tip=""
+          cell @1343,515,160,32
+           text #history-r40-note @1351,523,144,16 t="" tip=""
+          generic @9,546,1494,1
+         row #history-grid:r39 @9,547,1494,32 i=10
+          cell @9,547,72,32
+           text #history-r39-id @25,555,48,16 t="#39" tip="#39"
+          cell @81,547,90,32
+           text #history-r39-tool @89,555,74,16 t="Proxy" tip="Proxy"
+          cell @171,547,168,32
+           text #history-r39-host @179,555,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @339,547,80,32
+           text #history-r39-method @347,555,64,16 t="GET" tip="GET"
+          cell @419,547,348,32
+           text #history-r39-url @427,555,332,16 t="https://shop.example:443/assets/img/logo32.png" tip="https://shop.example:443/assets/img/logo32.png"
+          cell @767,547,90,32
+           text #history-r39-status @775,555,74,16 t="403" tip="403"
+          cell @857,547,80,32
+           text #history-r39-length @865,555,64,16 t="1.1K" tip="1.1K"
+          cell @937,547,80,32
+           text #history-r39-mime @945,555,64,16 t="image" tip="image"
+          cell @1017,547,140,32
+           text #history-r39-title @1025,555,124,16 t="" tip=""
+          cell @1157,547,96,32
+           text #history-r39-version @1165,555,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,547,90,32
+           text #history-r39-duration @1261,555,74,16 t="5 ms" tip="5 ms"
+          cell @1343,547,160,32
+           text #history-r39-note @1351,555,144,16 t="#authz #idor check auth" tip="#authz #idor check auth"
+          generic @9,578,1494,1
+         row #history-grid:r38 @9,579,1494,32 i=11
+          generic @9,579,1494,32
+          cell @9,579,72,32
+           text #history-r38-id @25,587,48,16 t="#38" tip="#38"
+          cell @81,579,90,32
+           text #history-r38-tool @89,587,74,16 t="Repeater" tip="Repeater"
+          cell @171,579,168,32
+           text #history-r38-host @179,587,152,16 t="127.0.0.1:3000" tip="127.0.0.1:3000"
+          cell @339,579,80,32
+           text #history-r38-method @347,587,64,16 t="POST" tip="POST"
+          cell @419,579,348,32
+           text #history-r38-url @427,587,332,16 t="http://127.0.0.1:3000/rest/basket/31" tip="http://127.0.0.1:3000/rest/basket/31"
+          cell @767,579,90,32
+           text #history-r38-status @775,587,74,16 t="401" tip="401"
+          cell @857,579,80,32
+           text #history-r38-length @865,587,64,16 t="88" tip="88"
+          cell @937,579,80,32
+           text #history-r38-mime @945,587,64,16 t="json" tip="json"
+          cell @1017,579,140,32
+           text #history-r38-title @1025,587,124,16 t="" tip=""
+          cell @1157,579,96,32
+           text #history-r38-version @1165,587,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,579,90,32
+           text #history-r38-duration @1261,587,74,16 t="25.02 s" tip="25.02 s"
+          cell @1343,579,160,32
+           text #history-r38-note @1351,587,144,16 t="" tip=""
+          generic @9,610,1494,1
+         row #history-grid:r37 @9,611,1494,32 i=12
+          cell @9,611,72,32
+           text #history-r37-id @25,619,48,16 t="#37" tip="#37"
+          cell @81,611,90,32
+           text #history-r37-tool @89,619,74,16 t="Proxy" tip="Proxy"
+          cell @171,611,168,32
+           text #history-r37-host @179,619,152,16 t="cdn.example:443" tip="cdn.example:443"
+          cell @339,611,80,32
+           text #history-r37-method @347,619,64,16 t="GET" tip="GET"
+          cell @419,611,348,32
+           text #history-r37-url @427,619,332,16 t="https://cdn.example:443/api/items/30?page=2" tip="https://cdn.example:443/api/items/30?page=2"
+          cell @767,611,90,32
+           text #history-r37-status @775,619,74,16 t="400" tip="400"
+          cell @857,611,80,32
+           text #history-r37-length @865,619,64,16 t="88" tip="88"
+          cell @937,611,80,32
+           text #history-r37-mime @945,619,64,16 t="json" tip="json"
+          cell @1017,611,140,32
+           text #history-r37-title @1025,619,124,16 t="" tip=""
+          cell @1157,611,96,32
+           text #history-r37-version @1165,619,80,16 t="HTTP/2" tip="HTTP/2"
+          cell @1253,611,90,32
+           text #history-r37-duration @1261,619,74,16 t="11 ms" tip="11 ms"
+          cell @1343,611,160,32
+           text #history-r37-note @1351,619,144,16 t="" tip=""
+          generic @9,642,1494,1
+         row #history-grid:r36 @9,643,1494,32 i=13
+          cell @9,643,72,32
+           text #history-r36-id @25,651,48,16 t="#36" tip="#36"
+          cell @81,643,90,32
+           text #history-r36-tool @89,651,74,16 t="Proxy" tip="Proxy"
+          cell @171,643,168,32
+           text #history-r36-host @179,651,152,16 t="api.example:8080" tip="api.example:8080"
+          cell @339,643,80,32
+           text #history-r36-method @347,651,64,16 t="PATCH" tip="PATCH"
+          cell @419,643,348,32
+           text #history-r36-url @427,651,332,16 t="http://api.example:8080/" tip="http://api.example:8080/"
+          cell @767,643,90,32
+           text #history-r36-status @775,651,74,16 t="304" tip="304"
+          cell @857,643,80,32
+           text #history-r36-length @865,651,64,16 t="63" tip="63"
+          cell @937,643,80,32
+           text #history-r36-mime @945,651,64,16 t="html" tip="html"
+          cell @1017,643,140,32
+           text #history-r36-title @1025,651,124,16 t="Page 29" tip="Page 29"
+          cell @1157,643,96,32
+           text #history-r36-version @1165,651,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,643,90,32
+           text #history-r36-duration @1261,651,74,16 t="1 ms" tip="1 ms"
+          cell @1343,643,160,32
+           text #history-r36-note @1351,651,144,16 t="" tip=""
+          generic @9,674,1494,1
+         row #history-grid:r35 @9,675,1494,32 i=14
+          cell @9,675,72,32
+           text #history-r35-id @25,683,48,16 t="#35" tip="#35"
+          cell @81,675,90,32
+           text #history-r35-tool @89,683,74,16 t="Proxy" tip="Proxy"
+          cell @171,675,168,32
+           text #history-r35-host @179,683,152,16 t="shop.example:443" tip="shop.example:443"
+          cell @339,675,80,32
+           text #history-r35-method @347,683,64,16 t="DELETE" tip="DELETE"
+          cell @419,675,348,32
+           text #history-r35-url @427,683,332,16 t="https://shop.example:443/socket.io/?EIO=4&transport=polling" tip="https://shop.example:443/socket.io/?EIO=4&transport=polling"
+          cell @767,675,90,32
+           text #history-r35-status @775,683,74,16 t="302" tip="302"
+          cell @857,675,80,32
+           text #history-r35-length @865,683,64,16 t="4" tip="4"
+          cell @937,675,80,32
+           text #history-r35-mime @945,683,64,16 t="other" tip="other"
+          cell @1017,675,140,32
+           text #history-r35-title @1025,683,124,16 t="" tip=""
+          cell @1157,675,96,32
+           text #history-r35-version @1165,683,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,675,90,32
+           text #history-r35-duration @1261,683,74,16 t="2 ms" tip="2 ms"
+          cell @1343,675,160,32
+           text #history-r35-note @1351,683,144,16 t="" tip=""
+          generic @9,706,1494,1
+         row #history-grid:r34 @9,707,1494,32 i=15
+          cell @9,707,72,32
+           text #history-r34-id @25,715,48,16 t="#34" tip="#34"
+          cell @81,707,90,32
+           text #history-r34-tool @89,715,74,16 t="Proxy" tip="Proxy"
+          cell @171,707,168,32
+           text #history-r34-host @179,715,152,16 t="127.0.0.1:3000" tip="127.0.0.1:3000"
+          cell @339,707,80,32
+           text #history-r34-method @347,715,64,16 t="PUT" tip="PUT"
+          cell @419,707,348,32
+           text #history-r34-url @427,715,332,16 t="http://127.0.0.1:3000/assets/img/logo27.png" tip="http://127.0.0.1:3000/assets/img/logo27.png"
+          cell @767,707,90,32
+           text #history-r34-status @775,715,74,16 t="301" tip="301"
+          cell @857,707,80,32
+           text #history-r34-length @865,715,64,16 t="1.1K" tip="1.1K"
+          cell @937,707,80,32
+           text #history-r34-mime @945,715,64,16 t="image" tip="image"
+          cell @1017,707,140,32
+           text #history-r34-title @1025,715,124,16 t="" tip=""
+          cell @1157,707,96,32
+           text #history-r34-version @1165,715,80,16 t="HTTP/2" tip="HTTP/2"
+          cell @1253,707,90,32
+           text #history-r34-duration @1261,715,74,16 t="1.20 s" tip="1.20 s"
+          cell @1343,707,160,32
+           text #history-r34-note @1351,715,144,16 t="" tip=""
+          generic @9,738,1494,1
+         row #history-grid:r33 @9,739,1494,32 i=16
+          cell @9,739,72,32
+           text #history-r33-id @25,747,48,16 t="#33" tip="#33"
+          cell @81,739,90,32
+           text #history-r33-tool @89,747,74,16 t="Intruder" tip="Intruder"
+          cell @171,739,168,32
+           text #history-r33-host @179,747,152,16 t="cdn.example:443" tip="cdn.example:443"
+          cell @339,739,80,32
+           text #history-r33-method @347,747,64,16 t="GET" tip="GET"
+          cell @419,739,348,32
+           text #history-r33-url @427,747,332,16 t="https://cdn.example:443/rest/basket/26" tip="https://cdn.example:443/rest/basket/26"
+          cell @767,739,90,32
+           text #history-r33-status @775,747,74,16 t="204" tip="204"
+          cell @857,739,80,32
+           text #history-r33-length @865,747,64,16 t="88" tip="88"
+          cell @937,739,80,32
+           text #history-r33-mime @945,747,64,16 t="json" tip="json"
+          cell @1017,739,140,32
+           text #history-r33-title @1025,747,124,16 t="" tip=""
+          cell @1157,739,96,32
+           text #history-r33-version @1165,747,80,16 t="HTTP/1.1" tip="HTTP/1.1"
+          cell @1253,739,90,32
+           text #history-r33-duration @1261,747,74,16 t="340 ms" tip="340 ms"
+          cell @1343,739,160,32
+           text #history-r33-note @1351,747,144,16 t="" tip=""
+          generic @9,770,1494,1
+        generic @9,540.28,1494,1
+        generic #history-exchange @9,541.28,1494,398.72
+         generic #history-request @9,541.28,746.5,398.72
+          generic #history-request-head @9,541.28,746.5,40
+           text @25,552.28,51.85,18 t="Request"
+           text #history-request-id @84.85,553.28,22.25,16 t="#43"
+           button #history-request-menu @115.11,545.28,32,32 lb="HTTP request actions" tab
+            image @124.11,554.28,14,14 deco
+           generic @155.11,561.28,324.26,0
+           radiogroup #history-request-mode @487.37,545.28,252.13,32 lb="Request view"
+            radio #history-request-mode:0 @491.37,549.28,62.49,24 lb="Pretty" ck=false tab
+             text @504.37,553.28,36.49,16 t="Pretty"
+            radio #history-request-mode:1 @554.86,549.28,76.76,24 lb="Headers" ck=false tab
+             text @567.86,553.28,50.76,16 t="Headers"
+            radio #history-request-mode:2 @632.61,549.28,52.48,24 lb="Raw" ck tab
+             generic #history-request-mode:pill:2 @632.61,549.28,52.48,24
+             text @645.61,553.28,26.48,16 t="Raw"
+            radio #history-request-mode:3 @686.09,549.28,49.41,24 lb="Hex" ck=false tab
+             text @699.09,553.28,23.41,16 t="Hex"
+          generic @9,581.28,746.5,1
+          generic #history-request-view @9,582.28,746.5,357.72
+           generic #history-request-view-scroll @9,582.28,746.5,357.72 sc=0,0,0,0 end
+            list #history-request-view-lines @9,590.28,746.5,100 ls=5,0,4
+             generic #history-request-view-l0 @9,590.28,746.5,20 i=0
+              text #history-request-t0 @25,592.28,192.87,16 t="GET /rest/basket/36 HTTP/2"
+             generic #history-request-view-l1 @9,610.28,746.5,20 i=1
+              text #history-request-t1 @25,612.28,133.52,16 t="Host: shop.example"
+             generic #history-request-view-l2 @9,630.28,746.5,20 i=2
+              text #history-request-t2 @25,632.28,259.63,16 t="User-Agent: Mozilla/5.0 (Macintosh)"
+             generic #history-request-view-l3 @9,650.28,746.5,20 i=3
+              text #history-request-t3 @25,652.28,81.6,16 t="Accept: */*"
+             generic #history-request-view-l4 @9,670.28,746.5,20 i=4
+              text #history-request-t4 @25,672.28,0,16 t=""
+         generic @755.5,541.28,1,398.72
+         generic #history-response @756.5,541.28,746.5,398.72
+          generic #history-response-head @756.5,541.28,746.5,40
+           text @772.5,552.28,61.77,18 t="Response"
+           generic #history-response-status @842.27,551.28,71.2,20
+            text @851.27,554.78,53.2,13 t="HTTP 200"
+           text #history-response-version @921.47,553.28,44.51,16 t="HTTP/2"
+           button #history-response-menu @973.98,545.28,32,32 lb="HTTP response actions" tab
+            image @982.98,554.28,14,14 deco
+           generic @1013.98,561.28,213.16,0
+           radiogroup #history-response-mode @1235.13,545.28,251.87,32 lb="Response view"
+            radio #history-response-mode:0 @1239.13,549.28,62.49,24 lb="Pretty" ck=false tab
+             text @1252.13,553.28,36.49,16 t="Pretty"
+            radio #history-response-mode:1 @1302.62,549.28,76.76,24 lb="Headers" ck=false tab
+             text @1315.62,553.28,50.76,16 t="Headers"
+            radio #history-response-mode:2 @1380.38,549.28,51.19,24 lb="Raw" ck=false tab
+             text @1393.38,553.28,25.19,16 t="Raw"
+            radio #history-response-mode:3 @1432.57,549.28,50.43,24 lb="Hex" ck tab
+             generic #history-response-mode:pill:3 @1432.57,549.28,50.43,24
+             text @1445.57,553.28,24.43,16 t="Hex"
+          generic @756.5,581.28,746.5,1
+          generic #history-response-view @756.5,582.28,746.5,357.72
+           generic #history-response-view-scroll @756.5,582.28,746.5,357.72 sc=0,0,0,0 end
+            list #history-response-view-lines @756.5,590.28,746.5,220 ls=11,0,10
+             generic #history-response-view-l0 @756.5,590.28,746.5,20 i=0
+              text #history-response-t0 @772.5,592.28,578.6,16 t="00000000  48 54 54 50 2f 32 20 32  30 30 20 4f 4b 0a 43 6f  |HTTP/2 200 OK.Co|"
+             generic #history-response-view-l1 @756.5,610.28,746.5,20 i=1
+              text #history-response-t1 @772.5,612.28,578.6,16 t="00000010  6e 74 65 6e 74 2d 54 79  70 65 3a 20 61 70 70 6c  |ntent-Type: appl|"
+             generic #history-response-view-l2 @756.5,630.28,746.5,20 i=2
+              text #history-response-t2 @772.5,632.28,578.6,16 t="00000020  69 63 61 74 69 6f 6e 2f  6a 73 6f 6e 0a 43 6f 6e  |ication/json.Con|"
+             generic #history-response-view-l3 @756.5,650.28,746.5,20 i=3
+              text #history-response-t3 @772.5,652.28,578.6,16 t="00000030  74 65 6e 74 2d 4c 65 6e  67 74 68 3a 20 38 38 0a  |tent-Length: 88.|"
+             generic #history-response-view-l4 @756.5,670.28,746.5,20 i=4
+              text #history-response-t4 @772.5,672.28,578.6,16 t="00000040  53 65 72 76 65 72 3a 20  6e 67 69 6e 78 0a 0a 7b  |Server: nginx..{|"
+             generic #history-response-view-l5 @756.5,690.28,746.5,20 i=5
+              text #history-response-t5 @772.5,692.28,578.6,16 t="00000050  22 69 64 22 3a 33 36 2c  22 6e 61 6d 65 22 3a 22  |\"id\":36,\"name\":\"|"
+             generic #history-response-view-l6 @756.5,710.28,746.5,20 i=6
+              text #history-response-t6 @772.5,712.28,578.6,16 t="00000060  69 74 65 6d 20 33 36 22  2c 22 74 61 67 73 22 3a  |item 36\",\"tags\":|"
+             generic #history-response-view-l7 @756.5,730.28,746.5,20 i=7
+              text #history-response-t7 @772.5,732.28,578.6,16 t="00000070  5b 22 6e 65 77 22 2c 22  73 61 6c 65 22 5d 2c 22  |[\"new\",\"sale\"],\"|"
+             generic #history-response-view-l8 @756.5,750.28,746.5,20 i=8
+              text #history-response-t8 @772.5,752.28,578.6,16 t="00000080  70 72 69 63 65 22 3a 31  32 2e 35 2c 22 61 63 74  |price\":12.5,\"act|"
+             generic #history-response-view-l9 @756.5,770.28,746.5,20 i=9
+              text #history-response-t9 @772.5,772.28,578.6,16 t="00000090  69 76 65 22 3a 74 72 75  65 2c 22 6f 77 6e 65 72  |ive\":true,\"owner|"
+             generic #history-response-view-l10 @756.5,790.28,746.5,20 i=10
+              text #history-response-t10 @772.5,792.28,511.84,16 t="000000a0  22 3a 6e 75 6c 6c 7d                              |\":null}|"
+ generic @0,40,1512,0
+  generic @16,56,1480,0
+   generic @1496,56,0,0
+    group #shell-toasts @1136,56,360,62 lb="Notifications"
+     status #shell-toasts:2 @1136,56,360,62 lb="Copied Python snippet (auth headers redacted)."
+      image @1153,79,16,16 deco
+      generic @1181,71,262,32
+       text @1181,71,262,32 t="Copied Python snippet (auth headers redacted)."
+      button #shell-toasts:2:close @1455,75,24,24 lb="Close" tab
+       image @1460,80,14,14 deco
+ tooltip #weft-tooltip @465.78,449,254.45,31 lb="https://shop.example:443/rest/basket/36" ovl side="bottom"
+  text @477.78,457,230.45,15 t="https://shop.example:443/rest/basket/36"

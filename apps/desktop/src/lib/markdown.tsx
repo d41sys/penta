@@ -1,5 +1,13 @@
 import type { ReactNode } from "react";
 import { CodeViewer } from "../components/CodeViewer";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from "../components/ui";
 
 interface Props {
   markdown: string;
@@ -8,6 +16,9 @@ interface Props {
 
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const ORDERED_LIST_RE = /^\s*\d+\.\s+(.*)$/;
+const TABLE_DELIMITER_CELL_RE = /^:?-+:?$/;
+
+type CellAlign = "left" | "center" | "right" | undefined;
 
 /**
  * Validates and normalizes Markdown link URLs against an explicit scheme allowlist.
@@ -49,6 +60,56 @@ function trimEdgeBlankLines(lines: readonly string[]): string {
     end -= 1;
   }
   return lines.slice(start, end).join("\n");
+}
+
+/**
+ * Splits a GFM table row into trimmed cells. Pipes inside code spans and escaped `\|` stay in
+ * the cell; one optional leading and trailing pipe is dropped.
+ */
+function splitTableRow(line: string): string[] {
+  let row = line.trim();
+  if (row.startsWith("|")) {
+    row = row.slice(1);
+  }
+  if (row.endsWith("|") && !row.endsWith("\\|")) {
+    row = row.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let cell = "";
+  let inCode = false;
+  for (let idx = 0; idx < row.length; idx += 1) {
+    const ch = row[idx];
+    if (ch === "\\" && row[idx + 1] === "|") {
+      cell += "|";
+      idx += 1;
+    } else if (ch === "`") {
+      inCode = !inCode;
+      cell += ch;
+    } else if (ch === "|" && !inCode) {
+      cells.push(cell.trim());
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+/** Column alignments when `line` is a GFM delimiter row (`|---|:--:|`), otherwise null. */
+function parseTableDelimiter(line: string): CellAlign[] | null {
+  if (!line.includes("-")) {
+    return null;
+  }
+  const cells = splitTableRow(line);
+  if (!cells.every((cell) => TABLE_DELIMITER_CELL_RE.test(cell))) {
+    return null;
+  }
+  return cells.map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    return left && right ? "center" : right ? "right" : left ? "left" : undefined;
+  });
 }
 
 /** Lightweight, zero-XSS Markdown renderer with syntax-highlighted code blocks. */
@@ -137,6 +198,51 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
       continue;
     }
 
+    const header = line.includes("|") ? splitTableRow(line) : null;
+    const delimiter = header ? parseTableDelimiter(lines[i + 1] ?? "") : null;
+    if (header && delimiter && delimiter.length === header.length) {
+      const startIdx = i;
+      const width = header.length;
+      const rows: Array<{ line: number; cells: string[] }> = [];
+      i += 2;
+      while (i < lines.length) {
+        const rowLine = lines[i] ?? "";
+        if (rowLine.trim() === "" || !rowLine.includes("|")) {
+          break;
+        }
+        rows.push({ line: i, cells: splitTableRow(rowLine) });
+        i += 1;
+      }
+      const columns = Array.from({ length: width }, (_, col) => col);
+      blocks.push(
+        <div key={`table-${startIdx}`} className="penta-md-table">
+          <Table bare>
+            <TableHead>
+              <TableRow>
+                {columns.map((col) => (
+                  <TableHeaderCell key={col} style={{ textAlign: delimiter[col] }}>
+                    {renderInline(header[col] ?? "")}
+                  </TableHeaderCell>
+                ))}
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {rows.map((row) => (
+                <TableRow key={`tr-${row.line}`}>
+                  {columns.map((col) => (
+                    <TableCell key={col} style={{ textAlign: delimiter[col] }}>
+                      {renderInline(row.cells[col] ?? "")}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>,
+      );
+      continue;
+    }
+
     if (line.trim() === "") {
       i += 1;
       continue;
@@ -150,7 +256,8 @@ export function MarkdownView({ markdown, onPasteCode }: Props) {
 }
 
 function renderInline(text: string): ReactNode[] {
-  const tokenRe = /(`[^`]+`)|\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)|(\*\*[^*]+\*\*)/g;
+  const tokenRe =
+    /(`[^`]+`)|\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)|(\*\*[^*]+\*\*)|\*([^*\s](?:[^*]*[^*\s])?)\*|(?<![\p{L}\p{N}_])_([^_\s](?:[^_]*[^_\s])?)_(?![\p{L}\p{N}_])/gu;
   const out: ReactNode[] = [];
   let last = 0;
   let match: RegExpExecArray | null = tokenRe.exec(text);
@@ -164,6 +271,7 @@ function renderInline(text: string): ReactNode[] {
     const linkLabel = match[2];
     const linkUrl = match[3];
     const boldToken = match[4];
+    const emphasis = match[5] ?? match[6];
 
     if (codeToken !== undefined && codeToken.length > 2) {
       out.push(<code key={`c-${match.index}`}>{codeToken.slice(1, -1)}</code>);
@@ -180,6 +288,8 @@ function renderInline(text: string): ReactNode[] {
       }
     } else if (boldToken !== undefined && boldToken.length > 4) {
       out.push(<strong key={`b-${match.index}`}>{boldToken.slice(2, -2)}</strong>);
+    } else if (emphasis !== undefined) {
+      out.push(<em key={`e-${match.index}`}>{renderInline(emphasis)}</em>);
     } else {
       out.push(<span key={`r-${match.index}`}>{match[0]}</span>);
     }

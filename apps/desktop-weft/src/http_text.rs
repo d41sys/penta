@@ -1,0 +1,280 @@
+//! HTTP messages as the editors show them: a start line, `Name: value` header lines, a blank
+//! line, then the body. Parsing takes LF or CRLF line breaks; serialising writes LF.
+
+use penta_core::HeaderList;
+
+use crate::host::reason_phrase;
+
+/// A request as typed in an editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawRequest {
+    pub method: String,
+    /// The request target as typed: a path (`/a?b`), an absolute URL, `*` or an authority.
+    pub target: String,
+    pub version: String,
+    pub headers: HeaderList,
+    /// Everything after the blank line, line breaks as typed.
+    pub body: String,
+}
+
+/// Parse a request: the request line `METHOD target HTTP/x`, header lines up to the first
+/// blank line, then the body. Blank lines before the request line are skipped; without a blank
+/// line the body is empty.
+pub fn parse_request(text: &str) -> Result<RawRequest, String> {
+    let ((method, target, version), headers, body) = parse_message(text, request_line)?;
+    Ok(RawRequest {
+        method: method.to_string(),
+        target: target.to_string(),
+        version: version.to_string(),
+        headers,
+        body: body.to_string(),
+    })
+}
+
+/// A response as typed in an editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawResponse {
+    pub version: String,
+    pub status: u16,
+    pub headers: HeaderList,
+    /// Everything after the blank line, line breaks as typed.
+    pub body: String,
+}
+
+/// Parse a response: the status line `HTTP/x 200 Reason` (the reason may be left out), header
+/// lines up to the first blank line, then the body, as [`parse_request`] does.
+pub fn parse_response(text: &str) -> Result<RawResponse, String> {
+    let ((version, status), headers, body) = parse_message(text, status_line)?;
+    Ok(RawResponse {
+        version: version.to_string(),
+        status,
+        headers,
+        body: body.to_string(),
+    })
+}
+
+/// The start line as `start` reads it, the headers up to the first blank line, and the body
+/// after it.
+fn parse_message<'a, T>(
+    text: &'a str,
+    start: impl FnOnce(&'a str) -> Result<T, String>,
+) -> Result<(T, HeaderList, &'a str), String> {
+    let text = text.trim_start_matches(['\r', '\n']);
+    let mut lines = text.split_inclusive('\n');
+    let line = lines.next().unwrap_or_default();
+    let mut used = line.len();
+    let first = start(trim_eol(line))?;
+    let mut headers = HeaderList::new();
+    let mut body = "";
+    for (n, line) in lines.enumerate() {
+        used += line.len();
+        let line = trim_eol(line);
+        if line.is_empty() {
+            body = &text[used..];
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!(
+                "Line {}: use Name: value for each header, then a blank line before the body.",
+                n + 2
+            ));
+        };
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(format!("Line {}: \"{name}\" is not a header name.", n + 2));
+        }
+        headers.push(name, value.trim());
+    }
+    Ok((first, headers, body))
+}
+
+fn trim_eol(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn status_line(line: &str) -> Result<(&str, u16), String> {
+    let invalid = || "Use a status line like HTTP/1.1 200 OK.".to_string();
+    let mut parts = line.splitn(3, |c: char| c.is_ascii_whitespace());
+    let (Some(version), Some(code)) = (parts.next(), parts.next()) else {
+        return Err(invalid());
+    };
+    if !version.starts_with("HTTP/") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let status: u16 = code.parse().map_err(|_| invalid())?;
+    if !(100..=999).contains(&status) {
+        return Err(invalid());
+    }
+    Ok((version, status))
+}
+
+fn request_line(line: &str) -> Result<(&str, &str, &str), String> {
+    let invalid = || "Use a request line like GET / HTTP/1.1.".to_string();
+    let mut parts = line.split_ascii_whitespace();
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let token = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    if !token(method) || !version.starts_with("HTTP/") {
+        return Err(invalid());
+    }
+    Ok((method, target, version))
+}
+
+/// The editor text of `request`.
+pub fn request_text(request: &RawRequest) -> String {
+    let mut out = format!(
+        "{} {} {}\n",
+        request.method, request.target, request.version
+    );
+    for (name, value) in request.headers.iter() {
+        out.push_str(&format!("{name}: {value}\n"));
+    }
+    out.push('\n');
+    out.push_str(&request.body);
+    out
+}
+
+/// The editor text of a response: status line, headers, a blank line and `body`.
+pub fn response_text(status: u16, version: &str, headers: &HeaderList, body: &str) -> String {
+    let mut out = format!("{version} {status} {}", reason_phrase(status))
+        .trim_end()
+        .to_string();
+    out.push('\n');
+    for (name, value) in headers.iter() {
+        out.push_str(&format!("{name}: {value}\n"));
+    }
+    out.push('\n');
+    out.push_str(body);
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_with_headers_and_body_parses() {
+        let r =
+            parse_request("POST /login?next=%2F HTTP/1.1\nHost: a.example\nX-Y:  z \n\n{\"a\":1}")
+                .unwrap();
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.target, "/login?next=%2F");
+        assert_eq!(r.version, "HTTP/1.1");
+        assert_eq!(r.headers.get_joined("host").as_deref(), Some("a.example"));
+        assert_eq!(r.headers.get_joined("x-y").as_deref(), Some("z"));
+        assert_eq!(r.body, "{\"a\":1}");
+    }
+
+    #[test]
+    fn crlf_and_lf_give_the_same_head() {
+        let lf = parse_request("GET / HTTP/1.1\nHost: a\n\n").unwrap();
+        let crlf = parse_request("GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(lf, crlf);
+        assert_eq!(lf.body, "");
+    }
+
+    #[test]
+    fn the_body_keeps_its_blank_lines_and_line_breaks() {
+        let r = parse_request("POST / HTTP/1.1\r\nHost: a\r\n\r\nline 1\r\n\r\nline 3\n").unwrap();
+        assert_eq!(r.body, "line 1\r\n\r\nline 3\n");
+    }
+
+    #[test]
+    fn request_line_variants() {
+        let abs = parse_request("GET https://a.example:8443/x?y=1 HTTP/2\n\n").unwrap();
+        assert_eq!(abs.target, "https://a.example:8443/x?y=1");
+        assert_eq!(abs.version, "HTTP/2");
+        let opts = parse_request("OPTIONS * HTTP/1.1").unwrap();
+        assert_eq!(opts.target, "*");
+        assert!(opts.headers.is_empty());
+        let lead = parse_request("\n\nPATCH  /a\tHTTP/1.0\nHost: a").unwrap();
+        assert_eq!(
+            (lead.method.as_str(), lead.target.as_str()),
+            ("PATCH", "/a")
+        );
+        assert_eq!(lead.headers.len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_request_line_is_an_error() {
+        for text in [
+            "",
+            "GET /",
+            "GET / HTTP/1.1 extra",
+            "GET / FTP/1.0",
+            "G(T / HTTP/1.1",
+        ] {
+            assert!(parse_request(text).is_err(), "{text:?} parsed");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_header_is_an_error() {
+        let err = parse_request("GET / HTTP/1.1\nHost: a\nnot a header\n\n").unwrap_err();
+        assert!(err.starts_with("Line 3:"), "{err}");
+        assert!(parse_request("GET / HTTP/1.1\nBad Name: a\n\n").is_err());
+    }
+
+    #[test]
+    fn request_text_round_trips() {
+        let text = "PUT /a HTTP/1.1\nHost: a\nContent-Type: text/plain\n\nx\n\ny";
+        assert_eq!(request_text(&parse_request(text).unwrap()), text);
+    }
+
+    #[test]
+    fn response_text_has_the_status_line_headers_and_body() {
+        let mut headers = HeaderList::new();
+        headers.push("Content-Type", "text/plain");
+        assert_eq!(
+            response_text(200, "HTTP/1.1", &headers, "hi"),
+            "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nhi"
+        );
+        assert_eq!(
+            response_text(299, "HTTP/2", &HeaderList::new(), ""),
+            "HTTP/2 299\n\n"
+        );
+    }
+
+    #[test]
+    fn a_response_parses_with_or_without_a_reason() {
+        let r = parse_response("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\ngone")
+            .unwrap();
+        assert_eq!((r.version.as_str(), r.status), ("HTTP/1.1", 404));
+        assert_eq!(r.headers.get("content-type"), Some("text/plain"));
+        assert_eq!(r.body, "gone");
+        let bare = parse_response("HTTP/2 299\n\n").unwrap();
+        assert_eq!((bare.status, bare.body.as_str()), (299, ""));
+    }
+
+    #[test]
+    fn response_text_round_trips() {
+        let text = "HTTP/1.1 200 OK\nLocation: http://a.example:8080/x\n\n<p>a</p>\n\n<p>b</p>";
+        let r = parse_response(text).unwrap();
+        assert_eq!(r.headers.get("location"), Some("http://a.example:8080/x"));
+        assert_eq!(
+            response_text(r.status, &r.version, &r.headers, &r.body),
+            text
+        );
+    }
+
+    #[test]
+    fn an_invalid_status_line_is_an_error() {
+        for text in [
+            "",
+            "HTTP/1.1",
+            "HTTP/1.1 2000 OK",
+            "HTTP/1.1 OK 200",
+            "HTP/1.1 200 OK",
+        ] {
+            assert!(parse_response(text).is_err(), "{text:?} parsed");
+        }
+    }
+}

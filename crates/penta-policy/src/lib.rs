@@ -10,12 +10,13 @@ pub mod risk;
 pub mod sandbox;
 pub mod scope;
 pub mod shell_ast;
+pub mod shell_launch;
 pub mod signing;
 
 pub use approval_rules::{
     ALWAYS_ALLOW_DENYLIST, AlwaysAllowError, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction,
-    ApprovalRuleMatch, evaluate_approval_rules, is_always_allow_denylisted,
-    validate_always_allow_prefix,
+    ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
+    is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{FsConfinementError, WorkspaceRoot};
@@ -30,11 +31,15 @@ pub use sandbox::{
     SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile, detect_sandbox_backend,
     render_macos_seatbelt_profile, run_sandboxed_command,
 };
-pub use scope::{ActionRisk, PolicyDecision, ScopePolicy};
+pub use scope::{
+    ActionRisk, PolicyDecision, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
+    ScopeRuleKind, ScopeRuleSpec,
+};
 pub use shell_ast::{
     ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,
     parse_shell_commands,
 };
+pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
 pub use signing::{
     ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
     SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,

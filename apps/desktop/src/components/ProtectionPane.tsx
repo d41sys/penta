@@ -1,17 +1,21 @@
 import { useEffect, useState } from "react";
 import { invokeNative, isTauriRuntime } from "../lib/ipc";
+import { notify } from "../lib/notify";
 import type {
   HoneytokenRecord,
   LivingRemediation,
   RedactExportResult,
   SecretScanHit,
 } from "../lib/types";
+import { BlueIncidentsPane } from "./BlueIncidentsPane";
 import { LockKeyholeIcon, PlayIcon, ShieldCheckIcon, ShieldWarningIcon } from "./PentaIcons";
+import { PostureReviewPane } from "./PostureReviewPane";
 import { ProSelect } from "./ProSelect";
 import { RuneBadge, RuneCallout } from "./RunePrimitives";
 import { SlidingSeg } from "./SlidingSeg";
+import { Button, Pressable, TextArea, TextInput } from "./ui";
 
-type ProtectTab = "scanner" | "honeytokens" | "remediation";
+type ProtectTab = "scanner" | "honeytokens" | "remediation" | "posture" | "blue";
 
 interface Props {
   initialTab?: ProtectTab;
@@ -20,7 +24,6 @@ interface Props {
 export function ProtectionPane({ initialTab = "scanner" }: Props) {
   const inNativeRuntime = isTauriRuntime();
   const [tab, setTab] = useState<ProtectTab>(initialTab);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [scanInput, setScanInput] = useState(
     'DATABASE_URL="postgres://app:Sup3rS3cretPass!@db.internal:5432/prod"\nAPI_KEY=YOUR_API_KEY_PLACEHOLDER_1234',
@@ -54,7 +57,7 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
         }
       } catch (err) {
         if (active) {
-          setErrorMessage(`Failed to load persisted honeytokens: ${String(err)}`);
+          notify(`Failed to load persisted honeytokens: ${String(err)}`, "error");
         }
       }
     })();
@@ -64,7 +67,6 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
   }, []);
 
   const runScan = async () => {
-    setErrorMessage(null);
     setScanBusy(true);
     try {
       const res = await invokeNative<SecretScanHit[]>("scan_text_secrets_cmd", {
@@ -72,22 +74,22 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
         location: scanLocation,
       });
       if (res === null) {
-        setErrorMessage(
+        notify(
           "Secret scanning requires the native Penta desktop runtime (Tauri backend unavailable).",
+          "error",
         );
         return;
       }
       setHits(res);
       setHasScanned(true);
     } catch (err) {
-      setErrorMessage(`Secret scan failed: ${String(err)}`);
+      notify(`Secret scan failed: ${String(err)}`, "error");
     } finally {
       setScanBusy(false);
     }
   };
 
   const runRedact = async () => {
-    setErrorMessage(null);
     setRedactBusy(true);
     try {
       const res = await invokeNative<RedactExportResult>("redact_text_export_cmd", {
@@ -96,22 +98,22 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
       if (res === null) {
         setRedactedOutput("");
         setRedactedCount(0);
-        setErrorMessage(
+        notify(
           "Export redaction requires the native Penta desktop runtime. Raw input was NOT marked redacted.",
+          "error",
         );
         return;
       }
       setRedactedOutput(res.redacted);
       setRedactedCount(res.redacted_count);
     } catch (err) {
-      setErrorMessage(`Export redaction failed: ${String(err)}`);
+      notify(`Export redaction failed: ${String(err)}`, "error");
     } finally {
       setRedactBusy(false);
     }
   };
 
   const mintHoneytoken = async () => {
-    setErrorMessage(null);
     setMintBusy(true);
     try {
       const res = await invokeNative<HoneytokenRecord>("mint_honeytoken_cmd", {
@@ -121,31 +123,30 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
         oastUrl: htKind === "oast" ? htOast : null,
       });
       if (res === null) {
-        setErrorMessage("Minting persisted honeytokens requires the native Penta desktop runtime.");
+        notify("Minting persisted honeytokens requires the native Penta desktop runtime.", "error");
         return;
       }
       setHoneytokens((prev) => [res, ...prev.filter((item) => item.id !== res.id)]);
     } catch (err) {
-      setErrorMessage(`Failed to mint honeytoken: ${String(err)}`);
+      notify(`Failed to mint honeytoken: ${String(err)}`, "error");
     } finally {
       setMintBusy(false);
     }
   };
 
   const lookupRemediation = async () => {
-    setErrorMessage(null);
     setRemediationBusy(true);
     try {
       const res = await invokeNative<LivingRemediation>("lookup_living_remediation_cmd", {
         vulnClass: cweInput,
       });
       if (res === null) {
-        setErrorMessage("Living Remediation lookup requires the native Penta desktop runtime.");
+        notify("Living Remediation lookup requires the native Penta desktop runtime.", "error");
         return;
       }
       setRemediation(res);
     } catch (err) {
-      setErrorMessage(`Remediation lookup failed: ${String(err)}`);
+      notify(`Remediation lookup failed: ${String(err)}`, "error");
     } finally {
       setRemediationBusy(false);
     }
@@ -167,33 +168,42 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
           <span className="wb-page-title">Penta Protect (Infisical-Class Defense Plane)</span>
           <RuneBadge variant="accent">Zero-Leak</RuneBadge>
         </div>
-        <SlidingSeg activeKey={tab}>
-          <button
-            type="button"
+        <SlidingSeg activeKey={tab} className="protect-tab-strip">
+          <Pressable
             className={`wb-seg-btn ${tab === "scanner" ? "active" : ""}`}
             onClick={() => setTab("scanner")}
           >
             Secret &amp; PII Gate
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "honeytokens" ? "active" : ""}`}
             onClick={() => setTab("honeytokens")}
           >
             Honeytokens ({honeytokens.length})
-          </button>
-          <button
-            type="button"
+          </Pressable>
+          <Pressable
             className={`wb-seg-btn ${tab === "remediation" ? "active" : ""}`}
             onClick={() => setTab("remediation")}
           >
             Living Remediation
-          </button>
+          </Pressable>
+          <Pressable
+            className={`wb-seg-btn ${tab === "posture" ? "active" : ""}`}
+            onClick={() => setTab("posture")}
+          >
+            Posture Review
+          </Pressable>
+          <Pressable
+            className={`wb-seg-btn ${tab === "blue" ? "active" : ""}`}
+            onClick={() => setTab("blue")}
+          >
+            Blue Incidents
+          </Pressable>
         </SlidingSeg>
       </div>
 
       <div className="wb-scroll wb-panel-body">
-        {!inNativeRuntime && (
+        {!inNativeRuntime && tab !== "posture" && tab !== "blue" && (
           <RuneCallout
             tone="warn"
             title="Browser preview mode"
@@ -201,53 +211,40 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
           />
         )}
 
-        {errorMessage && (
-          <RuneCallout
-            tone="danger"
-            title="Protection operation error"
-            description={errorMessage}
-            onDismiss={() => setErrorMessage(null)}
-          />
-        )}
+        {tab === "posture" && <PostureReviewPane />}
+        {tab === "blue" && <BlueIncidentsPane />}
 
         {tab === "scanner" && (
           <div className="wb-stack">
             <div className="wb-row-wrap">
-              <input
-                type="text"
+              <TextInput
                 aria-label="Scan surface or filename"
                 value={scanLocation}
                 onChange={(e) => setScanLocation(e.target.value)}
                 placeholder="Surface / filename..."
-                className="wb-input mono"
+                mono
                 style={{ flex: 1, minWidth: 180 }}
               />
-              <button
-                type="button"
+              <Button
+                variant="primary"
                 disabled={scanBusy || !scanInput.trim()}
                 onClick={() => void runScan()}
-                className="wb-btn wb-btn-primary"
               >
                 <PlayIcon size={14} />
                 {scanBusy ? "Scanning…" : "Scan Secrets & PII"}
-              </button>
-              <button
-                type="button"
-                disabled={redactBusy || !scanInput.trim()}
-                onClick={() => void runRedact()}
-                className="wb-btn"
-              >
+              </Button>
+              <Button disabled={redactBusy || !scanInput.trim()} onClick={() => void runRedact()}>
                 <ShieldCheckIcon size={14} />
                 {redactBusy ? "Scrubbing…" : "Scrub Export"}
-              </button>
+              </Button>
             </div>
 
-            <textarea
+            <TextArea
               aria-label="Payload text to scan or scrub"
               rows={6}
               value={scanInput}
               onChange={(e) => setScanInput(e.target.value)}
-              className="wb-textarea mono"
+              className="mono"
             />
 
             {hasScanned && hits.length === 0 && (
@@ -303,13 +300,11 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
         {tab === "honeytokens" && (
           <div className="wb-stack">
             <div className="wb-form-grid-4">
-              <input
-                type="text"
+              <TextInput
                 aria-label="Honeytoken canary label"
                 value={htLabel}
                 onChange={(e) => setHtLabel(e.target.value)}
                 placeholder="Canary label"
-                className="wb-input"
               />
               <ProSelect
                 ariaLabel="Honeytoken kind"
@@ -322,32 +317,25 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
                   { value: "aws", label: "AWS-Shaped Canary" },
                 ]}
               />
-              <input
-                type="text"
+              <TextInput
                 aria-label="Honeytoken placement"
                 value={htPlacement}
                 onChange={(e) => setHtPlacement(e.target.value)}
                 placeholder="Placement (e.g. .env)"
-                className="wb-input mono"
+                mono
               />
-              <button
-                type="button"
-                disabled={mintBusy}
-                onClick={() => void mintHoneytoken()}
-                className="wb-btn wb-btn-primary"
-              >
+              <Button variant="primary" disabled={mintBusy} onClick={() => void mintHoneytoken()}>
                 {mintBusy ? "Minting…" : "Mint Canary"}
-              </button>
+              </Button>
             </div>
 
             {htKind === "oast" && (
-              <input
-                type="text"
+              <TextInput
                 aria-label="Local OAST catcher base URL"
                 value={htOast}
                 onChange={(e) => setHtOast(e.target.value)}
                 placeholder="Local OAST catcher base URL"
-                className="wb-input mono"
+                mono
               />
             )}
 
@@ -397,14 +385,13 @@ export function ProtectionPane({ initialTab = "scanner" }: Props) {
                   { value: "CWE-918", label: "CWE-918 · Server-Side Request Forgery (SSRF)" },
                 ]}
               />
-              <button
-                type="button"
+              <Button
+                variant="primary"
                 disabled={remediationBusy}
                 onClick={() => void lookupRemediation()}
-                className="wb-btn wb-btn-primary"
               >
                 {remediationBusy ? "Loading…" : "Lookup Remediation"}
-              </button>
+              </Button>
             </div>
 
             {remediation ? (

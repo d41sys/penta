@@ -1,0 +1,271 @@
+# HTTP History over the 48 exchanges tests/scripts.rs seeds (seed_history): #1-#6 from seed,
+# #7-#48 with every look the grid has. React's layout: search and chips, the HTTPQL bar, the
+# action row with the host purge and the count, the grid, then request beside response.
+size 1512 949
+a11y on
+settle
+expect history-count text = 48 / 48
+expect history-r48-id text = #48
+expect history-r48-method text = PATCH
+expect history-r48-url text = http://api.example:8080/rest/basket/41
+expect history-r47-status text = interrupted
+expect history-r40-status text = failed
+expect history-r44-length text = 1.1K
+expect history-r45-duration text = 25.02 s
+expect history-r46-title text = Page 39
+expect history-r45-tool text = Repeater
+expect history-r46-version text = HTTP/2
+expect history-grid:r48 y = 259
+# No frame budget here: this runs as a debug build, where a frame that lays out new text
+# (a sort, a filter, a detail that lands: 40 lines a side) takes 10-30 ms. A key that moves
+# the selection builds only the two rows whose choice changed; the optimised build was
+# measured by hand (p50 1.7 ms, p99 3.5 ms over 232 frames of keyboard walk).
+
+# Sort by host: ascending first, then descending; # goes back to newest first.
+press history-grid:h:host
+tick 100
+settle
+expect history-grid:r10 y = 259
+press history-grid:h:id
+tick 100
+settle
+expect history-grid:r48 y = 259
+
+# Search the bodies; Esc clears the search.
+focus history-search:input
+type SQLITE_ERROR
+tick 100
+settle
+expect history-count text = 1 / 1
+expect history-r5-url text = https://shop.example:443/api/basket/7
+key Escape
+tick 100
+settle
+expect history-count text = 48 / 48
+
+# 5xx keeps the 500 and 502 rows.
+press history-chip-5xx
+tick 100
+settle
+expect history-count text = 7 / 7
+press history-chip-5xx
+tick 100
+settle
+expect history-count text = 48 / 48
+
+# HTTPQL applies on Enter; a bad one says why and keeps the rows.
+focus history-httpql:input
+type method == "DELETE"
+key Enter
+tick 100
+settle
+expect history-count text = 8 / 8
+press history-httpql-clear
+tick 100
+settle
+expect history-count text = 48 / 48
+focus history-httpql:input
+type stauts >= 500
+key Enter
+tick 100
+settle
+expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
+expect history-count text = 48 / 48
+press history-httpql-clear
+tick 100
+settle
+expect-missing history-httpql-error
+
+# Selecting a row shows its request beside its response; the keys walk the grid.
+press history-grid:r45
+tick 100
+settle
+expect-a11y history-grid:r45 states contains selected
+expect history-request-id text = #45
+expect history-response-version text = HTTP/1.1
+expect history-request-t0 text = GET /socket.io/?EIO=4&transport=polling HTTP/1.1
+expect history-response-t0 text = HTTP/1.1 204 No Content
+
+# Each side keeps its own view: Headers on the request, Hex on the response.
+press history-request-mode:1
+tick 100
+settle
+expect history-request-t0-n text = Header
+expect history-request-t1-n text = Start line
+expect history-request-t2-n text = Host
+expect history-request-t2-v text = cdn.example
+press history-response-mode:3
+tick 100
+settle
+expect history-response-t0 text = 00000000  48 54 54 50 2f 31 2e 31  20 32 30 34 20 4e 6f 20  |HTTP/1.1 204 No |
+expect history-request-t2-n text = Host
+
+# The arrow keys walk the grid; the views stay as chosen. #44 answered with a PNG.
+focus history-grid
+key ArrowDown
+tick 100
+settle
+expect-a11y history-grid:r44 states contains selected
+expect history-request-id text = #44
+press history-request-mode:2
+tick 100
+settle
+expect history-request-t0 text = POST /assets/img/logo37.png HTTP/1.1
+expect history-response-t2 text = 00000020  65 3a 20 69 6d 61 67 65  2f 70 6e 67 0a 43 6f 6e  |e: image/png.Con|
+
+
+# A row's menu acts on that row (#43, the sixth row): Copy URL, a highlight, a note.
+expect history-grid:r43 y = 419
+secondary-press-at 600 435
+tick 100
+settle
+expect-a11y history-grid:r43 states contains selected
+press history-menu:menu:11
+tick 100
+settle
+expect-clipboard https://shop.example:443/rest/basket/36
+secondary-press-at 600 435
+tick 100
+settle
+hover history-menu:menu:0
+tick 600
+press history-menu:menu:0:sub:3
+tick 100
+settle
+secondary-press-at 600 435
+tick 100
+settle
+press history-menu:menu:2
+tick 100
+settle
+type csrf token
+key Enter
+tick 100
+settle
+expect history-r43-note text = csrf token
+
+# Copy Code in the chosen format.
+press history-code-lang
+tick 100
+settle
+press history-code-lang:list:1
+tick 100
+settle
+press history-copy-code
+tick 100
+settle
+expect-clipboard import requests\n\nurl = "https://shop.example:443/rest/basket/36"\nheaders = {\n    "User-Agent": "Mozilla/5.0 (Macintosh)",\n    "Accept": "*/*",\n}\nresp = requests.request("GET", url, headers=headers, timeout=15)\nprint(resp.status_code, resp.text)\n
+
+# The pictures: #43 selected, Raw request beside the Hex response.
+dark on
+tick 100
+settle
+snapshot history-exchange-dark
+dark off
+tick 100
+settle
+snapshot history-exchange-light
+
+# Advanced Filter panel: opens, toggles a filter chip, and closes cleanly.
+press history-chip-filter
+tick 100
+settle
+expect history-filter-panel h > 80
+press history-f-params
+tick 100
+settle
+expect history-count text = 32 / 32
+press history-f-params
+tick 100
+settle
+expect history-count text = 48 / 48
+press history-chip-filter
+tick 100
+settle
+expect-missing history-filter-panel
+
+# Columns shows the chooser; Color joins the grid.
+press history-chip-columns
+tick 100
+settle
+press history-col-color
+tick 100
+settle
+expect history-grid:r43 y = 467
+expect history-r43-color y = 477
+
+# Purge All asks first; Cancel keeps everything. Purge Host drops one host's rows.
+press history-purge-all
+tick 100
+settle
+press history-purge-confirm:cancel
+tick 100
+settle
+expect history-count text = 48 / 48
+focus history-purge-host:input
+type cdn.example:443
+press history-purge-one
+tick 100
+settle
+expect history-count text = 37 / 37
+
+# A chosen exchange at the narrow sizes the lint does not drive with a selection: alone at
+# 900 x 600 (columns leave, the sides stay side by side with their views in a menu), then
+# beside Repeater at 1280 x 800 and 900 x 600 (the request over the response). With the default
+# columns again the grid fits them to the pane; a chosen set would scroll sideways.
+press history-col-color
+tick 100
+settle
+press history-chip-columns
+tick 100
+settle
+press history-grid:h:id
+tick 100
+settle
+press-at 300 275
+tick 100
+settle
+size 900 600
+settle
+expect-missing history-grid:h:title
+press shell-add
+tick 100
+settle
+press shell-add:right-repeater
+tick 100
+settle
+size 1280 800
+settle
+size 900 600
+settle
+# The compact pane has one row above the grid; the panel under it holds the rest, and the
+# one-press actions are in "More".
+expect history-toolbar h = 48
+expect history-grid h > 200
+expect history-exchange h > 250
+press history-tools
+tick 100
+settle
+expect history-tools-panel h > 150
+expect history-grid h > 159.9
+expect history-exchange h > 139.9
+focus history-httpql:input
+type status >= 500
+key Enter
+tick 100
+settle
+expect history-count text = 4 / 4
+press history-httpql-clear
+tick 100
+settle
+expect history-count text = 37 / 37
+press history-search-row-more
+tick 100
+settle
+press history-search-row-more:menu:3
+tick 100
+settle
+press history-purge-confirm:cancel
+tick 100
+settle
+expect history-count text = 37 / 37

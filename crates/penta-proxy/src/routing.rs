@@ -1,0 +1,519 @@
+//! Listener routing: hosts whose TLS is relayed untouched, and ordered upstream proxy rules.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use base64::Engine as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONNECT_RESPONSE_HEAD: usize = 8 * 1024;
+
+/// Destination matcher: `*` (anything), `example.com` (exact) or `*.example.com` (any
+/// subdomain), each optionally restricted to one port with a `:port` suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPattern {
+    host: HostMatch,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostMatch {
+    Any,
+    Exact(String),
+    /// Stored with the leading dot, e.g. `.example.com`.
+    Suffix(String),
+}
+
+impl HostPattern {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return Err("host pattern is empty".to_string());
+        }
+        let (host, port) = split_port(&trimmed)?;
+        if host.is_empty() {
+            return Err(format!("host pattern '{raw}' has no host"));
+        }
+        let host = if host == "*" {
+            HostMatch::Any
+        } else if let Some(rest) = host.strip_prefix("*.") {
+            check_host_chars(raw, rest)?;
+            HostMatch::Suffix(format!(".{rest}"))
+        } else {
+            check_host_chars(raw, host)?;
+            HostMatch::Exact(host.to_string())
+        };
+        Ok(Self { host, port })
+    }
+
+    #[must_use]
+    pub fn matches(&self, host: &str, port: u16) -> bool {
+        if self.port.is_some_and(|p| p != port) {
+            return false;
+        }
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        match &self.host {
+            HostMatch::Any => true,
+            HostMatch::Exact(want) => host.eq_ignore_ascii_case(want),
+            HostMatch::Suffix(suffix) => {
+                host.len() > suffix.len()
+                    && host
+                        .get(host.len() - suffix.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            }
+        }
+    }
+}
+
+fn split_port(pattern: &str) -> Result<(&str, Option<u16>), String> {
+    let (host, port) = if let Some(rest) = pattern.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return Err(format!("host pattern '{pattern}' has an unclosed '['"));
+        };
+        (inner, tail.strip_prefix(':'))
+    } else if pattern.matches(':').count() == 1 {
+        let (host, port) = pattern.split_once(':').unwrap_or((pattern, ""));
+        (host, Some(port))
+    } else {
+        (pattern, None)
+    };
+    let port = port
+        .map(|p| {
+            p.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("host pattern '{pattern}' has an invalid port"))
+        })
+        .transpose()?;
+    Ok((host, port))
+}
+
+fn check_host_chars(raw: &str, host: &str) -> Result<(), String> {
+    let ok = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+    if ok && !host.starts_with('.') && !host.ends_with('.') {
+        Ok(())
+    } else {
+        Err(format!(
+            "host pattern '{raw}' must be a host name, '*.domain' or '*'"
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamProxyKind {
+    Http,
+    Socks5,
+}
+
+/// An upstream proxy the listener forwards through. `Debug` never shows the password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamProxy {
+    kind: UpstreamProxyKind,
+    host: String,
+    port: u16,
+    credentials: Option<(String, String)>,
+}
+
+impl fmt::Debug for UpstreamProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamProxy")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.credentials.as_ref().map(|(user, _)| user))
+            .finish()
+    }
+}
+
+impl fmt::Display for UpstreamProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = match self.kind {
+            UpstreamProxyKind::Http => "http",
+            UpstreamProxyKind::Socks5 => "socks5",
+        };
+        if self.host.contains(':') {
+            write!(f, "{scheme}://[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{scheme}://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+impl UpstreamProxy {
+    pub fn new(kind: UpstreamProxyKind, host: &str, port: u16) -> Result<Self, String> {
+        let host = host.trim().trim_matches(['[', ']']);
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '\\'))
+        {
+            return Err(format!("upstream proxy host '{host}' is invalid"));
+        }
+        if port == 0 {
+            return Err("upstream proxy port must be non-zero".to_string());
+        }
+        Ok(Self {
+            kind,
+            host: host.to_string(),
+            port,
+            credentials: None,
+        })
+    }
+
+    /// Attach username/password authentication (HTTP Basic, or SOCKS5 RFC 1929).
+    pub fn with_credentials(mut self, user: &str, password: &str) -> Result<Self, String> {
+        if self.kind == UpstreamProxyKind::Socks5 && (user.len() > 255 || password.len() > 255) {
+            return Err("SOCKS5 username and password are limited to 255 bytes".to_string());
+        }
+        self.credentials = Some((user.to_string(), password.to_string()));
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> UpstreamProxyKind {
+        self.kind
+    }
+
+    /// Plain HTTP through an HTTP proxy uses an absolute-form request on the proxy connection;
+    /// everything else gets a tunnel to the destination first.
+    pub(crate) fn forwards_absolute_form(&self, tunnel: bool) -> bool {
+        self.kind == UpstreamProxyKind::Http && !tunnel
+    }
+
+    pub(crate) fn proxy_authorization(&self) -> Option<String> {
+        let (user, password) = self.credentials.as_ref()?;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        Some(format!("Basic {encoded}"))
+    }
+
+    /// The listener proxy for a legacy pool URL (`http`, `socks5` or `socks5h`, credentials in
+    /// the userinfo, which is used as written, like the pool's `Proxy-Authorization`).
+    pub(crate) fn from_url(raw: &str) -> Result<Self, String> {
+        let parsed = url::Url::parse(raw).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        let kind = match parsed.scheme() {
+            "http" => UpstreamProxyKind::Http,
+            "socks5" | "socks5h" => UpstreamProxyKind::Socks5,
+            other => return Err(format!("upstream proxy scheme '{other}' is not supported")),
+        };
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "upstream proxy URL has no host".to_string())?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| "upstream proxy URL has no port".to_string())?;
+        let proxy = Self::new(kind, host, port)?;
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return Ok(proxy);
+        }
+        proxy.with_credentials(parsed.username(), parsed.password().unwrap_or_default())
+    }
+
+    /// Connect to the proxy and, when `tunnel` is set or the proxy is SOCKS5, open a tunnel to
+    /// `host:port`. The destination name is handed to the proxy, which resolves it.
+    pub(crate) async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
+        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
+            let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            self.handshake(stream, host, port, tunnel).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
+        })?
+    }
+
+    /// [`Self::dial`] over a socket already connected to the proxy (e.g. a pinned address).
+    pub(crate) async fn dial_on(
+        &self,
+        stream: TcpStream,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
+        tokio::time::timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            self.handshake(stream, host, port, tunnel),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
+        })?
+    }
+
+    async fn handshake(
+        &self,
+        mut stream: TcpStream,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
+        let host = host.trim_matches(['[', ']']);
+        match self.kind {
+            UpstreamProxyKind::Http if tunnel => self.http_connect(&mut stream, host, port).await?,
+            UpstreamProxyKind::Http => {}
+            UpstreamProxyKind::Socks5 => self.socks5_connect(&mut stream, host, port).await?,
+        }
+        Ok(stream)
+    }
+
+    async fn http_connect(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<()> {
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(auth) = self.proxy_authorization() {
+            head.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).await?;
+
+        // Byte-at-a-time so nothing after the header (the destination's first bytes) is consumed.
+        let mut response = Vec::with_capacity(256);
+        while !response.ends_with(b"\r\n\r\n") {
+            if response.len() >= MAX_CONNECT_RESPONSE_HEAD {
+                return Err(proxy_error(
+                    "upstream proxy CONNECT response header is too large",
+                ));
+            }
+            response.push(stream.read_u8().await?);
+        }
+        let status_line = String::from_utf8_lossy(&response);
+        let status_line = status_line.lines().next().unwrap_or_default();
+        let status = status_line.split_whitespace().nth(1).unwrap_or_default();
+        if status.starts_with('2') {
+            Ok(())
+        } else {
+            Err(proxy_error(&format!(
+                "upstream proxy refused CONNECT {authority}: {status_line}"
+            )))
+        }
+    }
+
+    async fn socks5_connect(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<()> {
+        let methods: &[u8] = if self.credentials.is_some() {
+            &[0x00, 0x02]
+        } else {
+            &[0x00]
+        };
+        let mut greeting = vec![0x05, u8::try_from(methods.len()).unwrap_or(1)];
+        greeting.extend_from_slice(methods);
+        stream.write_all(&greeting).await?;
+        let mut choice = [0_u8; 2];
+        stream.read_exact(&mut choice).await?;
+        match choice {
+            [0x05, 0x00] => {}
+            [0x05, 0x02] => {
+                let Some((user, password)) = &self.credentials else {
+                    return Err(proxy_error(
+                        "SOCKS5 proxy asked for credentials that are not set",
+                    ));
+                };
+                let mut auth = vec![0x01, u8::try_from(user.len()).unwrap_or(u8::MAX)];
+                auth.extend_from_slice(user.as_bytes());
+                auth.push(u8::try_from(password.len()).unwrap_or(u8::MAX));
+                auth.extend_from_slice(password.as_bytes());
+                stream.write_all(&auth).await?;
+                let mut status = [0_u8; 2];
+                stream.read_exact(&mut status).await?;
+                if status[1] != 0x00 {
+                    return Err(proxy_error(
+                        "SOCKS5 proxy rejected the username or password",
+                    ));
+                }
+            }
+            _ => {
+                return Err(proxy_error(
+                    "SOCKS5 proxy offered no acceptable authentication method",
+                ));
+            }
+        }
+
+        let mut request = vec![0x05, 0x01, 0x00];
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                request.push(0x01);
+                request.extend_from_slice(&ip.octets());
+            }
+            Ok(IpAddr::V6(ip)) => {
+                request.push(0x04);
+                request.extend_from_slice(&ip.octets());
+            }
+            Err(_) => {
+                let len = u8::try_from(host.len())
+                    .map_err(|_| proxy_error("destination host name is too long for SOCKS5"))?;
+                request.push(0x03);
+                request.push(len);
+                request.extend_from_slice(host.as_bytes());
+            }
+        }
+        request.extend_from_slice(&port.to_be_bytes());
+        stream.write_all(&request).await?;
+
+        let mut reply = [0_u8; 4];
+        stream.read_exact(&mut reply).await?;
+        if reply[1] != 0x00 {
+            return Err(proxy_error(&format!(
+                "SOCKS5 proxy could not reach {host}:{port} (reply code {})",
+                reply[1]
+            )));
+        }
+        let bound_len = match reply[3] {
+            0x01 => 4,
+            0x04 => 16,
+            0x03 => usize::from(stream.read_u8().await?),
+            _ => return Err(proxy_error("SOCKS5 proxy sent an unknown address type")),
+        };
+        let mut bound = vec![0_u8; bound_len + 2];
+        stream.read_exact(&mut bound).await?;
+        Ok(())
+    }
+}
+
+fn proxy_error(msg: &str) -> std::io::Error {
+    std::io::Error::other(msg.to_string())
+}
+
+/// Where a rule sends matching destinations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamHop {
+    Direct,
+    Proxy(UpstreamProxy),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamRule {
+    pub destination: HostPattern,
+    pub hop: UpstreamHop,
+}
+
+/// Port a TLS client that connects to the listener directly (invisible proxying, no CONNECT)
+/// is forwarded to; the host comes from the ClientHello's SNI.
+pub const DEFAULT_INVISIBLE_TLS_PORT: u16 = 443;
+
+/// Listener routing applied to every connection; replaceable while the proxy runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerRouting {
+    /// CONNECT targets (and invisible TLS SNI hosts) matching any pattern are tunneled without
+    /// TLS interception or recording.
+    pub tls_passthrough: Vec<HostPattern>,
+    /// Ordered rules; the first matching destination wins, and no match means a direct dial.
+    pub upstream_rules: Vec<UpstreamRule>,
+    /// Target port for invisible TLS clients; see [`DEFAULT_INVISIBLE_TLS_PORT`].
+    pub invisible_tls_port: u16,
+}
+
+impl Default for ListenerRouting {
+    fn default() -> Self {
+        Self {
+            tls_passthrough: Vec::new(),
+            upstream_rules: Vec::new(),
+            invisible_tls_port: DEFAULT_INVISIBLE_TLS_PORT,
+        }
+    }
+}
+
+impl ListenerRouting {
+    #[must_use]
+    pub fn is_tls_passthrough(&self, host: &str, port: u16) -> bool {
+        self.tls_passthrough.iter().any(|p| p.matches(host, port))
+    }
+
+    /// The upstream proxy for `host:port`, or `None` to connect directly.
+    #[must_use]
+    pub fn upstream_for(&self, host: &str, port: u16) -> Option<&UpstreamProxy> {
+        let rule = self
+            .upstream_rules
+            .iter()
+            .find(|rule| rule.destination.matches(host, port))?;
+        match &rule.hop {
+            UpstreamHop::Direct => None,
+            UpstreamHop::Proxy(proxy) => Some(proxy),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(pattern: &str, hop: UpstreamHop) -> UpstreamRule {
+        UpstreamRule {
+            destination: HostPattern::parse(pattern).unwrap_or_else(|e| panic!("{e}")),
+            hop,
+        }
+    }
+
+    #[test]
+    fn patterns_match_exact_wildcard_and_port() -> Result<(), String> {
+        let exact = HostPattern::parse("Api.Example.com")?;
+        assert!(exact.matches("api.example.com", 443));
+        assert!(!exact.matches("x.api.example.com", 443));
+
+        let wild = HostPattern::parse("*.example.com")?;
+        assert!(wild.matches("a.b.example.com", 80));
+        assert!(!wild.matches("example.com", 80));
+        assert!(!wild.matches("badexample.com", 80));
+
+        let ported = HostPattern::parse("*.example.com:8443")?;
+        assert!(ported.matches("a.example.com", 8443));
+        assert!(!ported.matches("a.example.com", 443));
+
+        assert!(HostPattern::parse("[::1]:8080")?.matches("[::1]", 8080));
+        assert!(HostPattern::parse("*")?.matches("anything.test", 1));
+        assert!(HostPattern::parse("exa mple.com").is_err());
+        assert!(HostPattern::parse("host:0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_matching_rule_wins_and_unmatched_hosts_go_direct() -> Result<(), String> {
+        let corp = UpstreamProxy::new(UpstreamProxyKind::Http, "10.0.0.5", 3128)?;
+        let tor = UpstreamProxy::new(UpstreamProxyKind::Socks5, "127.0.0.1", 9050)?;
+        let routing = ListenerRouting {
+            tls_passthrough: Vec::new(),
+            upstream_rules: vec![
+                rule("intranet.corp", UpstreamHop::Direct),
+                rule("*.corp", UpstreamHop::Proxy(corp.clone())),
+                rule("*.onion", UpstreamHop::Proxy(tor.clone())),
+                rule("*.corp", UpstreamHop::Proxy(tor)),
+            ],
+            ..ListenerRouting::default()
+        };
+        assert_eq!(routing.upstream_for("intranet.corp", 443), None);
+        assert_eq!(routing.upstream_for("git.corp", 443), Some(&corp));
+        assert_eq!(routing.upstream_for("example.com", 443), None);
+        Ok(())
+    }
+
+    #[test]
+    fn debug_output_hides_the_password() -> Result<(), String> {
+        let proxy = UpstreamProxy::new(UpstreamProxyKind::Http, "proxy.test", 8080)?
+            .with_credentials("alice", "hunter2")?;
+        let shown = format!("{proxy:?} {proxy}");
+        assert!(shown.contains("alice"));
+        assert!(!shown.contains("hunter2"));
+        Ok(())
+    }
+}
