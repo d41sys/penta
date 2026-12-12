@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use penta_core::WorkspaceEvent;
 use tokio::sync::broadcast::error::RecvError;
-use weft::kit::{CommandModel, Toast, ToastStack, Toasts, Tone};
-use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col};
+use weft::kit::{CommandModel, Toast, ToastPlace, ToastStack, Toasts, Tone};
+use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col, el};
 
 use crate::host::Host;
 use crate::panes::{Pane, history, intercept, repeater, settings};
@@ -76,7 +76,11 @@ impl App {
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
         let msg = msg.into();
         self.shell.push_note(tone, msg.clone());
-        self.toasts.push(Toast::new(tone, msg));
+        let mut toast = Toast::new(tone, msg);
+        if !matches!(tone, Tone::Warning | Tone::Danger) {
+            toast = toast.stay(3.6);
+        }
+        self.toasts.push(toast);
     }
 
     /// Run `fut` on the host's tokio runtime, then `done(state, act, output)` on the UI thread.
@@ -163,14 +167,23 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .child(shell::top_bar(app, cx))
         .child(shell::stage(app, cx))
         .child(
-            ToastStack::new(
-                "shell-toasts",
-                "Notifications",
-                "Close",
-                &app.toasts,
-                |s: &mut App| &mut s.toasts,
-            )
-            .build(cx),
+            el().absolute()
+                .left(0.0)
+                .right(0.0)
+                .top(ui::Tokens::of(t).bar_h)
+                .h(0.0)
+                .child(
+                    ToastStack::new(
+                        "shell-toasts",
+                        "Notifications",
+                        "Close",
+                        &app.toasts,
+                        |s: &mut App| &mut s.toasts,
+                    )
+                    .place(ToastPlace::TopRight)
+                    .stacked(true)
+                    .build(cx),
+                ),
         );
     for overlay in shell::palette(app, cx) {
         root = root.child(overlay);

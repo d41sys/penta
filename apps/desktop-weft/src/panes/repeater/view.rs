@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use penta_proxy::race::LastByteRaceReport;
 use penta_proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
-use weft::kit::{Banner, ContextMenu, Dialog, MenuOption, Textarea, Tone};
+use weft::kit::{Banner, ContextMenu, Dialog, Dropdown, MenuOption, Textarea, Tone};
 use weft::{
-    Align, Builtin, Color, ContextEvent, Cx, El, Family, Shortcuts, col, el, memo, rich, row, span,
-    text, text_area, wrap_row,
+    Align, Builtin, Color, ContextEvent, Cross, Cx, El, Family, Shortcuts, Side, col, el, memo,
+    rich, row, span, text, text_area, wrap_row,
 };
 
 use super::message::{Run, hex_lines, message_bytes, parse_http, pretty_lines, raw_lines};
@@ -175,7 +175,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .shortcuts(Shortcuts::new().bind("mod+enter", "repeater-send", |s: &mut App, _| send(s)))
-        .child(tab_strip(app, cx));
+        .child(tab_strip(app, width, cx));
     if let Some(tab) = r.tab() {
         // React's `wb-split-h`: two equal halves and a line between; one over the other when
         // the pane is narrow.
@@ -241,56 +241,93 @@ fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
     labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
 }
 
-fn tab_strip(app: &App, cx: &Cx) -> El<App> {
+fn tab_strip(app: &App, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let many = r.tabs.len() > 1;
+    let compact = Size::of(width) == Size::Compact;
     let mut tabs = row().gap(space::XS).align(Align::Center);
     for (at, tab) in r.tabs.iter().enumerate() {
-        tabs = tabs.child(tab_pill_el(app, at, tab, many, cx));
+        tabs = tabs.child(tab_pill_el(app, at, tab, many, compact, cx));
     }
-    bar(&tk)
-        .key("repeater-tab-strip")
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .align(Align::Center)
-                .scroll_x()
-                .child(tabs),
-        )
-        .child(
-            ui::button(cx, "repeater-new", "New", Kind::Ghost)
-                .icon(Builtin::Plus)
+    let mut strip = bar(&tk).key("repeater-tab-strip").child(
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .align(Align::Center)
+            .scroll_x()
+            .child(tabs),
+    );
+    if compact {
+        let more_key = "repeater-tabs-more";
+        let open = app.shell.overflow.as_deref() == Some(more_key);
+        let trigger = ui::icon_button(cx, more_key, "More tab actions", Builtin::Dots)
+            .build(cx)
+            .shrink(0.0);
+        strip = strip
+            .child(
+                ui::icon_button(
+                    cx,
+                    "repeater-new",
+                    "New repeater request tab",
+                    Builtin::Plus,
+                )
                 .on_press(|s: &mut App, _| new_tab(s))
                 .build(cx)
-                .shrink(0.0)
-                .tooltip("New repeater request tab"),
-        )
-        .child(
-            ui::button(cx, "repeater-from-curl", "From cURL…", Kind::Ghost)
-                .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
-                .build(cx)
-                .shrink(0.0)
-                .tooltip("Paste a curl command (bash, cmd or Firefox) into a new tab"),
-        )
+                .shrink(0.0),
+            )
+            .child(
+                Dropdown::custom(more_key, "More tab actions", trigger)
+                    .items(vec![MenuOption::new("From cURL…").on_press(
+                        |s: &mut App, _| {
+                            s.shell.overflow = None;
+                            s.repeater.curl = Some(String::new());
+                        },
+                    )])
+                    .open(open)
+                    .placement(Side::Bottom, Cross::End)
+                    .on_open(move |s: &mut App, o| {
+                        s.shell.overflow = o.then(|| more_key.to_string());
+                    })
+                    .build(cx),
+            );
+    } else {
+        strip = strip
+            .child(
+                ui::button(cx, "repeater-new", "New", Kind::Ghost)
+                    .icon(Builtin::Plus)
+                    .on_press(|s: &mut App, _| new_tab(s))
+                    .build(cx)
+                    .shrink(0.0)
+                    .tooltip("New repeater request tab"),
+            )
+            .child(
+                ui::button(cx, "repeater-from-curl", "From cURL…", Kind::Ghost)
+                    .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
+                    .build(cx)
+                    .shrink(0.0)
+                    .tooltip("Paste a curl command (bash, cmd or Firefox) into a new tab"),
+            );
+    }
+    strip
 }
 
-fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> {
+fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, compact: bool, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let active = at == r.active;
     let method = method_of(&tab.text);
     let key = format!("repeater-tab-{}", tab.id);
+    let gap = if compact { space::XS } else { space::SM };
     let mut pill = row()
         .key(key.clone())
         .label(tab.name.clone())
         .h(tk.control_h)
         .shrink(0.0)
-        .gap(space::SM)
+        .gap(gap)
         .align(Align::Center)
         .pad_edges(weft::Edges {
             top: 0.0,
@@ -599,11 +636,11 @@ fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         )
         .start(
             Item::new(redirect, select_w(&tk, REDIRECTS.map(|(_, l)| l)))
-                .fold(8, entry("Redirects").submenu(redirect_menu)),
+                .fold(6, entry("Redirects").submenu(redirect_menu)),
         )
         .start(
             Item::new(http2, button_w(&tk, "HTTP/2", false)).fold(
-                7,
+                8,
                 entry("HTTP/2")
                     .checked(tab.http2)
                     .on_press(|s: &mut App, _| toggle_http2(s)),
@@ -611,7 +648,7 @@ fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         )
         .start(
             Item::new(auto_length, button_w(&tk, "Auto Content-Length", false)).fold(
-                6,
+                5,
                 entry("Auto Content-Length")
                     .checked(tab.auto_length)
                     .on_press(|s: &mut App, _| toggle_auto_length(s)),
@@ -619,7 +656,7 @@ fn controls_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         )
         .start(
             Item::new(probe_el, button_w(&tk, "Probe", true)).fold(
-                5,
+                7,
                 entry("Probe")
                     .disabled(busy)
                     .on_press(|s: &mut App, _| probe(s)),

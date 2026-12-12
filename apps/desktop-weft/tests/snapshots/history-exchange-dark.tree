@@ -659,14 +659,15 @@ generic #shell @0,0,1512,949 hov
               text #history-response-t9 @772.5,772.28,578.6,16 t="00000090  69 76 65 22 3a 74 72 75  65 2c 22 6f 77 6e 65 72  |ive\":true,\"owner|"
              generic #history-response-view-l10 @756.5,790.28,746.5,20 i=10
               text #history-response-t10 @772.5,792.28,511.84,16 t="000000a0  22 3a 6e 75 6c 6c 7d                              |\":null}|"
- generic @16,933,1480,0
-  generic @1496,933,0,0
-   group #shell-toasts @1136,871,360,62 lb="Notifications"
-    status #shell-toasts:2 @1136,871,360,62 lb="Copied Python snippet (auth headers redacted)."
-     image @1153,894,16,16 deco
-     generic @1181,886,262,32
-      text @1181,886,262,32 t="Copied Python snippet (auth headers redacted)."
-     button #shell-toasts:2:close @1455,890,24,24 lb="Close" tab
-      image @1460,895,14,14 deco
+ generic @0,40,1512,0
+  generic @16,56,1480,0
+   generic @1496,56,0,0
+    group #shell-toasts @1136,56,360,62 lb="Notifications"
+     status #shell-toasts:2 @1136,56,360,62 lb="Copied Python snippet (auth headers redacted)."
+      image @1153,79,16,16 deco
+      generic @1181,71,262,32
+       text @1181,71,262,32 t="Copied Python snippet (auth headers redacted)."
+      button #shell-toasts:2:close @1455,75,24,24 lb="Close" tab
+       image @1460,80,14,14 deco
  tooltip #weft-tooltip @465.78,449,254.45,31 lb="https://shop.example:443/rest/basket/36" ovl side="bottom"
   text @477.78,457,230.45,15 t="https://shop.example:443/rest/basket/36"

@@ -155,6 +155,7 @@ generic #shell @0,0,1280,800
             button #settings-scope-save @860.56,791,93.44,32 lb="Save scope" tab
              text @872.56,799,69.44,16 t="Save scope"
            generic @234,835,720,1
- generic @16,784,1248,0
-  generic @1264,784,0,0
-   group #shell-toasts @904,784,360,0 lb="Notifications"
+ generic @0,40,1280,0
+  generic @16,56,1248,0
+   generic @1264,56,0,0
+    group #shell-toasts @904,56,360,0 lb="Notifications"

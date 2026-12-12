@@ -77,6 +77,11 @@ struct Case {
 }
 
 const ONE_PAGE: &[(&str, &str)] = &[("", "")];
+const HISTORY_PAGES: &[(&str, &str)] = &[
+    ("", ""),
+    ("filter", "press history-chip-filter\n"),
+    ("columns", "press history-chip-columns\n"),
+];
 const SETTINGS_PAGES: &[(&str, &str)] = &[
     ("appearance", "press settings-nav-appearance\n"),
     ("target", "press settings-nav-target\n"),
@@ -103,7 +108,7 @@ const CASES: [Case; 6] = [
     Case {
         name: "history",
         setup: "",
-        pages: ONE_PAGE,
+        pages: HISTORY_PAGES,
     },
     Case {
         name: "intercept",

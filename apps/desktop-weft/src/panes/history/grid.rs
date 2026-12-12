@@ -432,7 +432,7 @@ fn note_editor(cx: &Cx, edit: &NoteEdit) -> El<App> {
 
 /// The columns the grid draws this frame: places in [`COLS`] with their widths.
 pub struct Fit {
-    cols: Vec<(usize, f32)>,
+    cols: Rc<[(usize, f32)]>,
     min_w: f32,
     /// Moves when the columns or their widths do; the memos key on it.
     stamp: u64,
@@ -485,7 +485,7 @@ pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
         w.to_bits().hash(&mut h);
     }
     Fit {
-        cols: widths,
+        cols: Rc::from(widths),
         min_w,
         stamp: h.finish(),
     }
@@ -511,27 +511,19 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
     let ink = Ink::of(t);
     let tint = theme::highlight_color(t, &gr.data.color).map(|c| theme::highlight_tint(c, chosen));
     let min_w = fit.min_w;
-    let parts: Vec<(f32, String, Content)> = fit
-        .cols
-        .iter()
-        .map(|&(c, w)| {
-            (
-                w,
-                format!("history-r{id}-{}", COLS[c].id),
-                content(t, &gr.data, c),
-            )
-        })
-        .collect();
     if let Some(edit) = h.note_edit.as_ref().filter(|e| e.id == id) {
         let cells = fit
             .cols
             .iter()
-            .zip(parts)
-            .map(|(&(c, _), (w, k, what))| {
+            .map(|&(c, w)| {
                 let inner = if c == NOTE {
                     Some(note_editor(cx, edit))
                 } else {
-                    cell_inner(k, what, &ink)
+                    cell_inner(
+                        format!("history-r{id}-{}", COLS[c].id),
+                        content(t, &gr.data, c),
+                        &ink,
+                    )
                 };
                 (w, inner)
             })
@@ -540,10 +532,22 @@ fn body_row(app: &App, cx: &Cx, fit: &Fit, pos: usize) -> El<App> {
     }
     let dark = t.scheme == weft::Scheme::Dark;
     let version = version(&[gr.rev, fit.stamp, u64::from(chosen), u64::from(dark)]);
+    let gr = Rc::clone(gr);
+    let cols = Rc::clone(&fit.cols);
+    let theme = t.clone();
     memo(format!("{KEY}:r{id}"), version, move || {
-        let cells = parts
-            .into_iter()
-            .map(|(w, k, what)| (w, cell_inner(k, what, &ink)))
+        let cells = cols
+            .iter()
+            .map(|&(c, w)| {
+                (
+                    w,
+                    cell_inner(
+                        format!("history-r{id}-{}", COLS[c].id),
+                        content(&theme, &gr.data, c),
+                        &ink,
+                    ),
+                )
+            })
             .collect();
         build_row(id, cells, tint, chosen, min_w, &ink)
     })

@@ -59,6 +59,24 @@ expect-missing shell-island-intercept
 expect shell-tab-1 label = HTTP History · Repeater
 snapshot shell-split-light
 
+# Divider drag moves the split ratio interactively (gutter sits at x=756 in 1512px window).
+down 756 400
+move 906 400
+up 906 400
+tick 100
+settle
+expect shell-island-history w > 820
+expect shell-island-repeater w < 620
+# Drag back to equal split so later dark snapshot stays symmetric.
+down 906 400
+move 756 400
+up 756 400
+move 10 10
+tick 100
+settle
+expect shell-island-history w > 720
+expect shell-island-history w < 770
+
 # Shortcuts open (or go to) panes; Cmd+W closes the focused pane.
 key , cmd
 tick 100

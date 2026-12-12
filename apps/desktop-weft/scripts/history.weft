@@ -160,13 +160,29 @@ expect-clipboard import requests\n\nurl = "https://shop.example:443/rest/basket/
 dark on
 tick 100
 settle
-shot /tmp/penta-weft-r2/history-dark.png
 snapshot history-exchange-dark
 dark off
 tick 100
 settle
-shot /tmp/penta-weft-r2/history-light.png
 snapshot history-exchange-light
+
+# Advanced Filter panel: opens, toggles a filter chip, and closes cleanly.
+press history-chip-filter
+tick 100
+settle
+expect history-filter-panel h > 80
+press history-f-params
+tick 100
+settle
+expect history-count text = 32 / 32
+press history-f-params
+tick 100
+settle
+expect history-count text = 48 / 48
+press history-chip-filter
+tick 100
+settle
+expect-missing history-filter-panel
 
 # Columns shows the chooser; Color joins the grid.
 press history-chip-columns
@@ -212,7 +228,6 @@ settle
 size 900 600
 settle
 expect-missing history-grid:h:title
-shot /tmp/penta-weft-r3/after/history-selected-900x600-light.png
 press shell-add
 tick 100
 settle
@@ -221,10 +236,8 @@ tick 100
 settle
 size 1280 800
 settle
-shot /tmp/penta-weft-r3/after/split-selected-1280x800-light.png
 size 900 600
 settle
-shot /tmp/penta-weft-r3/after/split-selected-900x600-light.png
 # The compact pane has one row above the grid; the panel under it holds the rest, and the
 # one-press actions are in "More".
 expect history-toolbar h = 48
@@ -256,4 +269,3 @@ press history-purge-confirm:cancel
 tick 100
 settle
 expect history-count text = 37 / 37
-shot /tmp/penta-weft-r3/after/split-selected-900x600-open-light.png

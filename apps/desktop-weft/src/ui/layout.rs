@@ -1,6 +1,7 @@
 //! The pieces a pane is laid out with: toolbars, section headers, dividers, empty states.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use weft::kit::{CodeEditor, Dropdown, MenuOption};
 use weft::{Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
@@ -56,7 +57,19 @@ pub fn data_w(size: f32, words: &str) -> f32 {
     measure(words, "ui-monospace", size, true)
 }
 
+type MeasureKey = (String, bool, u32, bool);
+const MEASURE_CACHE_CAP: usize = 4096;
+static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, f32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
+    let mono = family == "ui-monospace";
+    let key = (words.to_string(), mono, size.to_bits(), tabular);
+    if let Ok(cache) = MEASURE_CACHE.lock()
+        && let Some(&w) = cache.get(&key)
+    {
+        return w;
+    }
     let style = TextStyle {
         families: Arc::new(vec![family.to_string()]),
         size,
@@ -72,11 +85,18 @@ fn measure(words: &str, family: &str, size: f32, tabular: bool) -> f32 {
         style,
     };
     // A whole pixel more, so a width summed from parts never cuts the last glyph.
-    FONTS
+    let w = FONTS
         .clone()
         .measure(words, &[run], &LayoutOptions::default())
         .w
-        .ceil()
+        .ceil();
+    if let Ok(mut cache) = MEASURE_CACHE.lock() {
+        if cache.len() >= MEASURE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, w);
+    }
+    w
 }
 
 /// A row of controls one control high that never wraps: a start cluster, an end cluster, and

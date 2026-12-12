@@ -69,30 +69,25 @@ press repeater-forward
 tick 500
 settle
 
-# Copy as Code (cURL).
+# Copy as Code (cURL). Toast sits at top-right below the top bar, never over bottom editor data.
 press repeater-copy-code
 expect shell-toasts:1 label contains Copied cURL snippet from Repeater (auth headers redacted).
-# Each look at the three window sizes (the last one is the window's own).
+expect shell-toasts:1 y < 160
+# Interactive resize across window sizes.
 size 900 600
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-900x600-light.png
 size 1280 800
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-1280x800-light.png
 size 1512 949
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-1512x949-light.png
 dark on
 settle
 size 900 600
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-900x600-dark.png
 size 1280 800
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-1280x800-dark.png
 size 1512 949
 settle
-shot /tmp/penta-weft-r3/after/repeater-sent-1512x949-dark.png
 
 # A last-byte race of 10 copies: the panel sums them up under the response header.
 press repeater-race
@@ -100,15 +95,6 @@ tick 500
 settle
 expect repeater-race-summary text contains 10 requests released within
 expect repeater-race-row-9 w > 100
-size 900 600
-settle
-shot /tmp/penta-weft-r3/after/repeater-race-900x600-dark.png
-size 1280 800
-settle
-shot /tmp/penta-weft-r3/after/repeater-race-1280x800-dark.png
-size 1512 949
-settle
-shot /tmp/penta-weft-r3/after/repeater-race-1512x949-dark.png
 press repeater-race-close
 settle
 expect-missing repeater-race-panel
@@ -124,15 +110,6 @@ press repeater-cookie-add
 tick 500
 settle
 expect repeater-cookie-0 label = 127.0.0.1 session=abc123
-size 900 600
-settle
-shot /tmp/penta-weft-r3/after/repeater-session-900x600-dark.png
-size 1280 800
-settle
-shot /tmp/penta-weft-r3/after/repeater-session-1280x800-dark.png
-size 1512 949
-settle
-shot /tmp/penta-weft-r3/after/repeater-session-1512x949-dark.png
 press repeater-request-view:0
 settle
 dark off
@@ -162,15 +139,6 @@ type curl 'https://a.test/api?q=1' -H 'Accept: application/json' --data-raw '{"a
 tick 500
 settle
 expect repeater-curl-summary text = POST https://a.test/api?q=1 · 2 headers · 7 byte body
-size 900 600
-settle
-shot /tmp/penta-weft-r3/after/repeater-curl-900x600-light.png
-size 1280 800
-settle
-shot /tmp/penta-weft-r3/after/repeater-curl-1280x800-light.png
-size 1512 949
-settle
-shot /tmp/penta-weft-r3/after/repeater-curl-1512x949-light.png
 press repeater-curl-open
 tick 500
 settle
@@ -179,17 +147,37 @@ expect repeater-tab-rep-5 label = Request 5
 press repeater-tab-rep-3
 tick 500
 settle
-dark on
+
+# Narrow split (900x600): compact tab strip keeps From cURL in More and toolbar folds cleanly.
+press shell-add
+tick 100
+settle
+press shell-add:right-history
+tick 100
 settle
 size 900 600
 settle
-shot /tmp/penta-weft-r3/after/repeater-denied-900x600-dark.png
-size 1280 800
+expect repeater-tabs-more w = 32
+expect repeater-toolbar-more w = 32
+press repeater-tabs-more
+tick 100
 settle
-shot /tmp/penta-weft-r3/after/repeater-denied-1280x800-dark.png
+press repeater-tabs-more:menu:0
+tick 100
+settle
+expect repeater-curl-command:area w > 100
+key Escape
+tick 100
+settle
+press repeater-toolbar-more
+tick 100
+settle
+expect repeater-toolbar-more:menu:0 w > 60
+key Escape
+tick 100
+settle
 size 1512 949
 settle
-shot /tmp/penta-weft-r3/after/repeater-denied-1512x949-dark.png
 
 # Edits are saved 400 ms after the last one; the save timer then leaves the view.
 tick 500
