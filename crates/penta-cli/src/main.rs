@@ -452,7 +452,7 @@ enum CliHoneytokenKind {
 
 #[derive(Debug, Subcommand)]
 enum WorkflowCommands {
-    /// List all 12 canonical standards-grounded workflows across Penta's 6 Domain Suites.
+    /// List all canonical standards-grounded workflows across Penta's 6 Domain Suites.
     List,
     /// Print the full YAML DAG specification of a built-in workflow by ID.
     Inspect { id: String },

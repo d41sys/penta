@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod authz;
+pub mod code_review;
 pub mod collaborator;
 pub mod comparer;
 pub mod dashboard;
@@ -63,12 +64,13 @@ pub enum Pane {
     Notes,
     Terminal,
     Settings,
+    CodeReview,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 27] = [
+    pub const ALL: [Pane; 28] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -96,6 +98,7 @@ impl Pane {
         Pane::Notes,
         Pane::Terminal,
         Pane::Settings,
+        Pane::CodeReview,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -128,6 +131,7 @@ impl Pane {
             Pane::Notes => "notes",
             Pane::Terminal => "terminal",
             Pane::Settings => "settings",
+            Pane::CodeReview => "code-review",
         }
     }
 
@@ -160,6 +164,7 @@ impl Pane {
             Pane::Notes => "Notes & Files",
             Pane::Terminal => "Terminal",
             Pane::Settings => "Settings",
+            Pane::CodeReview => "Code Review",
         }
     }
 
@@ -193,6 +198,7 @@ impl Pane {
             Pane::Notes => Builtin::BookOpen.icon(),
             Pane::Terminal => Builtin::SquareTerminal.icon(),
             Pane::Settings => icons::settings(),
+            Pane::CodeReview => Builtin::CodeXml.icon(),
         }
     }
 
@@ -249,6 +255,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Notes => notes::view(app, cx),
         Pane::Terminal => terminal::view(app, cx),
         Pane::Settings => settings::view(app, cx),
+        Pane::CodeReview => code_review::view(app, cx),
     }
 }
 
@@ -282,6 +289,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Notes => notes::opened(app, act),
         Pane::Terminal => terminal::opened(app, act),
         Pane::Settings => settings::opened(app, act),
+        Pane::CodeReview => code_review::opened(app, act),
     }
 }
 

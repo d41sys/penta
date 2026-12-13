@@ -4,6 +4,7 @@ pub mod apk_axml;
 pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
+pub mod code_review;
 pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
@@ -17,6 +18,7 @@ pub mod notify;
 pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
+pub mod triage;
 pub mod wasm_re;
 pub mod workspace;
 
@@ -39,6 +41,15 @@ pub use binary_diff::{
     SectionDiff, diff_binary_reports,
 };
 pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use code_review::{
+    CodeReviewAnnotationInput, CodeReviewAnnotationRecord, CodeReviewCoverageSummary,
+    CodeReviewDiff, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus, ConfinedRepo,
+    DiffHunk, DiffLine, DiffLineKind, FileChangeKind, FileDiff, HotspotCategory, HotspotScore,
+    MAX_DIFF_BYTES, MAX_DIFF_FILES, MAX_DIFF_HUNKS_PER_FILE, MAX_DIFF_LINES_PER_HUNK,
+    MAX_GIT_REF_LEN, MAX_HOTSPOTS_PER_FILE, MAX_REPO_FILE_BYTES, MAX_REPO_LIST_FILES,
+    MAX_REPO_WALK_DEPTH, SecurityHotspot, parse_unified_diff, rank_diff_hotspots,
+    rank_file_diff_hotspots, scan_text_hotspots, validate_confined_relative_path, validate_git_ref,
+};
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
     MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
@@ -98,6 +109,7 @@ pub use store::{
     FindingEvidenceRecord, FindingRecord, FindingRetestInput, FindingRetestRecord,
     FindingTriageRecord, HoneytokenRow, HypothesisRecord, IntegrityReport, KmsKeyRow,
     LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
     MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
     PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
     PkiCertificateRow, PocReplayRecord, ProtectionAuditRow, ProviderTelemetrySummary,
@@ -105,6 +117,16 @@ pub use store::{
     SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TrafficAnnotationRecord,
     TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
     WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
+};
+pub use triage::{
+    EpssScore, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM, MAX_CWE_IDS_PER_ITEM,
+    MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES, MAX_REFERENCE_URLS_PER_ITEM,
+    PriorityTier, SlaAssessment, SlaPolicy, SlaStatus, TriageError, TriageFinding, TriagePriority,
+    TriageQueueEntry, TriageSeverity, build_triage_queue, compute_triage_priority,
+    detect_intake_source, escape_html, evaluate_sla_staleness, export_triage_queue_csv,
+    export_triage_queue_html, export_triage_queue_markdown, parse_bugcrowd_json,
+    parse_hackerone_json, parse_intake_json, parse_sarif_json, sanitize_csv_cell,
+    sanitize_markdown_cell, sort_triage_queue, validate_epss_value, validate_safe_reference_url,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
@@ -194,6 +216,7 @@ mod tests {
                 "0017_header_lists",
                 "0018_traffic_lifecycle",
                 "0019_highlight_colour_names",
+                "0020_code_review_ledger",
             ]
         );
 
