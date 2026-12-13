@@ -1,5 +1,7 @@
 //! The panes a tab can hold, and dispatch from the shell to each pane's module.
 
+pub mod authz;
+pub mod collaborator;
 pub mod comparer;
 pub mod decoder;
 pub mod history;
@@ -7,8 +9,11 @@ pub mod intercept;
 pub mod intruder;
 pub mod logger;
 pub mod organizer;
+pub mod poc;
 pub mod repeater;
+pub mod scans;
 pub mod sequencer;
+pub mod sessions;
 pub mod settings;
 pub mod sitemap;
 pub mod websockets;
@@ -32,13 +37,18 @@ pub enum Pane {
     Sequencer,
     Logger,
     Organizer,
+    Sessions,
+    Authz,
+    Collaborator,
+    Poc,
+    Scans,
     Settings,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 12] = [
+    pub const ALL: [Pane; 17] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -50,6 +60,11 @@ impl Pane {
         Pane::Sequencer,
         Pane::Logger,
         Pane::Organizer,
+        Pane::Sessions,
+        Pane::Authz,
+        Pane::Collaborator,
+        Pane::Poc,
+        Pane::Scans,
         Pane::Settings,
     ];
 
@@ -67,6 +82,11 @@ impl Pane {
             Pane::Sequencer => "sequencer",
             Pane::Logger => "logger",
             Pane::Organizer => "organizer",
+            Pane::Sessions => "sessions",
+            Pane::Authz => "authz",
+            Pane::Collaborator => "collaborator",
+            Pane::Poc => "poc",
+            Pane::Scans => "scans",
             Pane::Settings => "settings",
         }
     }
@@ -84,6 +104,11 @@ impl Pane {
             Pane::Sequencer => "Sequencer",
             Pane::Logger => "Logger",
             Pane::Organizer => "Organizer",
+            Pane::Sessions => "Session Rules",
+            Pane::Authz => "Authorization",
+            Pane::Collaborator => "Collaborator",
+            Pane::Poc => "CSRF & Clickjacking PoC",
+            Pane::Scans => "Scans",
             Pane::Settings => "Settings",
         }
     }
@@ -102,6 +127,11 @@ impl Pane {
             Pane::Sequencer => Builtin::TrendingUp.icon(),
             Pane::Logger => Builtin::List.icon(),
             Pane::Organizer => icons::folder_2(),
+            Pane::Sessions => Builtin::KeyRound.icon(),
+            Pane::Authz => Builtin::Lock.icon(),
+            Pane::Collaborator => Builtin::Zap.icon(),
+            Pane::Poc => Builtin::FlaskConical.icon(),
+            Pane::Scans => Builtin::Compass.icon(),
             Pane::Settings => icons::settings(),
         }
     }
@@ -137,6 +167,11 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Sequencer => sequencer::view(app, cx),
         Pane::Logger => logger::view(app, cx),
         Pane::Organizer => organizer::view(app, cx),
+        Pane::Sessions => sessions::view(app, cx),
+        Pane::Authz => authz::view(app, cx),
+        Pane::Collaborator => collaborator::view(app, cx),
+        Pane::Poc => poc::view(app, cx),
+        Pane::Scans => scans::view(app, cx),
         Pane::Settings => settings::view(app, cx),
     }
 }
@@ -155,6 +190,11 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Sequencer => sequencer::opened(app, act),
         Pane::Logger => logger::opened(app, act),
         Pane::Organizer => organizer::opened(app, act),
+        Pane::Sessions => sessions::opened(app, act),
+        Pane::Authz => authz::opened(app, act),
+        Pane::Collaborator => collaborator::opened(app, act),
+        Pane::Poc => poc::opened(app, act),
+        Pane::Scans => scans::opened(app, act),
         Pane::Settings => settings::opened(app, act),
     }
 }
@@ -166,6 +206,8 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     sitemap::on_event(app, act, ev);
     websockets::on_event(app, act, ev);
     logger::on_event(app, act, ev);
+    authz::on_event(app, act, ev);
+    collaborator::on_event(app, act, ev);
     settings::on_event(app, act, ev);
 }
 

@@ -135,6 +135,14 @@ impl Host {
     pub fn open_testing_browser(
         &self,
     ) -> impl Future<Output = Result<Launch, String>> + Send + 'static {
+        self.open_testing_browser_url("about:blank".to_string())
+    }
+
+    /// Start the chosen testing browser directly on `url` (used by PoC & Scans).
+    pub fn open_testing_browser_url(
+        &self,
+        url: String,
+    ) -> impl Future<Output = Result<Launch, String>> + Send + 'static {
         let dir = self.workspace_dir.clone();
         let proxy = Arc::clone(&self.proxy);
         let bus = self.bus.clone();
@@ -194,7 +202,7 @@ impl Host {
                     &spki,
                     &user_data_dir,
                     profile_directory.as_deref(),
-                    "about:blank",
+                    &url,
                 ))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

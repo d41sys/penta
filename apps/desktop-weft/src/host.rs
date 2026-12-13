@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use penta_agent::CredentialVault;
 use penta_core::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
 };
@@ -19,11 +20,12 @@ use penta_core::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
+use penta_proxy::oast_dns::RunningDnsCatcher;
 use penta_proxy::replay::{RedirectChain, RedirectMode, ReplayInput, replay_following_redirects};
 use penta_proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
-    ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningProxy,
-    SessionJarStore, WsInterceptController, WsRepeaterSession, decode_body_for_text,
+    ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
+    RunningProxy, SessionJarStore, WsInterceptController, WsRepeaterSession, decode_body_for_text,
     default_intercept_rules, start_proxy_with_options,
 };
 use serde::{Deserialize, Serialize};
@@ -47,11 +49,15 @@ pub struct Host {
     pub(crate) bus: EventBus,
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
+    pub(crate) vault: Arc<Mutex<CredentialVault>>,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
+    pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
     pub(crate) session_jar: SessionJarStore,
     pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
+    pub(crate) authz_live: Arc<AtomicBool>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -155,11 +161,15 @@ impl Host {
             pacer: Arc::new(Mutex::new(EgressPacer::from_profile(
                 penta_policy::NoiseProfile::default(),
             ))),
+            vault: Arc::new(Mutex::new(CredentialVault::generate_ephemeral())),
             proxy: Arc::new(Mutex::new(None)),
+            active_oast: Arc::new(Mutex::new(None)),
+            active_oast_dns: Arc::new(Mutex::new(None)),
             session_jar,
             ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
             sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
             intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
+            authz_live: Arc::new(AtomicBool::new(false)),
         })
     }
 

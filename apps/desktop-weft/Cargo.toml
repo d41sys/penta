@@ -17,6 +17,7 @@ penta-proxy = { path = "../../crates/penta-proxy" }
 penta-policy = { path = "../../crates/penta-policy" }
 penta-plugins = { path = "../../crates/penta-plugins" }
 penta-protect = { path = "../../crates/penta-protect", default-features = false }
+penta-agent = { path = "../../crates/penta-agent" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
