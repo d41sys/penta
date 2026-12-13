@@ -60,6 +60,8 @@ pub enum AceError {
     DnsBlocked(String),
     #[error("HTTP transport failed during ACE probe: {0}")]
     Transport(String),
+    #[error("adaptive noise governor circuit open during ACE verification: {0}")]
+    CircuitOpen(String),
     #[error("workspace store error during ACE verification: {0}")]
     Store(String),
 }
@@ -337,7 +339,10 @@ pub async fn run_abuse_control_test_with_pacer(
         if idx > 0 && config.min_delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(config.min_delay_ms)).await;
         }
-        pacer.acquire(&validated.host_port).await;
+        pacer
+            .acquire_checked(&validated.host_port)
+            .await
+            .map_err(|err| AceError::CircuitOpen(err.to_string()))?;
 
         let body = config.body_template.as_ref().map_or_else(Vec::new, |tpl| {
             tpl.replace("{{seq}}", &(idx + 1).to_string()).into_bytes()
@@ -354,7 +359,7 @@ pub async fn run_abuse_control_test_with_pacer(
         let resp = replay_request(&probe_req, policy, store, blobs, None)
             .await
             .map_err(map_replay_error)?;
-        pacer.record_status(&validated.host_port, resp.status_code);
+        pacer.record_outcome(&validated.host_port, resp.status_code, resp.duration_ms);
 
         let block_indicator =
             detect_block_indicator(&resp, &config.block_statuses, &validated.normalized_markers);
@@ -648,4 +653,47 @@ fn publish_ace_event(bus: Option<&EventBus>, report: &AceReport) {
             "receipt_blake3": report.receipt_blake3,
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penta_policy::{CircuitState, GovernorConfig, PaceConfig};
+
+    #[tokio::test]
+    async fn ace_fails_closed_when_adaptive_governor_circuit_is_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 100.0,
+            burst: 100.0,
+        })
+        .with_governor(GovernorConfig {
+            min_samples: 2,
+            distress_threshold: 0.5,
+            latency_spike_ms: 5_000,
+            base_backoff_ms: 500,
+            max_backoff_ms: 2_000,
+        })?;
+
+        // Pre-trip the circuit for this host:port
+        pacer.record_outcome("127.0.0.1:9", 503, 40);
+        pacer.record_outcome("127.0.0.1:9", 429, 45);
+        assert_eq!(
+            pacer.host_health("127.0.0.1:9").circuit_state,
+            CircuitState::Open
+        );
+
+        let policy = ScopePolicy::new(vec!["127.0.0.1:9".to_string()], vec![], true);
+        let store = WorkspaceStore::open_in_memory()?;
+        let cfg = AceConfig::new(AceScenarioKind::RateLimit, "http://127.0.0.1:9/health");
+
+        let res =
+            run_abuse_control_test_with_pacer(&cfg, &policy, &pacer, &store, None, None).await;
+        assert!(
+            matches!(res, Err(AceError::CircuitOpen(_))),
+            "expected CircuitOpen fail-closed before dialing, got: {res:?}"
+        );
+        assert!(store.list_traffic(10)?.is_empty());
+        Ok(())
+    }
 }
