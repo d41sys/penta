@@ -84,17 +84,17 @@ tick 200
 settle
 expect shell-island-terminal w > 300
 
-# Full 9-page Settings spot check (General, Agent & AI, Workspace)
+# Settings spot check (General, Agents, Advanced)
 key , cmd
 tick 200
 settle
 press settings-nav-general
 tick 100
 settle
-press settings-nav-agent
+press settings-nav-agents
 tick 100
 settle
-press settings-nav-workspace
+press settings-nav-advanced
 tick 100
 settle
 
@@ -103,7 +103,10 @@ size 900 600
 dark on
 tick 100
 settle
-expect settings-pane w > 300
+expect settings-popup w > 300
 dark off
 size 1280 800
+settle
+key Escape
+tick 300
 settle

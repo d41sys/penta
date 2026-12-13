@@ -33,7 +33,6 @@ use model::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
-    Tab,
     IngestKind,
 }
 
@@ -478,19 +477,27 @@ fn button_w(t: &weft::Theme, label: &str) -> f32 {
     text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
 }
 
-fn segmented_w(t: &weft::Theme, labels: &[&str], size: Size) -> f32 {
-    if size == Size::Compact {
-        return 144.0;
-    }
-    let tk = Tokens::of(t);
-    labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM
+// ---- View --------------------------------------------------------------------------------
+
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "graph-tabs",
+        GraphTab::ALL.map(GraphTab::label),
+        GraphTab::ALL
+            .iter()
+            .position(|&x| x == app.graph.tab)
+            .unwrap_or(0),
+    )
 }
 
-// ---- View --------------------------------------------------------------------------------
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.graph.open_menu = None;
+    if let Some(&tab) = GraphTab::ALL.get(index) {
+        app.graph.tab = tab;
+    }
+}
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
@@ -499,25 +506,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let g = &app.graph;
 
-    let tab_labels = GraphTab::ALL.map(GraphTab::label);
-    let tab_idx = GraphTab::ALL.iter().position(|&x| x == g.tab).unwrap_or(0);
-    let tab_seg = ui::segmented("graph-tabs", "Attack graph view", tab_labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.graph.open_menu = None;
-            if let Some(&tab) = GraphTab::ALL.get(i) {
-                app.graph.tab = tab;
-            }
-        })
-        .fold(
-            size,
-            g.open_menu == Some(OpenMenu::Tab),
-            |app: &mut App, open| {
-                app.graph.open_menu = open.then_some(OpenMenu::Tab);
-            },
-        )
-        .build(cx);
-
     let refresh_btn = ui::button(cx, "graph-refresh", "Refresh", Kind::Quiet)
         .icon(Builtin::Refresh)
         .disabled(g.loading)
@@ -525,7 +513,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let toolbar = ui::toolbar("graph-toolbar", width)
-        .start(Item::new(tab_seg, segmented_w(t, &tab_labels, size)))
         .end(
             Item::new(refresh_btn, button_w(t, "Refresh") + tk.icon + space::XS).fold(
                 1,

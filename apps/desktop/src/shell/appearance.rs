@@ -17,13 +17,13 @@ pub enum ThemePref {
 }
 
 impl ThemePref {
-    pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Dark, ThemePref::Light];
+    pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
 
     pub fn label(self) -> &'static str {
         match self {
             ThemePref::System => "System",
-            ThemePref::Dark => "Dark Glass",
-            ThemePref::Light => "Kami Light",
+            ThemePref::Dark => "Dark",
+            ThemePref::Light => "Light",
         }
     }
 
@@ -72,6 +72,8 @@ pub struct Appearance {
     pub look: Look,
     pub layout: Layout,
     pub tabs: TabsPlace,
+    /// The status bar along the window's bottom edge.
+    pub status_bar: bool,
 }
 
 impl Default for Appearance {
@@ -81,6 +83,7 @@ impl Default for Appearance {
             look: Look::default(),
             layout: Layout::Islands,
             tabs: TabsPlace::Top,
+            status_bar: true,
         }
     }
 }
@@ -104,6 +107,9 @@ struct Saved {
     ui_font_size: Option<f32>,
     #[serde(deserialize_with = "or_default")]
     tabs_position: TabsPlace,
+    /// `None` in a file from before the status bar: shown.
+    #[serde(deserialize_with = "or_default")]
+    status_bar: Option<bool>,
 }
 
 /// A saved field's value, or its default when the value is not one it takes.
@@ -159,6 +165,7 @@ impl Appearance {
             },
             layout: saved.layout,
             tabs: saved.tabs_position,
+            status_bar: saved.status_bar.unwrap_or(true),
         }
     }
 
@@ -171,6 +178,7 @@ impl Appearance {
             corners: Some(corners_id(self.look.corners).to_string()),
             ui_font_size: (self.look.font_size != BASE_FONT_SIZE).then_some(self.look.font_size),
             tabs_position: self.tabs,
+            status_bar: Some(self.status_bar),
         };
         serde_json::to_string(&saved).unwrap_or_default()
     }
@@ -215,7 +223,9 @@ mod tests {
         a.look.font_size = 15.0;
         a.layout = Layout::Flush;
         a.tabs = TabsPlace::Side;
+        a.status_bar = false;
         assert_eq!(Appearance::parse(&a.to_json()), a);
+        assert!(Appearance::parse(r#"{"theme":"dark"}"#).status_bar);
 
         let odd = Appearance::parse(r#"{"accent":"plaid","ui_font_size":99,"theme":"dark"}"#);
         assert_eq!(odd.look.accent, Look::default().accent);

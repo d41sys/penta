@@ -86,7 +86,7 @@
 //!     ui::select("settings-bind", "Proxy bind address").options(BINDS).selected(at)
 //!         .open(open).on_open(set_open).on_choose(pick).build(cx),
 //!     ui::field(cx, "settings-port", "Proxy port", port).build(cx).w(96.0),
-//!     ui::button(cx, "settings-listener-save", "Save", Kind::Primary).on_press(save).build(cx),
+//!     ui::button(cx, "settings-proxy-save", "Save", Kind::Primary).on_press(save).build(cx),
 //! ]))
 //! ```
 
@@ -135,7 +135,7 @@ impl Size {
 impl App {
     /// The width of `pane`'s body in this frame (0 when it is not shown).
     pub fn pane_width(&self, cx: &weft::Cx, pane: Pane) -> f32 {
-        crate::shell::pane_body_size(self, cx, pane).map_or(0.0, |(w, _)| w)
+        crate::shell::pane_body_width(self, cx, pane).unwrap_or(0.0)
     }
 
     /// `pane`'s width class.

@@ -916,6 +916,21 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(editor(app, cx, size))
 }
 
+/// The selected held message as its editor shows it (the draft, if edited), for find and
+/// replace.
+pub(crate) fn find_held(app: &App) -> Option<&str> {
+    let q = &app.intercept.queue;
+    let held = q.selected_held()?;
+    Some(q.drafts.get(&held.item.id).unwrap_or(&held.text))
+}
+
+/// Find and replace's change of the held message: what an edit in its editor does.
+pub(crate) fn find_set_held(app: &mut App, text: &str) {
+    if let Some(id) = app.intercept.queue.selected_held().map(|h| h.item.id) {
+        set_draft(app, id, text.to_string());
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

@@ -22,7 +22,7 @@ use penta_core::store::{
 };
 use penta_core::{EventKind, WorkspaceEvent};
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Cx, El, KeyEvent, col, row};
+use weft::{Act, Cx, El, col, row};
 
 pub use actions::{apply_expression, open_message_menu};
 use detail::Mode;
@@ -293,16 +293,6 @@ pub fn opened(app: &mut App, act: &mut Act) {
         reload(app);
     }
     act.focus("history-grid");
-}
-
-/// Cmd+F: the search field takes the focus with its text selected.
-pub fn focus_search(app: &mut App, act: &mut Act) {
-    act.focus("history-search:input");
-    act.set_selection(
-        "history-search:input",
-        0,
-        app.history.filter.search.encode_utf16().count(),
-    );
 }
 
 /// A query answer that failed: an HTTPQL rejection stays under the bar, the rest is a toast.
@@ -645,17 +635,6 @@ fn upsert_rows(h: &mut State, ids: &[i64], fetched: Vec<TrafficQueryRow>) {
     });
 }
 
-/// Cmd+F focuses the search, Escape clears it (React's `resolveHistoryFilterShortcut`), for
-/// keys that reach the pane unhandled.
-fn on_key(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
-    if ev.mods.cmd && !ev.mods.alt && ev.key.eq_ignore_ascii_case("f") {
-        focus_search(app, act);
-        return true;
-    }
-    act.view_unchanged();
-    false
-}
-
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = ui::Tokens::of(t);
@@ -691,6 +670,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         col()
             .grow(1.0)
             .h(0.0)
+            .min_h(grid_min + 1.0 + detail_min)
             .w_full()
             .child(
                 grid::region(app, cx)
@@ -713,7 +693,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("history-pane")
         .w_full()
         .h_full()
-        .on_key_with(on_key)
         .child(toolbar::view(app, cx));
     if let Some(panel) = toolbar::tools_panel(app, cx) {
         // It gives up height first: it scrolls rather than squeeze the grid or the detail

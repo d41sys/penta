@@ -33,7 +33,6 @@ use model::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
-    Tab,
     SevFilter,
     TriageFilter,
     DetailTriage,
@@ -550,19 +549,31 @@ fn button_w(t: &weft::Theme, label: &str) -> f32 {
     text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
 }
 
-fn segmented_w(t: &weft::Theme, labels: &[&str], size: Size) -> f32 {
-    if size == Size::Compact {
-        return 144.0;
-    }
-    let tk = Tokens::of(t);
-    labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM
+// ---- View --------------------------------------------------------------------------------
+
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "findings-tabs",
+        FindingsTab::ALL.map(FindingsTab::label),
+        FindingsTab::ALL
+            .iter()
+            .position(|&x| x == app.findings.tab)
+            .unwrap_or(0),
+    )
 }
 
-// ---- View --------------------------------------------------------------------------------
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.findings.open_menu = None;
+    if let Some(&tab) = FindingsTab::ALL.get(index) {
+        app.findings.tab = tab;
+        if tab == FindingsTab::Export && app.findings.current_export().is_none() {
+            let fmt = app.findings.export_format;
+            generate_export(app, fmt);
+        }
+    }
+}
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
@@ -571,32 +582,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let f = &app.findings;
 
-    let tab_labels = FindingsTab::ALL.map(FindingsTab::label);
-    let tab_idx = FindingsTab::ALL
-        .iter()
-        .position(|&x| x == f.tab)
-        .unwrap_or(0);
-    let tab_seg = ui::segmented("findings-tabs", "Findings section", tab_labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.findings.open_menu = None;
-            if let Some(&tab) = FindingsTab::ALL.get(i) {
-                app.findings.tab = tab;
-                if tab == FindingsTab::Export && app.findings.current_export().is_none() {
-                    let fmt = app.findings.export_format;
-                    generate_export(app, fmt);
-                }
-            }
-        })
-        .fold(
-            size,
-            f.open_menu == Some(OpenMenu::Tab),
-            |app: &mut App, open| {
-                app.findings.open_menu = open.then_some(OpenMenu::Tab);
-            },
-        )
-        .build(cx);
-
     let refresh_btn = ui::button(cx, "findings-refresh", "Refresh", Kind::Quiet)
         .icon(Builtin::Refresh)
         .disabled(f.loading)
@@ -604,7 +589,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let toolbar = ui::toolbar("findings-toolbar", width)
-        .start(Item::new(tab_seg, segmented_w(t, &tab_labels, size)))
         .end(
             Item::new(refresh_btn, button_w(t, "Refresh") + tk.icon + space::XS).fold(
                 1,

@@ -1,0 +1,165 @@
+# Settings as a centred popup: its sections, its search, and Appearance controls that change
+# the window behind it.
+size 1280 800
+a11y on
+settle
+key , cmd
+tick 100
+settle
+
+# Centred, at its full size in a window with the room.
+expect settings-popup w = 880
+expect settings-popup h = 620
+expect settings-popup x = 200
+expect settings-popup y = 90
+expect settings-nav w = 220
+expect settings-title text = General
+
+# Every section opens from the nav.
+press settings-nav-appearance
+tick 100
+settle
+expect settings-title text = Appearance
+press settings-nav-proxy
+tick 100
+settle
+expect settings-title text = Proxy and TLS
+press settings-nav-scope
+tick 100
+settle
+expect settings-title text = Target scope
+press settings-nav-agents
+tick 100
+settle
+expect settings-title text = Agents
+press settings-nav-terminal
+tick 100
+settle
+expect settings-title text = Terminal
+press settings-nav-keyboard
+tick 100
+settle
+expect settings-title text = Keyboard
+press settings-nav-advanced
+tick 100
+settle
+expect settings-title text = Advanced
+
+# The search finds a setting by name and opens its section; nothing found says so.
+focus settings-search:input
+type corn
+tick 100
+settle
+expect settings-hit-appearance-0 label = Corners
+expect settings-title text = Appearance
+select-all
+type plaid
+tick 100
+settle
+expect settings-search-none w > 100
+expect settings-search-empty w > 100
+select-all
+key Backspace
+tick 100
+settle
+
+# A shell that is not there is refused before it is saved.
+press settings-nav-terminal
+tick 100
+settle
+focus settings-terminal-shell:input
+type /nonexistent/penta-shell
+tick 100
+settle
+expect settings-terminal-shell-resolved w > 100
+expect settings-terminal-status text = Unsaved changes
+
+# The Keyboard filter.
+press settings-nav-keyboard
+tick 100
+settle
+focus settings-keyboard-filter:input
+type zzzz-no-such-shortcut
+tick 100
+settle
+expect settings-keyboard-none w > 100
+
+# Appearance changes the window behind the popup.
+press settings-nav-appearance
+tick 100
+settle
+press settings-density:0
+tick 100
+settle
+expect settings-reset h = 28
+press settings-density:2
+tick 100
+settle
+expect settings-reset h = 36
+press settings-density:1
+tick 100
+settle
+expect settings-reset h = 32
+press settings-font-up
+tick 100
+settle
+expect settings-font-size text = 14 px
+press settings-font-default
+tick 100
+settle
+expect settings-font-size text = 13 px
+press settings-layout:1
+tick 100
+settle
+expect shell-island-history x < 1
+press settings-layout:0
+tick 100
+settle
+expect shell-island-history x > 1
+press settings-theme:2
+tick 100
+settle
+press settings-theme:1
+tick 100
+settle
+
+# The smallest window: it still fits, with the nav.
+size 900 600
+settle
+expect settings-popup w = 852
+expect settings-popup h = 552
+expect settings-nav w = 220
+
+# A narrow window folds the nav into a select above the section; nothing is wider than the panel.
+size 660 600
+settle
+expect settings-popup w = 612
+expect settings-nav-select w > 100
+expect-missing settings-nav-general
+press settings-nav-select
+tick 100
+settle
+press settings-nav-select:list:5
+tick 100
+settle
+expect-missing settings-title
+expect settings-terminal-shell w > 100
+expect settings-terminal-shell w < 600
+expect settings-actions w < 613
+press settings-nav-select
+tick 100
+settle
+press settings-nav-select:list:1
+tick 100
+settle
+expect settings-density w > 100
+expect settings-density w < 600
+expect settings-scroll w < 613
+size 900 600
+settle
+
+# The close button closes it.
+press settings-close
+tick 300
+settle
+expect-missing settings-nav

@@ -24,7 +24,10 @@ penta-lab = { path = "../../crates/penta-lab" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 tempfile = "3"
+# The status bar's memory in use and the avatar menu's machine name.
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
 weft-text = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13" }
 

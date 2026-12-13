@@ -59,12 +59,15 @@ settle
 key , cmd
 tick 100
 settle
-press settings-nav-target
+press settings-nav-scope
 tick 100
 settle
 press settings-scope-loopback
 press settings-scope-save
 tick 200
+settle
+key Escape
+tick 300
 settle
 key 3 cmd
 tick 300

@@ -108,7 +108,6 @@ impl EditorMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
-    Tabs,
     NotesMode,
     SkillMode,
 }
@@ -1056,43 +1055,27 @@ fn format_bytes(bytes: u64) -> String {
 
 // ---- View ---------------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("notes-tabs", TAB_LABELS, app.notes.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.notes.tab = NotesTab::from_index(index);
+    app.notes.open = None;
+    if app.notes.tab == NotesTab::WorkspaceFiles {
+        refresh_workspace_files(app);
+    } else if app.notes.tab == NotesTab::PlaybookSkills {
+        refresh_playbook_skills(app);
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Notes);
     let size = app.pane_size(cx, Pane::Notes);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 700.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("notes-tabs", "Notes & Files sections", TAB_LABELS)
-        .selected(Some(app.notes.tab.index()))
-        .on_select(|s, _, idx| {
-            s.notes.tab = NotesTab::from_index(idx);
-            s.notes.open = None;
-            if s.notes.tab == NotesTab::WorkspaceFiles {
-                refresh_workspace_files(s);
-            } else if s.notes.tab == NotesTab::PlaybookSkills {
-                refresh_playbook_skills(s);
-            }
-        })
-        .fold(
-            tab_fold_size,
-            app.notes.open == Some(OpenMenu::Tabs),
-            |s, open| {
-                s.notes.open = open.then_some(OpenMenu::Tabs);
-            },
-        )
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        190.0
-    } else {
-        500.0
-    };
-
-    let mut tb = ui::toolbar("notes-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("notes-toolbar", pane_w);
 
     match app.notes.tab {
         NotesTab::EngagementNotes => {
@@ -2000,6 +1983,37 @@ fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(create_bar)
         .child(ui::divider(t))
         .child(split)
+}
+
+/// What the shown tab edits, for find and replace: its text, the key of its field and what
+/// typing in that field does. `None` on the Knowledge Base and while no file is open.
+pub(crate) fn find_target(app: &App) -> Option<(&str, &'static str, crate::shell::find::Apply)> {
+    let st = &app.notes;
+    match st.tab {
+        NotesTab::EngagementNotes => Some((
+            st.notes_text.as_str(),
+            "notes-markdown-input:area",
+            |s, v| {
+                s.notes.notes_text = ui::text::sanitize_display(v);
+                s.notes.notes_dirty = true;
+                s.notes.notes_status = "Unsaved changes".to_string();
+                s.notes.notes_md.set(&s.notes.notes_text);
+            },
+        )),
+        NotesTab::WorkspaceFiles => st.selected_file.as_ref().map(|_| {
+            let set: crate::shell::find::Apply = |s, v| edit_file(&mut s.notes, v.to_string());
+            (st.file_content.as_str(), "notes-file-content:area", set)
+        }),
+        NotesTab::PlaybookSkills => Some((
+            st.skill_draft.as_str(),
+            "notes-skill-textarea:area",
+            |s, v| {
+                s.notes.skill_draft = ui::text::sanitize_display(v);
+                s.notes.skill_md.set(&s.notes.skill_draft);
+            },
+        )),
+        NotesTab::KnowledgeBase => None,
+    }
 }
 
 #[cfg(test)]

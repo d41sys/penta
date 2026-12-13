@@ -2,6 +2,22 @@
 press settings-nav-general
 tick 100
 settle
+== appearance
+press settings-nav-appearance
+tick 100
+settle
+== proxy
+press settings-nav-proxy
+tick 100
+settle
+== scope
+press settings-nav-scope
+tick 100
+settle
+== agents
+press settings-nav-agents
+tick 100
+settle
 == terminal
 press settings-nav-terminal
 tick 100
@@ -10,27 +26,44 @@ settle
 press settings-nav-keyboard
 tick 100
 settle
-== programs
-press settings-nav-programs
+== advanced
+press settings-nav-advanced
 tick 100
 settle
-== target
-press settings-nav-target
+== search-results
+focus settings-search:input
+type corn
 tick 100
 settle
-== proxy
-press settings-nav-proxy
+== search-none
+focus settings-search:input
+select-all
+type plaid
 tick 100
 settle
-== agent
-press settings-nav-agent
+== error
+focus settings-search:input
+select-all
+key Backspace
+tick 100
+press settings-nav-terminal
 tick 100
 settle
-== workspace
-press settings-nav-workspace
+focus settings-terminal-shell:input
+type /nonexistent/penta-shell
 tick 100
 settle
-== appearance
+== corners-sharp
 press settings-nav-appearance
+tick 100
+press settings-corners:0
+tick 100
+settle
+== corners-soft
+press settings-corners:1
+tick 100
+settle
+== corners-round
+press settings-corners:2
 tick 100
 settle

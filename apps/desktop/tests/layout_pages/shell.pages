@@ -1,140 +1,178 @@
+== shell-avatar-menu
+press shell-avatar
+tick 100
+settle
+== shell-about
+press shell-avatar-about
+tick 300
+settle
+== shell-workspace-panel
+press shell-about:close
+tick 300
+press shell-workspace
+tick 100
+settle
+== shell-workspace-gate-empty
+press shell-workspace-new
+tick 300
+settle
+== shell-workspace-gate-error
+focus shell-gate-path:input
+type relative/dir
+focus shell-gate-name:input
+type Acme
+tick 100
+press shell-gate-create-submit
+tick 100
+settle
+== shell-tab-menu
+press shell-workspace-gate:close
+tick 300
+secondary-press-at 270 20
+tick 100
+settle
+== shell-tab-colour-menu
+press shell-tab-menu:menu:0
+tick 100
+settle
+== shell-tab-coloured
+press shell-tab-menu:menu:0:sub:5
+tick 300
+settle
+== shell-group-open
+secondary-press-at 270 20
+tick 100
+press shell-tab-menu:menu:2
+tick 100
+press shell-add
+tick 100
+press shell-add:open-decoder
+tick 300
+settle
+== shell-group-folded
+press shell-group-1
+tick 300
+settle
+== shell-group-rename
+press shell-group-1
+tick 100
+secondary-press-at 360 20
+tick 100
+press shell-tab-menu:menu:4
+tick 100
+settle
+== shell-palette-all
+key Escape
+tick 100
+key k cmd
+tick 300
+settle
+== shell-palette-panes
+key ArrowRight
+tick 100
+settle
+== shell-palette-commands
+key ArrowRight
+tick 100
+settle
+== shell-palette-proxy
+key ArrowRight
+tick 100
+settle
+== shell-palette-workspaces
+key ArrowRight
+tick 100
+settle
+== shell-palette-settings
+key ArrowRight
+tick 100
+settle
+== shell-palette-query
+key Tab
+tick 100
+type split rep
+tick 100
+settle
+== shell-palette-nothing
+type zzzz
+tick 100
+settle
+== shell-toast-long
+key Escape
+tick 300
+key k cmd
+tick 100
+type Copy CA
+tick 100
+key Enter
+tick 300
+settle
 == shell-add-menu
 press shell-add
 tick 100
 settle
-== shell-palette
+== shell-proxy-menu
 key Escape
 tick 100
-key k cmd
+press shell-proxy
 tick 100
 settle
-== shell-palette-filtered
-type split rep
-tick 100
-settle
-== shell-many-tabs
-key Escape
-tick 100
-settle
-key k cmd
-tick 100
-type Site Map
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type WebSockets
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Intruder
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Decoder
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Comparer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Sequencer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Logger
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Organizer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Notes
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Collaborator
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Findings
-tick 100
-key Enter
-tick 200
-settle
-== shell-first-tab
-press shell-tab-1
-tick 100
-settle
-== shell-split-menu
-press shell-split-right
-tick 100
-settle
-== shell-split
-press shell-split-right:menu:2
-tick 100
-settle
-press shell-split-down
-tick 100
-settle
-press shell-split-down:menu:1
-tick 100
-settle
-== shell-closed-tabs
-press shell-tab-3-close
-tick 100
-press shell-tab-4-close
-tick 100
-press shell-island-intercept-close
-tick 100
-settle
-== shell-ca-menu
-press shell-ca
-tick 100
-settle
-== shell-bell
+== shell-notifications
 key Escape
 tick 100
 press shell-bell
 tick 100
 settle
-== shell-workspace-menu
+== shell-find-nothing
 key Escape
 tick 100
-press shell-workspace
+key k cmd
+tick 100
+type Dashboard
+tick 100
+key Enter
+tick 300
+press shell-find
 tick 100
 settle
-== shell-workspace-gate
-press shell-workspace-switcher
+== shell-find-closed
+press find-close
 tick 100
 settle
-== shell-more
+== shell-side-tabs
+key , cmd
+tick 300
+press settings-nav-appearance
+tick 100
+press settings-tabs:1
+tick 100
+key Escape
+tick 300
+settle
+secondary-press-at 80 113
+tick 100
+press shell-tab-menu:menu:2
+tick 100
+press shell-group-1
+tick 300
+move 700 500
+tick 300
+settle
+== shell-side-tabs-rename
+secondary-press-at 80 113
+tick 100
+press shell-tab-menu:menu:5
+tick 100
+settle
+== shell-side-tabs-top
 key Escape
 tick 100
-settle
-size 900 600
-settle
-press shell-tools-more
+key , cmd
+tick 300
+press settings-nav-appearance
 tick 100
+press settings-tabs:0
+tick 100
+key Escape
+tick 300
 settle

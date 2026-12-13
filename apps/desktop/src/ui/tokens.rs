@@ -217,4 +217,42 @@ pub mod color {
     pub fn pressed(t: &Theme) -> Color {
         t.colors.text_strong.with_alpha(0.1)
     }
+
+    /// The dim under a popup: the theme's high shadow at twice its strength, at most half.
+    pub fn scrim(t: &Theme) -> Color {
+        let s = t.shadows.high.color;
+        s.with_alpha((s.a * 2.0).min(0.5))
+    }
+
+    /// A mark colour a person picks (a tab's colour): Apple's system colours.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Hue {
+        Red,
+        Orange,
+        Yellow,
+        Green,
+        Blue,
+        Purple,
+        Pink,
+    }
+
+    pub fn hue(t: &Theme, h: Hue) -> Color {
+        let dark = t.scheme == Scheme::Dark;
+        Color::hex(match (h, dark) {
+            (Hue::Red, false) => 0xFF3B30,
+            (Hue::Red, true) => 0xFF453A,
+            (Hue::Orange, false) => 0xFF9500,
+            (Hue::Orange, true) => 0xFF9F0A,
+            (Hue::Yellow, false) => 0xFFCC00,
+            (Hue::Yellow, true) => 0xFFD60A,
+            (Hue::Green, false) => 0x34C759,
+            (Hue::Green, true) => 0x30D158,
+            (Hue::Blue, false) => 0x007AFF,
+            (Hue::Blue, true) => 0x0A84FF,
+            (Hue::Purple, false) => 0xAF52DE,
+            (Hue::Purple, true) => 0xBF5AF2,
+            (Hue::Pink, false) => 0xFF2D55,
+            (Hue::Pink, true) => 0xFF375F,
+        })
+    }
 }

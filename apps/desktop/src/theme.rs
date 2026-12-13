@@ -130,12 +130,11 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
         Scheme::Dark => 0.58,
         Scheme::Light => 0.55,
     });
-    // The radii of the system (island, control, tag), one step down per corner style.
-    let (large, medium, small) = match look.corners {
-        CornerStyle::Sharp => (2.0, 2.0, 2.0),
-        CornerStyle::Soft => (8.0, 4.0, 2.0),
-        CornerStyle::Round => (10.0, 6.0, 4.0),
-    };
+    // The radii of the system (island, control, tag): square, a little round, round. Each
+    // level differs between every two styles, so a change of style shows on every surface.
+    // The kit rounds a control by the small radius plus its 4 px inset, so a tag's radius
+    // (small) and a control's (medium) keep that step.
+    let (large, medium, small) = corner_radii(look.corners);
     theme.radii.large = large;
     theme.radii.medium = medium;
     theme.radii.small = small;
@@ -151,6 +150,15 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
     ty.weight.bold = tokens::SEMIBOLD;
     theme.spacing = tokens::spacing(look.density);
     theme
+}
+
+/// The (island, control, tag) radii of a corner style.
+fn corner_radii(corners: CornerStyle) -> (f32, f32, f32) {
+    match corners {
+        CornerStyle::Sharp => (0.0, 0.0, 0.0),
+        CornerStyle::Soft => (8.0, 6.0, 2.0),
+        CornerStyle::Round => (12.0, 8.0, 4.0),
+    }
 }
 
 /// The (light, dark) pair for `Runtime::set_themes` / `Act::set_themes`.

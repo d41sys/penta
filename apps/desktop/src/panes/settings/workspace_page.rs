@@ -1,5 +1,6 @@
-//! Settings page 09: Workspace (Loopback REST API, Credential Vault, Storage & Integrity,
-//! Assessment Identity, Noise Governor, Approval Rules, and Loopback SOCKS5 Proxy).
+//! Workspace services Settings shows in its sections: the loopback REST API and storage
+//! (Advanced), the credential vault, noise governor and approval rules (Agents), and the
+//! loopback SOCKS5 proxy and the Assessment identity (Proxy and TLS).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,14 +15,13 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, now_ms};
-use crate::panes::Pane;
 use crate::ui::{self, Kind, Size, Tokens, space, text};
 
 use super::prefs::{
     load_assessment_identity, load_noise_profile, parse_origins, save_assessment_identity,
     save_noise_profile,
 };
-use super::{controls, list, stacked};
+use super::{controls, stacked};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkspacePageState {
@@ -49,13 +49,6 @@ pub(super) struct WorkspacePageState {
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
 
-    // Assessment Identity
-    pub identity_enabled: bool,
-    pub identity_ref: String,
-    pub identity_origins: String,
-    pub identity_saved: Option<AssessmentIdentity>,
-    pub identity_saving: bool,
-
     // Noise Governor
     pub noise_profile: NoiseProfile,
     pub noise_busy: bool,
@@ -75,6 +68,13 @@ pub(super) struct WorkspacePageState {
     pub socks5_conns: u64,
     pub socks5_port_input: String,
     pub socks5_busy: bool,
+
+    // Assessment identity
+    pub identity_enabled: bool,
+    pub identity_ref: String,
+    pub identity_origins: String,
+    pub identity_saved: Option<AssessmentIdentity>,
+    pub identity_saving: bool,
 }
 
 impl WorkspacePageState {
@@ -86,7 +86,7 @@ impl WorkspacePageState {
         }
     }
 
-    fn identity_dirty(&self) -> bool {
+    pub fn identity_dirty(&self) -> bool {
         self.identity_saved
             .as_ref()
             .is_some_and(|saved| *saved != self.identity_draft())
@@ -118,10 +118,10 @@ const APPROVAL_ACTIONS: [(&str, &str); 3] = [("allow", "Allow"), ("ask", "Ask"),
 struct WorkspaceSnapshot {
     rest: RestApiStatus,
     vault_roles: Vec<VaultRoleSummary>,
-    identity: AssessmentIdentity,
     noise: NoiseProfile,
     rules: Vec<ApprovalRuleRecord>,
     socks5: Option<(String, u64)>,
+    identity: AssessmentIdentity,
 }
 
 // ---- Loaders & Actions --------------------------------------------------------------------
@@ -140,21 +140,21 @@ pub(super) fn load_workspace_page(app: &mut App) {
             });
             let rest = host.get_rest_api_status();
             let store = host.store.clone();
-            let (identity, noise, rules) = tokio::task::spawn_blocking(move || {
-                let identity = load_assessment_identity(&store)?;
+            let (noise, rules, identity) = tokio::task::spawn_blocking(move || {
                 let noise = load_noise_profile(&store);
                 let rules = store.list_approval_rules().map_err(|e| e.to_string())?;
-                Ok::<_, String>((identity, noise, rules))
+                let identity = load_assessment_identity(&store)?;
+                Ok::<_, String>((noise, rules, identity))
             })
             .await
             .map_err(|e| e.to_string())??;
             Ok::<_, String>(WorkspaceSnapshot {
                 rest,
                 vault_roles,
-                identity,
                 noise,
                 rules,
                 socks5,
+                identity,
             })
         },
         |app, _, res| match res {
@@ -166,12 +166,12 @@ pub(super) fn load_workspace_page(app: &mut App) {
                 if s.vault_header.is_empty() {
                     s.vault_header = "Authorization".to_string();
                 }
+                s.noise_profile = snap.noise;
+                s.approval_rules = snap.rules;
                 s.identity_enabled = snap.identity.enabled;
                 s.identity_ref = snap.identity.engagement_ref.clone();
                 s.identity_origins = snap.identity.allowed_origins.join(", ");
                 s.identity_saved = Some(snap.identity);
-                s.noise_profile = snap.noise;
-                s.approval_rules = snap.rules;
                 match snap.socks5 {
                     Some((addr, conns)) => {
                         s.socks5_addr = Some(addr);
@@ -349,7 +349,7 @@ fn verify_integrity(app: &mut App) {
                 Ok(report) => {
                     if report.missing_or_corrupt.is_empty() {
                         let msg = format!(
-                            "OK · {} referenced BLAKE3 blob(s) verified, SQLite quick_check & FK clean.",
+                            "{} referenced BLAKE3 blobs verified; the SQLite quick check and foreign keys are clean.",
                             report.checked_blobs
                         );
                         app.scope.workspace_page.integrity_summary = Some((Tone::Success, msg));
@@ -477,13 +477,14 @@ fn export_archive(app: &mut App) {
     );
 }
 
-fn save_identity(app: &mut App) {
+pub(super) fn save_identity(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    if app.scope.workspace_page.identity_saving {
+    let s = &mut app.scope.workspace_page;
+    if s.identity_saving || !s.identity_dirty() {
         return;
     }
-    let identity = app.scope.workspace_page.identity_draft();
-    app.scope.workspace_page.identity_saving = true;
+    let identity = s.identity_draft();
+    s.identity_saving = true;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -674,7 +675,7 @@ fn toggle_socks5(app: &mut App) {
 
 // ---- Sections -----------------------------------------------------------------------------
 
-fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -805,7 +806,7 @@ fn rest_api_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn vault_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn vault_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -818,7 +819,7 @@ fn vault_section(app: &App, cx: &Cx) -> El<App> {
         ));
     } else {
         for (i, role) in s.vault_roles.iter().enumerate() {
-            let detail = format!("{} · header: {}", role.id, role.header_name);
+            let detail = format!("{}, header {}", role.id, role.header_name);
             body = body.child(
                 row()
                     .key(format!("settings-vault-role-{i}"))
@@ -902,7 +903,7 @@ fn vault_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn storage_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn storage_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -977,92 +978,12 @@ fn storage_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn identity_section(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scope.workspace_page;
-    let draft = s.identity_draft();
-    let dirty = s.identity_dirty();
-
-    let preview = draft
-        .allowed_origins
-        .first()
-        .and_then(|o| draft.user_agent_for(o))
-        .unwrap_or_else(|| "Disabled or no allowed origins configured".to_string());
-
-    let body = col()
-        .w_full()
-        .gap(tk.gap)
-        .child(
-            controls(cx)
-                .child(
-                    Switch::new("settings-identity-enable", "Send Assessment User-Agent")
-                        .on(s.identity_enabled)
-                        .on_change(|app: &mut App, _, on| {
-                            app.scope.workspace_page.identity_enabled = on;
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-identity-ref",
-                        "Engagement ref",
-                        s.identity_ref.clone(),
-                    )
-                    .placeholder("ENG-2026-01")
-                    .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_ref = v)
-                    .build(cx)
-                    .w(200.0),
-                ),
-        )
-        .child(
-            ui::field(
-                cx,
-                "settings-identity-origins",
-                "Allowed origins",
-                s.identity_origins.clone(),
-            )
-            .placeholder("https://app.target.local, http://127.0.0.1:3000")
-            .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_origins = v)
-            .on_submit(|app: &mut App, _| save_identity(app))
-            .build(cx)
-            .w_full(),
-        )
-        .child(
-            controls(cx)
-                .child(
-                    text::data_muted(t, preview.clone())
-                        .key("settings-identity-preview")
-                        .tooltip(preview)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "settings-identity-save", "Save identity", Kind::Quiet)
-                        .disabled(!dirty)
-                        .loading(s.identity_saving)
-                        .on_press(|app: &mut App, _| save_identity(app))
-                        .build(cx),
-                ),
-        );
-
-    stacked(
-        "settings-row-workspace-identity",
-        cx,
-        "Assessment identity",
-        "Optional per-origin Assessment User-Agent saved in assessment_identity_json so defenders can correlate authorized traffic.",
-        body,
-    )
-}
-
-fn noise_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn noise_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
     let spec = s.noise_profile.spec();
     let open = app.shell.overflow.as_deref() == Some("settings-noise-profile");
-    let pane_size = app.pane_size(cx, Pane::Settings);
 
     let picker = ui::segmented(
         "settings-noise-profile",
@@ -1074,7 +995,7 @@ fn noise_section(app: &App, cx: &Cx) -> El<App> {
             .iter()
             .position(|(p, _)| *p == s.noise_profile),
     )
-    .fold(pane_size, open, |app: &mut App, o| {
+    .fold(size, open, |app: &mut App, o| {
         app.shell.overflow = o.then(|| "settings-noise-profile".to_string());
     })
     .on_select(|app: &mut App, _, i| {
@@ -1085,7 +1006,7 @@ fn noise_section(app: &App, cx: &Cx) -> El<App> {
     .build(cx);
 
     let summary = format!(
-        "{:.1} req/s · burst {:.0} · max {} concurrent · {}ms jitter · {}ms 429 backoff",
+        "{:.1} requests a second, bursts of {:.0}, at most {} at once, {} ms jitter, {} ms back-off after a 429",
         spec.requests_per_second,
         spec.burst,
         spec.max_concurrency,
@@ -1108,7 +1029,7 @@ fn noise_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1223,13 +1144,84 @@ fn approval_rules_section(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn socks5_section(app: &App, cx: &Cx) -> El<App> {
+/// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
+/// start here (`host::unapplied_settings`), so the switch is what turns that back off.
+pub(super) fn identity_section(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.scope.workspace_page;
+    let draft = s.identity_draft();
+    let preview = draft
+        .allowed_origins
+        .first()
+        .and_then(|o| draft.user_agent_for(o))
+        .unwrap_or_else(|| "Off, or no allowed origins".to_string());
+    let body = col()
+        .w_full()
+        .gap(tk.gap)
+        .child(
+            controls(cx)
+                .child(
+                    Switch::new("settings-identity-enable", "Send Assessment User-Agent")
+                        .on(s.identity_enabled)
+                        .disabled(s.identity_saved.is_none())
+                        .on_change(|app: &mut App, _, on| {
+                            app.scope.workspace_page.identity_enabled = on;
+                        })
+                        .build(cx),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-identity-ref",
+                        "Engagement ref",
+                        s.identity_ref.clone(),
+                    )
+                    .placeholder("ENG-2026-01")
+                    .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_ref = v)
+                    .build(cx)
+                    .w(space::XXL * 4.0),
+                ),
+        )
+        .child(
+            ui::field(
+                cx,
+                "settings-identity-origins",
+                "Allowed origins",
+                s.identity_origins.clone(),
+            )
+            .placeholder("https://app.target.local, http://127.0.0.1:3000")
+            .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_origins = v)
+            .on_submit(|app: &mut App, _| save_identity(app))
+            .build(cx)
+            .w_full(),
+        )
+        .child(
+            text::data_muted(t, preview.clone())
+                .key("settings-identity-preview")
+                .tooltip(preview)
+                .max_lines(1),
+        );
+    let mut hint = "A User-Agent per allowed origin, so defenders can tell authorized traffic. Sent by the Penta app; while it is on, start the proxy from there.".to_string();
+    if s.identity_saved.as_ref().is_some_and(|i| i.enabled) {
+        hint = format!("On: this app will not start the proxy. {hint}");
+    }
+    stacked(
+        "settings-row-identity",
+        cx,
+        "Assessment User-Agent",
+        hint,
+        body,
+    )
+}
+
+pub(super) fn socks5_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let s = &app.scope.workspace_page;
     let running = s.socks5_addr.is_some();
 
     let status_text_str = match &s.socks5_addr {
-        Some(addr) => format!("{addr} · {} connections", s.socks5_conns),
+        Some(addr) => format!("{addr}, {} connections", s.socks5_conns),
         None => "Stopped (loopback 127.0.0.1 only)".to_string(),
     };
 
@@ -1291,17 +1283,4 @@ fn socks5_section(app: &App, cx: &Cx) -> El<App> {
         "Opt-in RFC 1928 SOCKS5 CONNECT proxy on 127.0.0.1 enforcing workspace ScopePolicy and PinnedResolver SSRF protection.",
         body,
     )
-}
-
-pub(super) fn workspace_page(app: &App, cx: &Cx, _size: Size) -> El<App> {
-    let rows = vec![
-        rest_api_section(app, cx),
-        vault_section(app, cx),
-        storage_section(app, cx),
-        identity_section(app, cx),
-        noise_section(app, cx),
-        approval_rules_section(app, cx),
-        socks5_section(app, cx),
-    ];
-    list("settings-workspace", cx, rows)
 }

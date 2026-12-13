@@ -8,9 +8,10 @@ use weft::{Act, FileChoice};
 
 use super::Axis;
 use super::appearance::Appearance;
+use super::workspace::{GateError, GateField};
 use crate::App;
 use crate::backend::workspace_catalog::{
-    WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
 };
 use crate::panes::{self, Pane};
 
@@ -186,7 +187,8 @@ impl App {
         }
     }
 
-    /// Validate and initialize a new workspace directory from the modal form, then switch to it.
+    /// Validate and initialize a new workspace directory from the dialog's create row, then
+    /// switch to it. A failure stands under the field it is about.
     pub fn create_and_open_workspace(&mut self, act: &mut Act) {
         let raw_path = self.shell.workspace_create_path.trim().to_owned();
         let raw_name = self.shell.workspace_create_name.trim().to_owned();
@@ -196,8 +198,13 @@ impl App {
                 self.switch_workspace(act, created);
             }
             Err(err) => {
-                self.shell.workspace_gate_error = Some(err.clone());
-                self.toast(Tone::Danger, err);
+                self.shell.workspace_gate_error = Some(GateError {
+                    field: match err.field {
+                        CreateField::Path => GateField::Path,
+                        CreateField::Name => GateField::Name,
+                    },
+                    message: err.message,
+                });
             }
         }
     }

@@ -140,18 +140,46 @@ pub fn require_empty_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The field of the new-workspace form an error is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateField {
+    Path,
+    Name,
+}
+
+/// Why a workspace was not created, and which field to fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateError {
+    pub field: CreateField,
+    pub message: String,
+}
+
+impl CreateError {
+    fn path(message: impl Into<String>) -> CreateError {
+        CreateError {
+            field: CreateField::Path,
+            message: message.into(),
+        }
+    }
+}
+
 /// Create and initialize a named Penta workspace at `path`, returning its canonical path.
-pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateError> {
     if !path.is_absolute() {
-        return Err("Enter an absolute workspace directory path.".to_owned());
+        return Err(CreateError::path("Enter an absolute folder path."));
     }
     let name = name.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
-        return Err("Enter a workspace name without control characters.".to_owned());
+        return Err(CreateError {
+            field: CreateField::Name,
+            message: "Enter a name without control characters.".to_owned(),
+        });
     }
-    require_empty_dir(path)?;
-    init_workspace(path, name, &[]).map_err(|err| format!("Cannot create workspace: {err}"))?;
-    path.canonicalize().map_err(|err| err.to_string())
+    require_empty_dir(path).map_err(CreateError::path)?;
+    init_workspace(path, name, &[])
+        .map_err(|err| CreateError::path(format!("Cannot create workspace: {err}")))?;
+    path.canonicalize()
+        .map_err(|err| CreateError::path(err.to_string()))
 }
 
 #[cfg(test)]
@@ -276,9 +304,22 @@ mod tests {
     #[test]
     fn create_workspace_dir_validates_and_initializes_manifest() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(create_workspace_dir(Path::new("relative/dir"), "Name").is_err());
-        assert!(create_workspace_dir(&temp.path().join("empty-name"), "   ").is_err());
-        assert!(create_workspace_dir(&temp.path().join("ctrl-name"), "Bad\nName").is_err());
+        let field = |r: Result<PathBuf, CreateError>| r.unwrap_err().field;
+        assert_eq!(
+            field(create_workspace_dir(Path::new("relative/dir"), "Name")),
+            CreateField::Path
+        );
+        assert_eq!(
+            field(create_workspace_dir(&temp.path().join("empty-name"), "   ")),
+            CreateField::Name
+        );
+        assert_eq!(
+            field(create_workspace_dir(
+                &temp.path().join("ctrl-name"),
+                "Bad\nName"
+            )),
+            CreateField::Name
+        );
 
         let non_empty = temp.path().join("non-empty");
         fs::create_dir(&non_empty).unwrap();

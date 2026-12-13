@@ -1553,6 +1553,48 @@ fn curl_dialog(command: &str, cx: &Cx) -> [El<App>; 2] {
         .build(cx)
 }
 
+/// The shown response as find reads it, built when called: the lines its view shows, one per
+/// line, so line `n` is the view's line `n`. `None` while no response is shown.
+pub(crate) fn find_response(app: &App) -> Option<impl Fn() -> String + '_> {
+    let Shown::Live(hop) = shown_response(app.repeater.tab()?) else {
+        return None;
+    };
+    Some(move || find_response_text(app, &hop))
+}
+
+fn find_response_text(app: &App, hop: &Hop) -> String {
+    let raw = response_message(hop);
+    let join = |lines: Vec<Vec<Run>>| {
+        lines
+            .iter()
+            .map(|runs| runs.iter().map(|(_, s)| s.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match app.repeater.response_view {
+        1 => {
+            let normalized = raw.replace("\r\n", "\n");
+            let parsed = parse_http(&normalized);
+            std::iter::once(parsed.start.to_string())
+                .chain(parsed.headers.iter().map(|(n, v)| format!("{n}: {v}")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        2 => join(raw_lines(&raw)),
+        3 => hex_lines(&message_bytes(&raw, &hop.body)).join("\n"),
+        _ => join(pretty_lines(&raw)),
+    }
+}
+
+/// Brings line `line` of [`find_response`]'s text into view.
+pub(crate) fn find_reveal_response(app: &App, act: &mut weft::Act, line: usize) {
+    act.scroll_into_view(match (app.repeater.response_view, line) {
+        (1, 0) => "repeater-header-start".to_string(),
+        (1, n) => format!("repeater-header-{}", n - 1),
+        (_, n) => format!("repeater-response-line-{}", n + 1),
+    });
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

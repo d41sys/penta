@@ -1,27 +1,87 @@
-# The shell: workspace badge, tabs, the + popover, splits and islands, the proxy pill,
-# notifications, shortcuts and the palette.
+# The shell: the avatar menu, the workspace panel and dialog, the tabs (colour, groups, the
+# context menu), the + popover, splits and islands, the icon tools, notifications, toasts,
+# shortcuts, the palette and its categories, and the status bar.
 size 1512 949
 a11y on
 settle
+expect shell-avatar role = button
 expect shell-workspace w > 40
 expect shell-tab-1 role = tab
-expect shell-tab-1 label = HTTP History
-expect shell-proxy label = Proxy off. Start it
+expect shell-tab-1 label = Proxy
+expect shell-proxy label = Proxy off
+expect shell-find label = Find and replace (⌘F)
+expect shell-search label = Command palette (/ or ⌘K)
+expect shell-settings label = Settings (⌘,)
+expect-missing shell-theme
 expect-missing shell-held
+expect-missing shell-bell-dot
 expect-missing shell-island-history-close
+expect shell-footer h = 24
+expect shell-footer-path w > 40
+expect shell-footer-proxy w > 40
+expect-missing shell-footer-branch
 
-# The + popover opens a pane in a new tab.
+# The avatar menu opens below the avatar: who, Settings, Keyboard shortcuts, About, Quit.
+press shell-avatar
+tick 100
+settle
+expect shell-avatar-head w > 200
+expect shell-avatar-settings w > 200
+expect shell-avatar-keys w > 200
+expect shell-avatar-quit w > 200
+press shell-avatar-about
+tick 100
+settle
+expect shell-about w > 300
+press shell-about:close
+tick 300
+settle
+expect-missing shell-about
+
+# The workspace panel: the current workspace, then Open folder and New workspace.
+press shell-workspace
+tick 100
+settle
+expect shell-workspace-current w > 200
+expect shell-workspace-open-folder w > 200
+press shell-workspace-new
+tick 300
+settle
+expect shell-workspace-gate w > 500
+expect shell-gate-current w > 300
+expect shell-gate-create-submit disabled = true
+
+# An error stands under the field it is about.
+focus shell-gate-path:input
+type relative/dir
+focus shell-gate-name:input
+type Acme
+tick 100
+settle
+press shell-gate-create-submit
+tick 100
+settle
+expect shell-gate-path-error text contains absolute
+expect-missing shell-gate-name-error
+press shell-workspace-gate:close
+tick 300
+settle
+expect-missing shell-workspace-gate
+
+# The + popover opens a pane in a new tab, 2 px after the last tab.
 press shell-add
 tick 100
 settle
 expect shell-add:open-intercept label contains Intercept
+expect-missing shell-add:open-settings
 press shell-add:open-intercept
 tick 100
 settle
-expect shell-tab-2 label = Intercept
+expect shell-tab-2 label = Proxy
 expect shell-island-intercept w > 100
 
-# Back to History, then Repeater split in beside it from the + popover.
+# Back to History, then Repeater split in beside it from the + popover: the tab shows the
+# focused pane's title.
 press shell-tab-1
 tick 100
 settle
@@ -31,24 +91,27 @@ settle
 press shell-add:right-repeater
 tick 100
 settle
-expect shell-tab-1 label = HTTP History · Repeater
+expect shell-tab-1 label = HTTP History
 expect shell-island-history w > 300
 expect shell-island-repeater w > 300
-expect shell-gutter-3 w = 8
 
-# Focus follows a press: the History island takes the accent edge.
+# Focus follows a press.
+press shell-island-repeater
+tick 100
+settle
+expect shell-tab-1 label = Repeater
 press shell-island-history
 tick 100
 settle
+expect shell-tab-1 label = HTTP History
 
-# A split from the top bar's button picks the pane; Intercept moves here and its tab closes.
-press shell-split-down
+# Intercept split in below moves here and its tab closes.
+press shell-add
 tick 100
 settle
-press shell-split-down:menu:1
+press shell-add:down-intercept
 tick 100
 settle
-expect shell-tab-1 label = HTTP History +2
 expect-missing shell-tab-2
 expect shell-island-history h < 500
 expect shell-island-repeater h > 700
@@ -56,7 +119,6 @@ press shell-island-intercept-close
 tick 100
 settle
 expect-missing shell-island-intercept
-expect shell-tab-1 label = HTTP History · Repeater
 snapshot shell-split-light
 
 # Divider drag moves the split ratio interactively (gutter sits at x=756 in 1512px window).
@@ -77,24 +139,50 @@ settle
 expect shell-island-history w > 720
 expect shell-island-history w < 770
 
-# Shortcuts open (or go to) panes; Cmd+W closes the focused pane.
+# Cmd+, opens Settings as a popup; Escape closes it.
 key , cmd
 tick 100
 settle
-expect settings-pane w > 100
+expect settings-popup w > 100
+
+# Under Settings the pane shortcuts do nothing: Cmd+W closes no island, Cmd+2 opens nothing.
+key w cmd
+tick 100
+key 2 cmd
+tick 100
+settle
+expect shell-island-history w > 100
+expect shell-island-repeater w > 100
+expect-missing shell-island-intercept
+
+# Cmd+K opens the palette above Settings: a click on its Panes chip (at its place in the window)
+# reaches it. Escape closes the palette alone.
+key k cmd
+tick 100
+settle
+press-at 514 184
+tick 100
+settle
+expect shell-palette-group-panes w > 0
+expect-missing shell-palette-group-settings
+key Escape
+tick 300
+settle
+expect-missing shell-palette:search
+expect settings-popup w > 100
 
 # A toast (a scope save) is kept in the notifications.
 expect-missing shell-bell-dot
-press settings-nav-target
+press settings-nav-scope
 tick 100
 settle
 press settings-scope-save
 tick 100
 settle
-key w cmd
-tick 100
+key Escape
+tick 300
 settle
-expect-missing settings-pane
+expect-missing settings-nav
 expect shell-island-history w > 100
 expect shell-bell-dot w = 6
 press shell-bell
@@ -115,111 +203,136 @@ press shell-notes-close
 tick 100
 settle
 
-# The palette opens with Cmd+K and goes to a pane.
+# A long toast wraps inside the stack's width and closes with its button.
+key k cmd
+tick 100
+type Copy CA
+tick 100
+key Enter
+tick 100
+settle
+expect shell-toasts w = 360
+expect shell-toasts:2 h > 60
+press shell-toasts:2:close
+tick 300
+settle
+expect-missing shell-toasts:2
+
+# The palette opens with Cmd+K on All; the arrows walk its categories while the query is empty.
 key k cmd
 tick 100
 settle
-expect shell-palette:cmd w > 100
+expect shell-palette:search w > 100
+expect shell-palette-group-panes w > 0
+expect shell-palette-group-settings w > 0
+key ArrowRight
+tick 100
+settle
+expect shell-palette-group-panes w > 0
+expect-missing shell-palette-group-commands
+expect-missing shell-palette-group-settings
+key ArrowLeft
+key ArrowLeft
+tick 100
+settle
+expect-missing shell-palette-group-panes
+expect shell-palette-row-settings-appearance w > 100
+expect-missing shell-palette-row-settings-pane
+key Escape
+tick 300
+settle
+expect-missing shell-palette:search
+
+# `/` outside a field opens the palette too; a pane title and Enter go to it.
+key /
+tick 100
+settle
+expect shell-palette:search w > 100
 type Intercept
 tick 100
 key Enter
 tick 100
 settle
-expect-missing shell-palette:cmd
+expect-missing shell-palette:search
 expect shell-island-intercept w > 100
 
 dark on
-settle
-expect shell-theme label = Switch to light theme
-press shell-theme
-tick 100
-settle
-expect shell-theme label = Switch to dark theme
-press shell-theme
-tick 100
-settle
-expect shell-theme label = Switch to light theme
 press shell-tab-1
 tick 100
 settle
 snapshot shell-split-dark
-
-# Many tabs: the strip scrolls, and the active tab stays in view as the window narrows and
-# widens again; the tabs the strip's edges cut fade out there.
 dark off
-size 1512 949
+
+# Cmd+W closes the focused pane.
+press shell-island-repeater
+tick 100
+key w cmd
+tick 100
 settle
-key k cmd
-tick 100
-type Site Map
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type WebSockets
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Intruder
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Decoder
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Comparer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Sequencer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Logger
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Organizer
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Notes
-tick 100
-key Enter
-tick 200
-key k cmd
-tick 100
-type Collaborator
-tick 100
-key Enter
-tick 200
-settle
-size 900 600
-settle
-expect shell-tab-scroll scroll_x > 800
+expect-missing shell-island-repeater
+
+# The tab menu: a colour, a new group, folding it, renaming it.
 press shell-tab-1
 tick 100
 settle
-expect shell-tab-scroll scroll_x = 0
-size 1512 949
+secondary-press-at 270 20
+tick 100
 settle
-expect shell-tab-scroll scroll_x = 0
-size 900 600
+expect shell-tab-menu:menu w > 100
+press shell-tab-menu:menu:0
+tick 100
 settle
-expect shell-tab-scroll scroll_x = 0
+press shell-tab-menu:menu:0:sub:5
+tick 100
+settle
+expect-missing shell-tab-menu:menu
+
+# Add to new group: a chip in the tab's colour stands before it.
+secondary-press-at 270 20
+tick 100
+settle
+press shell-tab-menu:menu:2
+tick 100
+settle
+expect shell-group-1 label contains Group 1
+
+# A second tab outside the group; folding the group hides its tab while another is active.
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 300
+settle
+press shell-group-1
+tick 300
+settle
+expect shell-group-1 label contains folded
+expect-missing shell-tab-1
+press shell-group-1
+tick 300
+settle
+expect shell-tab-1 w > 40
+
+# The group is renamed from its tab's menu.
+secondary-press-at 340 20
+tick 100
+settle
+press shell-tab-menu:menu:4
+tick 100
+settle
+key a cmd
+type Auth
+key Enter
+tick 100
+settle
+expect shell-group-1 label contains Auth
+
+# Close other tabs keeps this one.
+secondary-press-at 340 20
+tick 100
+settle
+press shell-tab-menu:menu:7
+tick 300
+settle
+expect-missing shell-island-decoder
+expect shell-tab-1 w > 40

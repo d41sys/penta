@@ -872,7 +872,6 @@ pub fn w20_workflow_summary() -> Option<WorkflowSpec> {
 pub struct State {
     loaded: bool,
     tab: BenchTab,
-    tab_menu_open: bool,
 
     // Tab 1: Suites & Runner
     template: SuiteTemplate,
@@ -950,7 +949,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: BenchTab::SuitesRunner,
-            tab_menu_open: false,
 
             template: SuiteTemplate::CyberEval,
             template_menu_open: false,
@@ -1583,34 +1581,21 @@ fn metric_tile(
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("bench-tabs", TAB_LABELS, app.bench.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.bench.tab = BenchTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Bench);
     let size = app.pane_size(cx, Pane::Bench);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 680.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("bench-tabs", "Bench & Eval sections", TAB_LABELS)
-        .selected(Some(app.bench.tab.index()))
-        .on_select(|s, _, idx| {
-            s.bench.tab = BenchTab::from_index(idx);
-            s.bench.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.bench.tab_menu_open, |s, open| {
-            s.bench.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        204.0
-    } else {
-        448.0
-    };
-
-    let mut tb = ui::toolbar("bench-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("bench-toolbar", pane_w);
 
     match app.bench.tab {
         BenchTab::SuitesRunner => {

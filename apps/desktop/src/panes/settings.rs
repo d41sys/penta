@@ -1,184 +1,246 @@
-//! Settings, as React's `SettingsShell`: the pages down the side, the open page beside them
-//! with its eyebrow, title and a list of rows. A wide pane lists the pages by name, a regular one in an
-//! icon rail, a compact one in a menu above the page. All 9 pages are wired:
-//! General, Appearance, Terminal, Keyboard, Programs (Workbench) and Target, Proxy, Agent & AI,
-//! Workspace (Engagement).
+//! Settings: a centred popup over the window (`open`, `overlay`). A nav down its left side
+//! lists the sections and a search that filters them and their settings by name; the open
+//! section's rows sit beside it, a name and a line on what it does at the start of each row
+//! and its control at the end. A panel too narrow for the nav folds it into a select above.
 //!
-//! Target follows the Tauri app's Settings › Target (`update_scope_config`): the host lists and
-//! the loopback switch are saved together; the passive-only lock and the advanced rules are kept
-//! by a save and shown as they are. Proxy edits the listener's bind address and port, shows the
-//! CA and picks the testing browser; the listener fields the Weft app cannot apply are shown
-//! read-only under Advanced.
+//! Every setting shown changes the running app. The sections are one table ([`SPECS`]): a
+//! section is a [`Section`] variant, its entry, and the fn that draws its rows.
 
 mod agent_page;
 mod prefs;
 mod workbench;
 mod workspace_page;
 
-use penta_core::{EventKind, WorkspaceEvent};
+use penta_core::{EventKind, WorkspaceEvent, WorkspaceStore};
 use penta_policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
-use weft::kit::{Choice, Dialog, RadioGroup, Switch, Tone};
+use penta_pty::PtyConfig;
+use weft::kit::{Choice, RadioGroup, Switch, Tone};
+use weft::motion::{Motion, Transition};
 use weft::{
-    Act, Align, Cx, Edges, El, Family, FileChoice, Icon, Justify, Role, SaveOptions, col, el, icon,
-    row, wrap_row,
+    Act, Align, Cx, Edges, El, FileChoice, Icon, Justify, Placement, Role, SaveOptions, col, el,
+    icon, overlay as layer, row, wrap_row,
 };
 
 use crate::App;
-use crate::panes::Pane;
 use crate::shell::appearance::{Appearance, CORNERS, DENSITIES, Layout, TabsPlace, ThemePref};
 use crate::shell::browser::{BrowserPrefs, BrowserView, ProfileMode};
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use crate::theme::{Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE};
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text};
+use crate::ui::{self, Kind, Size, Tokens, space, text};
 
-/// The page list of a wide pane.
-const NAV_W: f32 = 208.0;
-/// The icon rail of a regular pane: a 32 px link between two 8 px margins, so its icon sits on
-/// the pane inset.
-const RAIL_W: f32 = 48.0;
-/// The page column's widest.
-const PAGE_MAX_W: f32 = 720.0;
+/// The popup's size when the window has the room.
+const PANEL: (f32, f32) = (880.0, 620.0);
+/// The popup keeps this far from the window's edges.
+const PANEL_MARGIN: f32 = space::XL;
+/// The nav down the panel's side.
+const NAV_W: f32 = 220.0;
+/// Below this width the nav folds into a select above the section.
+const FOLD_W: f32 = 640.0;
 /// The words of a row beside its control never get narrower than this.
 const META_MIN_W: f32 = 200.0;
 const LOOPBACK: &str = "127.0.0.1";
 const ALL_INTERFACES: &str = "0.0.0.0";
 
-/// All 9 pages of React's `SETTINGS_TABS`, with their group.
+/// A section of Settings, in nav order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page {
-    General,
+pub enum Section {
     #[default]
+    General,
     Appearance,
+    Proxy,
+    Scope,
+    Agents,
     Terminal,
     Keyboard,
-    Programs,
-    Target,
-    Proxy,
-    Agent,
-    Workspace,
+    Advanced,
 }
 
-impl Page {
-    const ALL: [Page; 9] = [
-        Page::General,
-        Page::Appearance,
-        Page::Terminal,
-        Page::Keyboard,
-        Page::Programs,
-        Page::Target,
-        Page::Proxy,
-        Page::Agent,
-        Page::Workspace,
+/// One row of the section table.
+struct Spec {
+    id: &'static str,
+    label: &'static str,
+    icon: fn() -> Icon,
+    /// The names of its settings, for the search.
+    settings: &'static [&'static str],
+    /// Reads what the section shows and is not read yet.
+    load: fn(&mut App),
+    /// Its rows at a width class.
+    body: fn(&App, &Cx, Size) -> El<App>,
+    /// Its actions (a status, then Save and the like), pinned under the rows.
+    actions: fn(&App, &Cx) -> Option<El<App>>,
+}
+
+/// The sections, in [`Section`]'s order.
+const SPECS: [Spec; 8] = [
+    Spec {
+        id: "general",
+        label: "General",
+        icon: icons::settings,
+        settings: &["Testing browser", "Browser profile"],
+        load: load_general,
+        body: general_section,
+        actions: |_, _| None,
+    },
+    Spec {
+        id: "appearance",
+        label: "Appearance",
+        icon: icons::palette,
+        settings: &[
+            "Theme",
+            "Light",
+            "Dark",
+            "Accent color",
+            "Layout",
+            "Density",
+            "Corners",
+            "UI font size",
+            "Tabs",
+            "Status bar",
+        ],
+        load: |_| {},
+        body: appearance_section,
+        actions: appearance_actions,
+    },
+    Spec {
+        id: "proxy",
+        label: "Proxy and TLS",
+        icon: icons::global,
+        settings: &[
+            "Listener",
+            "Bind address",
+            "Port",
+            "CA certificate",
+            "Export CA",
+            "SOCKS5 proxy",
+            "Assessment User-Agent",
+        ],
+        load: load_proxy_section,
+        body: proxy_section,
+        actions: proxy_actions,
+    },
+    Spec {
+        id: "scope",
+        label: "Target scope",
+        icon: icons::target,
+        settings: &[
+            "Allowed hosts",
+            "Denied hosts",
+            "Allow loopback target",
+            "Record out-of-scope traffic",
+            "Advanced rules",
+        ],
+        load: load_scope_section,
+        body: target_section,
+        actions: scope_actions,
+    },
+    Spec {
+        id: "agents",
+        label: "Agents",
+        icon: || weft::Builtin::Bot.icon(),
+        settings: &[
+            "LLM providers",
+            "Circuit breakers",
+            "ACP agents",
+            "Credential vault",
+            "Noise governor",
+            "Approval rules",
+        ],
+        load: load_agents_section,
+        body: agents_section,
+        actions: |_, _| None,
+    },
+    Spec {
+        id: "terminal",
+        label: "Terminal",
+        icon: || weft::Builtin::SquareTerminal.icon(),
+        settings: &["Shell"],
+        load: load_terminal_section,
+        body: |app, cx, _| workbench::terminal_section(app, cx),
+        actions: workbench::terminal_actions,
+    },
+    Spec {
+        id: "keyboard",
+        label: "Keyboard",
+        icon: || weft::Builtin::CommandKey.icon(),
+        settings: &["Keyboard shortcuts"],
+        load: |_| {},
+        body: |app, cx, _| workbench::keyboard_section(app, cx),
+        actions: |_, _| None,
+    },
+    Spec {
+        id: "advanced",
+        label: "Advanced",
+        icon: || weft::Builtin::Blocks.icon(),
+        settings: &["REST API", "Storage and integrity", "Export archive"],
+        load: load_workspace_services,
+        body: advanced_section,
+        actions: |_, _| None,
+    },
+];
+
+impl Section {
+    pub const ALL: [Section; 8] = [
+        Section::General,
+        Section::Appearance,
+        Section::Proxy,
+        Section::Scope,
+        Section::Agents,
+        Section::Terminal,
+        Section::Keyboard,
+        Section::Advanced,
     ];
 
-    fn id(self) -> &'static str {
-        match self {
-            Page::General => "general",
-            Page::Appearance => "appearance",
-            Page::Terminal => "terminal",
-            Page::Keyboard => "keyboard",
-            Page::Programs => "programs",
-            Page::Target => "target",
-            Page::Proxy => "proxy",
-            Page::Agent => "agent",
-            Page::Workspace => "workspace",
-        }
+    fn spec(self) -> &'static Spec {
+        &SPECS[self as usize]
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Page::General => "General",
-            Page::Appearance => "Appearance",
-            Page::Terminal => "Terminal",
-            Page::Keyboard => "Keyboard",
-            Page::Programs => "Programs",
-            Page::Target => "Target",
-            Page::Proxy => "Proxy",
-            Page::Agent => "Agent & AI",
-            Page::Workspace => "Workspace",
-        }
+    /// Stable id: deep links (`open_section`) and keys (`settings-nav-<id>`).
+    pub fn id(self) -> &'static str {
+        self.spec().id
     }
 
-    fn icon(self) -> Icon {
-        match self {
-            Page::General => icons::settings(),
-            Page::Appearance => icons::palette(),
-            Page::Terminal => weft::Builtin::SquareTerminal.icon(),
-            Page::Keyboard => weft::Builtin::CommandKey.icon(),
-            Page::Programs => weft::Builtin::Blocks.icon(),
-            Page::Target => icons::target(),
-            Page::Proxy => icons::global(),
-            Page::Agent => weft::Builtin::Bot.icon(),
-            Page::Workspace => weft::Builtin::Shield.icon(),
-        }
+    pub fn label(self) -> &'static str {
+        self.spec().label
     }
 
-    fn group(self) -> &'static str {
-        match self {
-            Page::General | Page::Appearance | Page::Terminal | Page::Keyboard | Page::Programs => {
-                "Workbench"
+    pub fn icon(self) -> Icon {
+        (self.spec().icon)()
+    }
+}
+
+/// A search result: a section whose name matches, or one of its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hit {
+    section: Section,
+    setting: Option<&'static str>,
+}
+
+/// What the search `query` finds, case aside: each section whose name holds it, then each
+/// setting whose name does, in nav order. Empty for an empty query.
+fn hits(query: &str) -> Vec<Hit> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for section in Section::ALL {
+        if section.label().to_lowercase().contains(&q) {
+            out.push(Hit {
+                section,
+                setting: None,
+            });
+        }
+        for name in section.spec().settings {
+            if name.to_lowercase().contains(&q) {
+                out.push(Hit {
+                    section,
+                    setting: Some(name),
+                });
             }
-            Page::Target | Page::Proxy | Page::Agent | Page::Workspace => "Engagement",
         }
     }
-
-    /// The page's place in React's full list, for the eyebrow.
-    fn number(self) -> u8 {
-        match self {
-            Page::General => 1,
-            Page::Appearance => 2,
-            Page::Terminal => 3,
-            Page::Keyboard => 4,
-            Page::Programs => 5,
-            Page::Target => 6,
-            Page::Proxy => 7,
-            Page::Agent => 8,
-            Page::Workspace => 9,
-        }
-    }
-
-    /// The page's section head: a title when it does not repeat the page's, and what it is.
-    fn section(self) -> (Option<&'static str>, &'static str) {
-        match self {
-            Page::General => (
-                None,
-                "Shell launch command, default start folder, close confirmation, and clipboard or link behavior.",
-            ),
-            Page::Appearance => (
-                None,
-                "Customize window chrome, accent and spacing density. Changes apply immediately and persist across restarts.",
-            ),
-            Page::Terminal => (
-                None,
-                "PTY typography, scrollback retention, cursor styling, paste safety guards, and shell integration.",
-            ),
-            Page::Keyboard => (
-                None,
-                "Global desktop hotkey preference and the full reference of workspace keyboard shortcuts.",
-            ),
-            Page::Programs => (
-                Some("Program surfaces"),
-                "Display preferences for AI chat transcripts, reasoning folds, diffs, and code blocks.",
-            ),
-            Page::Target => (
-                Some("Target scope"),
-                "In-scope hosts are recorded and intercepted. Out-of-scope traffic from your browser passes through untouched. Leave the allowlist empty to record everything. Scanners and other automated tools only touch in-scope hosts.",
-            ),
-            Page::Proxy => (
-                Some("HTTP Proxy"),
-                "The recording proxy every tool and the testing browser send traffic through.",
-            ),
-            Page::Agent => (
-                Some("Agent & AI"),
-                "LLM providers and failover circuit breakers, local ACP agent adapters, and outbound alert channels.",
-            ),
-            Page::Workspace => (
-                Some("Workspace controls"),
-                "Loopback REST API, Credential Vault, BLAKE3 storage integrity, assessment identity, noise pacing, approval rules, and SOCKS5.",
-            ),
-        }
-    }
+    out
 }
 
 /// The scope as edited: the host fields are text, as React's are.
@@ -191,7 +253,13 @@ struct Scope {
 
 #[derive(Debug, Default)]
 pub struct State {
-    page: Page,
+    /// The popup is open.
+    open: bool,
+    section: Section,
+    /// The nav's search.
+    query: String,
+    /// The section select of a folded nav.
+    nav_open: bool,
     /// The scope as last loaded or saved; `None` until the first load.
     saved: Option<Scope>,
     allow_text: String,
@@ -200,17 +268,16 @@ pub struct State {
     passive_only_lock: bool,
     rules: Vec<ScopeRuleSpec>,
     saving: bool,
-    /// The Proxy page's settings, also the record-out-of-scope switch of Target.
+    /// The listener and CA, also the record-out-of-scope switch of Target scope.
     proxy: Option<ProxyPage>,
+    /// Why the proxy settings could not be read.
+    proxy_error: Option<String>,
     bind_input: String,
     port_input: String,
     bind_open: bool,
-    advanced_open: bool,
     browsers: Option<BrowserView>,
     browser_open: bool,
     profile_open: bool,
-    /// The page menu of a compact pane.
-    nav_open: bool,
     workbench: workbench::WorkbenchState,
     agent_page: agent_page::AgentPageState,
     workspace_page: workspace_page::WorkspacePageState,
@@ -256,66 +323,106 @@ impl State {
     }
 }
 
-/// Open Settings on `page`.
-pub fn open_page(app: &mut App, act: &mut Act, page: Page) {
-    app.scope.page = page;
-    app.open_pane(act, Pane::Settings);
-}
-
-pub fn opened(app: &mut App, _act: &mut Act) {
+/// Open Settings as the centred popup, on the section it was last on.
+pub fn open(app: &mut App, _act: &mut Act) {
+    app.scope.open = true;
     load(app);
 }
 
-/// Read what the open page shows and is not read yet.
+/// Whether the popup is up: window shortcuts leave the panes behind it alone.
+pub fn is_open(app: &App) -> bool {
+    app.scope.open
+}
+
+/// Open Settings on `section`.
+pub fn open_section(app: &mut App, act: &mut Act, section: Section) {
+    app.scope.section = section;
+    app.scope.query.clear();
+    open(app, act);
+}
+
+fn close(app: &mut App) {
+    let s = &mut app.scope;
+    s.open = false;
+    s.nav_open = false;
+    s.bind_open = false;
+    s.browser_open = false;
+    s.profile_open = false;
+}
+
+/// Read what the shown section needs and is not read yet.
 fn load(app: &mut App) {
+    if let Some(section) = shown(&app.scope) {
+        (section.spec().load)(app);
+    }
+}
+
+fn select_section(app: &mut App, section: Section) {
+    app.scope.section = section;
+    app.scope.nav_open = false;
+    load(app);
+}
+
+/// The section on screen: the chosen one, or while a search is typed, the chosen one if the
+/// search finds it, else the first the search finds; `None` when it finds nothing.
+fn shown(s: &State) -> Option<Section> {
+    if s.query.trim().is_empty() {
+        return Some(s.section);
+    }
+    let found = hits(&s.query);
+    if found.iter().any(|h| h.section == s.section) {
+        Some(s.section)
+    } else {
+        found.first().map(|h| h.section)
+    }
+}
+
+/// The Terminal section's shell, put on a new terminal's `cfg`: an empty setting keeps the
+/// login shell. An unreadable setting or a shell that is not there is an error.
+pub fn terminal_launch(store: &WorkspaceStore, cfg: &mut PtyConfig) -> Result<(), String> {
+    let saved = prefs::load_terminal_prefs(store)?;
+    cfg.shell = penta_pty::resolve_shell_setting(&saved.shell).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn load_general(app: &mut App) {
+    if app.scope.browsers.is_none() {
+        load_browsers(app);
+    }
+}
+
+fn load_proxy_section(app: &mut App) {
+    if app.scope.proxy.is_none() {
+        load_proxy(app);
+    }
+    load_workspace_services(app);
+}
+
+fn load_scope_section(app: &mut App) {
     if app.scope.saved.is_none() {
         revert(app);
     }
-    match app.scope.page {
-        Page::General => {
-            if !app.scope.workbench.general_loaded {
-                workbench::load_general(app);
-            }
-        }
-        Page::Appearance => {}
-        Page::Terminal => {
-            if !app.scope.workbench.terminal_loaded {
-                workbench::load_terminal(app);
-            }
-        }
-        Page::Keyboard => {
-            if !app.scope.workbench.keyboard_loaded {
-                workbench::load_keyboard(app);
-            }
-        }
-        Page::Programs => {
-            if !app.scope.workbench.programs_loaded {
-                workbench::load_programs(app);
-            }
-        }
-        Page::Target => {
-            if app.scope.proxy.is_none() {
-                load_proxy(app);
-            }
-        }
-        Page::Proxy => {
-            if app.scope.proxy.is_none() {
-                load_proxy(app);
-            }
-            if app.scope.browsers.is_none() {
-                load_browsers(app);
-            }
-        }
-        Page::Agent => {
-            if !app.scope.agent_page.loaded {
-                agent_page::load_agent_page(app);
-            }
-        }
-        Page::Workspace => {
-            if !app.scope.workspace_page.loaded {
-                workspace_page::load_workspace_page(app);
-            }
-        }
+    if app.scope.proxy.is_none() {
+        load_proxy(app);
+    }
+}
+
+fn load_agents_section(app: &mut App) {
+    if !app.scope.agent_page.loaded {
+        agent_page::load_agent_page(app);
+    }
+    load_workspace_services(app);
+}
+
+fn load_terminal_section(app: &mut App) {
+    if !app.scope.workbench.terminal_loaded {
+        workbench::load_terminal(app);
+    }
+}
+
+fn load_workspace_services(app: &mut App) {
+    if !app.scope.workspace_page.loaded {
+        workspace_page::load_workspace_page(app);
     }
 }
 
@@ -331,12 +438,6 @@ pub fn on_lag(app: &mut App) {
     if app.scope.saved.is_some() && !app.scope.dirty() {
         revert(app);
     }
-}
-
-fn select_page(app: &mut App, page: Page) {
-    app.scope.page = page;
-    app.scope.nav_open = false;
-    load(app);
 }
 
 /// Read the scope again, dropping unsaved edits.
@@ -382,13 +483,14 @@ fn save_scope(app: &mut App) {
 
 fn load_proxy(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
+    app.scope.proxy_error = None;
     app.spawn(host.proxy_page(), |app, _, result| match result {
         Ok(page) => {
             app.scope.bind_input = page.settings.bind_address.clone();
             app.scope.port_input = page.settings.port.to_string();
             app.scope.proxy = Some(page);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Proxy settings: {e}")),
+        Err(e) => app.scope.proxy_error = Some(e.to_string()),
     });
 }
 
@@ -482,110 +584,318 @@ fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
 
 // ---- The frame ----------------------------------------------------------------------------
 
-/// The page list: names in a column (wide), icons in a rail (regular).
-fn nav(app: &App, cx: &Cx, rail: bool) -> El<App> {
+/// The popup's size: [`PANEL`], or less in a small window, keeping [`PANEL_MARGIN`] round it.
+fn panel_size(cx: &Cx) -> (f32, f32) {
+    let (w, h) = cx.size();
+    (
+        PANEL.0.min(w - 2.0 * PANEL_MARGIN).max(0.0),
+        PANEL.1.min(h - 2.0 * PANEL_MARGIN).max(0.0),
+    )
+}
+
+/// The section column's width class in a frame `w` wide.
+fn section_size(w: f32) -> Size {
+    if w < FOLD_W {
+        Size::of(w)
+    } else {
+        Size::of(w - NAV_W - 1.0)
+    }
+}
+
+/// The popup's layers while it is open: the dim over the window, then the panel.
+pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if !app.scope.open {
+        return Vec::new();
+    }
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let (win_w, win_h) = cx.size();
+    let (w, h) = panel_size(cx);
+    let gentle: Motion = t.motion.spring_gentle.into();
+    let dim = layer()
+        .key("settings-popup:scrim")
+        .passive()
+        .placement(Placement::default().margin(0.0))
+        .size(win_w, win_h)
+        .fill(ui::color::scrim(t))
+        .enter(Transition::fade(Motion::ease(t.motion.normal)))
+        .exit(Transition::fade(Motion::ease(t.motion.fast)));
+    let panel = layer()
+        .key("settings-popup")
+        .role(Role::Dialog)
+        .label("Settings")
+        .modal()
+        .size(w, h)
+        .radius(tk.radius.island)
+        .fill(ui::color::island(t))
+        .border(1.0, ui::color::island_line(t))
+        .clip()
+        .initial_focus("settings-search:input")
+        .on_dismiss_with(|s: &mut App, _| close(s))
+        .enter(Transition::fade(gentle).scale(0.97))
+        .exit(Transition::fade(Motion::ease(t.motion.fast)).scale(0.97))
+        .child(frame(app, cx, w));
+    vec![dim, panel]
+}
+
+/// The nav and the section, in a frame `w` wide.
+fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let size = section_size(w);
+    let section = shown(&app.scope);
+    let folded = w < FOLD_W;
+    // Folded, the section select stands where the title would, naming the same section.
+    let lead = if folded {
+        section_select(app, cx)
+    } else {
+        text::heading(t, section.map_or("Settings", Section::label))
+            .key("settings-title")
+            .min_w(0.0)
+    };
+    let head = row()
+        .key("settings-head")
+        .w_full()
+        .shrink(0.0)
+        .pad_edges(Edges {
+            top: tk.inset,
+            right: tk.inset,
+            bottom: tk.inset,
+            left: tk.inset,
+        })
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(lead)
+        .child(el().grow(1.0))
+        // Its inset from the panel's top and from its side are both the row's padding.
+        .child(
+            ui::chrome_button("settings-close", "Close settings", icons::close())
+                .on_press(|s: &mut App, _| close(s))
+                .build(cx),
+        );
+    let body = match section {
+        Some(section) => (section.spec().body)(app, cx, size),
+        None => ui::empty_state(
+            cx,
+            "settings-search-empty",
+            "No settings match",
+            Some("Try another name, or clear the search."),
+            None,
+        ),
+    };
+    let scroll = col()
+        .key("settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .min_h(0.0)
+        .scroll_y()
+        .pad_edges(Edges {
+            top: 0.0,
+            right: tk.inset,
+            bottom: tk.inset,
+            left: tk.inset,
+        })
+        .child(body);
+    let content = col()
+        .key("settings-section")
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .h_full()
+        .child(head)
+        .child(scroll);
+    let content = match section.and_then(|section| (section.spec().actions)(app, cx)) {
+        Some(bar) => content.child(ui::divider(t)).child(bar),
+        None => content,
+    };
+    if folded {
+        col()
+            .key("settings-frame")
+            .w_full()
+            .h_full()
+            .child(content.w_full().h(0.0).grow(1.0))
+    } else {
+        row()
+            .key("settings-frame")
+            .w_full()
+            .h_full()
+            .child(nav(app, cx))
+            .child(ui::vdivider(t))
+            .child(content)
+    }
+}
+
+/// A row of the nav: an icon and a name, `trail` at its end.
+fn nav_row(
+    cx: &Cx,
+    key: String,
+    glyph: Icon,
+    name: &str,
+    trail: Option<&str>,
+    active: bool,
+    section: Section,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let ink = if active {
+        t.colors.text_strong
+    } else {
+        t.colors.text_muted
+    };
+    let mut r = row()
+        .key(key)
+        .role(Role::Link)
+        .label(name)
+        .selected(active)
+        .focusable()
+        .focus_ring(t.colors.focus_ring)
+        .w_full()
+        .h(tk.control_h)
+        .pad_xy(space::SM, 0.0)
+        .radius(tk.radius.control)
+        .gap(space::SM)
+        .align(Align::Center)
+        .hover_fill(ui::color::hover(t))
+        .on_press(move |s: &mut App| select_section(s, section))
+        .child(icon(glyph).size(tk.icon).color(ink).el())
+        .child(
+            text::body(t, name)
+                .color(ink)
+                .tooltip(name)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(trail.map(|words| text::caption(t, words).max_lines(1).shrink(0.0)));
+    if active {
+        r = r.fill(ui::color::selection(t));
+    }
+    r
+}
+
+/// The nav: the search, then the sections, or what the search finds.
+fn nav(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.scope;
+    let current = shown(s);
+    let search = ui::field(cx, "settings-search", "Search settings", s.query.clone())
+        .placeholder("Search settings")
+        .on_change(|s: &mut App, _, v| {
+            s.scope.query = v;
+            load(s);
+        })
+        .build(cx)
+        .w_full();
     let mut list = col()
         .key("settings-nav")
         .role(Role::Navigation)
-        .label("Settings pages")
+        .label("Settings sections")
+        .w(NAV_W)
         .h_full()
         .shrink(0.0)
-        .pad_xy(space::SM, tk.block)
+        .pad_xy(space::SM, tk.inset)
         .gap(space::XXS)
-        .scroll_y();
-    list = if rail { list.w(RAIL_W) } else { list.w(NAV_W) };
-    let mut group = "";
-    for page in Page::ALL {
-        if page.group() != group {
-            if rail {
-                if !group.is_empty() {
-                    list = list.child(el().h(tk.block - space::XXS));
-                }
-            } else {
-                list = list.child(
-                    row()
-                        .h(tk.control_h)
-                        .pad_xy(space::SM, 0.0)
-                        .align(Align::Center)
-                        .child(text::caption(t, page.group())),
-                );
-            }
-            group = page.group();
+        .fill(ui::color::well(t))
+        .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
+        .child(el().h(tk.block - space::XXS));
+    if s.query.trim().is_empty() {
+        for section in Section::ALL {
+            list = list.child(nav_row(
+                cx,
+                format!("settings-nav-{}", section.id()),
+                section.icon(),
+                section.label(),
+                None,
+                current == Some(section),
+                section,
+            ));
         }
-        let active = app.scope.page == page;
-        let ink = if active {
-            t.colors.text_strong
-        } else {
-            t.colors.text_muted
-        };
-        let mut b = row()
-            .key(format!("settings-nav-{}", page.id()))
-            .role(Role::Link)
-            .label(page.label())
-            .selected(active)
-            .focusable()
-            .focus_ring(t.colors.focus_ring)
-            .h(tk.control_h)
-            .radius(tk.radius.control)
-            .gap(space::SM)
-            .align(Align::Center)
-            .hover_fill(ui::color::hover(t))
-            .tooltip(page.label())
-            .on_press(move |s: &mut App| select_page(s, page))
-            .child(icon(page.icon()).size(tk.icon).color(ink).el());
-        b = if rail {
-            b.w(tk.control_h).justify(Justify::Center)
-        } else {
-            b.w_full()
-                .pad_xy(space::SM, 0.0)
-                .child(text::body(t, page.label()).color(ink).max_lines(1))
-        };
-        if active {
-            b = b.fill(ui::color::selection(t));
-        }
-        list = list.child(b);
+        return list.scroll_y();
     }
-    row()
-        .h_full()
-        .shrink(0.0)
-        .child(list)
-        .child(ui::vdivider(t))
+    let found = hits(&s.query);
+    if found.is_empty() {
+        return list.child(
+            el().w_full().pad_xy(space::SM, 0.0).child(
+                text::label(
+                    t,
+                    format!("No settings match \u{201c}{}\u{201d}.", s.query.trim()),
+                )
+                .key("settings-search-none")
+                .max_lines(3),
+            ),
+        );
+    }
+    for (i, hit) in found.iter().enumerate() {
+        let (key, name, trail) = match hit.setting {
+            None => (
+                format!("settings-hit-{}", hit.section.id()),
+                hit.section.label(),
+                None,
+            ),
+            Some(name) => (
+                format!("settings-hit-{}-{i}", hit.section.id()),
+                name,
+                Some(hit.section.label()),
+            ),
+        };
+        list = list.child(nav_row(
+            cx,
+            key,
+            hit.section.icon(),
+            name,
+            trail,
+            hit.setting.is_none() && current == Some(hit.section),
+            hit.section,
+        ));
+    }
+    list.scroll_y()
 }
 
-/// The page menu above a compact pane's page.
-fn page_menu(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let at = Page::ALL.iter().position(|p| *p == app.scope.page);
-    let longest = Page::ALL
+/// The folded nav: the sections in a select above the section.
+fn section_select(app: &App, cx: &Cx) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let at = Section::ALL.iter().position(|s| *s == app.scope.section);
+    let longest = Section::ALL
         .iter()
-        .map(|p| ui::text_w(tk.text.label.size, p.label()))
+        .map(|s| ui::text_w(tk.text.label.size, s.label()))
         .fold(0.0, f32::max);
-    let menu = ui::select("settings-nav-select", "Settings page")
-        .options(Page::ALL.map(Page::label))
+    let menu = ui::select("settings-nav-select", "Settings section")
+        .options(Section::ALL.map(Section::label))
         .selected(at)
         .open(app.scope.nav_open)
         .on_open(|s, open| s.scope.nav_open = open)
         .on_choose(|s, i| {
-            if let Some(&page) = Page::ALL.get(i) {
-                select_page(s, page);
+            if let Some(&section) = Section::ALL.get(i) {
+                s.scope.query.clear();
+                select_section(s, section);
             }
         })
         .build(cx);
     col()
         .key("settings-nav")
         .role(Role::Navigation)
-        .label("Settings pages")
-        .w_full()
-        .shrink(0.0)
-        .child(
-            ui::toolbar("settings-nav-bar", app.pane_width(cx, Pane::Settings))
-                .start(Item::new(menu, longest + space::XXL + space::SM))
-                .build(app, cx),
-        )
-        .child(ui::divider(t))
+        .label("Settings sections")
+        .w(longest + space::XXL + space::SM)
+        .min_w(0.0)
+        .child(menu.w_full())
+}
+
+/// Groups of rows under their names: hairlines between the rows, no card round them.
+fn groups(key: &str, cx: &Cx, parts: Vec<(&str, Vec<El<App>>)>) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut c = col().key(key).w_full().gap(space::XL);
+    for (i, (name, rows)) in parts.into_iter().enumerate() {
+        c = c.child(
+            col()
+                .w_full()
+                .gap(tk.gap)
+                .child(text::title(t, name))
+                .child(list(&format!("{key}-{i}"), cx, rows)),
+        );
+    }
+    c
 }
 
 /// A row's name and what it does.
@@ -644,12 +954,15 @@ fn controls(cx: &Cx) -> El<App> {
         .align(Align::Center)
 }
 
-/// The last row of a list: a status at the start, the page's actions at the end.
+/// A section's action bar, pinned under its rows: a status at the start, the actions at the
+/// end, inset like the head.
 fn footer(cx: &Cx, status: El<App>, actions: Vec<El<App>>) -> El<App> {
     let tk = Tokens::of(cx.theme());
     row()
+        .key("settings-actions")
         .w_full()
-        .pad_xy(0.0, tk.block)
+        .shrink(0.0)
+        .pad(tk.inset)
         .gap(tk.gap)
         .align(Align::Center)
         .child(status.min_w(0.0).shrink(1.0))
@@ -678,17 +991,18 @@ fn status_text(cx: &Cx, key: &str, words: String) -> El<App> {
 fn segmented<T: Copy + PartialEq + 'static>(
     app: &App,
     cx: &Cx,
-    key: &str,
+    size: Size,
     label: &str,
     choices: &[(T, &'static str)],
     now: T,
     set: fn(&mut Appearance, T),
 ) -> El<App> {
+    // Keyed by its name: `settings-theme`, `settings-corners`…
+    let key = format!("settings-{}", label.to_lowercase());
     let values: Vec<T> = choices.iter().map(|(v, _)| *v).collect();
-    let open = app.shell.overflow.as_deref() == Some(key);
-    let menu = key.to_string();
-    let size = app.pane_size(cx, Pane::Settings);
-    ui::segmented(key, label, choices.iter().map(|(_, l)| *l))
+    let open = app.shell.overflow.as_deref() == Some(key.as_str());
+    let menu = key.clone();
+    ui::segmented(&key, label, choices.iter().map(|(_, l)| *l))
         .selected(values.iter().position(|v| *v == now))
         .fold(size, open, move |s, o| {
             s.shell.overflow = o.then(|| menu.clone())
@@ -763,7 +1077,7 @@ fn font_size(app: &App, cx: &Cx) -> El<App> {
                 .disabled(px <= FONT_SIZE_RANGE.0)
                 .on_press(move |s: &mut App, a| step(s, a, -1.0))
                 .build(cx),
-            text::figure(t, format!("{px}px"))
+            text::figure(t, format!("{px} px"))
                 .key("settings-font-size")
                 .color(t.colors.text_strong)
                 .w(space::XXL + space::LG),
@@ -775,77 +1089,39 @@ fn font_size(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-fn appearance_page(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn appearance_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let a = app.shell.appearance;
     let themes: Vec<(ThemePref, &'static str)> =
         ThemePref::ALL.iter().map(|p| (*p, p.label())).collect();
-    let rows = vec![
+    let look = vec![
         setting(
             "settings-row-theme",
             cx,
             size,
             "Theme",
-            "Dark Glass or warm Kami light surfaces, or follow macOS.",
-            segmented(
-                app,
-                cx,
-                "settings-theme",
-                "Theme",
-                &themes,
-                a.theme,
-                |ap, v| ap.theme = v,
-            ),
+            "Light or dark, or follow macOS.",
+            segmented(app, cx, size, "Theme", &themes, a.theme, |ap, v| {
+                ap.theme = v
+            }),
         ),
         setting(
             "settings-row-accent",
             cx,
             size,
             "Accent color",
-            "Focus rings, block icons, and terminal cursor.",
+            "The current selection, focus rings and the primary action.",
             swatches(app, cx),
-        ),
-        setting(
-            "settings-row-layout",
-            cx,
-            size,
-            "Layout style",
-            "Floating rounded islands or edge-to-edge flush panes.",
-            segmented(
-                app,
-                cx,
-                "settings-layout",
-                "Layout style",
-                &[(Layout::Islands, "Islands"), (Layout::Flush, "Flush")],
-                a.layout,
-                |ap, v| ap.layout = v,
-            ),
-        ),
-        setting(
-            "settings-row-density",
-            cx,
-            size,
-            "Density",
-            "Controls toolbar height and panel spacing.",
-            segmented(
-                app,
-                cx,
-                "settings-density",
-                "Density",
-                &DENSITIES,
-                a.look.density,
-                |ap, v| ap.look.density = v,
-            ),
         ),
         setting(
             "settings-row-corners",
             cx,
             size,
             "Corners",
-            "Corner radius for tiles, cards, and controls.",
+            "How round panes, controls and tags are.",
             segmented(
                 app,
                 cx,
-                "settings-corners",
+                size,
                 "Corners",
                 &CORNERS,
                 a.look.corners,
@@ -857,53 +1133,92 @@ fn appearance_page(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             size,
             "UI font size",
-            "What the window's frame, panes, sheets and popups draw at. Default follows Penta's 13 px.",
+            "The size every pane, bar and popup draws its words at.",
             font_size(app, cx),
+        ),
+    ];
+    let layout = vec![
+        setting(
+            "settings-row-layout",
+            cx,
+            size,
+            "Layout",
+            "Panes as separate islands, or flush edge to edge.",
+            segmented(
+                app,
+                cx,
+                size,
+                "Layout",
+                &[(Layout::Islands, "Islands"), (Layout::Flush, "Flush")],
+                a.layout,
+                |ap, v| ap.layout = v,
+            ),
+        ),
+        setting(
+            "settings-row-density",
+            cx,
+            size,
+            "Density",
+            "The height of controls and the room between them.",
+            segmented(
+                app,
+                cx,
+                size,
+                "Density",
+                &DENSITIES,
+                a.look.density,
+                |ap, v| ap.look.density = v,
+            ),
         ),
         setting(
             "settings-row-tabs",
             cx,
             size,
             "Tabs",
-            match a.tabs {
-                TabsPlace::Top => "Along the top of the window, or in a column at its left.",
-                TabsPlace::Side => {
-                    "In a column at the window's left. The top bar keeps the workspace, + and the tools."
-                }
-            },
+            "Along the top of the window, or in a column at its left.",
             segmented(
                 app,
                 cx,
-                "settings-tabs",
+                size,
                 "Tabs",
                 &[(TabsPlace::Top, "Top"), (TabsPlace::Side, "Side")],
                 a.tabs,
                 |ap, v| ap.tabs = v,
             ),
         ),
-        footer(
+        setting(
+            "settings-row-status-bar",
             cx,
-            status_text(
-                cx,
-                "settings-appearance-status",
-                format!(
-                    "{}px, {}",
-                    a.look.font_size,
-                    match a.layout {
-                        Layout::Islands => "islands",
-                        Layout::Flush => "flush",
-                    }
-                ),
-            ),
-            vec![
-                ui::button(cx, "settings-reset", "Reset defaults", Kind::Quiet)
-                    .icon(weft::Builtin::Refresh)
-                    .on_press(|s: &mut App, a| s.set_appearance(a, Appearance::default()))
-                    .build(cx),
-            ],
+            size,
+            "Status bar",
+            "The bar along the window's bottom edge.",
+            Switch::new("settings-status-bar", "Status bar")
+                .hide_label()
+                .on(a.status_bar)
+                .on_change(|s: &mut App, act, on| change(s, act, |ap| ap.status_bar = on))
+                .build(cx),
         ),
     ];
-    list("settings-appearance", cx, rows)
+    groups(
+        "settings-appearance",
+        cx,
+        vec![("Look", look), ("Window", layout)],
+    )
+}
+
+fn appearance_actions(app: &App, cx: &Cx) -> Option<El<App>> {
+    let a = app.shell.appearance;
+    Some(footer(
+        cx,
+        el(),
+        vec![
+            ui::button(cx, "settings-reset", "Reset appearance", Kind::Quiet)
+                .icon(weft::Builtin::Refresh)
+                .disabled(a == Appearance::default())
+                .on_press(|s: &mut App, act| s.set_appearance(act, Appearance::default()))
+                .build(cx),
+        ],
+    ))
 }
 
 // ---- Target -------------------------------------------------------------------------------
@@ -994,8 +1309,7 @@ fn hosts_field(app: &App, cx: &Cx, deny: bool) -> El<App> {
         .w_full()
 }
 
-fn target_page(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
+fn target_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let s = &app.scope;
     let mut rows = Vec::new();
     if s.passive_only_lock {
@@ -1057,9 +1371,15 @@ fn target_page(app: &App, cx: &Cx, size: Size) -> El<App> {
             rules(app, cx),
         ));
     }
+    list("settings-target", cx, rows)
+}
+
+fn scope_actions(app: &App, cx: &Cx) -> Option<El<App>> {
+    let t = cx.theme();
+    let s = &app.scope;
     let draft = s.draft();
     let dirty = s.dirty();
-    rows.push(footer(
+    Some(footer(
         cx,
         row()
             .gap(space::SM)
@@ -1086,8 +1406,7 @@ fn target_page(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .on_press(|s: &mut App, _| save_scope(s))
                 .build(cx),
         ],
-    ));
-    list("settings-target", cx, rows)
+    ))
 }
 
 // ---- Proxy --------------------------------------------------------------------------------
@@ -1154,21 +1473,7 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> El<App> {
     if restart {
         fields = fields.child(ui::tag(cx, "restart to apply", Tone::Warning));
     }
-    let controls = controls(cx)
-        .child(fields)
-        .child(el().grow(1.0))
-        .child(ui::controls(
-            cx,
-            [
-                ui::button(cx, "settings-advanced", "Advanced…", Kind::Ghost)
-                    .on_press(|s: &mut App, _| s.scope.advanced_open = true)
-                    .build(cx),
-                ui::button(cx, "settings-listener-save", "Save", Kind::Primary)
-                    .disabled(!s.listener_dirty())
-                    .on_press(|s: &mut App, _| save_listener(s))
-                    .build(cx),
-            ],
-        ));
+    let controls = controls(cx).child(fields);
     let hint = match &app.proxy_addr {
         Some(addr) => format!("Running on {addr}."),
         None => "Not running. Used the next time the proxy or testing browser starts.".to_string(),
@@ -1189,6 +1494,18 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> El<App> {
     let tk = Tokens::of(t);
     let fingerprint = page.fingerprint.clone();
     let file = page.settings.ca_file.clone();
+    let save_options = |der: bool| SaveOptions {
+        title: Some("Export CA certificate".to_string()),
+        name: Some(if der {
+            "penta-proxy-ca.der".to_string()
+        } else {
+            "penta-proxy-ca.pem".to_string()
+        }),
+        extensions: vec![if der { "der" } else { "pem" }.to_string()],
+        ..SaveOptions::default()
+    };
+    let pem = save_options(false);
+    let der = save_options(true);
     let body = col()
         .w_full()
         .gap(tk.gap)
@@ -1215,14 +1532,27 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> El<App> {
                         .build(cx),
                 ),
         )
-        .child(
-            row().child(
+        .child(ui::controls(
+            cx,
+            [
                 ui::button(cx, "settings-ca-show", "Show certificate file", Kind::Quiet)
                     .icon(icons::folder_2())
                     .on_press(move |_: &mut App, a| a.reveal_in_file_manager(file.clone()))
                     .build(cx),
-            ),
-        );
+                ui::button(cx, "settings-export-pem", "Export PEM…", Kind::Ghost)
+                    .icon(icons::download())
+                    .on_press(move |_: &mut App, act| {
+                        act.save_panel("settings-export-ca-pem", pem.clone())
+                    })
+                    .build(cx),
+                ui::button(cx, "settings-export-der", "Export DER…", Kind::Ghost)
+                    .icon(icons::download())
+                    .on_press(move |_: &mut App, act| {
+                        act.save_panel("settings-export-ca-der", der.clone())
+                    })
+                    .build(cx),
+            ],
+        ));
     stacked(
         "settings-row-ca",
         cx,
@@ -1269,7 +1599,7 @@ fn browser_row(app: &App, cx: &Cx) -> El<App> {
         .option(format!("Automatic ({first})"))
         .options(view.browsers.iter().map(|b| {
             if b.for_testing {
-                format!("{} · testing build", b.name)
+                format!("{} (testing build)", b.name)
             } else {
                 b.name.clone()
             }
@@ -1403,7 +1733,70 @@ fn browser_row(app: &App, cx: &Cx) -> El<App> {
     stacked("settings-row-browser", cx, "Testing browser", hint, body)
 }
 
-fn advanced_dialog(cx: &Cx, page: &ProxyPage) -> [El<App>; 2] {
+// ---- Sections -----------------------------------------------------------------------------
+
+fn general_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
+    groups(
+        "settings-general",
+        cx,
+        vec![("Browser", vec![browser_row(app, cx)])],
+    )
+}
+
+fn proxy_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
+    let t = cx.theme();
+    let s = &app.scope;
+    let listener = match (&s.proxy, &s.proxy_error) {
+        (Some(page), _) => vec![listener_row(app, cx, page), ca_row(cx, page)],
+        (None, Some(err)) => vec![
+            row()
+                .w_full()
+                .pad_xy(0.0, Tokens::of(t).block)
+                .gap(Tokens::of(t).gap)
+                .align(Align::Center)
+                .child(
+                    text::label(t, format!("The proxy settings could not be read: {err}"))
+                        .key("settings-proxy-error")
+                        .color(t.colors.danger)
+                        .max_lines(3)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    ui::button(cx, "settings-proxy-retry", "Try again", Kind::Quiet)
+                        .on_press(|s: &mut App, _| load_proxy(s))
+                        .build(cx),
+                ),
+        ],
+        (None, None) => {
+            vec![text::label(t, "Reading the proxy settings…").key("settings-proxy-loading")]
+        }
+    };
+    let mut sections = vec![
+        ("Recording proxy", listener),
+        ("SOCKS5", vec![workspace_page::socks5_section(app, cx)]),
+        (
+            "Assessment identity",
+            vec![workspace_page::identity_section(app, cx)],
+        ),
+    ];
+    if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
+        sections.push(("Saved by the Penta app", penta_app_rows(cx, page)));
+    }
+    groups("settings-proxy", cx, sections)
+}
+
+/// Whether a saved listener field this app does not apply keeps it from starting the proxy
+/// (`host::unapplied_settings`).
+fn blocks_start(a: &crate::shell::host::Advanced) -> bool {
+    !a.tls_passthrough.is_empty()
+        || a.invisible_tls_port != 443
+        || a.upstream_rules.iter().any(|r| r.starts_with("on"))
+}
+
+/// The listener fields the Penta app saved and this app cannot apply, read-only: while one is
+/// set, start the proxy from the Penta app or change it there.
+fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<El<App>> {
     let t = cx.theme();
     let a = &page.advanced;
     let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();
@@ -1414,189 +1807,100 @@ fn advanced_dialog(cx: &Cx, page: &ProxyPage) -> [El<App>; 2] {
             items.join("\n")
         }
     };
-    let save_options = |der: bool| SaveOptions {
-        title: Some("Export CA certificate".to_string()),
-        name: Some(if der {
-            "penta-proxy-ca.der".to_string()
-        } else {
-            "penta-proxy-ca.pem".to_string()
-        }),
-        extensions: vec![if der { "der" } else { "pem" }.to_string()],
-        ..SaveOptions::default()
-    };
-    let pem = save_options(false);
-    let der = save_options(true);
-    let size = Size::Regular;
-    let rows = vec![
+    let why = "This app cannot apply it, so it will not start the proxy while it is set. Change it in the Penta app.";
+    vec![
         stacked(
             "settings-adv-passthrough",
             cx,
             "TLS pass-through",
-            "Hosts tunneled without interception or recording.",
+            format!("Hosts tunneled without interception or recording. {why}"),
             value(
                 "settings-adv-passthrough-value",
                 list_of(&a.tls_passthrough),
             ),
         ),
-        setting(
+        stacked(
             "settings-adv-invisible",
             cx,
-            size,
             "Invisible TLS target port",
-            "Where a TLS client that connects straight to the listener is forwarded.",
+            format!(
+                "Where a TLS client that connects straight to the listener goes; 443 is the default. {why}"
+            ),
             value(
                 "settings-adv-invisible-value",
                 a.invisible_tls_port.to_string(),
-            ),
-        ),
-        setting(
-            "settings-adv-verify",
-            cx,
-            size,
-            "Verify upstream certificates",
-            "Refuse upstream certificates that fail verification.",
-            value(
-                "settings-adv-verify-value",
-                if a.verify_upstream_tls { "On" } else { "Off" }.to_string(),
             ),
         ),
         stacked(
             "settings-adv-upstream",
             cx,
             "Upstream proxy rules",
-            "The first rule whose destination matches routes the connection.",
+            format!(
+                "The first enabled rule whose destination matches routes the connection. {why}"
+            ),
             value("settings-adv-upstream-value", list_of(&a.upstream_rules)),
         ),
-        setting(
-            "settings-adv-export",
+    ]
+}
+
+/// One Save for the listener (applies at the next proxy start) and the Assessment identity.
+fn proxy_actions(app: &App, cx: &Cx) -> Option<El<App>> {
+    let s = &app.scope;
+    let listener = s.listener_dirty();
+    let identity = s.workspace_page.identity_dirty();
+    let dirty = listener || identity;
+    Some(footer(
+        cx,
+        status_text(
             cx,
-            size,
-            "Export CA",
-            "Save the CA certificate for a device or another browser.",
-            ui::controls(
-                cx,
-                [
-                    ui::button(cx, "settings-export-pem", "PEM…", Kind::Quiet)
-                        .icon(icons::download())
-                        .on_press(move |_: &mut App, act| {
-                            act.save_panel("settings-export-ca-pem", pem.clone())
-                        })
-                        .build(cx),
-                    ui::button(cx, "settings-export-der", "DER…", Kind::Quiet)
-                        .icon(icons::download())
-                        .on_press(move |_: &mut App, act| {
-                            act.save_panel("settings-export-ca-der", der.clone())
-                        })
-                        .build(cx),
+            "settings-proxy-status",
+            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+        ),
+        vec![
+            ui::button(cx, "settings-proxy-save", "Save", Kind::Primary)
+                .disabled(!dirty)
+                .loading(s.workspace_page.identity_saving)
+                .on_press(|s: &mut App, _| {
+                    if s.scope.listener_dirty() {
+                        save_listener(s);
+                    }
+                    workspace_page::save_identity(s);
+                })
+                .build(cx),
+        ],
+    ))
+}
+
+fn agents_section(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let models = agent_page::model_rows(app, cx, size).unwrap_or_else(|| {
+        vec![text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading")]
+    });
+    groups(
+        "settings-agents",
+        cx,
+        vec![
+            ("Models", models),
+            ("Credentials", vec![workspace_page::vault_section(app, cx)]),
+            (
+                "Safety",
+                vec![
+                    workspace_page::noise_section(app, cx, size),
+                    workspace_page::approval_rules_section(app, cx),
                 ],
             ),
-        ),
-    ];
-    Dialog::new("settings-advanced-dialog", "Advanced proxy settings")
-        .description("Saved in this workspace. This app shows them and does not apply them: while one differs from its default, start the proxy from the Penta app.")
-        .size(640.0)
-        .child(list("settings-advanced-list", cx, rows))
-        .on_dismiss(|s: &mut App, _| s.scope.advanced_open = false)
-        .build(cx)
+        ],
+    )
 }
 
-fn proxy_page(app: &App, cx: &Cx) -> (El<App>, Option<[El<App>; 2]>) {
-    let Some(page) = &app.scope.proxy else {
-        return (
-            text::label(cx.theme(), "Loading proxy settings…").key("settings-proxy-loading"),
-            None,
-        );
-    };
-    let rows = vec![
-        listener_row(app, cx, page),
-        ca_row(cx, page),
-        browser_row(app, cx),
-    ];
-    let dialog = app.scope.advanced_open.then(|| advanced_dialog(cx, page));
-    (list("settings-proxy", cx, rows), dialog)
-}
-
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let size = app.pane_size(cx, Pane::Settings);
-    let page = app.scope.page;
-    let (body, dialog) = match page {
-        Page::General => (workbench::general_page(app, cx, size), None),
-        Page::Appearance => (appearance_page(app, cx, size), None),
-        Page::Terminal => (workbench::terminal_page(app, cx, size), None),
-        Page::Keyboard => (workbench::keyboard_page(app, cx, size), None),
-        Page::Programs => (workbench::programs_page(app, cx, size), None),
-        Page::Target => (target_page(app, cx, size), None),
-        Page::Proxy => proxy_page(app, cx),
-        Page::Agent => (agent_page::agent_page(app, cx, size), None),
-        Page::Workspace => (workspace_page::workspace_page(app, cx, size), None),
-    };
-    let header = col()
-        .w_full()
-        .gap(space::XS)
-        .child(
-            text::caption(t, format!("{:02} · {}", page.number(), page.group()))
-                .key("settings-eyebrow")
-                .family(Family::Mono)
-                .color(t.colors.accent),
-        )
-        .child(
-            if size == Size::Compact {
-                text::heading(t, page.label())
-            } else {
-                text::display(t, page.label())
-            }
-            .key("settings-title"),
-        );
-    let (title, about) = page.section();
-    let section = col()
-        .w_full()
-        .gap(tk.block)
-        .child(
-            col()
-                .w_full()
-                .gap(space::XS)
-                .children(title.map(|title| text::title(t, title)))
-                .child(text::body(t, about).color(t.colors.text_muted)),
-        )
-        .child(body);
-    let doc = col()
-        .key("settings-page")
-        .w_full()
-        .max_w(PAGE_MAX_W)
-        .gap(space::XL)
-        .child(header)
-        .child(section);
-    let scroll = col()
-        .key("settings-scroll")
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .h_full()
-        .scroll_y()
-        .align(Align::Start)
-        .pad_edges(Edges {
-            top: space::XL,
-            right: tk.inset,
-            bottom: space::XXL,
-            left: tk.inset,
-        })
-        .child(doc);
-    let mut root = match size {
-        Size::Compact => col()
-            .child(page_menu(app, cx))
-            .child(scroll.w_full().h(0.0).grow(1.0)),
-        Size::Regular => row().child(nav(app, cx, true)).child(scroll),
-        Size::Wide => row().child(nav(app, cx, false)).child(scroll),
-    }
-    .key("settings-pane")
-    .w_full()
-    .h_full();
-    if let Some([scrim, dialog]) = dialog {
-        root = root.child(scrim).child(dialog);
-    }
-    root
+fn advanced_section(app: &App, cx: &Cx, _size: Size) -> El<App> {
+    groups(
+        "settings-advanced",
+        cx,
+        vec![
+            ("REST API", vec![workspace_page::rest_api_section(app, cx)]),
+            ("Storage", vec![workspace_page::storage_section(app, cx)]),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -1604,19 +1908,366 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 mod tests {
     use std::sync::Arc;
 
-    use penta_core::{AlertChannelConfig, AlertChannelKind, BlobStore, WorkspaceStore};
-    use penta_policy::{AssessmentIdentity, NoiseProfile};
+    use penta_core::{BlobStore, WorkspaceStore};
+    use penta_policy::NoiseProfile;
+    use penta_pty::PtyConfig;
+    use weft::{CornerStyle, Density, Runtime, Scheme};
 
-    use super::hosts_in;
     use super::prefs::{
-        ChatLayout, CursorShape, DiffLayout, GENERAL_PREFS_KV, GeneralPrefs, KEYBOARD_PREFS_KV,
-        KeyboardPrefs, LinkClickBehavior, PROGRAMS_PREFS_KV, ProgramsPrefs, TERMINAL_PREFS_KV,
-        TerminalPrefs, load_alert_channels, load_assessment_identity, load_kv_json,
-        load_noise_profile, parse_origins, save_alert_channels, save_assessment_identity,
-        save_kv_json, save_noise_profile, validate_shell_setting,
+        TERMINAL_PREFS_KV, TerminalPrefs, load_noise_profile, save_kv_json, save_noise_profile,
     };
+    use super::{Hit, Section, hits, hosts_in, open_section, shown, terminal_launch};
+    use crate::App;
     use crate::backend::approval_gate;
+    use crate::backend::workspace_catalog::create_workspace_dir;
     use crate::host::Host;
+    use crate::shell::appearance::{Appearance, Layout, TabsPlace, ThemePref};
+    use crate::theme::Accent;
+
+    // ---- A headless window ----------------------------------------------------------------
+
+    /// The app over a new workspace in a headless window of `size`, History open.
+    fn window(size: (f32, f32)) -> (tempfile::TempDir, Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(App::new(&dir, true), crate::view, size, 1.0, false);
+        crate::setup(&mut rt, true);
+        (temp, rt)
+    }
+
+    fn appearance(rt: &mut Runtime<App>, edit: impl FnOnce(&mut Appearance)) {
+        rt.update(|app, act| {
+            let mut next = app.shell.appearance;
+            edit(&mut next);
+            app.set_appearance(act, next);
+        });
+        rt.run_proxied();
+        for _ in 0..20 {
+            rt.advance(0.1);
+        }
+    }
+
+    fn open_on(rt: &mut Runtime<App>, section: Section) {
+        rt.update(|app, act| open_section(app, act, section));
+        for _ in 0..8 {
+            if rt.run_proxied() == 0 {
+                break;
+            }
+        }
+        // The panel's entrance runs to its end.
+        for _ in 0..20 {
+            rt.advance(0.1);
+        }
+    }
+
+    /// The drawn command of `kind` (`Rect`, `Border`) that fills `key`'s box, as data.
+    fn drawn(rt: &mut Runtime<App>, key: &str, kind: &str) -> String {
+        let r = rt
+            .rect_of(key)
+            .unwrap_or_else(|| panic!("{key} is on screen"));
+        let head = format!("{kind} {{ rect: {r:?}");
+        rt.frame()
+            .cmds
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .find(|c| c.starts_with(&head))
+            .unwrap_or_else(|| panic!("{key} draws a {kind} over its box {r:?}"))
+    }
+
+    /// The corner radius `key`'s box is filled with.
+    fn radius(rt: &mut Runtime<App>, key: &str) -> f32 {
+        let cmd = drawn(rt, key, "Rect");
+        let at = cmd.find("tl: ").expect("radii") + 4;
+        let tail = &cmd[at..];
+        tail[..tail.find(',').expect("tl ends")]
+            .parse()
+            .expect("a number")
+    }
+
+    const ISLAND: &str = "shell-island-history";
+
+    // ---- The popup -------------------------------------------------------------------------
+
+    #[test]
+    fn the_popup_opens_centred_fits_small_windows_and_escape_closes_it() {
+        for size in [(900.0, 600.0), (1512.0, 949.0)] {
+            let (_dir, mut rt) = window(size);
+            assert!(rt.rect_of("settings-popup").is_none());
+            open_on(&mut rt, Section::Appearance);
+            let p = rt.rect_of("settings-popup").expect("the popup is open");
+            assert!(p.x >= super::PANEL_MARGIN - 0.5 && p.y >= super::PANEL_MARGIN - 0.5);
+            assert!(p.x + p.w <= size.0 - super::PANEL_MARGIN + 0.5);
+            assert!(p.y + p.h <= size.1 - super::PANEL_MARGIN + 0.5);
+            assert!(
+                ((p.x + p.w / 2.0) - size.0 / 2.0).abs() < 1.0,
+                "centred across"
+            );
+            assert!(
+                ((p.y + p.h / 2.0) - size.1 / 2.0).abs() < 1.0,
+                "centred down"
+            );
+            let nav = rt.rect_of("settings-nav").unwrap();
+            assert_eq!(nav.w, super::NAV_W);
+            assert!(rt.rect_of("settings-nav-advanced").is_some());
+            // The close button sits as far from the panel's top as from its side.
+            let close = rt.rect_of("settings-close").unwrap();
+            let top = close.y - p.y;
+            let side = p.x + p.w - (close.x + close.w);
+            assert!(
+                (top - side).abs() < 0.5,
+                "close inset {top} from the top, {side} from the side"
+            );
+            let focus = rt.focused().map(|k| k.as_str().to_string());
+            assert!(
+                focus
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("settings-search")),
+                "the search takes the focus: {focus:?}"
+            );
+            rt.key_down(&weft::KeyEvent::new("Escape"));
+            assert!(!rt.state().scope.open, "Escape closes it");
+        }
+    }
+
+    #[test]
+    fn a_nav_row_or_a_deep_link_opens_its_section() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Keyboard);
+        assert_eq!(rt.state().scope.section, Section::Keyboard);
+        let r = rt.rect_of("settings-nav-terminal").unwrap();
+        rt.press_at(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(rt.state().scope.section, Section::Terminal);
+        assert!(rt.rect_of("settings-terminal-shell").is_some());
+        rt.press_at(1.0, 1.0);
+        assert!(!rt.state().scope.open, "a press outside closes it");
+    }
+
+    #[test]
+    fn the_search_finds_sections_and_settings_by_name() {
+        assert_eq!(
+            hits("CORN"),
+            vec![Hit {
+                section: Section::Appearance,
+                setting: Some("Corners"),
+            }]
+        );
+        let proxy = hits("proxy");
+        assert!(proxy.contains(&Hit {
+            section: Section::Proxy,
+            setting: None,
+        }));
+        assert!(proxy.iter().any(|h| h.setting == Some("SOCKS5 proxy")));
+        assert!(hits("plaid").is_empty());
+        assert!(hits("  ").is_empty());
+
+        let mut s = super::State {
+            section: Section::Keyboard,
+            query: "shell".into(),
+            ..super::State::default()
+        };
+        assert_eq!(
+            shown(&s),
+            Some(Section::Terminal),
+            "the first hit's section"
+        );
+        s.query = "plaid".into();
+        assert_eq!(shown(&s), None);
+        s.query.clear();
+        assert_eq!(shown(&s), Some(Section::Keyboard));
+    }
+
+    // ---- Appearance takes effect -------------------------------------------------------------
+
+    #[test]
+    fn corners_change_islands_controls_and_tags() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        let mut seen = Vec::new();
+        for corners in [CornerStyle::Sharp, CornerStyle::Soft, CornerStyle::Round] {
+            appearance(&mut rt, |a| a.look.corners = corners);
+            open_on(&mut rt, Section::Proxy);
+            seen.push((
+                radius(&mut rt, ISLAND),
+                radius(&mut rt, "settings-proxy-save"),
+                radius(&mut rt, "settings-proxy-state"),
+            ));
+        }
+        for i in 0..seen.len() {
+            for j in i + 1..seen.len() {
+                let (a, b) = (seen[i], seen[j]);
+                assert!(
+                    a.0 != b.0 && a.1 != b.1 && a.2 != b.2,
+                    "two corner styles draw the same island, control or tag: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn density_changes_the_height_of_controls() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        let mut heights = Vec::new();
+        for density in [Density::Compact, Density::Default, Density::Comfortable] {
+            appearance(&mut rt, |a| a.look.density = density);
+            open_on(&mut rt, Section::Proxy);
+            heights.push(rt.rect_of("settings-proxy-save").unwrap().h);
+        }
+        assert!(
+            heights[0] < heights[1] && heights[1] < heights[2],
+            "{heights:?}"
+        );
+    }
+
+    #[test]
+    fn the_ui_font_size_changes_the_words() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Appearance);
+        let base = rt.rect_of("settings-title").unwrap().h;
+        appearance(&mut rt, |a| a.look.font_size = 17.0);
+        assert!(rt.rect_of("settings-title").unwrap().h > base);
+    }
+
+    #[test]
+    fn the_theme_switches_light_and_dark() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.theme = ThemePref::Dark);
+        assert_eq!(rt.scheme(), Scheme::Dark);
+        let dark = drawn(&mut rt, ISLAND, "Rect");
+        appearance(&mut rt, |a| a.theme = ThemePref::Light);
+        assert_eq!(rt.scheme(), Scheme::Light);
+        assert_ne!(drawn(&mut rt, ISLAND, "Rect"), dark, "the island's fill");
+    }
+
+    #[test]
+    fn the_accent_colours_the_focused_island() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.look.accent = Accent::Rose);
+        let rose = drawn(&mut rt, ISLAND, "Border");
+        appearance(&mut rt, |a| a.look.accent = Accent::Emerald);
+        assert_ne!(drawn(&mut rt, ISLAND, "Border"), rose);
+    }
+
+    #[test]
+    fn flush_layout_takes_the_gaps_and_corners_away() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.layout = Layout::Islands);
+        let islands = rt.rect_of(ISLAND).unwrap();
+        assert!(radius(&mut rt, ISLAND) > 0.0);
+        appearance(&mut rt, |a| a.layout = Layout::Flush);
+        let flush = rt.rect_of(ISLAND).unwrap();
+        assert!(flush.x < islands.x && flush.w > islands.w);
+        assert_eq!(radius(&mut rt, ISLAND), 0.0);
+    }
+
+    #[test]
+    fn side_tabs_move_the_panes_right() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.tabs = TabsPlace::Top);
+        let top = rt.rect_of(ISLAND).unwrap();
+        appearance(&mut rt, |a| a.tabs = TabsPlace::Side);
+        let side = rt.rect_of(ISLAND).unwrap();
+        assert!(side.x > top.x && side.w < top.w);
+    }
+
+    #[test]
+    fn the_status_bar_takes_room_from_the_panes() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        appearance(&mut rt, |a| a.status_bar = false);
+        let without = rt.rect_of(ISLAND).unwrap();
+        appearance(&mut rt, |a| a.status_bar = true);
+        let with = rt.rect_of(ISLAND).unwrap();
+        assert!(with.h < without.h, "{with:?} {without:?}");
+    }
+
+    // ---- Settings that reach the app ---------------------------------------------------------
+
+    #[test]
+    fn the_saved_shell_reaches_a_new_terminal() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        terminal_launch(&store, &mut cfg).unwrap();
+        assert!(cfg.shell.is_none(), "no setting: the login shell");
+
+        let prefs = TerminalPrefs {
+            shell: "/bin/sh -l".into(),
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &prefs).unwrap();
+        terminal_launch(&store, &mut cfg).unwrap();
+        let launch = cfg.shell.as_ref().expect("the saved shell");
+        assert_eq!(launch.program, std::path::Path::new("/bin/sh"));
+
+        let bad = TerminalPrefs {
+            shell: "/nonexistent/penta-missing-shell".into(),
+        };
+        save_kv_json(&store, TERMINAL_PREFS_KV, &bad).unwrap();
+        assert!(terminal_launch(&store, &mut cfg).is_err());
+    }
+
+    #[test]
+    fn a_shell_saved_by_an_earlier_build_still_starts_terminals() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        store
+            .set_kv("weft_general_prefs", r#"{"shell":"/bin/sh -l"}"#, 1)
+            .unwrap();
+        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        terminal_launch(&store, &mut cfg).unwrap();
+        let launch = cfg.shell.as_ref().expect("the earlier shell");
+        assert_eq!(launch.program, std::path::Path::new("/bin/sh"));
+        assert_eq!(
+            super::prefs::load_terminal_prefs(&store).unwrap().shell,
+            "/bin/sh -l"
+        );
+
+        // A save made here, even an empty one (the login shell), wins.
+        save_kv_json(&store, TERMINAL_PREFS_KV, &TerminalPrefs::default()).unwrap();
+        terminal_launch(&store, &mut cfg).unwrap();
+        assert!(cfg.shell.is_none());
+    }
+
+    /// Runs the app's tasks until `done` holds, for at most two seconds.
+    fn run_until(rt: &mut Runtime<App>, done: impl Fn(&App) -> bool) {
+        for _ in 0..200 {
+            rt.run_proxied();
+            if done(rt.state()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the app's tasks did not get there");
+    }
+
+    #[test]
+    fn a_saved_assessment_identity_shows_on_and_turns_off() {
+        let (_temp, mut rt) = window((1280.0, 800.0));
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        store
+            .set_kv(
+                "assessment_identity_json",
+                r#"{"enabled":true,"engagement_ref":"ENG-1","allowed_origins":["https://a.test"]}"#,
+                1,
+            )
+            .unwrap();
+        open_on(&mut rt, Section::Proxy);
+        run_until(&mut rt, |app| {
+            app.scope.workspace_page.identity_saved.is_some()
+        });
+        assert!(rt.state().scope.workspace_page.identity_enabled);
+        assert_eq!(rt.state().scope.workspace_page.identity_ref, "ENG-1");
+
+        assert!(rt.press_key("settings-identity-enable"));
+        assert!(!rt.state().scope.workspace_page.identity_enabled);
+        assert!(rt.press_key("settings-proxy-save"));
+        run_until(&mut rt, |app| {
+            app.scope
+                .workspace_page
+                .identity_saved
+                .as_ref()
+                .is_some_and(|i| !i.enabled)
+        });
+        let raw = store.get_kv("assessment_identity_json").unwrap().unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["engagement_ref"], "ENG-1");
+    }
 
     #[test]
     fn typed_hosts_split_at_commas_and_spaces_and_lose_repeats() {
@@ -1628,86 +2279,12 @@ mod tests {
     }
 
     #[test]
-    fn workbench_and_workspace_prefs_round_trip_through_kv() {
-        let store = WorkspaceStore::open_in_memory().expect("store");
-
-        let general = GeneralPrefs {
-            shell: "/bin/sh -l".into(),
-            start_folder: "/tmp/eng".into(),
-            confirm_on_close: false,
-            copy_on_select: true,
-            link_click: LinkClickBehavior::CopyUrl,
-        };
-        save_kv_json(&store, GENERAL_PREFS_KV, &general).expect("save general");
-        let loaded_gen: GeneralPrefs =
-            load_kv_json(&store, GENERAL_PREFS_KV).expect("load general");
-        assert_eq!(loaded_gen, general);
-        assert!(validate_shell_setting("").expect("empty shell").is_none());
-        assert!(validate_shell_setting("/nonexistent/penta-missing-shell").is_err());
-
-        let term = TerminalPrefs {
-            font_size: 15,
-            scrollback_lines: 50_000,
-            cursor_shape: CursorShape::Bar,
-            visual_bell: false,
-            confirm_risky_paste: true,
-            sanitize_paste_controls: false,
-            native_prompt: false,
-            native_completions: true,
-        };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &term).expect("save terminal");
-        let loaded_term: TerminalPrefs =
-            load_kv_json(&store, TERMINAL_PREFS_KV).expect("load terminal");
-        assert_eq!(loaded_term, term);
-
-        let kbd = KeyboardPrefs {
-            global_hotkey_enabled: true,
-            global_hotkey: "⌃⌥P".into(),
-        };
-        save_kv_json(&store, KEYBOARD_PREFS_KV, &kbd).expect("save keyboard");
-        let loaded_kbd: KeyboardPrefs =
-            load_kv_json(&store, KEYBOARD_PREFS_KV).expect("load keyboard");
-        assert_eq!(loaded_kbd, kbd);
-
-        let progs = ProgramsPrefs {
-            chat_layout: ChatLayout::Transcript,
-            fold_thinking: false,
-            diff_layout: DiffLayout::Unified,
-            wrap_code: true,
-            tab_width: 2,
-        };
-        save_kv_json(&store, PROGRAMS_PREFS_KV, &progs).expect("save programs");
-        let loaded_progs: ProgramsPrefs =
-            load_kv_json(&store, PROGRAMS_PREFS_KV).expect("load programs");
-        assert_eq!(loaded_progs, progs);
-
-        let channels = vec![AlertChannelConfig {
-            id: "slack-secops".into(),
-            name: "SecOps".into(),
-            kind: AlertChannelKind::Slack,
-            endpoint_url: "https://hooks.slack.com/services/T1/B2/SECRET".into(),
-            min_severity: "high".into(),
-            enabled: true,
-            vulnclass_include: vec![],
-            vulnclass_exclude: vec![],
-        }];
-        save_alert_channels(&store, &channels).expect("save alerts");
-        assert_eq!(load_alert_channels(&store).expect("load alerts"), channels);
-
-        let identity = AssessmentIdentity {
-            enabled: true,
-            engagement_ref: "ENG-42".into(),
-            allowed_origins: parse_origins("https://app.lab.local, http://127.0.0.1:3000"),
-        };
-        save_assessment_identity(&store, &identity).expect("save identity");
-        assert_eq!(
-            load_assessment_identity(&store).expect("load identity"),
-            identity
-        );
-
-        save_noise_profile(&store, NoiseProfile::Quiet).expect("save noise");
+    fn the_noise_profile_round_trips() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        assert_eq!(load_noise_profile(&store), NoiseProfile::Balanced);
+        save_noise_profile(&store, NoiseProfile::Quiet).unwrap();
         assert_eq!(load_noise_profile(&store), NoiseProfile::Quiet);
-        save_noise_profile(&store, NoiseProfile::Aggressive).expect("save aggressive");
+        save_noise_profile(&store, NoiseProfile::Aggressive).unwrap();
         assert_eq!(load_noise_profile(&store), NoiseProfile::Aggressive);
     }
 
@@ -1715,7 +2292,6 @@ mod tests {
     fn approval_rule_save_list_and_delete() {
         let store = WorkspaceStore::open_in_memory().expect("store");
         assert!(store.list_approval_rules().expect("list").is_empty());
-
         let saved = approval_gate::save_rule(
             &store,
             "r-deny-rm".into(),
@@ -1727,18 +2303,11 @@ mod tests {
         )
         .expect("save rule");
         assert_eq!(saved.id, "r-deny-rm");
-
         let listed = store.list_approval_rules().expect("list after save");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].pattern, "rm -rf");
-
         assert!(store.delete_approval_rule("r-deny-rm").expect("delete"));
-        assert!(
-            store
-                .list_approval_rules()
-                .expect("list after delete")
-                .is_empty()
-        );
+        assert!(store.list_approval_rules().expect("list").is_empty());
     }
 
     #[test]
@@ -1746,17 +2315,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = WorkspaceStore::open(dir.path().join("workspace.db")).expect("db");
         let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
-
         let orphan = blobs
             .put(b"unreferenced payload bytes")
             .expect("put orphan");
         assert!(blobs.get(&orphan).is_ok());
-
-        let report = store
-            .verify_workspace_integrity(&blobs)
-            .expect("verify integrity");
+        let report = store.verify_workspace_integrity(&blobs).expect("verify");
         assert!(report.missing_or_corrupt.is_empty());
-
         let referenced = store.referenced_blob_hashes().expect("refs");
         let gc = blobs.gc_unreferenced(&referenced).expect("gc");
         assert_eq!(gc.files_removed, 1);
@@ -1769,18 +2333,14 @@ mod tests {
     fn rest_api_settings_state_and_key_rotation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let host = Arc::new(Host::open(dir.path()).expect("open host"));
-
         let initial = host.get_rest_api_status();
         assert!(!initial.enabled);
         assert!(!initial.running);
         assert_eq!(initial.port, 8790);
-
         let rotated = host.regenerate_rest_api_key().expect("rotate key");
         let key = rotated.api_key.expect("plaintext key returned once");
         assert!(key.starts_with("penta_"));
         assert!(rotated.status.has_key);
-
-        // Pick a free loopback port >= 1024 to test enable/disable cleanly.
         let free_port = std::net::TcpListener::bind("127.0.0.1:0")
             .expect("bind ephemeral")
             .local_addr()
@@ -1791,16 +2351,13 @@ mod tests {
                 .runtime()
                 .block_on(host.set_rest_api_enabled(true, Some(free_port)))
                 .expect("start rest api");
-            assert!(started.status.enabled);
-            assert!(started.status.running);
+            assert!(started.status.enabled && started.status.running);
             assert_eq!(started.status.port, free_port);
-
             let stopped = host
                 .runtime()
                 .block_on(host.set_rest_api_enabled(false, None))
                 .expect("stop rest api");
-            assert!(!stopped.status.enabled);
-            assert!(!stopped.status.running);
+            assert!(!stopped.status.enabled && !stopped.status.running);
         }
     }
 }

@@ -15,8 +15,11 @@ use std::sync::atomic::Ordering;
 
 use penta_core::WorkspaceEvent;
 use tokio::sync::broadcast::error::RecvError;
-use weft::kit::{CommandModel, Toast, ToastPlace, ToastStack, Toasts, Tone};
-use weft::{Act, Args, Cx, El, Pacing, Proxy, Runtime, Vsync, WindowOptions, col, el};
+use weft::kit::{CommandModel, Tone};
+use weft::{
+    Act, Align, Args, Cx, El, Live, Pacing, Proxy, Role, Runtime, Vsync, WindowOptions, col, el,
+    icon, row,
+};
 
 use crate::backend::workspace_catalog::{WorkspaceCatalog, desktop_config_path};
 use crate::host::Host;
@@ -37,7 +40,7 @@ pub struct App {
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
     pub shell: shell::State,
     pub palette: CommandModel,
-    pub toasts: Toasts,
+    pub toasts: ToastQueue,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
     pub proxy_addr: Option<String>,
     /// A start or stop of the proxy is in flight.
@@ -113,7 +116,7 @@ impl App {
             ui: None,
             shell,
             palette: CommandModel::new(),
-            toasts: Toasts::new(4),
+            toasts: ToastQueue::default(),
             proxy_addr: None,
             proxy_busy: false,
             history: history::State::default(),
@@ -158,11 +161,12 @@ impl App {
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
         let msg = ui::text::sanitize_display(msg);
         self.shell.push_note(tone, msg.clone());
-        let mut toast = Toast::new(tone, msg);
-        if !matches!(tone, Tone::Warning | Tone::Danger) {
-            toast = toast.stay(3.6);
-        }
-        self.toasts.push(toast);
+        self.toasts.push(tone, msg);
+    }
+
+    /// A headless run (a script, `--snap`): what it shows must not change from run to run.
+    pub fn headless(&self) -> bool {
+        self.inline
     }
 
     /// Run `fut` on the host's tokio runtime, then `done(state, act, output)` on the UI thread.
@@ -196,7 +200,7 @@ impl App {
         });
     }
 
-    /// Go to `pane` (its tab, focused) or open it in a new tab.
+    /// Go to `pane` where it is open; else put it in its group's island, or in a new tab.
     pub fn open_pane(&mut self, act: &mut Act, pane: Pane) {
         self.shell.reveal(pane);
         self.opened_active(act);
@@ -259,8 +263,13 @@ impl App {
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
-                self.shell.workspace_gate_error = Some(err.clone());
-                self.toast(Tone::Danger, format!("Could not open workspace: {err}"));
+                self.shell.workspace_gate_error = Some(shell::GateError {
+                    field: shell::GateField::Open,
+                    message: format!("Could not open workspace: {err}"),
+                });
+                if !self.shell.workspace_gate_open {
+                    self.toast(Tone::Danger, format!("Could not open workspace: {err}"));
+                }
                 return;
             }
         };
@@ -313,6 +322,7 @@ impl App {
         self.shell.workspace_create_path.clear();
         self.shell.workspace_create_name.clear();
 
+        shell::footer::refresh(self);
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
         }
@@ -460,34 +470,185 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
         .fill(t.colors.page)
+        // First, so the top bar's menus and every popup after it sit above the toasts.
+        .children(toast_stack(app, cx))
         .child(shell::top_bar(app, cx))
         .child(shell::stage(app, cx))
-        .child(
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .top(ui::Tokens::of(t).bar_h)
-                .h(0.0)
-                .child(
-                    ToastStack::new(
-                        "shell-toasts",
-                        "Notifications",
-                        "Close",
-                        &app.toasts,
-                        |s: &mut App| &mut s.toasts,
-                    )
-                    .place(ToastPlace::TopRight)
-                    .stacked(true)
-                    .build(cx),
-                ),
-        );
-    for overlay in shell::palette(app, cx) {
-        root = root.child(overlay);
-    }
-    for overlay in shell::workspace_gate(app, cx) {
+        .children(shell::footer::footer(app, cx));
+    // The palette last: it opens over any other popup, which stays open under it.
+    for overlay in shell::workspace_gate(app, cx)
+        .into_iter()
+        .chain(settings::overlay(app, cx))
+        .chain(shell::palette(app, cx))
+    {
         root = root.child(overlay);
     }
     root
+}
+
+/// How long a toast stays, in seconds: a warning or a failure longer, to be read.
+const TOAST_STAY: f32 = 5.0;
+const TOAST_STAY_LONG: f32 = 9.0;
+/// How many show at once; the rest wait.
+const TOASTS_SHOWN: usize = 4;
+/// A toast's width: its words wrap inside it.
+const TOAST_W: f32 = 360.0;
+/// How often a running toast's time is counted, in seconds.
+const TOAST_TICK: f32 = 0.1;
+
+/// One notice in the corner.
+#[derive(Clone, Debug, PartialEq)]
+struct ToastItem {
+    id: u64,
+    tone: Tone,
+    text: String,
+    left: f32,
+}
+
+/// The notices that show, oldest first (the newest at the bottom), and the ones that wait. Time stands still while the
+/// pointer is on them.
+#[derive(Debug, Default)]
+pub struct ToastQueue {
+    items: Vec<ToastItem>,
+    next: u64,
+    hovered: bool,
+}
+
+impl ToastQueue {
+    fn push(&mut self, tone: Tone, text: String) {
+        self.next += 1;
+        let left = match tone {
+            Tone::Warning | Tone::Danger => TOAST_STAY_LONG,
+            _ => TOAST_STAY,
+        };
+        self.items.push(ToastItem {
+            id: self.next,
+            tone,
+            text,
+            left,
+        });
+    }
+
+    fn shown(&self) -> &[ToastItem] {
+        &self.items[..self.items.len().min(TOASTS_SHOWN)]
+    }
+
+    /// Closes toast `id`. It is closed with the pointer on its button, and the stack under the
+    /// pointer changes (or goes) without a hover-leave, so the pause ends here.
+    fn dismiss(&mut self, id: u64) {
+        self.items.retain(|i| i.id != id);
+        self.hovered = false;
+    }
+
+    /// Lets `seconds` go by for the toasts that show; those that ran out go.
+    fn tick(&mut self, seconds: f32) {
+        if self.hovered {
+            return;
+        }
+        for item in self.items.iter_mut().take(TOASTS_SHOWN) {
+            item.left -= seconds;
+        }
+        let mut at = 0;
+        self.items.retain(|i| {
+            at += 1;
+            at > TOASTS_SHOWN || i.left > 0.0
+        });
+    }
+}
+
+/// The toasts, bottom right above the status bar, newest at the bottom: each wraps its words to
+/// as many lines as they need and has a close button.
+fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
+    let shown = app.toasts.shown();
+    if shown.is_empty() {
+        return None;
+    }
+    let t = cx.theme();
+    let tk = ui::Tokens::of(t);
+    let (w, h) = cx.size();
+    let mut stack = col().w(TOAST_W).gap(ui::space::SM);
+    for item in shown {
+        let (glyph, ink) = match item.tone {
+            Tone::Success => (shell::icons::verified_check(), t.colors.success),
+            Tone::Warning => (shell::icons::shield_warning(), t.colors.warning),
+            Tone::Danger => (shell::icons::shield_warning(), t.colors.danger),
+            Tone::Neutral | Tone::Accent => (shell::icons::info_circle(), t.colors.text_muted),
+        };
+        let id = item.id;
+        let key = format!("shell-toasts:{id}");
+        let close = (tk.chrome_h - 2.0 * ui::space::XS).min(tk.text.body.line + ui::space::XS);
+        stack = stack.child(
+            row()
+                .key(key.as_str())
+                .role(match item.tone {
+                    Tone::Warning | Tone::Danger => Role::Alert,
+                    _ => Role::Status,
+                })
+                .label(item.text.as_str())
+                .w_full()
+                .pad_edges(weft::Edges {
+                    top: ui::space::MD,
+                    right: ui::space::SM,
+                    bottom: ui::space::MD,
+                    left: ui::space::MD,
+                })
+                .gap(ui::space::SM)
+                .align(Align::Start)
+                .radius(tk.radius.control)
+                .fill(t.colors.raised)
+                .border(1.0, ink.with_alpha(0.4))
+                .child(
+                    el().h(tk.text.body.line)
+                        .shrink(0.0)
+                        .center()
+                        .child(icon(glyph).size(tk.icon).color(ink).el()),
+                )
+                .child(
+                    ui::text::body(t, item.text.as_str())
+                        .color(t.colors.text_strong)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    ui::pill_close_button(
+                        cx,
+                        &format!("{key}:close"),
+                        "Close notification",
+                        close,
+                        shell::icons::close(),
+                    )
+                    .on_press(move |s: &mut App| s.toasts.dismiss(id)),
+                ),
+        );
+    }
+    stack = stack.on_hover_with(|s: &mut App, _, on| s.toasts.hovered = on);
+    if !app.toasts.hovered {
+        stack = stack.on_interval_with(TOAST_TICK, |s: &mut App, a| s.toasts.tick(a.elapsed()));
+    }
+    // An overlay that takes no focus and lets presses outside it through: it covers what is
+    // under it without being part of the layout, and keys stay where they were.
+    Some(
+        weft::overlay()
+            .key("shell-toasts")
+            .role(Role::Group)
+            .label("Notifications")
+            .live(Live::Polite)
+            .no_focus()
+            .press_through(true)
+            .anchor_rect(weft::Rect::new(
+                w - tk.inset,
+                h - shell::footer::height(app, cx) - tk.inset,
+                0.0,
+                0.0,
+            ))
+            .placement(
+                weft::Placement::default()
+                    .side(weft::Side::Top)
+                    .cross(weft::Cross::End)
+                    .gap(0.0),
+            )
+            .child(stack),
+    )
 }
 
 /// Setup: themes, pacing, window, shortcuts, the UI proxy, the bus bridge and the first tab.
@@ -552,6 +713,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let handle = ui.clone();
     ui.send(move |app: &mut App, act| {
         app.ui = Some(handle);
+        shell::footer::refresh(app);
         app.open_pane(act, Pane::History);
     });
     if headless {
@@ -572,4 +734,21 @@ fn main() -> Result<(), String> {
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOAST_STAY, ToastQueue};
+    use weft::kit::Tone;
+
+    #[test]
+    fn a_toast_closed_under_the_pointer_lets_later_toasts_expire() {
+        let mut q = ToastQueue::default();
+        q.push(Tone::Success, "first".into());
+        q.hovered = true;
+        q.dismiss(q.shown()[0].id);
+        q.push(Tone::Success, "second".into());
+        q.tick(TOAST_STAY + 0.1);
+        assert!(q.shown().is_empty());
+    }
 }

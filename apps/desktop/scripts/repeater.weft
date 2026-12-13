@@ -69,10 +69,10 @@ press repeater-forward
 tick 500
 settle
 
-# Copy as Code (cURL). Toast sits at top-right below the top bar, never over bottom editor data.
+# Copy as Code (cURL). The toast sits bottom-right above the status bar, clear of every toolbar.
 press repeater-copy-code
 expect shell-toasts:1 label contains Copied cURL snippet from Repeater (auth headers redacted).
-expect shell-toasts:1 y < 160
+expect shell-toasts:1 y > 600
 # Interactive resize across window sizes.
 size 900 600
 settle

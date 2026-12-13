@@ -1,61 +1,65 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
-  generic #shell-left @12,0,1003.8,40
-   generic @12,0,60,40
-   generic @80,6,104.05,28
-    button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @88,12,16,16 deco
-     text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,220.73,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,220.73,28 lb="Workspace tabs"
-     tab #shell-tab-1 @203.05,6,119.71,28 lb="HTTP History" tab
-      text @215.05,12,75.71,16 t="HTTP History" tip="HTTP History"
-      button #shell-tab-1-close @298.76,10,20,20 lb="Close tab HTTP History" tab
-       image @302.76,14,12,12 deco
-     tab #shell-tab-2 @324.76,6,95.02,28 lb="Repeater" tab
-      text @336.76,12,51.02,16 t="Repeater" tip="Repeater"
-      button #shell-tab-2-close @395.78,10,20,20 lb="Close tab Repeater" tab
-       image @399.78,14,12,12 deco
-   generic @429.78,6,28,28
-    button #shell-add @429.78,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @435.78,12,16,16 deco
-   generic @465.78,0,550.02,40
-  toolbar #shell-tools @1023.8,0,476.2,40
-   generic @1023.8,6,28,28
-    button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
-     image @1029.8,12,16,16 deco
-   generic @1055.8,6,28,28
-    button #shell-split-down @1055.8,6,28,28 lb="Split down" tab tip="Split down"
-     image @1061.8,12,16,16 deco
-   button #shell-search @1087.8,6,28,28 lb="Open command palette" tab tip="Command palette (⌘K)"
-    image @1093.8,12,16,16 deco
-   generic @1119.8,12,1,16
-   button #shell-proxy @1124.8,6,82.77,28 lb="Proxy off. Start it" tab tip="Start the proxy"
-    image @1130.8,12,16,16 deco
-    text @1150.8,12,50.77,16 t="Proxy off"
-   button #shell-browser @1211.57,6,111.26,28 lb="Open browser" tab tip="Open a browser that goes through the proxy and trusts its certificate"
-    image @1217.57,12,16,16 deco
-    text @1237.57,12,79.26,16 t="Open browser"
-   generic @1326.83,6,109.17,28
-    button #shell-ca @1326.83,6,109.17,28 lb="CA certificate" tab tip="The proxy's CA certificate, for browsers Penta did not open"
-     image @1332.83,12,16,16 deco
-     text @1352.83,12,77.17,16 t="CA certificate"
-   generic @1440,6,28,28
-    button #shell-bell @1440,6,28,28 lb="Notifications" tab tip="Notifications"
-     image @1446,12,16,16 deco
-   button #shell-theme @1472,6,28,28 lb="Switch to dark theme" tab tip="Switch to dark theme"
+  generic #shell-left @12,0,1299,40
+   generic @12,0,66,40
+   generic @80,6,28,28
+    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @84,10,20,20 lb="Penta User"
+      generic @84,10,20,20
+       text @86.17,13.5,15.65,13 t="PU"
+   generic @110,6,104.05,28
+    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
+     image @118,12,16,16 deco
+     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @216.05,20,4,0
+   generic @222.05,12,1,16
+   generic @225.05,20,4,0
+   generic #shell-strip @231.05,0,246.64,40
+    generic #shell-tab-scroll @231.05,0,216.64,40 sc=0,0,0,0 end
+     tablist #shell-tabs @231.05,6,216.64,28 lb="Workspace tabs"
+      tab #shell-tab-1 @231.05,6,97.62,28 lb="Proxy" tab
+       generic @243.05,12,16,16
+        image @243.05,12,16,16 deco
+       text @267.05,12,31.62,16 t="Proxy" tip="Proxy"
+       button #shell-tab-1-close @306.67,12,16,16 lb="Close tab Proxy" tab
+        image @309.67,15,10,10 deco
+      tab #shell-tab-2 @330.67,6,117.02,28 lb="Repeater" tab
+       generic @342.67,12,16,16
+        image @342.67,12,16,16 deco
+       text @366.67,12,51.02,16 t="Repeater" tip="Repeater"
+       button #shell-tab-2-close @425.69,12,16,16 lb="Close tab Repeater" tab
+        image @428.69,15,10,10 deco
+    generic @449.69,6,28,28
+     button #shell-add @449.69,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @455.69,12,16,16 deco
+   generic @479.69,0,831.31,40
+  generic #shell-tools @1319,6,181,28
+   generic @1319,6,28,28
+    button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
+     image @1325,12,16,16 deco
+   button #shell-browser @1349,6,28,28 lb="Open a browser through the proxy" tab tip="Open a browser through the proxy"
+    image @1355,12,16,16 deco
+   generic @1379,12,1,16
+   button #shell-find @1382,6,28,28 lb="Find and replace (⌘F)" tab tip="Find and replace (⌘F)"
+    image @1388,12,16,16 deco
+   button #shell-search @1412,6,28,28 lb="Command palette (/ or ⌘K)" tab tip="Command palette (/ or ⌘K)"
+    image @1418,12,16,16 deco
+   generic @1442,6,28,28
+    button #shell-bell @1442,6,28,28 lb="Notifications" tab tip="Notifications"
+     image @1448,12,16,16 deco
+   button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,909
-  generic @8,40,1496,901
-   tabpanel #shell-tab-panel @8,40,1496,901 lb="Repeater"
-    group #shell-island-repeater @8,40,1496,901 lb="Repeater"
+ generic #shell-stage @0,40,1512,885
+  generic @8,40,1496,877
+   tabpanel #shell-tab-panel @8,40,1496,877 lb="Repeater"
+    group #shell-island-repeater @8,40,1496,877 lb="Repeater"
      generic #shell-island-repeater-bar @9,41,1494,40
       image @25,53,16,16 deco
-      text @49,52,1444,18 t="Repeater" tip="Repeater"
+      text @49,52,57.2,18 t="Repeater" tip="Repeater"
+      generic @114.2,61,1380.8,0
      generic @9,81,1494,1
-     generic #shell-island-repeater-body @9,82,1494,858
-      generic #repeater-pane @9,82,1494,858
+     generic #shell-island-repeater-body @9,82,1494,834
+      generic #repeater-pane @9,82,1494,834
        generic #repeater-tab-strip @9,82,1494,48
         generic @25,82,1273.8,48 sc=0,0,0,0 end
          tablist @25,90,419.45,32 lb="Repeater tabs"
@@ -140,8 +144,8 @@ generic #shell @0,0,1512,949
          text @1052.4,194,84.5,16 t="Copy as Code"
         generic @1156.9,202,330.1,0
        generic @9,226,1494,1
-       generic #repeater-split @9,227,1494,713
-        generic #repeater-request-side @9,227,746.5,713
+       generic #repeater-split @9,227,1494,689
+        generic #repeater-request-side @9,227,746.5,689
          generic #repeater-request-head @9,227,746.5,41
           generic @9,227,746.5,40
            heading @25,238,51.85,18 t="Request"
@@ -153,10 +157,10 @@ generic #shell @0,0,1512,949
             radio #repeater-request-view:1 @601.43,235,134.07,24 lb="Session & Macros" ck=false tab
              text @614.43,239,108.07,16 t="Session & Macros"
           generic @9,267,746.5,1
-         generic @9,268,746.5,672
-          textbox #repeater-raw @9,268,746.5,672 lb="Raw HTTP request" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
-        generic @755.5,227,1,713
-        generic #repeater-response-side @756.5,227,746.5,713
+         generic @9,268,746.5,648
+          textbox #repeater-raw @9,268,746.5,648 lb="Raw HTTP request" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
+        generic @755.5,227,1,689
+        generic #repeater-response-side @756.5,227,746.5,689
          generic #repeater-response-head @756.5,227,746.5,41
           generic @756.5,227,746.5,40
            heading @772.5,238,61.77,18 t="Response"
@@ -172,9 +176,14 @@ generic #shell @0,0,1512,949
             radio #repeater-response-view:3 @1433.59,235,49.41,24 lb="Hex" ck=false tab
              text @1446.59,239,23.41,16 t="Hex"
           generic @756.5,267,746.5,1
-         generic #repeater-response @756.5,268,746.5,672
+         generic #repeater-response @756.5,268,746.5,648
           text #repeater-response-empty @772.5,280,714.5,18 t="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
- generic @0,40,1512,0
-  generic @16,56,1480,0
-   generic @1496,56,0,0
-    group #shell-toasts @1136,56,360,0 lb="Notifications"
+ status #shell-footer @0,925,1512,24 lb="Status bar"
+  generic @0,925,1512,1
+  generic #shell-footer-path @16,930,90.05,14
+   image @16,930,14,14 deco
+   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,937,1300.83,0
+  generic #shell-footer-proxy @1430.88,930,65.12,14
+   image @1430.88,930,14,14 deco
+   text @1448.88,930,47.12,14 t="Proxy off"

@@ -67,8 +67,13 @@ const CELL_PAD: f32 = 8.0;
 /// The longest thing a label calls a word.
 const DATA_TOKEN: usize = 32;
 /// The panes, by the prefix of their keys.
-static PANES: LazyLock<Vec<String>> =
-    LazyLock::new(|| panes().into_iter().map(|(id, _)| id).collect());
+static PANES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    panes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .chain(["settings".to_string()])
+        .collect()
+});
 /// One echo server for every page that sends a request.
 static ECHO: LazyLock<u16> = LazyLock::new(net::echo_server);
 
@@ -88,11 +93,6 @@ const HISTORY_PAGES: &[(&str, &str)] = &[
     ("filter", "press history-chip-filter\n"),
     ("columns", "press history-chip-columns\n"),
 ];
-const SETTINGS_PAGES: &[(&str, &str)] = &[
-    ("appearance", "press settings-nav-appearance\n"),
-    ("target", "press settings-nav-target\n"),
-    ("proxy", "press settings-nav-proxy\n"),
-];
 /// Intercept with the proxy off: every tab the store or a file fills, and the rewrite dialog.
 const INTERCEPT_PAGES: &[(&str, &str)] = &[
     ("queue", "press intercept-tab-queue\n"),
@@ -110,7 +110,7 @@ const INTERCEPT_PAGES: &[(&str, &str)] = &[
     ("luau", "press intercept-tab-luau\n"),
 ];
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 4] = [
     Case {
         name: "history",
         setup: "",
@@ -127,19 +127,9 @@ const CASES: [Case; 6] = [
         pages: ONE_PAGE,
     },
     Case {
-        name: "settings",
-        setup: "key , cmd\n",
-        pages: SETTINGS_PAGES,
-    },
-    Case {
         name: "split",
         setup: "press shell-add\ntick 100\nsettle\npress shell-add:right-repeater\n",
         pages: ONE_PAGE,
-    },
-    Case {
-        name: "settings-split",
-        setup: "key , cmd\ntick 100\nsettle\npress shell-split-right\ntick 100\nsettle\npress shell-split-right:menu:0\ntick 100\nsettle\npress shell-island-settings\n",
-        pages: SETTINGS_PAGES,
     },
 ];
 
@@ -286,6 +276,7 @@ fn run(slot: &str, case: &str, setup: &str, pages: &[(&str, &str)], unreadable: 
 /// is linted the day it is added.
 fn panes() -> Vec<(String, String)> {
     let src = std::fs::read_to_string("src/panes/mod.rs").unwrap();
+    let src = src.split("impl Pane {").nth(1).unwrap();
     let table = |func: &str| -> Vec<(String, String)> {
         let body = src.split(func).nth(1).unwrap();
         body[..body.find("\n    }\n").unwrap()]
@@ -359,13 +350,11 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
 }
 
 /// Each case runs once however many tests read it.
-static RUNS: [LazyLock<Vec<Shot>>; 6] = [
+static RUNS: [LazyLock<Vec<Shot>>; 4] = [
     LazyLock::new(|| run_case(&CASES[0])),
     LazyLock::new(|| run_case(&CASES[1])),
     LazyLock::new(|| run_case(&CASES[2])),
     LazyLock::new(|| run_case(&CASES[3])),
-    LazyLock::new(|| run_case(&CASES[4])),
-    LazyLock::new(|| run_case(&CASES[5])),
 ];
 
 fn shots(name: &str) -> &'static [Shot] {
@@ -847,6 +836,15 @@ impl Lint<'_> {
             };
             ctx.clip_by = "window".to_string();
         }
+        // The Settings popup is a page of its own: its panel is judged as a pane's body is.
+        if n.key == "settings-popup" {
+            ctx.overlay = false;
+            ctx.zone = Zone::Body;
+            ctx.clip = n.b;
+            ctx.clip_by = n.key.clone();
+        } else if n.key == "settings-head" {
+            ctx.zone = Zone::Chrome;
+        }
         // The words a tooltip repeats are its element's own or that element's one child.
         ctx.tip_dist = match n.tooltip {
             Some(_) => Some(0),
@@ -913,9 +911,10 @@ impl Lint<'_> {
             inner.clip_by = n.name();
         }
         // A field's frame, not its inner box, is the control: through its parts (`<key>:body`).
+        // A wrapper with no key of its own is still inside the frame.
         if field(n) {
             inner.frame = Some(n.b);
-        } else if !n.key.contains(':') {
+        } else if !n.key.is_empty() && !n.key.contains(':') {
             inner.frame = None;
         }
         // A kit code editor (`ui::code_editor`) is checked as one well: its gutter, line
@@ -1083,7 +1082,11 @@ impl Lint<'_> {
         if matches!(n.role.as_str(), "switch" | "checkbox" | "slider") || n.multiline {
             return;
         }
-        let b = ctx.frame.unwrap_or(n.b);
+        // A part of a field (its input, a toggle in it) is as high as the field's frame.
+        let b = match ctx.frame {
+            Some(frame) if n.key.contains(':') => frame,
+            _ => n.b,
+        };
         if (b.h - want).abs() > EPS {
             self.report(
                 ctx,
@@ -1105,7 +1108,7 @@ impl Lint<'_> {
         {
             return;
         }
-        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.leaving).collect();
+        let kids: Vec<&Node> = n.kids.iter().filter(|k| !k.leaving && !k.overlay).collect();
         if n.horizontal_kids() {
             let mut sorted = kids.clone();
             sorted.sort_by(|a, b| a.b.x.total_cmp(&b.b.x));
@@ -1306,14 +1309,15 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
     };
     let mut centred = Vec::new();
     collect_centred(body, &mut centred);
-    for (_, leaf, _) in leaves {
+    for (shown, leaf, _) in leaves {
         // What is centred lands where its width puts it, not on the inset.
         if centred.iter().any(|c| std::ptr::eq(*c, leaf)) {
             continue;
         }
         let b = leaf.b;
         for (edge, top, bottom) in &edges {
-            if b.cy() < *top || b.cy() > *bottom {
+            // A leaf a scroll view cuts is in the region its shown part is in.
+            if shown.cy() < *top || shown.cy() > *bottom {
                 continue;
             }
             let off = b.x - edge;
@@ -1604,22 +1608,7 @@ fn verdict(owner: &str, found: &[Finding]) {
 
 #[test]
 fn shell() {
-    check(
-        "shell",
-        &[
-            "history",
-            "intercept",
-            "repeater",
-            "settings",
-            "split",
-            "settings-split",
-        ],
-    );
-}
-
-#[test]
-fn settings() {
-    check("settings", &["settings", "settings-split"]);
+    check("shell", &["history", "intercept", "repeater", "split"]);
 }
 
 #[test]
@@ -1641,10 +1630,14 @@ fn repeater() {
 #[test]
 fn every_pane() {
     let only = std::env::var("LAYOUT_LINT_PANE").ok();
-    // The shell's own pages are walked from Settings, the pane they were written over.
+    // The shell's own pages are walked over HTTP History; Settings is the popup the palette's
+    // Settings row opens.
     let panes: Vec<(String, String)> = panes()
         .into_iter()
-        .chain([("shell".to_string(), "Settings".to_string())])
+        .chain([
+            ("shell".to_string(), "HTTP History".to_string()),
+            ("settings".to_string(), "Settings".to_string()),
+        ])
         .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
         .collect();
     assert!(!panes.is_empty(), "no pane is named {only:?}");

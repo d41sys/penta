@@ -55,7 +55,9 @@ scripts!(
     dynamic_re,
     blue_crypto,
     privacy,
-    policy_grc
+    policy_grc,
+    find,
+    settings
 );
 
 #[test]

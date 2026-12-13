@@ -796,7 +796,6 @@ pub fn live_missed_controls(session: &TabletopSession) -> Vec<String> {
 pub struct State {
     loaded: bool,
     tab: BlueCryptoTab,
-    tab_menu_open: bool,
 
     // Tab 1: Crypto & Protocols (W16)
     crypto_tool: CryptoTool,
@@ -924,7 +923,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: BlueCryptoTab::CryptoAudit,
-            tab_menu_open: false,
 
             crypto_tool: CryptoTool::OAuthOidc,
             crypto_tool_open: false,
@@ -1678,34 +1676,21 @@ fn hairline_rows(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<App>>) ->
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("blue-crypto-tabs", TAB_LABELS, app.blue_crypto.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.blue_crypto.tab = BlueCryptoTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::BlueCrypto);
     let size = app.pane_size(cx, Pane::BlueCrypto);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 860.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("blue-crypto-tabs", "Crypto & Blue Ops sections", TAB_LABELS)
-        .selected(Some(app.blue_crypto.tab.index()))
-        .on_select(|s, _, idx| {
-            s.blue_crypto.tab = BlueCryptoTab::from_index(idx);
-            s.blue_crypto.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.blue_crypto.tab_menu_open, |s, open| {
-            s.blue_crypto.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        204.0
-    } else {
-        536.0
-    };
-
-    let mut tb = ui::toolbar("blue-crypto-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("blue-crypto-toolbar", pane_w);
 
     match app.blue_crypto.tab {
         BlueCryptoTab::CryptoAudit => {

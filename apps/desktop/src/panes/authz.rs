@@ -1032,7 +1032,6 @@ enum InspectorSide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
-    Tab,
     Sort,
     VaultRole,
     InspectorSide,
@@ -1398,38 +1397,31 @@ fn btn_w(cx: &Cx, label: &str, with_icon: bool) -> f32 {
         + if with_icon { tk.icon + space::XS } else { 0.0 }
 }
 
-fn top_toolbar(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "authz-tab",
+        ["Results Matrix", "Identities & Settings"],
+        usize::from(app.authz.tab == SubTab::Settings),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.authz.tab = if index == 0 {
+        SubTab::Matrix
+    } else {
+        SubTab::Settings
+    };
+    app.authz.open_menu = None;
+}
+
+fn top_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let s = &app.authz;
     let running = s.active_control.is_some();
     let configured = s.configured();
     let has_results = !s.results.is_empty() || !s.session_errors.is_empty();
-    let tab_idx = match s.tab {
-        SubTab::Matrix => 0,
-        SubTab::Settings => 1,
-    };
-
-    let tabs = ui::segmented(
-        "authz-tab",
-        "Authorization section",
-        ["Results Matrix", "Identities & Settings"],
-    )
-    .selected(Some(tab_idx))
-    .fold(size, s.open_menu == Some(OpenMenu::Tab), |app, open| {
-        app.authz.open_menu = open.then_some(OpenMenu::Tab);
-    })
-    .on_select(|app: &mut App, _, idx| {
-        app.authz.tab = if idx == 0 {
-            SubTab::Matrix
-        } else {
-            SubTab::Settings
-        };
-        app.authz.open_menu = None;
-    })
-    .build(cx);
-
-    let tabs_w = if size == Size::Compact { 170.0 } else { 290.0 };
-
-    let mut tb = ui::toolbar("authz-toolbar", width).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("authz-toolbar", width);
 
     if s.tab == SubTab::Matrix {
         let run_btn = ui::button(cx, "authz-run-batch", "Run Batch Check", Kind::Primary)
@@ -2532,7 +2524,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("authz-pane")
         .w_full()
         .h_full()
-        .child(top_toolbar(app, cx, width, size))
+        .child(top_toolbar(app, cx, width))
         .child(ui::divider(t))
         .child(body)
 }

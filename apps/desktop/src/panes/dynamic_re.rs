@@ -641,7 +641,6 @@ fn format_argv_shell_preview(argv: &[String]) -> String {
 pub struct State {
     loaded: bool,
     tab: DynamicReTab,
-    tab_menu_open: bool,
 
     // Tab 1: Protocol Dissector
     protocol_preset: ProtocolPreset,
@@ -730,7 +729,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: DynamicReTab::Protocols,
-            tab_menu_open: false,
 
             protocol_preset,
             protocol_format_open: false,
@@ -1170,38 +1168,21 @@ fn metric_tile(
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("dynamic-re-tabs", TAB_LABELS, app.dynamic_re.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.dynamic_re.tab = DynamicReTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::DynamicRe);
     let size = app.pane_size(cx, Pane::DynamicRe);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 700.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented(
-        "dynamic-re-tabs",
-        "Dynamic RE & Protocols sections",
-        TAB_LABELS,
-    )
-    .selected(Some(app.dynamic_re.tab.index()))
-    .on_select(|s, _, idx| {
-        s.dynamic_re.tab = DynamicReTab::from_index(idx);
-        s.dynamic_re.tab_menu_open = false;
-    })
-    .fold(tab_fold_size, app.dynamic_re.tab_menu_open, |s, open| {
-        s.dynamic_re.tab_menu_open = open;
-    })
-    .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        212.0
-    } else {
-        444.0
-    };
-
-    let mut tb = ui::toolbar("dynamic-re-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("dynamic-re-toolbar", pane_w);
 
     match app.dynamic_re.tab {
         DynamicReTab::Protocols => {

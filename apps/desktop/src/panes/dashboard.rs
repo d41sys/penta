@@ -32,7 +32,6 @@ const MAX_LIVE_EVENTS: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
-    Tab,
     LogsSub,
     LessonMode,
 }
@@ -536,34 +535,32 @@ fn segmented_w(t: &weft::Theme, labels: &[&str], size: Size) -> f32 {
         + space::SM
 }
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "dashboard-tabs",
+        DashboardTab::ALL.map(DashboardTab::label),
+        DashboardTab::ALL
+            .iter()
+            .position(|&x| x == app.dashboard.tab)
+            .unwrap_or(0),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.dashboard.open_menu = None;
+    if let Some(&tab) = DashboardTab::ALL.get(index) {
+        app.dashboard.tab = tab;
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Dashboard);
     let size = Size::of(width);
     let d = &app.dashboard;
-
-    let tab_labels = DashboardTab::ALL.map(DashboardTab::label);
-    let tab_idx = DashboardTab::ALL
-        .iter()
-        .position(|&x| x == d.tab)
-        .unwrap_or(0);
-    let tab_seg = ui::segmented("dashboard-tabs", "Dashboard section", tab_labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.dashboard.open_menu = None;
-            if let Some(&tab) = DashboardTab::ALL.get(i) {
-                app.dashboard.tab = tab;
-            }
-        })
-        .fold(
-            size,
-            d.open_menu == Some(OpenMenu::Tab),
-            |app: &mut App, open| {
-                app.dashboard.open_menu = open.then_some(OpenMenu::Tab);
-            },
-        )
-        .build(cx);
 
     let refresh_btn = ui::button(cx, "dashboard-refresh", "Refresh", Kind::Quiet)
         .icon(Builtin::Refresh)
@@ -572,7 +569,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let toolbar = ui::toolbar("dashboard-toolbar", width)
-        .start(Item::new(tab_seg, segmented_w(t, &tab_labels, size)))
         .end(
             Item::new(refresh_btn, button_w(t, "Refresh") + tk.icon + space::XS).fold(
                 1,

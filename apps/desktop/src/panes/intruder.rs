@@ -114,7 +114,6 @@ impl EditablePayloadSet {
 
 pub struct State {
     pub tab: Tab,
-    pub tabs_open: bool,
     pub target: String,
     pub raw: String,
     pub mode: IntruderMode,
@@ -163,7 +162,6 @@ impl Default for State {
         let presets: Vec<(String, Vec<String>)> = builtin_intruder_presets().into_iter().collect();
         let mut s = Self {
             tab: Tab::Positions,
-            tabs_open: false,
             target: "http://127.0.0.1:3000".to_string(),
             raw: "GET /api/invoices/§101§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n".to_string(),
             mode: IntruderMode::Sniper,
@@ -268,6 +266,28 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     app.intruder.refresh_preview();
 }
 
+/// The header's sub-tabs (`panes::subtabs`); Results counts its rows.
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    let at = Tab::ALL
+        .iter()
+        .position(|&x| x == app.intruder.tab)
+        .unwrap_or(0);
+    let mut tabs = super::sections("intruder-tabs", Tab::ALL.map(Tab::label), at);
+    for (tab, kind) in tabs.iter_mut().zip(Tab::ALL) {
+        if kind == Tab::Results && !app.intruder.rows.is_empty() {
+            tab.count = Some(app.intruder.rows.len());
+        }
+    }
+    tabs
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    if let Some(&tab) = Tab::ALL.get(index) {
+        app.intruder.tab = tab;
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -275,67 +295,24 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let s = &app.intruder;
 
-    let tab_idx = Tab::ALL.iter().position(|&x| x == s.tab).unwrap_or(0);
-    let labels = Tab::ALL.map(|tab| match tab {
-        Tab::Results if !s.rows.is_empty() => format!("{} ({})", tab.label(), s.rows.len()),
-        _ => tab.label().to_string(),
-    });
-    let full_tabs_w: f32 = labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM;
-
     let running = s.is_running();
-    let action_w = if running {
-        control_w(t, "Resume", false) + control_w(t, "Cancel", false) + tk.gap
-    } else {
-        control_w(t, "Start attack", false)
-    };
     let positions = s.position_count();
     let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
     let badge_text = format!("{positions} § · {planned} req");
     let badge_w = text_w(tk.text.label.size, &badge_text) + space::LG;
-
-    let room = width - 2.0 * tk.inset - action_w - 2.0 * tk.gap - tk.control_h;
-    let tabs_size = if full_tabs_w > room {
-        Size::Compact
-    } else {
-        size
-    };
-    let tabs_w = if tabs_size == Size::Compact {
-        160.0
-    } else {
-        full_tabs_w
-    };
-
-    let tabs = ui::segmented("intruder-tabs", "Intruder view", labels)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.intruder.tabs_open = false;
-            if let Some(&tab) = Tab::ALL.get(i) {
-                app.intruder.tab = tab;
-            }
-        })
-        .fold(tabs_size, s.tabs_open, |app: &mut App, open| {
-            app.intruder.tabs_open = open;
-        })
-        .build(cx);
 
     let can_start = s.build_error.is_none()
         && s.preview
             .as_ref()
             .is_some_and(|p| p.error.is_none() && p.planned_requests > 0);
 
-    let mut tb = ui::toolbar("intruder-toolbar", width)
-        .start(Item::new(tabs, tabs_w))
-        .end(
-            Item::new(
-                ui::tag(cx, badge_text.clone(), Tone::Neutral).key("intruder-summary-tag"),
-                badge_w,
-            )
-            .fold(1, MenuOption::new(badge_text).disabled(true)),
-        );
+    let mut tb = ui::toolbar("intruder-toolbar", width).end(
+        Item::new(
+            ui::tag(cx, badge_text.clone(), Tone::Neutral).key("intruder-summary-tag"),
+            badge_w,
+        )
+        .fold(1, MenuOption::new(badge_text).disabled(true)),
+    );
 
     if running {
         if s.status == Some(AttackStatus::Paused) {
