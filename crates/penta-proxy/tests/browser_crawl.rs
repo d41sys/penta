@@ -13,7 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use penta_core::{BlobStore, EventBus, TrafficTool, WorkspaceStore};
-use penta_policy::{EgressPacer, PaceConfig, ScopePolicy};
+use penta_policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use penta_proxy::browser::{
     Browser, BrowserCrawlConfig, BrowserCrawlEvent, browser_crawl, find_chromium,
 };
@@ -180,7 +180,7 @@ async fn clicking_reaches_interaction_calls_but_skips_destructive_buttons() -> T
     let profile = std::env::temp_dir().join(format!("penta-click-test-{}", addr.port()));
     let browser = Browser::launch(&chrome, &profile, &[]).await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,
@@ -253,7 +253,7 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
     let browser = Browser::launch(&chrome, &profile, &flags)
         .await?
         .via_penta_proxy();
-    let pacer = EgressPacer::new(PaceConfig::default());
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let crawl_store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
         policy: &policy,

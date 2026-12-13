@@ -511,11 +511,15 @@ fn compute_posture_score(findings: &[PolicySspmFinding], controls_failed: usize)
     u8::try_from(raw).unwrap_or(0)
 }
 
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn compute_report_receipt(report: &PolicySspmReport) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"penta-policy-sspm-receipt-v1\0");
-    hasher.update(report.schema_version.as_bytes());
-    hasher.update(&[0u8]);
+    update_len_prefixed(&mut hasher, b"penta-policy-sspm-receipt-v1");
+    update_len_prefixed(&mut hasher, report.schema_version.as_bytes());
     hasher.update(&(report.artifacts_audited as u64).to_le_bytes());
     hasher.update(&(report.snapshots_audited as u64).to_le_bytes());
     hasher.update(&(report.controls_evaluated as u64).to_le_bytes());
@@ -525,24 +529,26 @@ fn compute_report_receipt(report: &PolicySspmReport) -> String {
     hasher.update(&(report.findings.len() as u64).to_le_bytes());
 
     for finding in &report.findings {
-        hasher.update(finding.control_id.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(finding.domain.as_str().as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(finding.severity.as_str().as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(finding.resource.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&(finding.line.unwrap_or(0) as u64).to_le_bytes());
-        hasher.update(finding.title.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(finding.evidence.as_bytes());
-        hasher.update(&[0u8]);
+        update_len_prefixed(&mut hasher, finding.control_id.as_bytes());
+        update_len_prefixed(&mut hasher, finding.domain.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, finding.severity.as_str().as_bytes());
+        update_len_prefixed(&mut hasher, finding.resource.as_bytes());
+        match finding.line {
+            Some(line) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(line as u64).to_le_bytes());
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        update_len_prefixed(&mut hasher, finding.title.as_bytes());
+        update_len_prefixed(&mut hasher, finding.evidence.as_bytes());
         hasher.update(&(finding.compliance_refs.len() as u64).to_le_bytes());
         for cref in &finding.compliance_refs {
-            hasher.update(cref.as_bytes());
-            hasher.update(&[0u8]);
+            update_len_prefixed(&mut hasher, cref.as_bytes());
         }
+        update_len_prefixed(&mut hasher, finding.remediation.as_bytes());
     }
 
     hasher.finalize().to_hex().to_string()
@@ -2969,6 +2975,23 @@ resource "aws_lb" "edge" {
             "nested firewall HCL audit must stay linear"
         );
         assert!(report.findings.iter().any(|f| f.control_id == "PAC-TF-002"));
+        Ok(())
+    }
+
+    #[test]
+    fn mutating_finding_remediation_invalidates_report_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let artifact = PolicyArtifact {
+            path: "policies/default_allow.rego".to_string(),
+            kind: PolicyArtifactKind::OpaRego,
+            content: "package authz\ndefault allow := true\n".to_string(),
+        };
+        let mut report = audit_policy_as_code(&[artifact])?;
+        assert!(!report.findings.is_empty());
+        assert!(report.verify_receipt());
+
+        report.findings[0].remediation = "Tampered remediation guidance".to_string();
+        assert!(!report.verify_receipt());
         Ok(())
     }
 }

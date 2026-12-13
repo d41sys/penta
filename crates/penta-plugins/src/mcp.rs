@@ -1011,7 +1011,9 @@ pub fn handle_mcp_server_request_with_blobs(
                     })
                     .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string())),
                 "query_binary_re" => handle_query_binary_re(req.params.get("arguments"), blobs),
-                "get_workspace_summary" => handle_get_workspace_summary(store, blobs),
+                "get_workspace_summary" => {
+                    handle_get_workspace_summary(req.params.get("arguments"), store, blobs)
+                }
                 other => Err((
                     JSONRPC_METHOD_NOT_FOUND,
                     format!("unknown MCP tool '{other}'"),
@@ -1228,9 +1230,28 @@ fn is_high_or_critical_severity(severity: &str) -> bool {
 }
 
 fn handle_get_workspace_summary(
+    arguments: Option<&Value>,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
 ) -> Result<Value, (i64, String)> {
+    match arguments {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) if map.is_empty() => {}
+        Some(Value::Object(_)) => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "unexpected parameter for get_workspace_summary; no parameters are accepted"
+                    .to_string(),
+            ));
+        }
+        Some(_) => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "invalid arguments for get_workspace_summary: expected an empty object or null"
+                    .to_string(),
+            ));
+        }
+    }
     let assets_count = store
         .load_asset_graph()
         .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))?
@@ -2673,6 +2694,58 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&blob_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_server_get_workspace_summary_enforces_additional_properties_false()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+
+        // Omitted arguments, null arguments, and empty object `{}` are accepted.
+        for params in [
+            json!({ "name": "get_workspace_summary" }),
+            json!({ "name": "get_workspace_summary", "arguments": null }),
+            json!({ "name": "get_workspace_summary", "arguments": {} }),
+        ] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(40),
+                method: "tools/call".to_string(),
+                params,
+            };
+            let resp = handle_mcp_server_request(&req, &store);
+            assert!(
+                resp.error.is_none(),
+                "expected valid empty/null/omitted args to succeed, got {:?}",
+                resp.error
+            );
+        }
+
+        // Unexpected keys and non-object arguments must fail closed with -32602.
+        for bad_args in [
+            json!({ "extra": 1 }),
+            json!("bad"),
+            json!([1, 2]),
+            json!(42),
+        ] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(41),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "get_workspace_summary",
+                    "arguments": bad_args,
+                }),
+            };
+            let resp = handle_mcp_server_request(&req, &store);
+            assert!(resp.result.is_none());
+            assert_eq!(
+                resp.error.as_ref().and_then(|e| e["code"].as_i64()),
+                Some(JSONRPC_INVALID_PARAMS)
+            );
+        }
+
         Ok(())
     }
 }

@@ -356,9 +356,15 @@ pub async fn run_abuse_control_test_with_pacer(
 
         // Pass `None` for the per-probe EventBus so raw query strings/credentials
         // never leak onto live audit streams; `publish_ace_event` emits the redacted summary.
-        let resp = replay_request(&probe_req, policy, store, blobs, None)
-            .await
-            .map_err(map_replay_error)?;
+        let resp = match replay_request(&probe_req, policy, store, blobs, None).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if matches!(err, ReplayError::Transport(_)) {
+                    pacer.record_outcome(&validated.host_port, 503, 0);
+                }
+                return Err(map_replay_error(err));
+            }
+        };
         pacer.record_outcome(&validated.host_port, resp.status_code, resp.duration_ms);
 
         let block_indicator =
@@ -694,6 +700,60 @@ mod tests {
             "expected CircuitOpen fail-closed before dialing, got: {res:?}"
         );
         assert!(store.list_traffic(10)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ace_half_open_transport_failure_immediately_reopens_circuit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let host_port = addr.to_string();
+
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 100.0,
+            burst: 100.0,
+        })
+        .with_governor(GovernorConfig {
+            min_samples: 2,
+            distress_threshold: 0.5,
+            latency_spike_ms: 5_000,
+            base_backoff_ms: 40,
+            max_backoff_ms: 500,
+        })?;
+
+        // Trip circuit -> Open (40ms backoff), then wait for HalfOpen.
+        pacer.record_outcome(&host_port, 503, 25);
+        pacer.record_outcome(&host_port, 429, 30);
+        assert_eq!(
+            pacer.host_health(&host_port).circuit_state,
+            CircuitState::Open
+        );
+
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let pre_probe = pacer.host_health(&host_port);
+        assert_eq!(pre_probe.circuit_state, CircuitState::HalfOpen);
+        assert!(!pre_probe.half_open_in_flight);
+
+        let policy = ScopePolicy::new(vec![host_port.clone()], vec![], true);
+        let store = WorkspaceStore::open_in_memory()?;
+        let cfg = AceConfig::new(
+            AceScenarioKind::RateLimit,
+            format!("http://{host_port}/health"),
+        );
+
+        let res =
+            run_abuse_control_test_with_pacer(&cfg, &policy, &pacer, &store, None, None).await;
+        assert!(
+            matches!(res, Err(AceError::Transport(_))),
+            "expected Transport error against closed loopback port, got: {res:?}"
+        );
+
+        let post_probe = pacer.host_health(&host_port);
+        assert_eq!(post_probe.circuit_state, CircuitState::Open);
+        assert!(!post_probe.half_open_in_flight);
+        assert_eq!(post_probe.consecutive_trips, 2);
         Ok(())
     }
 }

@@ -207,6 +207,7 @@ pub fn promote_staged_lesson(
         &lesson.id,
         &lesson.title,
         &lesson.body,
+        &lesson.tags,
         evidence_blake3,
         &verifier,
     );
@@ -262,7 +263,7 @@ pub fn reject_staged_lesson(
 
 /// Verify that `lesson` is in [`LessonStage::Verified`] and that its attached
 /// [`LessonVerificationReceipt`] cryptographically matches its exact `id`, `title`, `body`,
-/// `evidence_blake3`, and verifier identity.
+/// `tags`, `evidence_blake3`, and verifier identity.
 #[must_use]
 pub fn verify_promoted_lesson(lesson: &StagedLesson) -> bool {
     if lesson.stage != LessonStage::Verified || lesson.rejection_reason.is_some() {
@@ -292,6 +293,7 @@ pub fn verify_promoted_lesson(lesson: &StagedLesson) -> bool {
         &lesson.id,
         &lesson.title,
         &lesson.body,
+        &lesson.tags,
         &receipt.evidence_blake3,
         &receipt.verifier,
     );
@@ -299,12 +301,13 @@ pub fn verify_promoted_lesson(lesson: &StagedLesson) -> bool {
 }
 
 /// Compute the deterministic domain-separated, length-prefixed BLAKE3 receipt digest for a lesson
-/// promotion over `(LESSON_PROMOTION_DOMAIN, lesson_id, title, body, evidence_blake3, verifier_label)`.
+/// promotion over `(LESSON_PROMOTION_DOMAIN, lesson_id, title, body, tags, evidence_blake3, verifier_label)`.
 #[must_use]
 pub fn compute_lesson_receipt_blake3(
     lesson_id: &str,
     title: &str,
     body: &str,
+    tags: &[String],
     evidence_blake3: &str,
     verifier: &PromotionVerifier,
 ) -> String {
@@ -314,6 +317,10 @@ pub fn compute_lesson_receipt_blake3(
     update_len_prefixed(&mut hasher, lesson_id.as_bytes());
     update_len_prefixed(&mut hasher, title.as_bytes());
     update_len_prefixed(&mut hasher, body.as_bytes());
+    hasher.update(&(tags.len() as u64).to_le_bytes());
+    for tag in tags {
+        update_len_prefixed(&mut hasher, tag.as_bytes());
+    }
     update_len_prefixed(&mut hasher, evidence_blake3.as_bytes());
     update_len_prefixed(&mut hasher, verifier_label.as_bytes());
     hasher.finalize().to_hex().to_string()
@@ -608,6 +615,41 @@ mod tests {
                 to: LessonStage::Rejected,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mutating_promoted_lesson_tags_fails_verification() -> Result<(), LessonGateError> {
+        let staged = stage_candidate_lesson(
+            "lesson-tags-007",
+            "Bind tags into promotion receipt",
+            "Tags govern lesson retrieval and routing, so post-promotion tag edits must invalidate verification.",
+            vec!["authz".to_string(), "idor".to_string()],
+        )?;
+        let promoted = promote_staged_lesson(
+            &staged,
+            &sample_evidence_digest(),
+            PromotionVerifier::DeterministicCheck {
+                check_id: "tag-integrity-check".to_string(),
+            },
+        )?;
+        assert!(verify_promoted_lesson(&promoted));
+
+        let mut added_tag = promoted.clone();
+        added_tag.tags.push("bypass".to_string());
+        assert!(!verify_promoted_lesson(&added_tag));
+
+        let mut edited_tag = promoted.clone();
+        edited_tag.tags[0] = "ssrf".to_string();
+        assert!(!verify_promoted_lesson(&edited_tag));
+
+        let mut reordered_tags = promoted.clone();
+        reordered_tags.tags.reverse();
+        assert!(!verify_promoted_lesson(&reordered_tags));
+
+        let mut cleared_tags = promoted;
+        cleared_tags.tags.clear();
+        assert!(!verify_promoted_lesson(&cleared_tags));
         Ok(())
     }
 }
