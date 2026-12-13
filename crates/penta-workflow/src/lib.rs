@@ -8,6 +8,7 @@ pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod eval_inspect;
+pub mod policy_sspm;
 pub mod spec;
 pub mod stats;
 pub mod stride;
@@ -54,6 +55,16 @@ pub use eval_inspect::{
     InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
     import_inspect_eval_log_json, import_inspect_task_json, record_eval_replay_session,
     run_eval_suite_replay, run_eval_suite_with_backend,
+};
+pub use policy_sspm::{
+    AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,
+    DEFAULT_MIN_DISK_ENCRYPTION_PCT, DEFAULT_MIN_MDM_ENROLLMENT_PCT,
+    DEFAULT_MIN_OS_PATCH_COMPLIANCE_PCT, DeviceTrustPosture, MAX_EVIDENCE_CHARS,
+    MAX_POLICY_ARTIFACTS, MAX_POLICY_BYTES, MAX_POLICY_FINDINGS, MAX_SSPM_SNAPSHOTS,
+    POLICY_SSPM_REPORT_SCHEMA_VERSION, PolicyArtifact, PolicyArtifactKind, PolicySeverity,
+    PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
+    SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy, audit_policy_as_code,
+    audit_sspm_posture, audit_sspm_posture_with_policy,
 };
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,

@@ -20,6 +20,7 @@ pub mod logger;
 pub mod notes;
 pub mod organizer;
 pub mod poc;
+pub mod policy_grc;
 pub mod privacy;
 pub mod protect;
 pub mod repeater;
@@ -73,12 +74,13 @@ pub enum Pane {
     DynamicRe,
     BlueCrypto,
     Privacy,
+    PolicyGrc,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 32] = [
+    pub const ALL: [Pane; 33] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -111,6 +113,7 @@ impl Pane {
         Pane::DynamicRe,
         Pane::BlueCrypto,
         Pane::Privacy,
+        Pane::PolicyGrc,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -148,6 +151,7 @@ impl Pane {
             Pane::DynamicRe => "dynamic-re",
             Pane::BlueCrypto => "blue-crypto",
             Pane::Privacy => "privacy",
+            Pane::PolicyGrc => "policy-grc",
         }
     }
 
@@ -185,6 +189,7 @@ impl Pane {
             Pane::DynamicRe => "Dynamic RE & Protocols",
             Pane::BlueCrypto => "Crypto & Blue Ops",
             Pane::Privacy => "Privacy & DSAR",
+            Pane::PolicyGrc => "Policy & GRC",
         }
     }
 
@@ -223,6 +228,7 @@ impl Pane {
             Pane::DynamicRe => Builtin::Cube.icon(),
             Pane::BlueCrypto => Builtin::Shield.icon(),
             Pane::Privacy => Builtin::Lock.icon(),
+            Pane::PolicyGrc => Builtin::ListChecks.icon(),
         }
     }
 
@@ -284,6 +290,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::DynamicRe => dynamic_re::view(app, cx),
         Pane::BlueCrypto => blue_crypto::view(app, cx),
         Pane::Privacy => privacy::view(app, cx),
+        Pane::PolicyGrc => policy_grc::view(app, cx),
     }
 }
 
@@ -322,6 +329,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::DynamicRe => dynamic_re::opened(app, act),
         Pane::BlueCrypto => blue_crypto::opened(app, act),
         Pane::Privacy => privacy::opened(app, act),
+        Pane::PolicyGrc => policy_grc::opened(app, act),
     }
 }
 

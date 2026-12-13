@@ -14,6 +14,7 @@ pub mod export;
 pub mod fingerprint;
 pub mod forensics;
 pub mod graph;
+pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod js_deobf;
@@ -94,6 +95,19 @@ pub use forensics::{
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,
+};
+pub use grc::{
+    ComplianceFramework, ComplianceSnapshot, ControlDriftItem, ControlDriftKind,
+    ControlDriftReport, ControlRecord, ControlStatus, GrcError, MAX_GRC_CONTROLS,
+    MAX_GRC_EVIDENCE_RECORDS, MAX_GRC_FIELD_BYTES, MAX_GRC_FINDINGS, MAX_GRC_QUESTIONS,
+    MaturityGapRecommendation, MaturityScorecard, MaturityScorecardInput, NistCsfFunction,
+    NistCsfFunctionScore, QuestionnaireAnswerStatus, QuestionnaireDraftAnswer,
+    QuestionnaireQuestion, RETEST_ATTESTATION_DOMAIN, RetestAttestation, RetestAttestationInput,
+    RetestFindingRecord, RetestStatus, SammFunction, SammFunctionScore, TprmQuestionnaireReport,
+    VerifiedEvidenceRecord, build_retest_attestation, compute_maturity_scorecard,
+    compute_retest_attestation_digest, diff_compliance_snapshots, draft_tprm_questionnaire,
+    redact_grc_text, render_grc_board_report_html, render_retest_attestation_html,
+    render_retest_attestation_markdown,
 };
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,

@@ -1,0 +1,86 @@
+apiVersion: penta/v1
+id: opa
+name: opa
+version: 1.2.0
+summary: Open Policy Agent (OPA) offline Rego policy evaluator and static IaC/SSPM compliance auditor.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - policy-as-code
+  - rego-eval
+  - iac-audit
+
+suggest_when:
+  tech:
+    - opa
+    - rego
+    - policy-as-code
+    - sspm
+  asset_types:
+    - iac_manifest
+    - policy_bundle
+    - repository
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/opa@sha256:d50912fcde2b861f3415219ae3c0367af777078d0652353dc596c3c3c5c17b16
+    entrypoint: ["opa"]
+
+actions:
+  - name: eval_policy
+    description: Evaluate a local Rego policy bundle against a JSON or YAML cloud/SSPM snapshot offline.
+    risk: passive
+    args_template:
+      - "eval"
+      - "--format"
+      - "json"
+      - "--data"
+      - "{{policy_path}}"
+      - "--input"
+      - "{{input_path}}"
+      - "--"
+      - "{{query}}"
+    params:
+      policy_path:
+        type: string
+        required: true
+        scope_checked: false
+      input_path:
+        type: string
+        required: true
+        scope_checked: false
+      query:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: policy_findings
+
+  - name: check_policies
+    description: Lint and type-check local Rego policy files offline with strict mode enabled.
+    risk: passive
+    args_template:
+      - "check"
+      - "--strict"
+      - "--format"
+      - "json"
+      - "--"
+      - "{{policy_path}}"
+    params:
+      policy_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: policy_validation
+
+guide: GUIDE.md

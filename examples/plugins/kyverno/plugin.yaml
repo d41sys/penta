@@ -1,0 +1,79 @@
+apiVersion: penta/v1
+id: kyverno
+name: kyverno
+version: 1.13.4
+summary: Kyverno CLI offline Kubernetes admission policy evaluator and manifest compliance auditor.
+suite: infra-ad-cloud
+license: Apache-2.0
+
+capabilities:
+  - policy-as-code
+  - k8s-admission
+  - iac-audit
+
+suggest_when:
+  tech:
+    - kyverno
+    - k8s-admission
+    - policy-as-code
+  asset_types:
+    - iac_manifest
+    - cluster_workload
+    - policy_bundle
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/kyverno@sha256:18307f1c479eccb1e1f86efc1d4efddc31bf6902dc9ba00b5233fff05ae8517a
+    entrypoint: ["kyverno"]
+
+actions:
+  - name: apply_policies
+    description: Dry-run Kyverno ClusterPolicies against local Kubernetes YAML manifests offline without cluster access.
+    risk: passive
+    args_template:
+      - "apply"
+      - "--resource"
+      - "{{resource_path}}"
+      - "--policy-report"
+      - "--output-format"
+      - "json"
+      - "--"
+      - "{{policy_path}}"
+    params:
+      policy_path:
+        type: string
+        required: true
+        scope_checked: false
+      resource_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: policy_findings
+
+  - name: test_policies
+    description: Execute offline Kyverno policy unit tests against fixture manifests in JSON format.
+    risk: passive
+    args_template:
+      - "test"
+      - "--output-format"
+      - "json"
+      - "--"
+      - "{{test_dir}}"
+    params:
+      test_dir:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: policy_validation
+
+guide: GUIDE.md

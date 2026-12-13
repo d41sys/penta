@@ -1,4 +1,4 @@
-//! 19 Canonical Standards-Grounded Security Workflows (`W01`–`W18`, `W20`) across Penta's 6 Domain Suites.
+//! 20 Canonical Standards-Grounded Security Workflows (`W01`–`W20`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -246,6 +246,22 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         skills: &["api-surface-review", "finding-retest-closure"],
     },
     CanonicalDef {
+        id: "cloud-policy-sspm-grc",
+        name: "W19 · Cloud Policy-as-Code, SSPM, Abuse Control & GRC",
+        suite: SuiteId::InfraAdCloud,
+        mode: WorkflowMode::Deterministic,
+        standards: &[
+            "CIS Benchmarks",
+            "NIST CSF 2.0",
+            "NIST SP 800-53 Rev. 5",
+            "SOC 2 Type II",
+            "ISO/IEC 27001",
+        ],
+        summary: "Deterministic passive-locked governance & posture audit: scope lock -> OPA/Kyverno/Terraform policy-as-code static audit + SSPM/device-trust baseline -> ACE readiness & redaction gate -> GRC scorecard & BLAKE3 attestation export.",
+        passive_only_lock: true,
+        skills: &["finding-retest-closure"],
+    },
+    CanonicalDef {
         id: "sota-cyber-genai-eval",
         name: "W20 · SOTA Cyber & GenAI Red-Team Evaluation Harness",
         suite: SuiteId::FrontierSpecialists,
@@ -257,11 +273,15 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
     },
 ];
 
-/// Return all 19 canonical built-in workflows across the 6 Domain Suites (`W01`–`W18`, `W20`).
+/// Return all 20 canonical built-in workflows across the 6 Domain Suites (`W01`–`W20`) in order.
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     let mut specs: Vec<WorkflowSpec> = CANONICAL_DEFS.iter().map(build_spec).collect();
-    specs.push(crate::stride::w14_workflow_spec());
+    if let Some(w13_idx) = specs.iter().position(|w| w.id == "code-review-variant") {
+        specs.insert(w13_idx + 1, crate::stride::w14_workflow_spec());
+    } else {
+        specs.push(crate::stride::w14_workflow_spec());
+    }
     specs
 }
 
@@ -373,6 +393,16 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
                 max_risk: ActionRisk::Active,
                 passive_only_lock: false,
                 token_budget: 60_000,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "cloud-policy-sspm-grc" => (
+            build_w19_cloud_policy_sspm_grc_nodes(),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Passive,
+                passive_only_lock: true,
+                token_budget: 0,
                 wall_clock_timeout_sec: 1800,
             },
         ),
@@ -1097,6 +1127,78 @@ fn build_w18_privacy_lineage_dsar_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeS
     ]
 }
 
+fn build_w19_cloud_policy_sspm_grc_nodes() -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage1_scope_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 1 · Cloud Policy-as-Code, SSPM & GRC Passive Scope Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "stage2_policy_as_code_audit".to_string(),
+                "stage2_sspm_device_trust".to_string(),
+            ],
+            params: node_params(&[
+                ("mode", "cloud_policy_sspm_grc"),
+                ("passive_only_lock", "true"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage2_policy_as_code_audit".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 2 · OPA/Rego, Kyverno/K8s & Terraform/IAM Policy-as-Code Audit"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage3_ace_readiness_check".to_string()],
+            params: node_params(&[
+                ("stage", "policy_as_code_audit"),
+                ("engines", "opa_rego,kyverno_yaml,terraform_hcl"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage2_sspm_device_trust".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 2 · Multi-Provider SSPM & Endpoint Device-Trust Baseline Audit"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage3_ace_readiness_check".to_string()],
+            params: node_params(&[
+                ("stage", "sspm_device_trust"),
+                ("providers", "okta,entra_id,github_org,google_workspace"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage3_ace_readiness_check".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 3 · Abuse Control Engineering Readiness & Secret Redaction Gate"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["stage4_grc_scorecard_attestation".to_string()],
+            params: node_params(&[
+                ("stage", "ace_readiness_check"),
+                ("checks", "rate_limits,bot_abuse,secret_redaction"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage4_grc_scorecard_attestation".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 4 · Redacted GRC Compliance Scorecard & BLAKE3 Attestation Export"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[
+                ("stage", "grc_scorecard_attestation"),
+                ("format", "penta/policy-sspm-report/v1,cis,nist,soc2"),
+            ]),
+        },
+    ]
+}
+
 fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     vec![
         WorkflowNodeSpec {
@@ -1277,8 +1379,15 @@ mod tests {
     #[test]
     fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 19);
-        for wf in &all {
+        assert_eq!(all.len(), 20);
+        for (idx, wf) in all.iter().enumerate() {
+            let expected_prefix = format!("W{:02}", idx + 1);
+            assert!(
+                wf.name.starts_with(&expected_prefix),
+                "expected workflow {} to start with {expected_prefix}, got '{}'",
+                wf.id,
+                wf.name
+            );
             let order = wf.validate()?;
             assert!(!order.is_empty());
         }
@@ -1772,6 +1881,53 @@ mod tests {
         assert!(w18.nodes.iter().any(|n| {
             n.id == "privacy-pack-export" && n.kind == WorkflowNodeKind::ExportReport
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn w19_cloud_policy_sspm_grc_is_deterministic_and_passive_locked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w19 = find_builtin_workflow("cloud-policy-sspm-grc").ok_or("W19 missing")?;
+        let order = w19.validate()?;
+        assert_eq!(w19.id, "cloud-policy-sspm-grc");
+        assert_eq!(
+            w19.name,
+            "W19 · Cloud Policy-as-Code, SSPM, Abuse Control & GRC"
+        );
+        assert_eq!(w19.suite, SuiteId::InfraAdCloud);
+        assert_eq!(w19.mode, WorkflowMode::Deterministic);
+        assert!(w19.safety.passive_only_lock);
+        assert_eq!(w19.safety.max_risk, ActionRisk::Passive);
+        assert_eq!(w19.safety.token_budget, 0);
+        assert!(
+            w19.nodes.iter().all(|n| n.risk == ActionRisk::Passive),
+            "every W19 node must be Passive"
+        );
+        assert!(
+            w19.nodes.iter().all(|n| !matches!(
+                n.kind,
+                WorkflowNodeKind::AgentIntent | WorkflowNodeKind::VerifyPoc
+            )),
+            "W19 deterministic governance workflow must not emit AgentIntent or VerifyPoc nodes"
+        );
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W19 missing node '{id}'"))
+        };
+        let lock = pos("stage1_scope_lock")?;
+        let pac = pos("stage2_policy_as_code_audit")?;
+        let sspm = pos("stage2_sspm_device_trust")?;
+        let ace = pos("stage3_ace_readiness_check")?;
+        let grc = pos("stage4_grc_scorecard_attestation")?;
+
+        assert!(lock < pac);
+        assert!(lock < sspm);
+        assert!(pac < ace);
+        assert!(sspm < ace);
+        assert!(ace < grc);
         Ok(())
     }
 }

@@ -1,0 +1,117 @@
+# Policy & GRC (W19) smoke & interaction script.
+size 1280 800
+a11y on
+settle
+
+# Open Policy & GRC via Command Palette
+key k cmd
+tick 100
+settle
+type Policy & GRC
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-policy-grc w > 300
+expect policy-grc-root w > 300
+expect policy-grc-policy-body w > 300
+
+# Tab 1: Cloud Policy & SSPM — posture score, CIS/NIST/SOC2 findings, filters & BLAKE3 receipt
+expect policy-grc-policy-metrics w > 200
+expect policy-grc-finding-0 w > 200
+
+press policy-grc-sample-hardened
+tick 100
+settle
+expect policy-grc-policy-clean w > 200
+
+press policy-grc-sample-vuln
+tick 100
+settle
+expect policy-grc-finding-0 w > 200
+
+press policy-grc-domain-filter:2
+tick 100
+settle
+expect policy-grc-finding-0 w > 200
+
+press policy-grc-domain-filter:0
+tick 100
+settle
+
+press policy-grc-audit-run
+tick 100
+settle
+expect policy-grc-finding-0 w > 200
+
+# Tab 2: Abuse Control (ACE) — fail-closed ScopePolicy check against default workspace
+press policy-grc-tabs:1
+tick 100
+settle
+expect policy-grc-ace-body w > 300
+expect policy-grc-ace-empty w > 200
+
+press policy-grc-ace-run
+tick 200
+settle
+expect policy-grc-ace-error w > 200
+
+# Tab 3: Compliance & Maturity — control-drift diff, TPRM questionnaire, SAMM & NIST CSF 2.0
+press policy-grc-tabs:2
+tick 100
+settle
+expect policy-grc-cm-body w > 300
+expect policy-grc-drift-metrics w > 200
+expect policy-grc-drift-item-0 w > 200
+expect policy-grc-tprm-metrics w > 200
+expect policy-grc-tprm-ans-0 w > 200
+expect policy-grc-maturity-metrics w > 200
+expect policy-grc-maturity-gap-0 w > 200
+
+press policy-grc-cm-run
+tick 100
+settle
+expect policy-grc-drift-metrics w > 200
+
+# Tab 4: Attestation & Board Export — Markdown, HTML, Board GRC HTML, redaction gate & W19 DAG
+press policy-grc-tabs:3
+tick 100
+settle
+expect policy-grc-export-body w > 300
+expect policy-grc-export-metrics w > 200
+expect policy-grc-export-panel w > 200
+expect policy-grc-retest-register w > 200
+expect policy-grc-w19-dag w > 200
+
+press policy-grc-export-fmt:1
+tick 100
+settle
+expect policy-grc-export-panel w > 200
+
+press policy-grc-export-fmt:2
+tick 100
+settle
+expect policy-grc-export-panel w > 200
+
+press policy-grc-attest-sample-clean
+tick 100
+settle
+expect policy-grc-export-panel w > 200
+
+press policy-grc-attest-sample-demo
+tick 100
+settle
+press policy-grc-export-run
+tick 100
+settle
+expect policy-grc-export-panel w > 200
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-policy-grc w > 300
+dark off
+size 1280 800
+settle

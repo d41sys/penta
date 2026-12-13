@@ -1,0 +1,74 @@
+apiVersion: penta/v1
+id: terraform-sec
+name: terraform-sec
+version: 1.28.1
+summary: Offline Terraform HCL and plan JSON static security auditor for cloud IAM, storage, and network controls.
+suite: infra-ad-cloud
+license: MIT
+
+capabilities:
+  - iac-audit
+  - terraform-sec
+  - cloud-misconfig
+
+suggest_when:
+  tech:
+    - terraform
+    - hcl
+    - iac
+    - sspm
+  asset_types:
+    - iac_manifest
+    - repository
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/terraform-sec@sha256:b558a699ce0650aa7d24327b5a6c909798e157afef8a4c237cbb99efef6f814c
+    entrypoint: ["tfsec"]
+
+actions:
+  - name: scan_hcl
+    description: Passively audit local Terraform HCL modules offline for cloud misconfigurations in SARIF format.
+    risk: passive
+    args_template:
+      - "--format"
+      - "sarif"
+      - "--no-module-downloads"
+      - "--soft-fail"
+      - "--"
+      - "{{repo_path}}"
+    params:
+      repo_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: sarif
+      ingest_as: sarif
+
+  - name: scan_json
+    description: Audit local Terraform HCL modules offline and emit structured JSON findings with rule IDs.
+    risk: passive
+    args_template:
+      - "--format"
+      - "json"
+      - "--no-module-downloads"
+      - "--soft-fail"
+      - "--"
+      - "{{repo_path}}"
+    params:
+      repo_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: policy_findings
+
+guide: GUIDE.md

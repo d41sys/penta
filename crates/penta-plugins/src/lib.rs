@@ -145,7 +145,7 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let examples_dir = repo_root.join("examples/plugins");
         let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 30);
+        assert_eq!(reg.plugins.len(), 33);
         assert_eq!(reg.suites.len(), 6);
         let valid_suites: std::collections::BTreeSet<&str> =
             reg.suites.iter().map(|s| s.id.as_str()).collect();
@@ -169,7 +169,7 @@ mod tests {
                 loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
             }
         }
-        assert_eq!(loaded_manifests.len(), 30);
+        assert_eq!(loaded_manifests.len(), 33);
 
         // Cross-validate every registry entry against its example manifest and GUIDE.md
         for reg_entry in &reg.plugins {
@@ -372,7 +372,7 @@ guide: GUIDE.md
         let sig = kp.sign_hex(&raw_reg);
 
         let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 30);
+        assert_eq!(verified.plugins.len(), 33);
         assert!(matches!(
             verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
             Err(InstallError::Signature(_))

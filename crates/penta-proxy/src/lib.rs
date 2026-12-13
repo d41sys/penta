@@ -2,6 +2,7 @@
 //! match/rewrite rules, interactive breakpoints, request replay, WebSocket frame capture,
 //! and evidence storage into `penta-core` SQLite + FTS5 + BLAKE3 blobs.
 
+pub mod abuse_control;
 pub mod active;
 pub mod alerts;
 pub mod api_audit;
@@ -76,6 +77,13 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::in_flight::{ExchangeStart, InFlightSlot};
 
+pub use abuse_control::{
+    ACE_RECEIPT_DOMAIN, AceConfig, AceError, AceProbeObservation, AceReport, AceScenarioKind,
+    MAX_ACE_BLOCK_MARKERS, MAX_ACE_BLOCK_STATUSES, MAX_ACE_DELAY_MS, MAX_ACE_MARKER_LEN,
+    MAX_ACE_REQUESTS, MAX_ACE_RESPONSE_SCAN_BYTES, compute_ace_verification_receipt,
+    default_ace_block_body_markers, default_ace_block_statuses, redact_ace_target_url,
+    run_abuse_control_test, run_abuse_control_test_with_pacer,
+};
 pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_audit::{
     API4_ARRAY_ITEM_THRESHOLD, API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditFinding,

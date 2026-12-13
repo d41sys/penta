@@ -4,60 +4,298 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-cli:
-    name: Build penta CLI (macOS arm64)
-    runs-on: macos-latest
+    name: Build penta CLI (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_label: macos-arm64
+            os: macos-latest
+            bin: penta
+            archive: penta-cli-macos-arm64.tar.gz
+            archive_format: tar.gz
+          - target_label: linux-x86_64
+            os: ubuntu-latest
+            bin: penta
+            archive: penta-cli-linux-x86_64.tar.gz
+            archive_format: tar.gz
+          - target_label: windows-x86_64
+            os: windows-latest
+            bin: penta.exe
+            archive: penta-cli-windows-x86_64.zip
+            archive_format: zip
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
-        run: cargo build --release -p penta-cli
-      - name: Package
-        run: tar -czf penta-cli-macos-arm64.tar.gz -C target/release penta
+        run: cargo build --release --locked -p penta-cli
+      - name: Package CLI (Unix tar.gz)
+        if: matrix.archive_format == 'tar.gz'
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}"
+      - name: Package CLI (Windows zip)
+        if: matrix.archive_format == 'zip'
+        shell: pwsh
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Force -Path "target\release\$env:BIN_NAME" -DestinationPath "dist\$env:ARCHIVE_NAME"
       - uses: actions/upload-artifact@v7
         with:
-          name: penta-cli-macos-arm64.tar.gz
-          path: penta-cli-macos-arm64.tar.gz
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
 
   build-desktop:
-    name: Build Penta Desktop (macOS arm64)
-    runs-on: macos-latest
+    name: Build Penta Desktop (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_label: macos-arm64
+            os: macos-latest
+            platform: macos
+          - target_label: linux-x86_64
+            os: ubuntu-latest
+            platform: linux
+          - target_label: windows-x86_64
+            os: windows-latest
+            platform: windows
     steps:
       - uses: actions/checkout@v7
+      - name: Install Linux desktop build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop -> target
       - name: Build release desktop binary
-        run: cargo build --release --manifest-path apps/desktop/Cargo.toml
-      - name: Package
-        run: tar -czf penta-desktop-macos-arm64.tar.gz -C apps/desktop/target/release penta-weft
+        run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+
+      - name: Stage macOS tarball, .app bundle, optional Apple codesign, and .dmg
+        if: matrix.platform == 'macos'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dmg-root
+          VERSION="${RELEASE_TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            VERSION="0.1.0"
+          fi
+
+          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C apps/desktop/target/release penta-weft
+
+          APP_DIR="dist/dmg-root/Penta.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp apps/desktop/target/release/penta-weft "${APP_DIR}/Contents/MacOS/penta-weft"
+          chmod 0755 "${APP_DIR}/Contents/MacOS/penta-weft"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>penta-weft</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.penta.desktop</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Penta</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+              KEYCHAIN_PATH="${RUNNER_TEMP}/penta-signing.keychain-db"
+              KEYCHAIN_PASS="$(openssl rand -hex 24)"
+              CERT_P12="${RUNNER_TEMP}/penta-cert.p12"
+              printf '%s' "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_P12}"
+              security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+              security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+              security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+              security import "${CERT_P12}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+              security list-keychains -d user -s "${KEYCHAIN_PATH}"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+              rm -f "${CERT_P12}"
+            fi
+
+            codesign --force --deep --options runtime --timestamp \
+              --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
+            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+          else
+            echo "APPLE_SIGNING_IDENTITY not set; staging unsigned Penta.app bundle."
+          fi
+
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create \
+            -volname "Penta" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            dist/penta-desktop-macos-arm64.dmg
+
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp \
+              --sign "${APPLE_SIGNING_IDENTITY}" dist/penta-desktop-macos-arm64.dmg
+          fi
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && matrix.platform == 'macos'
+        run: |
+          if [ -f "${RUNNER_TEMP}/penta-signing.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/penta-signing.keychain-db" || true
+          fi
+          rm -f "${RUNNER_TEMP}/penta-cert.p12"
+
+      - name: Package Linux desktop tarball and .deb
+        if: matrix.platform == 'linux'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VERSION="${RELEASE_TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            VERSION="0.1.0"
+          fi
+
+          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C apps/desktop/target/release penta-weft
+
+          DEB_ROOT="dist/deb-root"
+          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
+          install -m 0755 apps/desktop/target/release/penta-weft "${DEB_ROOT}/usr/bin/penta-weft"
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: penta-desktop
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Penta Maintainers <maintainers@penta.dev>
+          Description: Penta GPU-accelerated security workbench desktop application
+           Policy-gated local security workbench built with Rust and Weft.
+          EOF
+
+          cat > "${DEB_ROOT}/usr/share/applications/penta.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Penta
+          Comment=Penta Security Workbench
+          Exec=/usr/bin/penta-weft
+          Categories=Development;Security;
+          Terminal=false
+          EOF
+
+          dpkg-deb --root-owner-group --build "${DEB_ROOT}" dist/penta-desktop-linux-x86_64.deb
+
+      - name: Package Windows desktop zip (with optional Authenticode signing)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binPath = "apps\desktop\target\release\penta-weft.exe"
+
+          if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "penta-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            try {
+              signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $binPath
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool exited with code $LASTEXITCODE"
+              }
+            } finally {
+              Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+            }
+          } else {
+            Write-Host "WINDOWS_CERT_BASE64 not set; packaging unsigned Windows desktop binary."
+          }
+
+          Compress-Archive -Force -Path $binPath -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
+
       - uses: actions/upload-artifact@v7
         with:
-          name: penta-desktop-macos-arm64.tar.gz
-          path: penta-desktop-macos-arm64.tar.gz
+          name: penta-desktop-${{ matrix.target_label }}
+          path: |
+            dist/penta-desktop-*.tar.gz
+            dist/penta-desktop-*.dmg
+            dist/penta-desktop-*.deb
+            dist/penta-desktop-*.zip
+          if-no-files-found: error
 
   publish:
-    name: Publish Binaries & Checksums
+    name: Publish Cross-OS Binaries & Checksums
     needs: [build-cli, build-desktop]
-    runs-on: macos-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Generate and verify SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd dist
-          shasum -a 256 * > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
