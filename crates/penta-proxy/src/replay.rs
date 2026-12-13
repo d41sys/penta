@@ -20,13 +20,14 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::connect_upstream_tls_alpn;
+use crate::ca::UpstreamTlsConfig;
 use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
 use crate::routing::{ListenerRouting, UpstreamProxy};
 use crate::suite::{HttpExchange, ToolSource};
+use crate::{connect_upstream_tls_alpn, connect_upstream_tls_with_config_alpn};
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -116,6 +117,8 @@ pub struct ReplayOptions<'a> {
     /// The listener's upstream proxy rules; a matching destination is dialed through its proxy
     /// (HTTP CONNECT or SOCKS5) instead of directly.
     pub routing: Option<&'a ListenerRouting>,
+    /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
+    pub upstream_tls: Option<&'a UpstreamTlsConfig>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -129,6 +132,7 @@ impl Default for ReplayOptions<'_> {
             tool_source: ToolSource::Repeater,
             http2: false,
             routing: None,
+            upstream_tls: None,
         }
     }
 }
@@ -168,6 +172,31 @@ pub async fn replay_with_pipeline(
             tool_source: ToolSource::Repeater,
             http2: false,
             routing: None,
+            upstream_tls: None,
+        },
+    )
+    .await
+}
+
+/// Execute an HTTP/HTTPS replay using a custom [`UpstreamTlsConfig`] (e.g., mTLS client
+/// certificate and/or private trusted root CA).
+pub async fn replay_with_tls(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    upstream_tls: &UpstreamTlsConfig,
+) -> Result<ReplayResponse, ReplayError> {
+    replay_with_options(
+        req,
+        policy,
+        store,
+        ReplayOptions {
+            blobs,
+            bus,
+            upstream_tls: Some(upstream_tls),
+            ..ReplayOptions::default()
         },
     )
     .await
@@ -202,6 +231,7 @@ pub async fn replay_request_with_vault(
             tool_source: ToolSource::Repeater,
             http2: false,
             routing: None,
+            upstream_tls: None,
         },
     )
     .await
@@ -256,7 +286,7 @@ pub(crate) async fn replay_once(
             "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
             _ => ActionRisk::Active,
         };
-        match policy.evaluate_host(&orig_host_port, initial_risk) {
+        match policy.evaluate_url(&req.url, initial_risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -354,7 +384,7 @@ pub(crate) async fn replay_once(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    match policy.evaluate_host(&host_port, risk) {
+    match policy.evaluate_url(wire_url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return Err(ReplayError::PolicyDenied(reason));
@@ -499,9 +529,13 @@ pub(crate) async fn replay_once(
     let mut upstream_cert_error = None;
     let (upstream_resp, http_version) = if scheme == "https" {
         let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
-        let connected = connect_upstream_tls_alpn(tcp, &host, alpn)
-            .await
-            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+        let connected = match options.upstream_tls {
+            Some(tls_cfg) if !tls_cfg.is_empty() => {
+                connect_upstream_tls_with_config_alpn(tcp, &host, alpn, tls_cfg).await
+            }
+            _ => connect_upstream_tls_alpn(tcp, &host, alpn).await,
+        }
+        .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
         upstream_cert_error = connected.cert_error;
         crate::upstream_tls::guard_secrets_on_unverified_tls(
             upstream_cert_error.as_deref(),

@@ -62,7 +62,7 @@ impl RawTarget {
             .port_or_known_default()
             .ok_or_else(|| ReplayError::InvalidUrl(url.into(), "missing port".into()))?;
         let host_port = format!("{host}:{port}");
-        match policy.evaluate_host(&host_port, risk) {
+        match policy.evaluate_url(url, risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -456,6 +456,20 @@ pub(crate) fn parse_verbatim(url: &str, raw: &[u8]) -> Result<ReplayRequest, Rep
     })
 }
 
+/// Extract the exact raw request-target token from a verbatim HTTP request line without fallback.
+fn extract_verbatim_request_target(raw: &[u8]) -> Option<String> {
+    let head = match find(raw, b"\r\n\r\n") {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    let first_line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    let first_line = String::from_utf8_lossy(first_line);
+    let mut parts = first_line.split(' ').filter(|part| !part.is_empty());
+    let _method = parts.next()?;
+    parts.next().map(str::to_string)
+}
+
 /// Write `raw` unchanged to `url`'s origin (through the upstream proxy `options.routing`
 /// picks) and read one response. Scope, DNS pinning and asset-intercept rules apply; the
 /// exchange is recorded as `options.tool_source`. Returns the request as parsed from `raw`.
@@ -471,6 +485,40 @@ pub(crate) async fn send_verbatim(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
+    // Enforce scope on both the parsed verbatim request URL and the raw wire request-target
+    // PRE-DNS so raw request lines (e.g. `GET /admin` or `GET \admin`) cannot bypass path scope.
+    match policy.evaluate_url(&req.url, risk) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return Err(ReplayError::PolicyDenied(reason));
+        }
+    }
+    if policy.has_path_rules() {
+        let raw_target = extract_verbatim_request_target(raw).ok_or_else(|| {
+            ReplayError::PolicyDenied("verbatim request line is missing request-target".to_string())
+        })?;
+        if raw_target.starts_with('/') {
+            match policy.evaluate_path(&raw_target) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                    return Err(ReplayError::PolicyDenied(reason));
+                }
+            }
+        } else if let Ok(parsed_target) = Url::parse(&raw_target)
+            && matches!(parsed_target.scheme(), "http" | "https")
+        {
+            match policy.evaluate_url(&raw_target, risk) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                    return Err(ReplayError::PolicyDenied(reason));
+                }
+            }
+        } else {
+            return Err(ReplayError::PolicyDenied(format!(
+                "verbatim request-target '{raw_target}' is not permitted when path scope rules are active"
+            )));
+        }
+    }
     let target = RawTarget::resolve(url, policy, risk)
         .await?
         .routed(options.routing);
@@ -570,5 +618,44 @@ mod tests {
             c.read_response(Duration::from_millis(50), false).await,
             Err(RawReadError::Timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn send_verbatim_blocks_raw_request_target_path_scope_bypass_pre_dns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["app.test".to_string()], vec![], false)
+            .with_allow_paths(vec!["/api".to_string()])
+            .with_deny_paths(vec!["/admin".to_string()]);
+        let opts = ReplayOptions::default();
+
+        // Raw request targets /admin while outer URL is /api -> must be PolicyDenied pre-DNS.
+        let res = send_verbatim(
+            "https://app.test/api",
+            b"GET /admin HTTP/1.1\r\nHost: app.test\r\n\r\n",
+            &policy,
+            &store,
+            &opts,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(ReplayError::PolicyDenied(_))),
+            "expected PolicyDenied for /admin, got {res:?}"
+        );
+
+        // Non-origin-form backslash target must also fail closed when path rules are active.
+        let res_bs = send_verbatim(
+            "https://app.test/api",
+            b"GET \\admin HTTP/1.1\r\nHost: app.test\r\n\r\n",
+            &policy,
+            &store,
+            &opts,
+        )
+        .await;
+        assert!(
+            matches!(res_bs, Err(ReplayError::PolicyDenied(_))),
+            "expected PolicyDenied for backslash target, got {res_bs:?}"
+        );
+        Ok(())
     }
 }

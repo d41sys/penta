@@ -16,6 +16,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::ca::UpstreamTlsConfig;
+
 /// Tag put on History items whose upstream certificate failed verification.
 pub const TLS_UNVERIFIED_TAG: &str = "tls-unverified";
 
@@ -86,6 +88,39 @@ pub async fn connect_upstream_tls_alpn(
     Ok(UpstreamTls {
         stream,
         cert_error: cert_error.get().cloned(),
+    })
+}
+
+/// Establish a rustls TLS client stream with optional mTLS client certificate and extra trusted CAs.
+pub async fn connect_upstream_tls_with_config(
+    tcp: TcpStream,
+    host: &str,
+    tls_config: &UpstreamTlsConfig,
+) -> Result<UpstreamTls, std::io::Error> {
+    connect_upstream_tls_with_config_alpn(tcp, host, &[], tls_config).await
+}
+
+/// Establish a rustls TLS client stream with optional mTLS client certificate, extra trusted CAs,
+/// and ALPN protocols.
+pub async fn connect_upstream_tls_with_config_alpn(
+    tcp: TcpStream,
+    host: &str,
+    alpn: &[&[u8]],
+    tls_config: &UpstreamTlsConfig,
+) -> Result<UpstreamTls, std::io::Error> {
+    let config = tls_config
+        .build_rustls_client_config_alpn(alpn)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let server_name = ServerName::try_from(clean_host.to_string())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let stream = TlsConnector::from(config).connect(server_name, tcp).await?;
+    Ok(UpstreamTls {
+        stream,
+        cert_error: None,
     })
 }
 

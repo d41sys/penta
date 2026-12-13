@@ -357,10 +357,10 @@ fn all_fourteen_shipped_example_plugins_load_and_validate() -> Result<(), Box<dy
     }
     assert_eq!(
         loaded_ids.len(),
-        14,
-        "expected all 14 shipped plugins to validate"
+        15,
+        "expected all 15 shipped plugins to validate"
     );
-    for required in ["kraftwerk", "floss", "capa"] {
+    for required in ["kraftwerk", "floss", "capa", "playwright"] {
         assert!(
             loaded_ids.contains(required),
             "expected shipped plugin '{required}' to load and validate"
