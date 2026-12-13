@@ -36,6 +36,7 @@ fn builtin(p: Pane) -> Builtin {
         Pane::Bench => Builtin::ChartLine,
         Pane::DynamicRe => Builtin::Cube,
         Pane::BlueCrypto => Builtin::Shield,
+        Pane::Privacy => Builtin::Lock,
     }
 }
 

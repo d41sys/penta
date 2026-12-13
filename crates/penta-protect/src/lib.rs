@@ -16,6 +16,9 @@
 //! - [`LeaseExpirySweeper`], [`CanaryTripwireCorrelator`], & [`CrossWorkspaceExposureAuditor`]:
 //!   Zero-Trust lease expiry sweeper, constant-time canary tripwire correlator, and symlink-safe
 //!   cross-workspace secret exposure auditor.
+//! - [`analyze_privacy_lineage`]: Multi-surface Shadow-PII & Data-Flow Lineage analyzer,
+//!   deterministic LINDDUN privacy threat model, AI training-data governance auditor, and
+//!   sanitized Mermaid DFD generator.
 //! - [`ProtectionAuditLog`]: Tamper-evident BLAKE3 hash-chained audit ledger.
 
 pub mod agent_vault;
@@ -25,6 +28,7 @@ pub mod keychain;
 pub mod kms;
 pub mod pam;
 pub mod pki;
+pub mod privacy_lineage;
 pub mod scanner;
 pub mod sweeper;
 pub mod topology;
@@ -46,6 +50,13 @@ pub use pam::{
     PamAndLeaseBroker, PamDecisionStatus, PamElevationRecord, PamError, ScopedSessionToken,
 };
 pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa};
+pub use privacy_lineage::{
+    ConsentBasis, LinddunCategory, LinddunCategorySummary, MAX_LINEAGE_JSON_BYTES,
+    MAX_SURFACE_ITEMS, PiiCategory, PiiLineageFlow, PrivacyFinding, PrivacyLineageError,
+    PrivacyLineageInput, PrivacyLineageReport, PrivacySeverity, PrivacySurfaceInput, SchemaColumn,
+    SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage,
+    analyze_privacy_lineage_json, parse_privacy_lineage_input_json, sanitize_mermaid_label,
+};
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,

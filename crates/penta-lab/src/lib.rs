@@ -1,10 +1,11 @@
 //! Bundled 1-click legal practice labs locked strictly to `127.0.0.1` loopback (zero Docker required).
 //!
-//! Ships 4 deliberately vulnerable local HTTP targets for beginners to practice legally:
-//! 1. `lab-01-idor`  — `/api/invoices/{id}` missing object ownership checks
-//! 2. `lab-02-sqli`  — `/api/products/search?q=` injectable in-memory SQLite query
-//! 3. `lab-03-jwt`   — `/api/admin/flag` accepting forged `alg: "none"` JWTs
-//! 4. `lab-04-xss`   — `/search?q=` unescaped HTML reflection
+//! Ships 5 deliberately vulnerable local HTTP targets for beginners to practice legally:
+//! 1. `lab-01-idor`         — `/api/invoices/{id}` missing object ownership checks
+//! 2. `lab-02-sqli`         — `/api/products/search?q=` injectable in-memory SQLite query
+//! 3. `lab-03-jwt`          — `/api/admin/flag` accepting forged `alg: "none"` JWTs
+//! 4. `lab-04-xss`          — `/search?q=` unescaped HTML reflection
+//! 5. `lab-05-privacy-dsar` — `/dsar/erase/{subject}` leaves residual PII in `/dsar/cache/{subject}` unless purged
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -12,11 +13,12 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,6 +38,10 @@ const MAX_SQLI_ROWS: usize = 100;
 const SQLITE_PROGRESS_INTERVAL: c_int = 1_000;
 const SQLITE_PROGRESS_STEP: usize = 1_000;
 const SQLITE_MAX_VM_OPS: usize = 50_000;
+/// Maximum number of synthetic DSAR subjects held in `lab-05-privacy-dsar`.
+pub const MAX_DSAR_SUBJECTS: usize = 128;
+const MAX_DSAR_SUBJECT_ID_LEN: usize = 128;
+const MAX_DSAR_FIELD_LEN: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum LabError {
@@ -92,6 +98,14 @@ pub const STARTER_LABS: &[LabScenario] = &[
         goal: "Inspect unescaped query reflection on /search?q=test and verify a safe proof-of-concept.",
         starter_endpoint: "/search?q=test",
     },
+    LabScenario {
+        id: "lab-05-privacy-dsar",
+        title: "Lab 5: Right-to-Erasure (DSAR) Residual Cache Leak",
+        vuln_class: "CWE-359 / GDPR Art. 17",
+        difficulty: "Beginner",
+        goal: "Inspect /dsar/profile/alice-dsar and /dsar/cache/alice-dsar, send DELETE /dsar/erase/alice-dsar to catch retained PII in cache, then purge cache.",
+        starter_endpoint: "/dsar/profile/alice-dsar",
+    },
 ];
 
 #[must_use]
@@ -99,10 +113,50 @@ pub fn find_lab(id: &str) -> Option<&'static LabScenario> {
     STARTER_LABS.iter().find(|lab| lab.id == id)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DsarSubjectRecord {
+    subject: String,
+    email: String,
+    phone: String,
+    display_name: String,
+}
+
+#[derive(Debug)]
+struct DsarStore {
+    primary: HashMap<String, DsarSubjectRecord>,
+    cache: HashMap<String, DsarSubjectRecord>,
+}
+
+impl DsarStore {
+    fn new_seeded() -> Self {
+        let mut primary = HashMap::new();
+        let mut cache = HashMap::new();
+        let demo = DsarSubjectRecord {
+            subject: "alice-dsar".to_string(),
+            email: "dsar-canary-alice@example.test".to_string(),
+            phone: "+1-555-0199".to_string(),
+            display_name: "Alice DSAR Demo".to_string(),
+        };
+        primary.insert(demo.subject.clone(), demo.clone());
+        cache.insert(demo.subject.clone(), demo);
+        Self { primary, cache }
+    }
+
+    fn distinct_subject_count(&self) -> usize {
+        let cache_only = self
+            .cache
+            .keys()
+            .filter(|k| !self.primary.contains_key(*k))
+            .count();
+        self.primary.len() + cache_only
+    }
+}
+
 #[derive(Debug)]
 struct LabState {
     sqli_db: Mutex<Connection>,
     sqli_vm_ops: Arc<AtomicUsize>,
+    dsar: Mutex<DsarStore>,
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -250,6 +304,7 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
     let state = Arc::new(LabState {
         sqli_db: Mutex::new(db),
         sqli_vm_ops,
+        dsar: Mutex::new(DsarStore::new_seeded()),
     });
 
     let app = Router::new()
@@ -260,6 +315,11 @@ pub async fn start_practice_lab(port: u16) -> Result<RunningLab, LabError> {
         .route("/api/auth/token", get(lab_issue_jwt))
         .route("/api/admin/flag", get(lab_admin_flag))
         .route("/search", get(lab_xss_search))
+        .route("/dsar/seed/{subject}", post(lab_dsar_seed))
+        .route("/dsar/profile/{subject}", get(lab_dsar_profile))
+        .route("/dsar/cache/{subject}", get(lab_dsar_cache))
+        .route("/dsar/erase/{subject}", delete(lab_dsar_erase))
+        .route("/dsar/cache/purge/{subject}", post(lab_dsar_cache_purge))
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(loopback_host_origin_guard));
@@ -461,6 +521,233 @@ async fn lab_xss_search(Query(params): Query<HashMap<String, String>>) -> Html<S
     Html(format!(
         "<!doctype html><html><body><h1>Lab Search</h1><p>Results for: {q}</p></body></html>"
     ))
+}
+
+fn is_valid_dsar_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= MAX_DSAR_SUBJECT_ID_LEN
+        && subject
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SeedDsarReq {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn lab_dsar_seed(
+    State(state): State<Arc<LabState>>,
+    Path(subject): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !is_valid_dsar_subject(&subject) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid dsar subject identifier" })),
+        );
+    }
+
+    let req: SeedDsarReq = if body.is_empty() {
+        SeedDsarReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid seed JSON body: {err}") })),
+                );
+            }
+        }
+    };
+
+    let email = req
+        .email
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("dsar-canary-{subject}@example.test"));
+    let phone = req
+        .phone
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "+1-555-0100".to_string());
+    let display_name = req
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Synthetic Subject {subject}"));
+
+    if email.len() > MAX_DSAR_FIELD_LEN
+        || phone.len() > MAX_DSAR_FIELD_LEN
+        || display_name.len() > MAX_DSAR_FIELD_LEN
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "dsar seed field exceeds maximum length" })),
+        );
+    }
+
+    let mut store = state
+        .dsar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let already_present =
+        store.primary.contains_key(&subject) || store.cache.contains_key(&subject);
+    if !already_present && store.distinct_subject_count() >= MAX_DSAR_SUBJECTS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "dsar subject store capacity reached (max 128)" })),
+        );
+    }
+
+    let record = DsarSubjectRecord {
+        subject: subject.clone(),
+        email: email.clone(),
+        phone: phone.clone(),
+        display_name: display_name.clone(),
+    };
+    store.primary.insert(subject.clone(), record.clone());
+    store.cache.insert(subject.clone(), record);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "seeded": true,
+            "subject": subject,
+            "email": email,
+            "phone": phone,
+            "display_name": display_name,
+        })),
+    )
+}
+
+async fn lab_dsar_profile(
+    State(state): State<Arc<LabState>>,
+    Path(subject): Path<String>,
+) -> impl IntoResponse {
+    if !is_valid_dsar_subject(&subject) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid dsar subject identifier" })),
+        );
+    }
+    let store = state
+        .dsar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match store.primary.get(&subject) {
+        Some(rec) => (
+            StatusCode::OK,
+            Json(json!({
+                "source": "primary_profile",
+                "subject": rec.subject,
+                "email": rec.email,
+                "phone": rec.phone,
+                "display_name": rec.display_name,
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "subject not found in primary profile" })),
+        ),
+    }
+}
+
+async fn lab_dsar_cache(
+    State(state): State<Arc<LabState>>,
+    Path(subject): Path<String>,
+) -> impl IntoResponse {
+    if !is_valid_dsar_subject(&subject) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid dsar subject identifier" })),
+        );
+    }
+    let store = state
+        .dsar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Deliberately vulnerable (Lab 5 DSAR): secondary analytics cache keeps PII unless explicitly purged.
+    match store.cache.get(&subject) {
+        Some(rec) => (
+            StatusCode::OK,
+            Json(json!({
+                "source": "analytics_cache",
+                "cached": true,
+                "subject": rec.subject,
+                "email": rec.email,
+                "phone": rec.phone,
+                "display_name": rec.display_name,
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "subject not found in analytics cache" })),
+        ),
+    }
+}
+
+async fn lab_dsar_erase(
+    State(state): State<Arc<LabState>>,
+    Path(subject): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_valid_dsar_subject(&subject) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid dsar subject identifier" })),
+        );
+    }
+    let purge_cache = params
+        .get("purge_cache")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let mut store = state
+        .dsar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let primary_removed = store.primary.remove(&subject).is_some();
+    let cache_purged = if purge_cache {
+        store.cache.remove(&subject).is_some()
+    } else {
+        false
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "erased": true,
+            "subject": subject,
+            "primary_removed": primary_removed,
+            "cache_purged": cache_purged,
+        })),
+    )
+}
+
+async fn lab_dsar_cache_purge(
+    State(state): State<Arc<LabState>>,
+    Path(subject): Path<String>,
+) -> impl IntoResponse {
+    if !is_valid_dsar_subject(&subject) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid dsar subject identifier" })),
+        );
+    }
+    let mut store = state
+        .dsar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache_removed = store.cache.remove(&subject).is_some();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "purged": true,
+            "subject": subject,
+            "cache_removed": cache_removed,
+        })),
+    )
 }
 
 #[cfg(test)]
@@ -783,8 +1070,9 @@ mod tests {
 
     #[test]
     fn starter_labs_are_discoverable_by_id() {
-        assert_eq!(STARTER_LABS.len(), 4);
+        assert_eq!(STARTER_LABS.len(), 5);
         assert!(find_lab("lab-01-idor").is_some());
+        assert!(find_lab("lab-05-privacy-dsar").is_some());
         assert!(find_lab("nonexistent").is_none());
     }
 
@@ -849,6 +1137,87 @@ mod tests {
             closed,
             "practice lab listener should stop accepting connections after Drop"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lab_05_dsar_retains_cache_until_purged_and_enforces_subject_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lab = start_practice_lab(0).await?;
+        let addr = lab.addr;
+
+        // Seed synthetic subject
+        let seed_body = r#"{"email":"dsar-canary-42@example.test","phone":"+1-555-0142"}"#;
+        let seed_req = format!(
+            "POST /dsar/seed/subj-42 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{seed_body}",
+            seed_body.len()
+        );
+        let seed_resp = raw_request(addr, &seed_req).await?;
+        assert!(seed_resp.starts_with("HTTP/1.1 200"));
+        assert!(seed_resp.contains("dsar-canary-42@example.test"));
+
+        // Both primary profile and cache contain canary
+        let prof_before = raw_get(addr, "/dsar/profile/subj-42", None).await?;
+        assert!(prof_before.starts_with("HTTP/1.1 200"));
+        assert!(prof_before.contains("dsar-canary-42@example.test"));
+
+        let cache_before = raw_get(addr, "/dsar/cache/subj-42", None).await?;
+        assert!(cache_before.starts_with("HTTP/1.1 200"));
+        assert!(cache_before.contains("dsar-canary-42@example.test"));
+
+        // Erase without purge_cache removes primary profile, leaves cache retaining PII
+        let erase_req = format!(
+            "DELETE /dsar/erase/subj-42 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        let erase_resp = raw_request(addr, &erase_req).await?;
+        assert!(erase_resp.starts_with("HTTP/1.1 200"));
+
+        let prof_after = raw_get(addr, "/dsar/profile/subj-42", None).await?;
+        assert!(prof_after.starts_with("HTTP/1.1 404"));
+
+        let cache_after = raw_get(addr, "/dsar/cache/subj-42", None).await?;
+        assert!(cache_after.starts_with("HTTP/1.1 200"));
+        assert!(cache_after.contains("dsar-canary-42@example.test"));
+
+        // Explicit cache purge removes residual PII
+        let purge_req = format!(
+            "POST /dsar/cache/purge/subj-42 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let purge_resp = raw_request(addr, &purge_req).await?;
+        assert!(purge_resp.starts_with("HTTP/1.1 200"));
+
+        let cache_purged = raw_get(addr, "/dsar/cache/subj-42", None).await?;
+        assert!(cache_purged.starts_with("HTTP/1.1 404"));
+
+        // Erase with ?purge_cache=true purges both primary and cache at once
+        let erase_all_req = format!(
+            "DELETE /dsar/erase/alice-dsar?purge_cache=true HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        let erase_all_resp = raw_request(addr, &erase_all_req).await?;
+        assert!(erase_all_resp.starts_with("HTTP/1.1 200"));
+        let alice_prof = raw_get(addr, "/dsar/profile/alice-dsar", None).await?;
+        let alice_cache = raw_get(addr, "/dsar/cache/alice-dsar", None).await?;
+        assert!(alice_prof.starts_with("HTTP/1.1 404"));
+        assert!(alice_cache.starts_with("HTTP/1.1 404"));
+
+        // Enforce bounded capacity of MAX_DSAR_SUBJECTS (128)
+        for idx in 0..MAX_DSAR_SUBJECTS {
+            let req = format!(
+                "POST /dsar/seed/cap-{idx} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let resp = raw_request(addr, &req).await?;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "expected subject {idx} seed to succeed"
+            );
+        }
+        let overflow_req = format!(
+            "POST /dsar/seed/cap-overflow HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let overflow_resp = raw_request(addr, &overflow_req).await?;
+        assert!(overflow_resp.starts_with("HTTP/1.1 429"));
+
+        lab.shutdown();
         Ok(())
     }
 }

@@ -30,6 +30,7 @@ pub mod oast_dns;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
+pub mod privacy_audit;
 pub mod race;
 mod raw_http;
 pub mod replay;
@@ -167,6 +168,16 @@ pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
     scan_and_persist_passive_alerts_with_context, scan_exchange_passively,
+};
+pub use privacy_audit::{
+    DSAR_CANARY_HASH_DOMAIN, DSAR_RECEIPT_DOMAIN, DsarRetainedLocation, DsarSurfaceStatus,
+    DsarVerdict, DsarVerificationReport, DsarVerifyConfig, MAX_DSAR_CANARY_LEN,
+    MAX_DSAR_EXTRA_CANARIES, MAX_DSAR_SUBJECT_ID_LEN, MAX_DSAR_VERIFY_URLS,
+    MAX_PRE_CONSENT_EXCHANGES, MAX_PRIVACY_AUDIT_BODY_BYTES, MAX_PRIVACY_AUDIT_FINDINGS,
+    NON_ESSENTIAL_COOKIE_MAX_AGE_SECS, PreConsentAuditConfig, PreConsentAuditReport,
+    PreConsentExchange, PrivacyAuditError, PrivacyFinding, PrivacyFindingCategory, PrivacySeverity,
+    audit_pre_consent_traffic, audit_pre_consent_traffic_with_config, compute_dsar_canary_hash,
+    compute_dsar_verification_receipt, verify_dsar_erasure,
 };
 pub use race::{
     AppFlowJourney, AppFlowStep, MAX_RACE_CONCURRENCY, RaceAttemptOutcome, RaceBurstReport,

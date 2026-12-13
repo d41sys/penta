@@ -20,6 +20,7 @@ pub mod logger;
 pub mod notes;
 pub mod organizer;
 pub mod poc;
+pub mod privacy;
 pub mod protect;
 pub mod repeater;
 pub mod scans;
@@ -71,12 +72,13 @@ pub enum Pane {
     Bench,
     DynamicRe,
     BlueCrypto,
+    Privacy,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 31] = [
+    pub const ALL: [Pane; 32] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -108,6 +110,7 @@ impl Pane {
         Pane::Bench,
         Pane::DynamicRe,
         Pane::BlueCrypto,
+        Pane::Privacy,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -144,6 +147,7 @@ impl Pane {
             Pane::Bench => "bench",
             Pane::DynamicRe => "dynamic-re",
             Pane::BlueCrypto => "blue-crypto",
+            Pane::Privacy => "privacy",
         }
     }
 
@@ -180,6 +184,7 @@ impl Pane {
             Pane::Bench => "Bench & Eval",
             Pane::DynamicRe => "Dynamic RE & Protocols",
             Pane::BlueCrypto => "Crypto & Blue Ops",
+            Pane::Privacy => "Privacy & DSAR",
         }
     }
 
@@ -217,6 +222,7 @@ impl Pane {
             Pane::Bench => Builtin::ChartLine.icon(),
             Pane::DynamicRe => Builtin::Cube.icon(),
             Pane::BlueCrypto => Builtin::Shield.icon(),
+            Pane::Privacy => Builtin::Lock.icon(),
         }
     }
 
@@ -277,6 +283,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Bench => bench::view(app, cx),
         Pane::DynamicRe => dynamic_re::view(app, cx),
         Pane::BlueCrypto => blue_crypto::view(app, cx),
+        Pane::Privacy => privacy::view(app, cx),
     }
 }
 
@@ -314,6 +321,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Bench => bench::opened(app, act),
         Pane::DynamicRe => dynamic_re::opened(app, act),
         Pane::BlueCrypto => blue_crypto::opened(app, act),
+        Pane::Privacy => privacy::opened(app, act),
     }
 }
 
