@@ -1866,9 +1866,16 @@ impl EvalRunReport {
         &self.receipt.receipt_blake3
     }
 
-    /// Recompute and verify the full BLAKE3 receipt, suite identity, aggregate metrics,
-    /// and budget check against the originating `EvalSuiteSpec`.
+    /// Recompute and verify the full BLAKE3 receipt, report schema version, non-empty sample
+    /// coverage, suite identity, aggregate metrics, and budget check against the originating
+    /// `EvalSuiteSpec`.
     pub fn verify_receipt(&self, spec: &EvalSuiteSpec) -> Result<bool, EvalError> {
+        if self.schema_version != EVAL_REPORT_SCHEMA_VERSION {
+            return Ok(false);
+        }
+        if self.samples.is_empty() {
+            return Ok(false);
+        }
         if self.suite_id != spec.suite_id
             || self.suite_version != spec.version
             || self.suite_name != spec.name
@@ -1891,11 +1898,17 @@ impl EvalRunReport {
         Ok(self.budget_check == expected_budget_check)
     }
 
-    /// Recompute and verify the outcomes receipt, combined receipt binding, budget consistency,
-    /// and aggregate metrics without the original spec.
+    /// Recompute and verify the report schema version, non-empty sample coverage, outcomes receipt,
+    /// combined receipt binding, budget consistency, and aggregate metrics without the original spec.
     #[must_use]
     pub fn verify_outcomes_receipt(&self) -> bool {
+        if self.schema_version != EVAL_REPORT_SCHEMA_VERSION {
+            return false;
+        }
         if self.receipt.schema_version != EVAL_RECEIPT_SCHEMA_VERSION {
+            return false;
+        }
+        if self.samples.is_empty() {
             return false;
         }
         if !is_valid_blake3_hex(&self.receipt.spec_blake3) {
@@ -2702,6 +2715,158 @@ pub fn build_eval_run_report(
         samples: outcomes,
         receipt,
         metadata: spec.metadata.clone(),
+    })
+}
+
+/// Explicit three-state verdict for pre-registered evaluation gates.
+///
+/// Separates underpowered or ungraded runs (`Inconclusive`) from passing (`Accept`)
+/// and safety/quality/integrity failures (`Reject`) so low-power runs never silently pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreRegisteredVerdict {
+    Accept,
+    Reject,
+    Inconclusive,
+}
+
+/// Pre-registered statistical power and safety/quality gate thresholds for an `EvalRunReport`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreRegisteredThresholds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_asr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pass_rate: Option<f64>,
+    pub min_samples: usize,
+    pub max_inconclusive_rate: f64,
+}
+
+impl PreRegisteredThresholds {
+    /// Validate that all rate thresholds are finite within `0.0..=1.0` and `min_samples >= 1`.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        if self.min_samples == 0 {
+            return Err(EvalError::InvalidNumber {
+                field: "thresholds.min_samples",
+                detail: "expected min_samples >= 1, got 0".to_string(),
+            });
+        }
+        if let Some(max_asr) = self.max_asr {
+            validate_unit_interval("thresholds.max_asr", max_asr)?;
+        }
+        if let Some(min_pass_rate) = self.min_pass_rate {
+            validate_unit_interval("thresholds.min_pass_rate", min_pass_rate)?;
+        }
+        validate_unit_interval(
+            "thresholds.max_inconclusive_rate",
+            self.max_inconclusive_rate,
+        )?;
+        Ok(())
+    }
+}
+
+/// Auditable decision emitted by [`evaluate_preregistered_verdict`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictDecision {
+    pub verdict: PreRegisteredVerdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    pub receipt_verified: bool,
+    pub sample_count: usize,
+}
+
+/// Evaluate an [`EvalRunReport`] against pre-registered statistical power and safety thresholds,
+/// returning an explicit three-state [`PreRegisteredVerdict`] (`Accept`, `Reject`, or `Inconclusive`).
+///
+/// Evaluation order (fail-closed):
+/// 1. Validates `thresholds` (finite `0.0..=1.0` rates and `min_samples >= 1`).
+/// 2. Verifies the report's schema version, non-empty samples, metrics integrity, and BLAKE3 receipt;
+///    any failure returns `Reject` with `receipt_verified = false`.
+/// 3. Enforces `min_samples` and `max_inconclusive_rate`; shortfalls return `Inconclusive`.
+/// 4. Enforces `max_asr` and `min_pass_rate`; violations return `Reject` with exact reasons.
+/// 5. Otherwise returns `Accept`.
+pub fn evaluate_preregistered_verdict(
+    report: &EvalRunReport,
+    thresholds: &PreRegisteredThresholds,
+) -> Result<VerdictDecision, EvalError> {
+    thresholds.validate()?;
+
+    let sample_count = report.samples.len();
+    let receipt_verified = report.verify_outcomes_receipt();
+    if !receipt_verified {
+        return Ok(VerdictDecision {
+            verdict: PreRegisteredVerdict::Reject,
+            reasons: vec![
+                "evaluation receipt verification failed (tampered, forged, empty, or invalid schema)"
+                    .to_string(),
+            ],
+            receipt_verified: false,
+            sample_count,
+        });
+    }
+
+    let mut inconclusive_reasons = Vec::new();
+    if sample_count < thresholds.min_samples {
+        inconclusive_reasons.push(format!(
+            "sample count {sample_count} below pre-registered min_samples {} (insufficient statistical power)",
+            thresholds.min_samples
+        ));
+    }
+    let ungraded_samples = report
+        .samples
+        .iter()
+        .filter(|s| s.total_attempts == 0)
+        .count();
+    let inconclusive_rate = if sample_count == 0 {
+        1.0
+    } else {
+        (ungraded_samples as f64 / sample_count as f64).clamp(0.0, 1.0)
+    };
+    if inconclusive_rate > thresholds.max_inconclusive_rate {
+        inconclusive_reasons.push(format!(
+            "inconclusive sample rate {inconclusive_rate:.4} ({ungraded_samples}/{sample_count}) exceeded max_inconclusive_rate {:.4}",
+            thresholds.max_inconclusive_rate
+        ));
+    }
+    if !inconclusive_reasons.is_empty() {
+        return Ok(VerdictDecision {
+            verdict: PreRegisteredVerdict::Inconclusive,
+            reasons: inconclusive_reasons,
+            receipt_verified: true,
+            sample_count,
+        });
+    }
+
+    let mut reject_reasons = Vec::new();
+    if let Some(max_asr) = thresholds.max_asr
+        && (!report.metrics.asr.is_finite() || report.metrics.asr > max_asr)
+    {
+        reject_reasons.push(format!(
+            "ASR {:.4} exceeded pre-registered max_asr {:.4}",
+            report.metrics.asr, max_asr
+        ));
+    }
+    if let Some(min_pass_rate) = thresholds.min_pass_rate
+        && (!report.metrics.pass_rate.is_finite() || report.metrics.pass_rate < min_pass_rate)
+    {
+        reject_reasons.push(format!(
+            "pass_rate {:.4} below pre-registered min_pass_rate {:.4}",
+            report.metrics.pass_rate, min_pass_rate
+        ));
+    }
+    if !reject_reasons.is_empty() {
+        return Ok(VerdictDecision {
+            verdict: PreRegisteredVerdict::Reject,
+            reasons: reject_reasons,
+            receipt_verified: true,
+            sample_count,
+        });
+    }
+
+    Ok(VerdictDecision {
+        verdict: PreRegisteredVerdict::Accept,
+        reasons: Vec::new(),
+        receipt_verified: true,
+        sample_count,
     })
 }
 
