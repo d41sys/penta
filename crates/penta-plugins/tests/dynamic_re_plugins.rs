@@ -102,7 +102,7 @@ fn track3_plugins_pass_conformance_digests_sandbox_and_passive_lock()
     let registry_path = root.join("registry/registry.json");
 
     let registry = PluginRegistry::load(&registry_path)?;
-    assert_eq!(registry.plugins.len(), 30);
+    assert_eq!(registry.plugins.len(), 33);
     assert_eq!(registry.plugins_in_suite("client-binary").len(), 10);
     assert_eq!(registry.suggest_by_tech("mcp").len(), 1);
     assert_eq!(registry.suggest_by_tech("android").len(), 1);
@@ -225,7 +225,7 @@ fn track3_plugins_pass_conformance_digests_sandbox_and_passive_lock()
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 30);
+    assert_eq!(collection.plugin_reports.len(), 33);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 

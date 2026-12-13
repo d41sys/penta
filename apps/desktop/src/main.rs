@@ -23,8 +23,8 @@ use crate::host::Host;
 use crate::panes::{
     Pane, agent, authz, bench, blue_crypto, code_review, collaborator, comparer, dashboard,
     decoder, dynamic_re, extensions, findings, graph, history, intercept, intruder, logger, notes,
-    organizer, poc, privacy, protect, repeater, scans, sequencer, sessions, settings, sitemap,
-    terminal, tools, websockets, workflows,
+    organizer, poc, policy_grc, privacy, protect, repeater, scans, sequencer, sessions, settings,
+    sitemap, terminal, tools, websockets, workflows,
 };
 use crate::shell::appearance::{Appearance, ThemePref};
 
@@ -75,6 +75,7 @@ pub struct App {
     pub dynamic_re: dynamic_re::State,
     pub blue_crypto: blue_crypto::State,
     pub privacy: privacy::State,
+    pub policy_grc: policy_grc::State,
     /// Headless runs (scripts, `--snap`) finish each host call before the handler returns, so a
     /// script sees its result after one frame instead of at a wall-clock moment.
     inline: bool,
@@ -145,6 +146,7 @@ impl App {
             dynamic_re: dynamic_re::State::default(),
             blue_crypto: blue_crypto::State::default(),
             privacy: privacy::State::default(),
+            policy_grc: policy_grc::State::default(),
             inline,
         }
     }
@@ -353,6 +355,7 @@ impl App {
         self.dynamic_re = dynamic_re::State::default();
         self.blue_crypto = blue_crypto::State::default();
         self.privacy = privacy::State::default();
+        self.policy_grc = policy_grc::State::default();
     }
 }
 

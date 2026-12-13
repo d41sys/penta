@@ -37,6 +37,7 @@ fn builtin(p: Pane) -> Builtin {
         Pane::DynamicRe => Builtin::Cube,
         Pane::BlueCrypto => Builtin::Shield,
         Pane::Privacy => Builtin::Lock,
+        Pane::PolicyGrc => Builtin::ListChecks,
     }
 }
 
@@ -70,7 +71,20 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let panes = CommandGroup::new(
         "Panes",
         Pane::ALL.into_iter().map(|p| {
-            let item = CommandItem::new(p.id(), p.title()).icon(builtin(p));
+            let mut item = CommandItem::new(p.id(), p.title()).icon(builtin(p));
+            if p == Pane::PolicyGrc {
+                item = item.keywords([
+                    "w19",
+                    "grc",
+                    "sspm",
+                    "opa",
+                    "kyverno",
+                    "terraform",
+                    "ace",
+                    "compliance",
+                    "attestation",
+                ]);
+            }
             match p.shortcut() {
                 Some(sc) => item.shortcut([sc]),
                 None => item,

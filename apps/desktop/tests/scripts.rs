@@ -52,7 +52,8 @@ scripts!(
     bench,
     dynamic_re,
     blue_crypto,
-    privacy
+    privacy,
+    policy_grc
 );
 
 #[test]

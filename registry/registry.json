@@ -530,6 +530,51 @@
       "manifest_sha256": "c7be51f2d63755e5fe9df251bcc5176f1b75a33847cd936cbb6ec3e04b123718",
       "bundle_sha256": "962746290e5b3db23bb6cb3544f2d53747fac077ad2b38606db8d72d1b9cb66d",
       "ephemeral_supported": true
+    },
+    {
+      "id": "opa",
+      "name": "opa",
+      "version": "1.2.0",
+      "summary": "Open Policy Agent (OPA) offline Rego policy evaluator and static IaC/SSPM compliance auditor.",
+      "suite": "infra-ad-cloud",
+      "tier": 2,
+      "risk": "passive",
+      "capabilities": ["policy-as-code", "rego-eval", "iac-audit"],
+      "suggest_tech": ["opa", "rego", "policy-as-code", "sspm"],
+      "manifest_path": "examples/plugins/opa/plugin.yaml",
+      "manifest_sha256": "0e12261b9d622880e3b3e4152199c84b32b98f908e46406315c7820f50d63276",
+      "bundle_sha256": "085b28a7d4c14b872213b94a97ef039f61fe86a1845edd321d460004d0907652",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "kyverno",
+      "name": "kyverno",
+      "version": "1.13.4",
+      "summary": "Kyverno CLI offline Kubernetes admission policy evaluator and manifest compliance auditor.",
+      "suite": "infra-ad-cloud",
+      "tier": 2,
+      "risk": "passive",
+      "capabilities": ["policy-as-code", "k8s-admission", "iac-audit"],
+      "suggest_tech": ["kyverno", "k8s-admission", "policy-as-code"],
+      "manifest_path": "examples/plugins/kyverno/plugin.yaml",
+      "manifest_sha256": "d2d70a7ac5e787f10fbe9d8d7151121b602c4c7ad54f06bbdd81af21656432fc",
+      "bundle_sha256": "7a1ee32c097aad7ede9d1f2fd580b84f4ba09a888ae0ad19390dfdf139fe9044",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "terraform-sec",
+      "name": "terraform-sec",
+      "version": "1.28.1",
+      "summary": "Offline Terraform HCL and plan JSON static security auditor for cloud IAM, storage, and network controls.",
+      "suite": "infra-ad-cloud",
+      "tier": 2,
+      "risk": "passive",
+      "capabilities": ["iac-audit", "terraform-sec", "cloud-misconfig"],
+      "suggest_tech": ["terraform", "hcl", "iac", "sspm"],
+      "manifest_path": "examples/plugins/terraform-sec/plugin.yaml",
+      "manifest_sha256": "69fd9c5c6abc8e694cd9d85a19786d0b65a64bbefd31abdb2fa364ea819acdff",
+      "bundle_sha256": "d86f5eb11bc2fd14e39bcd537d36f79a96fc052511e6fe2ebe5fd9feb27ad2b1",
+      "ephemeral_supported": true
     }
   ]
 }
