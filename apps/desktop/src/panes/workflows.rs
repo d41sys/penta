@@ -89,7 +89,6 @@ pub struct ToolAvailability {
 pub struct State {
     loaded: bool,
     tab: WorkflowsTab,
-    tab_menu_open: bool,
     workflows: Vec<WorkflowSpec>,
     suite_filter: Option<SuiteId>,
     selected_workflow_id: Option<String>,
@@ -119,7 +118,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: WorkflowsTab::Canonical,
-            tab_menu_open: false,
             workflows,
             suite_filter: None,
             selected_workflow_id,
@@ -607,34 +605,21 @@ fn posture_label_tone(posture: QuantumPosture) -> (&'static str, Tone) {
 
 // ---- View ---------------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("workflows-tabs", TAB_LABELS, app.workflows.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.workflows.tab = WorkflowsTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Workflows);
     let size = app.pane_size(cx, Pane::Workflows);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 680.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("workflows-tabs", "Workflows sections", TAB_LABELS)
-        .selected(Some(app.workflows.tab.index()))
-        .on_select(|s, _, idx| {
-            s.workflows.tab = WorkflowsTab::from_index(idx);
-            s.workflows.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.workflows.tab_menu_open, |s, open| {
-            s.workflows.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        196.0
-    } else {
-        510.0
-    };
-
-    let mut tb = ui::toolbar("workflows-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("workflows-toolbar", pane_w);
 
     match app.workflows.tab {
         WorkflowsTab::Canonical => {

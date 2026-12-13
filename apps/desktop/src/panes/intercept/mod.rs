@@ -12,7 +12,7 @@ mod host;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod live;
-mod queue;
+pub(crate) mod queue;
 mod rewrite;
 mod rules;
 

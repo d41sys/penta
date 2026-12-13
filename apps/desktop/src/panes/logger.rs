@@ -1421,6 +1421,19 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(body)
 }
 
+/// The selected request or response as find reads it, built when called; `None` while there
+/// is none.
+pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
+    let l = &app.logger;
+    let d = l.detail.as_ref().filter(|_| l.selected_id.is_some())?;
+    let (side, mode) = if request {
+        (&d.view.request, l.request_mode)
+    } else {
+        (&d.view.response, l.response_mode)
+    };
+    (!side.empty).then_some(move || side.find_text(mode))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

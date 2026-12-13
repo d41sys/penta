@@ -68,13 +68,6 @@ pub fn heading<S>(t: &Theme, s: impl Into<String>) -> El<S> {
     set(s, Tokens::of(t).text.heading, SEMIBOLD).color(t.colors.text_strong)
 }
 
-/// 22 px semibold: a Settings page's title, nothing else.
-pub fn display<S>(t: &Theme, s: impl Into<String>) -> El<S> {
-    set(s, Tokens::of(t).text.display, SEMIBOLD)
-        .color(t.colors.text_strong)
-        .max_lines(1)
-}
-
 /// 12 px mono, tabular figures, one line: traffic data.
 pub fn data<S>(t: &Theme, s: impl Into<String>) -> El<S> {
     set(s, Tokens::of(t).text.label, REGULAR)

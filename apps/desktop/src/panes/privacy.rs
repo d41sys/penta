@@ -639,7 +639,6 @@ pub fn ai_governance_alerts(report: &PrivacyLineageReport) -> Vec<&PrivacyFindin
 pub struct State {
     loaded: bool,
     tab: PrivacyTab,
-    tab_menu_open: bool,
 
     // Tab 1: Shadow-PII & LINDDUN
     lineage_input: String,
@@ -703,7 +702,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: PrivacyTab::Lineage,
-            tab_menu_open: false,
 
             lineage_input,
             lineage_report,
@@ -1212,34 +1210,21 @@ fn hairline_rows(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<App>>) ->
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("privacy-tabs", TAB_LABELS, app.privacy.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.privacy.tab = PrivacyTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Privacy);
     let size = app.pane_size(cx, Pane::Privacy);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 860.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("privacy-tabs", "Privacy & DSAR sections", TAB_LABELS)
-        .selected(Some(app.privacy.tab.index()))
-        .on_select(|s, _, idx| {
-            s.privacy.tab = PrivacyTab::from_index(idx);
-            s.privacy.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.privacy.tab_menu_open, |s, open| {
-            s.privacy.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        212.0
-    } else {
-        504.0
-    };
-
-    let mut tb = ui::toolbar("privacy-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("privacy-toolbar", pane_w);
 
     match app.privacy.tab {
         PrivacyTab::Lineage => {

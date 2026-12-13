@@ -1070,7 +1070,6 @@ pub fn run_policy_sspm_from_inputs(
 pub struct State {
     loaded: bool,
     tab: PolicyGrcTab,
-    tab_menu_open: bool,
 
     // Tab 1: Cloud Policy & SSPM
     policy_input_kind: PolicyInputKind,
@@ -1177,7 +1176,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: PolicyGrcTab::PolicySspm,
-            tab_menu_open: false,
 
             policy_input_kind: PolicyInputKind::OpaRego,
             policy_input_open: false,
@@ -1798,34 +1796,21 @@ fn hairline_rows(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<App>>) ->
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("policy-grc-tabs", TAB_LABELS, app.policy_grc.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.policy_grc.tab = PolicyGrcTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::PolicyGrc);
     let size = app.pane_size(cx, Pane::PolicyGrc);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 920.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("policy-grc-tabs", "Policy & GRC sections", TAB_LABELS)
-        .selected(Some(app.policy_grc.tab.index()))
-        .on_select(|s, _, idx| {
-            s.policy_grc.tab = PolicyGrcTab::from_index(idx);
-            s.policy_grc.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.policy_grc.tab_menu_open, |s, open| {
-            s.policy_grc.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        216.0
-    } else {
-        584.0
-    };
-
-    let mut tb = ui::toolbar("policy-grc-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("policy-grc-toolbar", pane_w);
 
     match app.policy_grc.tab {
         PolicyGrcTab::PolicySspm => {

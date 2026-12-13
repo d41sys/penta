@@ -543,7 +543,6 @@ pub fn generate_threat_model(
 pub struct State {
     loaded: bool,
     tab: CodeReviewTab,
-    tab_menu_open: bool,
 
     // Tab 1: Repo & Diff
     repo_path: String,
@@ -635,7 +634,6 @@ impl Default for State {
         Self {
             loaded: false,
             tab: CodeReviewTab::RepoDiff,
-            tab_menu_open: false,
 
             repo_path: String::new(),
             opened_repo_root: None,
@@ -1620,34 +1618,21 @@ fn infer_editor_language(path: &str) -> &'static str {
 
 // ---- Main View ----------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("code-review-tabs", TAB_LABELS, app.code_review.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.code_review.tab = CodeReviewTab::from_index(index);
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::CodeReview);
     let size = app.pane_size(cx, Pane::CodeReview);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 740.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("code-review-tabs", "Code Review sections", TAB_LABELS)
-        .selected(Some(app.code_review.tab.index()))
-        .on_select(|s, _, idx| {
-            s.code_review.tab = CodeReviewTab::from_index(idx);
-            s.code_review.tab_menu_open = false;
-        })
-        .fold(tab_fold_size, app.code_review.tab_menu_open, |s, open| {
-            s.code_review.tab_menu_open = open;
-        })
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        212.0
-    } else {
-        560.0
-    };
-
-    let mut tb = ui::toolbar("code-review-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("code-review-toolbar", pane_w);
 
     match app.code_review.tab {
         CodeReviewTab::RepoDiff => {
@@ -3754,6 +3739,23 @@ fn view_atlas_card(cx: &Cx, idx: usize, item: &AtlasThreatItem) -> El<App> {
                 .min_w(0.0)
                 .tooltip(item.mitigation.clone()),
         )
+}
+
+/// The file viewer is on screen: Repo & Diff, with the viewer chosen over the unified diff.
+pub(crate) fn find_viewer(app: &App) -> bool {
+    let st = &app.code_review;
+    st.tab == CodeReviewTab::RepoDiff && st.repo_right_view == RepoRightView::FileViewer
+}
+
+/// The open file's source as the viewer shows it, built when called; `None` while the viewer
+/// shows no file.
+pub(crate) fn find_file(app: &App) -> Option<impl Fn() -> String + '_> {
+    let st = &app.code_review;
+    let content = st
+        .selected_file_content
+        .as_ref()
+        .filter(|_| find_viewer(app) && st.selected_file_error.is_none())?;
+    Some(move || ui::text::sanitize_display(content.clone()))
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------

@@ -196,7 +196,7 @@ fn the_queue_over_a_live_proxy() {
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
          expect intercept-empty label = Proxy is off\n\
          expect intercept-enabled-label text = Intercept off\n\
-         press shell-proxy\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
          expect intercept-empty label = Intercept is off\n\
          expect intercept-requests checked = true\n\
          expect intercept-responses checked = false\n\
@@ -439,7 +439,7 @@ fn the_queue_over_a_live_proxy() {
         &shots,
         "settle\nexpect-missing shell-held\n\
          expect intercept-empty label = Intercept is off\n\
-         press shell-proxy\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
          expect intercept-empty label = Proxy is off",
     );
 }
@@ -516,7 +516,7 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
         &mut rt,
         &shots,
         "size 1512 949\na11y on\nkey 2 cmd\ntick 100\nsettle\n\
-         press shell-proxy\ntick 100\nsettle\n\
+         press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle\n\
          press intercept-tab-rewrite\ntick 100\nsettle\n\
          expect intercept-rewrite-empty label = No match & replace rules\n\
          expect intercept-var-save disabled = true\n\
@@ -608,5 +608,9 @@ fn rewrite_rules_apply_through_the_proxy_and_the_capture_tabs_read_the_store() {
             shots_of(&shots, "luau"),
         ),
     );
-    step(&mut rt, &shots, "press shell-proxy\ntick 100\nsettle");
+    step(
+        &mut rt,
+        &shots,
+        "press shell-proxy\ntick 100\nsettle\npress shell-proxy:menu:0\ntick 100\nsettle",
+    );
 }

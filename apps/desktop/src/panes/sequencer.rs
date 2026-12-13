@@ -55,7 +55,6 @@ pub enum ReportTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
-    Source,
     Method,
     Location,
     ReportTab,
@@ -543,10 +542,6 @@ fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
     ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
 }
 
-fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
-    labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
-}
-
 fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.sequencer.open = open.then_some(which)
 }
@@ -595,37 +590,36 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("sequencer-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, width, size, cx))
+        .child(toolbar(app, width, cx))
         .child(ui::divider(t))
         .child(scroll)
 }
 
-fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "sequencer-mode",
+        ["Live Capture", "Manual Load"],
+        usize::from(app.sequencer.source == SourceMode::ManualLoad),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.sequencer.source = if index == 0 {
+        SourceMode::LiveCapture
+    } else {
+        SourceMode::ManualLoad
+    };
+    app.sequencer.open = None;
+}
+
+fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let sq = &app.sequencer;
     let running = sq.active_capture_id.is_some();
 
-    const MODES: [&str; 2] = ["Live Capture", "Manual Load"];
-    let mode_idx = usize::from(sq.source == SourceMode::ManualLoad);
-    let mode_seg = ui::segmented("sequencer-mode", "Sequencer mode", MODES)
-        .selected(Some(mode_idx))
-        .on_select(|s: &mut App, _, i| {
-            s.sequencer.source = if i == 0 {
-                SourceMode::LiveCapture
-            } else {
-                SourceMode::ManualLoad
-            };
-            s.sequencer.open = None;
-        })
-        .fold(size, sq.open == Some(Open::Source), opener(Open::Source))
-        .build(cx);
-    let mode_w = if size == Size::Compact {
-        button_w(&tk, MODES[mode_idx], true)
-    } else {
-        segments_w(&tk, &MODES)
-    };
-
-    let mut tb = ui::toolbar("sequencer-toolbar", width).start(Item::new(mode_seg, mode_w));
+    let mut tb = ui::toolbar("sequencer-toolbar", width);
 
     if sq.source == SourceMode::LiveCapture {
         if running {

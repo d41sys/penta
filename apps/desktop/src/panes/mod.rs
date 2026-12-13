@@ -68,7 +68,6 @@ pub enum Pane {
     Extensions,
     Notes,
     Terminal,
-    Settings,
     CodeReview,
     Bench,
     DynamicRe,
@@ -77,10 +76,44 @@ pub enum Pane {
     PolicyGrc,
 }
 
+/// Tools that share one header: a pane of a group shows the group's title and its members as
+/// sub-tabs, and choosing one puts that member in the island.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Group {
+    Proxy,
+}
+
+impl Group {
+    pub fn id(self) -> &'static str {
+        match self {
+            Group::Proxy => "proxy",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Proxy => "Proxy",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Group::Proxy => icons::radio(),
+        }
+    }
+
+    /// The members in the order their sub-tabs stand.
+    pub fn members(self) -> &'static [Pane] {
+        match self {
+            Group::Proxy => &[Pane::Intercept, Pane::History, Pane::WebSockets],
+        }
+    }
+}
+
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 33] = [
+    pub const ALL: [Pane; 32] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -107,7 +140,6 @@ impl Pane {
         Pane::Extensions,
         Pane::Notes,
         Pane::Terminal,
-        Pane::Settings,
         Pane::CodeReview,
         Pane::Bench,
         Pane::DynamicRe,
@@ -145,7 +177,6 @@ impl Pane {
             Pane::Extensions => "extensions",
             Pane::Notes => "notes",
             Pane::Terminal => "terminal",
-            Pane::Settings => "settings",
             Pane::CodeReview => "code-review",
             Pane::Bench => "bench",
             Pane::DynamicRe => "dynamic-re",
@@ -183,7 +214,6 @@ impl Pane {
             Pane::Extensions => "Extensions",
             Pane::Notes => "Notes & Files",
             Pane::Terminal => "Terminal",
-            Pane::Settings => "Settings",
             Pane::CodeReview => "Code Review",
             Pane::Bench => "Bench & Eval",
             Pane::DynamicRe => "Dynamic RE & Protocols",
@@ -222,7 +252,6 @@ impl Pane {
             Pane::Extensions => Builtin::Blocks.icon(),
             Pane::Notes => Builtin::BookOpen.icon(),
             Pane::Terminal => Builtin::SquareTerminal.icon(),
-            Pane::Settings => icons::settings(),
             Pane::CodeReview => Builtin::CodeXml.icon(),
             Pane::Bench => Builtin::ChartLine.icon(),
             Pane::DynamicRe => Builtin::Cube.icon(),
@@ -244,14 +273,142 @@ impl Pane {
             Pane::Tools => Some("⌘7"),
             Pane::Notes => Some("⌘8"),
             Pane::Terminal => Some("⌘T"),
-            Pane::Settings => Some("⌘,"),
             _ => None,
         }
     }
 
     /// The pane with this [`Pane::id`].
+    pub fn group(self) -> Option<Group> {
+        [Group::Proxy]
+            .into_iter()
+            .find(|g| g.members().contains(&self))
+    }
+
     pub fn from_id(id: &str) -> Option<Pane> {
         Pane::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
+/// One of a pane's top-level sections, drawn by the shell as a tab in the island's header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubTab {
+    /// Its element's key, which scripts press.
+    pub key: String,
+    pub label: String,
+    /// A figure shown after the label.
+    pub count: Option<usize>,
+    pub active: bool,
+}
+
+/// Sub-tabs keyed `<key>:<i>` from `labels`, the one at `active` open.
+fn sections<'a>(
+    key: &str,
+    labels: impl IntoIterator<Item = &'a str>,
+    active: usize,
+) -> Vec<SubTab> {
+    labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| SubTab {
+            key: format!("{key}:{i}"),
+            label: label.to_string(),
+            count: None,
+            active: i == active,
+        })
+        .collect()
+}
+
+/// A group island's sub-tabs are keyed by where the island stands among the active tab's
+/// islands of its group (`shell-island-proxy-tabs`, then `shell-island-proxy-2-tabs`, ...):
+/// they keep their keys while members swap in and out, and two islands never share one.
+fn group_tabs_key(app: &App, pane: Pane, group: Group) -> String {
+    let nth = app.shell.active_tab().map_or(0, |t| {
+        t.panes()
+            .into_iter()
+            .filter(|p| p.group() == Some(group))
+            .position(|p| p == pane)
+            .unwrap_or(0)
+    });
+    match nth {
+        0 => format!("shell-island-{}-tabs", group.id()),
+        n => format!("shell-island-{}-{}-tabs", group.id(), n + 1),
+    }
+}
+
+/// The sections `pane`'s header shows: a grouped pane's are the group's members (keyed by
+/// [`group_tabs_key`]), the others' their own; none for a pane of one view.
+pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
+    if let Some(group) = pane.group() {
+        let members = group.members();
+        let at = members.iter().position(|&m| m == pane).unwrap_or(0);
+        let mut tabs = sections(
+            &group_tabs_key(app, pane, group),
+            members.iter().map(|m| m.title()),
+            at,
+        );
+        // Intercept's tab counts the messages it holds.
+        for (tab, member) in tabs.iter_mut().zip(members) {
+            if *member == Pane::Intercept && app.intercept.held > 0 {
+                tab.count = Some(app.intercept.held);
+            }
+        }
+        return tabs;
+    }
+    match pane {
+        Pane::Agent => agent::subtabs(app),
+        Pane::Authz => authz::subtabs(app),
+        Pane::Bench => bench::subtabs(app),
+        Pane::BlueCrypto => blue_crypto::subtabs(app),
+        Pane::CodeReview => code_review::subtabs(app),
+        Pane::Dashboard => dashboard::subtabs(app),
+        Pane::Decoder => decoder::subtabs(app),
+        Pane::DynamicRe => dynamic_re::subtabs(app),
+        Pane::Extensions => extensions::subtabs(app),
+        Pane::Findings => findings::subtabs(app),
+        Pane::Graph => graph::subtabs(app),
+        Pane::Intruder => intruder::subtabs(app),
+        Pane::Notes => notes::subtabs(app),
+        Pane::Poc => poc::subtabs(app),
+        Pane::PolicyGrc => policy_grc::subtabs(app),
+        Pane::Privacy => privacy::subtabs(app),
+        Pane::Protect => protect::subtabs(app),
+        Pane::Sequencer => sequencer::subtabs(app),
+        Pane::Tools => tools::subtabs(app),
+        Pane::Workflows => workflows::subtabs(app),
+        _ => Vec::new(),
+    }
+}
+
+/// The sub-tab at `index` of `pane`'s header was chosen.
+pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
+    if let Some(group) = pane.group() {
+        if let Some(&member) = group.members().get(index) {
+            app.show_member(act, pane, member);
+        }
+        return;
+    }
+    match pane {
+        Pane::Agent => agent::select_section(app, index),
+        Pane::Authz => authz::select_section(app, index),
+        Pane::Bench => bench::select_section(app, index),
+        Pane::BlueCrypto => blue_crypto::select_section(app, index),
+        Pane::CodeReview => code_review::select_section(app, index),
+        Pane::Dashboard => dashboard::select_section(app, index),
+        Pane::Decoder => decoder::select_section(app, index),
+        Pane::DynamicRe => dynamic_re::select_section(app, index),
+        Pane::Extensions => extensions::select_section(app, index),
+        Pane::Findings => findings::select_section(app, index),
+        Pane::Graph => graph::select_section(app, index),
+        Pane::Intruder => intruder::select_section(app, index),
+        Pane::Notes => notes::select_section(app, index),
+        Pane::Poc => poc::select_section(app, index),
+        Pane::PolicyGrc => policy_grc::select_section(app, index),
+        Pane::Privacy => privacy::select_section(app, index),
+        Pane::Protect => protect::select_section(app, index),
+        Pane::Sequencer => sequencer::select_section(app, index),
+        Pane::Tools => tools::select_section(app, index),
+        Pane::Workflows => workflows::select_section(app, index),
+        _ => {}
     }
 }
 
@@ -284,7 +441,6 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Extensions => extensions::view(app, cx),
         Pane::Notes => notes::view(app, cx),
         Pane::Terminal => terminal::view(app, cx),
-        Pane::Settings => settings::view(app, cx),
         Pane::CodeReview => code_review::view(app, cx),
         Pane::Bench => bench::view(app, cx),
         Pane::DynamicRe => dynamic_re::view(app, cx),
@@ -323,7 +479,6 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Extensions => extensions::opened(app, act),
         Pane::Notes => notes::opened(app, act),
         Pane::Terminal => terminal::opened(app, act),
-        Pane::Settings => settings::opened(app, act),
         Pane::CodeReview => code_review::opened(app, act),
         Pane::Bench => bench::opened(app, act),
         Pane::DynamicRe => dynamic_re::opened(app, act),

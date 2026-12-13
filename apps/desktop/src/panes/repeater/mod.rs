@@ -9,7 +9,7 @@ mod curl;
 mod host;
 mod message;
 mod saved;
-mod view;
+pub(crate) mod view;
 mod wire;
 
 use std::sync::Arc;
@@ -722,7 +722,7 @@ fn commit_rename(app: &mut App) {
     changed(app);
 }
 
-fn set_text(app: &mut App, text: &str) {
+pub(crate) fn set_text(app: &mut App, text: &str) {
     let Some(tab) = app.repeater.tab_mut() else {
         return;
     };
@@ -1121,6 +1121,15 @@ fn with_header(raw: &str, target: &str, name: &str, value: &str) -> Result<Strin
         parsed.headers = headers;
     }
     Ok(request_text(&parsed))
+}
+
+/// The active tab's raw request while its editor is shown (not Session & Macros), for find
+/// and replace.
+pub(crate) fn find_request(app: &App) -> Option<&str> {
+    if app.repeater.session_view {
+        return None;
+    }
+    app.repeater.tab().map(|t| t.text.as_str())
 }
 
 #[cfg(test)]

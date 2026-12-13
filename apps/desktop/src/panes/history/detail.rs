@@ -712,7 +712,8 @@ fn header(app: &App, cx: &Cx, which: Which, size: Size) -> El<App> {
                 s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
                 s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
             };
-            if !r.http_version.is_empty() {
+            // A compact side has no room for the version; the message's first line shows it.
+            if !r.http_version.is_empty() && size != Size::Compact {
                 head = head.child(
                     ui::text::data_muted(t, r.http_version.clone())
                         .key("history-response-version")
@@ -802,4 +803,40 @@ pub fn show(app: &mut App, d: HistoryDetail) {
     let h = &mut app.history;
     h.detail_rev = h.detail_rev.wrapping_add(1);
     h.detail = Some(d);
+}
+
+impl SideView {
+    /// The side as find reads it in `mode`: one line per line of the list [`message`] shows,
+    /// so line `n` is the list's row `n` (the Headers table's head row is an empty line).
+    pub fn find_text(&self, mode: Mode) -> String {
+        match mode {
+            Mode::Pretty => self
+                .pretty
+                .iter()
+                .map(|runs| runs.iter().map(|(s, _)| s.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Mode::Raw => self.raw.join("\n"),
+            Mode::Hex => self.hex.join("\n"),
+            Mode::Headers => ["", self.start_line.as_str()]
+                .into_iter()
+                .map(str::to_string)
+                .chain(self.headers.iter().map(|(k, v)| format!("{k}: {v}")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+/// The shown request or response as find reads it, built when called; `None` while there is
+/// none.
+pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String + '_> {
+    let h = &app.history;
+    let d = h.detail.as_ref().filter(|_| h.selected().is_some())?;
+    let (side, mode) = if request {
+        (&d.view.request, h.request_mode)
+    } else {
+        (&d.view.response, h.response_mode)
+    };
+    (!side.empty).then_some(move || side.find_text(mode))
 }

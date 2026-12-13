@@ -123,7 +123,11 @@ pub fn labeled_field(cx: &Cx, label: &str, input: El<App>) -> El<App> {
 
 /// A state or a count beside other words, 20 px.
 pub fn tag(cx: &Cx, label: impl Into<String>, tone: Tone) -> El<App> {
-    Tag::new(label).tone(tone).size(TagSize::Small).build(cx)
+    Tag::new(label)
+        .tone(tone)
+        .size(TagSize::Small)
+        .radius(super::tokens::Tokens::of(cx.theme()).radius.tag)
+        .build(cx)
 }
 
 /// The keys of a shortcut, quiet.

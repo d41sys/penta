@@ -27,7 +27,6 @@ use crate::ui::{self, Item, Kind, Size, Tokens};
 const HTTPQL_EXAMPLE: &str =
     "method == \"POST\" and status >= 500 and resp.body matches /exception/i";
 const SEARCH_PLACEHOLDER: &str = "Search URL, headers and bodies";
-const SEARCH_HINT: &str = "⌘F / Ctrl+F focus · Esc clear";
 const PURGE_PLACEHOLDER: &str = "Host to purge (e.g. 127.0.0.1:3000)";
 const PURGE_SHORT: &str = "Host to purge";
 /// The least room the HTTPQL field keeps before its bar splits in two.
@@ -225,18 +224,13 @@ fn search_field(app: &App, cx: &Cx, w: f32) -> El<App> {
         )
 }
 
-/// Search field, the shortcut hint, and the chips.
+/// Search field and the chips.
 fn search_row(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let search_w = control_w(t, SEARCH_PLACEHOLDER, true) + tk.gap;
-    let hint = ui::text::caption(t, SEARCH_HINT).key("history-search-hint");
     let mut bar = ui::toolbar("history-search-row", width)
-        .start(Item::new(search_field(app, cx, search_w), search_w))
-        .start(
-            Item::new(hint, ui::text_w(tk.text.caption.size, SEARCH_HINT))
-                .fold(0, MenuOption::heading(SEARCH_HINT)),
-        );
+        .start(Item::new(search_field(app, cx, search_w), search_w));
     for q in quick_filters(&app.history) {
         let press = q.press;
         bar = bar.end(chip(
@@ -974,20 +968,31 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let h = &app.history;
     let width = app.pane_width(cx, Pane::History);
     let size = app.pane_size(cx, Pane::History);
-    let out = col().key("history-toolbar").w_full().shrink(0.0);
+    let out = col().key("history-toolbar").w_full();
     if size == Size::Compact {
-        return out.child(compact_row(app, cx, width));
+        return out.shrink(0.0).child(compact_row(app, cx, width));
     }
+    // Only an open Filter or Columns panel gives up height: it scrolls rather than squeeze
+    // the grid and the detail under their least.
     let mut out = out
-        .child(search_row(app, cx, width))
-        .children(httpql_rows(app, cx, width, size));
-    match h.panel {
-        Panel::Filter => out = out.child(filter_panel(app, cx)),
-        Panel::Columns => out = out.child(columns_panel(app, cx)),
-        Panel::None => {}
+        .shrink(1.0)
+        .min_h(0.0)
+        .child(search_row(app, cx, width).shrink(0.0))
+        .children(
+            httpql_rows(app, cx, width, size)
+                .into_iter()
+                .map(|r| r.shrink(0.0)),
+        );
+    let panel = match h.panel {
+        Panel::Filter => Some(filter_panel(app, cx)),
+        Panel::Columns => Some(columns_panel(app, cx)),
+        Panel::None => None,
+    };
+    if let Some(panel) = panel {
+        out = out.child(panel.shrink(1.0).min_h(0.0).scroll_y());
     }
-    out.children(summary_row(app, cx, width))
-        .child(action_row(app, cx, width, size))
+    out.children(summary_row(app, cx, width).map(|r| r.shrink(0.0)))
+        .child(action_row(app, cx, width, size).shrink(0.0))
 }
 
 /// The HTTPQL reference and the Purge All confirmation, when open.

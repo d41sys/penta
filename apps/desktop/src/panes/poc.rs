@@ -95,7 +95,6 @@ impl CsrfTechnique {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
-    Tab,
     InputMode,
     Technique,
     Method,
@@ -1334,10 +1333,6 @@ fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
     ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
 }
 
-fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
-    labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
-}
-
 fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.poc.open = open.then_some(which)
 }
@@ -1382,35 +1377,34 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("poc-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, width, size, cx))
+        .child(toolbar(app, width, cx))
         .child(ui::divider(t))
         .child(body)
 }
 
-fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "poc-tab",
+        ["CSRF PoC", "Clickjacking"],
+        usize::from(app.poc.tab == PocTab::Clickjack),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.poc.tab = if index == 1 {
+        PocTab::Clickjack
+    } else {
+        PocTab::Csrf
+    };
+    app.poc.open = None;
+}
+
+fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let p = &app.poc;
-
-    const TABS: [&str; 2] = ["CSRF PoC", "Clickjacking"];
-    let tab_idx = usize::from(p.tab == PocTab::Clickjack);
-    let tab_seg = ui::segmented("poc-tab", "PoC mode", TABS)
-        .selected(Some(tab_idx))
-        .on_select(|app: &mut App, _, idx| {
-            app.poc.tab = if idx == 1 {
-                PocTab::Clickjack
-            } else {
-                PocTab::Csrf
-            };
-            app.poc.open = None;
-        })
-        .fold(size, p.open == Some(Open::Tab), opener(Open::Tab))
-        .build(cx);
-    let tab_w = if size == Size::Compact {
-        button_w(&tk, TABS[tab_idx], true)
-    } else {
-        segments_w(&tk, &TABS)
-    };
 
     let recent_labels: Vec<String> = if p.recent.is_empty() {
         vec!["No recorded traffic".to_string()]
@@ -1475,7 +1469,6 @@ fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
 
     let copy_for_menu = html;
     ui::toolbar("poc-toolbar", width)
-        .start(Item::new(tab_seg, tab_w))
         .start(Item::new(traffic_select, 180.0).fold(
             3,
             MenuOption::new("Load recent traffic").submenu(traffic_menu),

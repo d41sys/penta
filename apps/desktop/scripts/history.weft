@@ -249,14 +249,15 @@ settle
 size 900 600
 settle
 # The compact pane has one row above the grid; the panel under it holds the rest, and the
-# one-press actions are in "More".
+# one-press actions are in "More". With the panel shut the grid and the detail share the
+# room, each well over its least (160 and 140).
 expect history-toolbar h = 48
-expect history-grid h > 200
-expect history-exchange h > 250
+expect history-grid h > 180
+expect history-exchange h > 220
 press history-tools
 tick 100
 settle
-expect history-tools-panel h > 150
+expect history-tools-panel h > 120
 expect history-grid h > 159.9
 expect history-exchange h > 139.9
 focus history-httpql:input

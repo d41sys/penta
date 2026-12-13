@@ -1,59 +1,85 @@
 generic #shell @0,0,1512,949
  generic #shell-topbar @0,0,1512,40
-  generic #shell-left @12,0,1003.8,40
-   generic @12,0,60,40
-   generic @80,6,104.05,28
-    button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @88,12,16,16 deco
-     text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,165.04,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,165.04,28 lb="Workspace tabs"
-     tab #shell-tab-1 @203.05,6,161.04,28 lb="HTTP History · Repeater" tab
-      text @215.05,12,137.04,16 t="HTTP History · Repeater" tip="HTTP History · Repeater"
-   generic @374.09,6,28,28
-    button #shell-add @374.09,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @380.09,12,16,16 deco
-   generic @410.09,0,605.71,40
-  toolbar #shell-tools @1023.8,0,476.2,40
-   generic @1023.8,6,28,28
-    button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
-     image @1029.8,12,16,16 deco
-   generic @1055.8,6,28,28
-    button #shell-split-down @1055.8,6,28,28 lb="Split down" tab tip="Split down"
-     image @1061.8,12,16,16 deco
-   button #shell-search @1087.8,6,28,28 lb="Open command palette" tab tip="Command palette (⌘K)"
-    image @1093.8,12,16,16 deco
-   generic @1119.8,12,1,16
-   button #shell-proxy @1124.8,6,82.77,28 lb="Proxy off. Start it" tab tip="Start the proxy"
-    image @1130.8,12,16,16 deco
-    text @1150.8,12,50.77,16 t="Proxy off"
-   button #shell-browser @1211.57,6,111.26,28 lb="Open browser" tab tip="Open a browser that goes through the proxy and trusts its certificate"
-    image @1217.57,12,16,16 deco
-    text @1237.57,12,79.26,16 t="Open browser"
-   generic @1326.83,6,109.17,28
-    button #shell-ca @1326.83,6,109.17,28 lb="CA certificate" tab tip="The proxy's CA certificate, for browsers Penta did not open"
-     image @1332.83,12,16,16 deco
-     text @1352.83,12,77.17,16 t="CA certificate"
-   generic @1440,6,28,28
-    button #shell-bell @1440,6,28,28 lb="Notifications" tab tip="Notifications"
-     image @1446,12,16,16 deco
-   button #shell-theme @1472,6,28,28 lb="Switch to dark theme" tab tip="Switch to dark theme"
+  generic #shell-left @12,0,1299,40
+   generic @12,0,66,40
+   generic @80,6,28,28
+    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @84,10,20,20 lb="Penta User"
+      generic @84,10,20,20
+       text @86.17,13.5,15.65,13 t="PU"
+   generic @110,6,104.05,28
+    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
+     image @118,12,16,16 deco
+     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @216.05,20,4,0
+   generic @222.05,12,1,16
+   generic @225.05,20,4,0
+   generic #shell-strip @231.05,0,171.71,40
+    generic #shell-tab-scroll @231.05,0,141.71,40 sc=0,0,0,0 end
+     tablist #shell-tabs @231.05,6,141.71,28 lb="Workspace tabs"
+      tab #shell-tab-1 @231.05,6,141.71,28 lb="HTTP History" tab
+       generic @243.05,12,34,16
+        image @243.05,12,16,16 deco
+        image @261.05,12,16,16 deco
+       text @285.05,12,75.71,16 t="HTTP History" tip="HTTP History"
+    generic @374.76,6,28,28
+     button #shell-add @374.76,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @380.76,12,16,16 deco
+   generic @404.76,0,906.24,40
+  generic #shell-tools @1319,6,181,28
+   generic @1319,6,28,28
+    button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
+     image @1325,12,16,16 deco
+   button #shell-browser @1349,6,28,28 lb="Open a browser through the proxy" tab tip="Open a browser through the proxy"
+    image @1355,12,16,16 deco
+   generic @1379,12,1,16
+   button #shell-find @1382,6,28,28 lb="Find and replace (⌘F)" tab tip="Find and replace (⌘F)"
+    image @1388,12,16,16 deco
+   button #shell-search @1412,6,28,28 lb="Command palette (/ or ⌘K)" tab tip="Command palette (/ or ⌘K)"
+    image @1418,12,16,16 deco
+   generic @1442,6,28,28
+    button #shell-bell @1442,6,28,28 lb="Notifications" tab tip="Notifications"
+     image @1448,12,16,16 deco
+   button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,909
-  generic @8,40,1496,901
-   tabpanel #shell-tab-panel @8,40,1496,901 lb="HTTP History · Repeater"
-    generic #shell-split-3 @8,40,1496,901
-     generic @8,40,744,901
-      group #shell-island-history @8,40,744,901 lb="HTTP History"
+ generic #shell-stage @0,40,1512,885
+  generic @8,40,1496,877
+   tabpanel #shell-tab-panel @8,40,1496,877 lb="HTTP History"
+    generic #shell-split-3 @8,40,1496,877
+     generic @8,40,744,877
+      group #shell-island-history @8,40,744,877 lb="Proxy"
        generic #shell-island-history-bar @9,41,742,40
         image @25,53,16,16 deco
-        text @49,52,656,18 t="HTTP History" tip="HTTP History"
-        button #shell-island-history-close @713,47,28,28 lb="Close HTTP History" tab
-         image @720,54,14,14 deco
+        text @49,52,35.76,18 t="Proxy" tip="Proxy"
+        generic @92.76,53,1,16
+        generic #shell-island-history-subtabs @101.76,41,245.01,40 sc=0,0,0,0 end
+         tablist @101.76,47,245.01,28 lb="HTTP History sections"
+          tab #shell-island-proxy-tabs:0 @101.76,47,66.99,28 lb="Intercept"
+           generic @109.76,53,50.99,16
+            text @109.76,53,50.99,16 t="Intercept"
+          tab #shell-island-proxy-tabs:1 @168.75,47,91.71,28 lb="HTTP History" tab
+           generic @176.75,53,75.71,16
+            text @176.75,53,75.71,16 t="HTTP History"
+           generic @168.75,79,91.71,2
+          tab #shell-island-proxy-tabs:2 @260.47,47,86.31,28 lb="WebSockets"
+           generic @268.47,53,70.31,16
+            text @268.47,53,70.31,16 t="WebSockets"
+        generic @354.77,61,310.23,0
+        button #shell-island-history-grip @673,47,34,28 lb="Move HTTP History" tip="Drag to move"
+         generic @683.75,57.25,12.5,7.5
+          generic @683.75,57.25,12.5,2.5
+           generic @683.75,57.25,2.5,2.5
+           generic @688.75,57.25,2.5,2.5
+           generic @693.75,57.25,2.5,2.5
+          generic @683.75,62.25,12.5,2.5
+           generic @683.75,62.25,2.5,2.5
+           generic @688.75,62.25,2.5,2.5
+           generic @693.75,62.25,2.5,2.5
+        button #shell-island-history-close @715,47,28,28 lb="Close Proxy" tab tip="Close Proxy"
+         image @723,55,12,12 deco
        generic @9,81,742,1
-       generic #shell-island-history-body @9,82,742,858
-        generic #history-pane @9,82,742,858
+       generic #shell-island-history-body @9,82,742,834
+        generic #history-pane @9,82,742,834
          generic #history-toolbar @9,82,742,144
           toolbar #history-search-row @9,82,742,48
            generic @25,90,254,32
@@ -128,8 +154,8 @@ generic #shell @0,0,1512,949
             button #history-action-row-more @703,186,32,32 lb="More" tab
              image @712,195,14,14 deco
          generic @9,226,742,1
-         generic @9,227,742,713
-          grid #history-grid @9,227,742,313.28 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
+         generic @9,227,742,689
+          grid #history-grid @9,227,742,302.72 lb="HTTP traffic exchanges" tab sc=0,0,0,0 end ls=7,0,6
            row #history-grid:head @9,227,742,32 i=0
             columnheader #history-grid:h:id @9,227,72,32 lb="#"
              text @25,235,32,16 t="#"
@@ -245,43 +271,54 @@ generic #shell @0,0,1512,949
             cell @671,419,80,32
              text #history-r1-length @679,427,64,16 t="32" tip="32"
             generic @9,450,742,1
-          generic @9,540.28,742,1
-          generic #history-exchange @9,541.28,742,398.72
-           generic #history-request @9,541.28,370.5,398.72
-            generic #history-request-head @9,541.28,370.5,40
-             text @25,552.28,51.85,18 t="Request"
-             generic @84.85,561.28,190.16,0
-             generic @283.01,545.28,80.49,32
-              button #history-request-mode @283.01,545.28,80.49,32 lb="Request view" tab
-               text @295.01,553.28,36.49,16 t="Pretty"
-               image @337.5,554.28,14,14 deco
-            generic @9,581.28,370.5,1
-            generic #history-request-view @9,582.28,370.5,357.72
-             text #history-request-view-empty @25,752.14,338.5,18 t="Select an exchange to inspect its request."
-           generic @379.5,541.28,1,398.72
-           generic #history-response @380.5,541.28,370.5,398.72
-            generic #history-response-head @380.5,541.28,370.5,40
-             text @396.5,552.28,61.77,18 t="Response"
-             generic @466.27,561.28,180.24,0
-             generic @654.51,545.28,80.49,32
-              button #history-response-mode @654.51,545.28,80.49,32 lb="Response view" tab
-               text @666.51,553.28,36.49,16 t="Pretty"
-               image @709,554.28,14,14 deco
-            generic @380.5,581.28,370.5,1
-            generic #history-response-view @380.5,582.28,370.5,357.72
-             text #history-response-view-empty @396.5,752.14,338.5,18 t="Select an exchange to inspect its response."
-     separator #shell-gutter-3 @752,40,8,901 lb="Resize split right"
-      generic @755,470.5,2,40
-     generic @760,40,744,901
-      group #shell-island-repeater @760,40,744,901 lb="Repeater"
+          generic @9,529.72,742,1
+          generic #history-exchange @9,530.72,742,385.28
+           generic #history-request @9,530.72,370.5,385.28
+            generic #history-request-head @9,530.72,370.5,40
+             text @25,541.72,51.85,18 t="Request"
+             generic @84.85,550.72,190.16,0
+             generic @283.01,534.72,80.49,32
+              button #history-request-mode @283.01,534.72,80.49,32 lb="Request view" tab
+               text @295.01,542.72,36.49,16 t="Pretty"
+               image @337.5,543.72,14,14 deco
+            generic @9,570.72,370.5,1
+            generic #history-request-view @9,571.72,370.5,344.28
+             text #history-request-view-empty @25,734.86,338.5,18 t="Select an exchange to inspect its request."
+           generic @379.5,530.72,1,385.28
+           generic #history-response @380.5,530.72,370.5,385.28
+            generic #history-response-head @380.5,530.72,370.5,40
+             text @396.5,541.72,61.77,18 t="Response"
+             generic @466.27,550.72,180.24,0
+             generic @654.51,534.72,80.49,32
+              button #history-response-mode @654.51,534.72,80.49,32 lb="Response view" tab
+               text @666.51,542.72,36.49,16 t="Pretty"
+               image @709,543.72,14,14 deco
+            generic @380.5,570.72,370.5,1
+            generic #history-response-view @380.5,571.72,370.5,344.28
+             text #history-response-view-empty @396.5,734.86,338.5,18 t="Select an exchange to inspect its response."
+     separator #shell-gutter-3 @752,40,8,877 lb="Resize split right"
+      generic @755,458.5,2,40
+     generic @760,40,744,877
+      group #shell-island-repeater @760,40,744,877 lb="Repeater"
        generic #shell-island-repeater-bar @761,41,742,40
         image @777,53,16,16 deco
-        text @801,52,656,18 t="Repeater" tip="Repeater"
-        button #shell-island-repeater-close @1465,47,28,28 lb="Close Repeater" tab
-         image @1472,54,14,14 deco
+        text @801,52,57.2,18 t="Repeater" tip="Repeater"
+        generic @866.2,61,550.8,0
+        button #shell-island-repeater-grip @1425,47,34,28 lb="Move Repeater" tip="Drag to move"
+         generic @1435.75,57.25,12.5,7.5
+          generic @1435.75,57.25,12.5,2.5
+           generic @1435.75,57.25,2.5,2.5
+           generic @1440.75,57.25,2.5,2.5
+           generic @1445.75,57.25,2.5,2.5
+          generic @1435.75,62.25,12.5,2.5
+           generic @1435.75,62.25,2.5,2.5
+           generic @1440.75,62.25,2.5,2.5
+           generic @1445.75,62.25,2.5,2.5
+        button #shell-island-repeater-close @1467,47,28,28 lb="Close Repeater" tab tip="Close Repeater"
+         image @1475,55,12,12 deco
        generic @761,81,742,1
-       generic #shell-island-repeater-body @761,82,742,858
-        generic #repeater-pane @761,82,742,858
+       generic #shell-island-repeater-body @761,82,742,834
+        generic #repeater-pane @761,82,742,834
          generic #repeater-tab-strip @761,82,742,48
           generic @777,82,521.8,48 sc=0,0,0,0 end
            tablist @777,90,109.47,32 lb="Repeater tabs"
@@ -334,8 +371,8 @@ generic #shell @0,0,1512,949
            button #repeater-toolbar-more @1455,186,32,32 lb="More" tab
             image @1464,195,14,14 deco
          generic @761,226,742,1
-         generic #repeater-split @761,227,742,713
-          generic #repeater-request-side @761,227,370.5,713
+         generic #repeater-split @761,227,742,689
+          generic #repeater-request-side @761,227,370.5,689
            generic #repeater-request-head @761,227,370.5,41
             generic @761,227,370.5,40
              heading @777,238,51.85,18 t="Request"
@@ -345,10 +382,10 @@ generic #shell @0,0,1512,949
                text @1020.65,239,62.85,16 t="Raw HTTP"
                image @1089.5,240,14,14 deco
             generic @761,267,370.5,1
-           generic @761,268,370.5,672
-            textbox #repeater-raw @761,268,370.5,672 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
-          generic @1131.5,227,1,713
-          generic #repeater-response-side @1132.5,227,370.5,713
+           generic @761,268,370.5,648
+            textbox #repeater-raw @761,268,370.5,648 lb="Raw HTTP request" v="GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n" sel=[37,37] caret=37 multi tab sc=0,0,0,0 end
+          generic @1131.5,227,1,689
+          generic #repeater-response-side @1132.5,227,370.5,689
            generic #repeater-response-head @1132.5,227,370.5,41
             generic @1132.5,227,370.5,40
              heading @1148.5,238,61.77,18 t="Response"
@@ -358,9 +395,14 @@ generic #shell @0,0,1512,949
                text @1418.51,239,36.49,16 t="Pretty"
                image @1461,240,14,14 deco
             generic @1132.5,267,370.5,1
-           generic #repeater-response @1132.5,268,370.5,672
+           generic #repeater-response @1132.5,268,370.5,648
             text #repeater-response-empty @1148.5,280,338.5,36 t="Send a scoped request (⌘↵) to inspect highlighted headers, latency, and JSON body."
- generic @0,40,1512,0
-  generic @16,56,1480,0
-   generic @1496,56,0,0
-    group #shell-toasts @1136,56,360,0 lb="Notifications"
+ status #shell-footer @0,925,1512,24 lb="Status bar"
+  generic @0,925,1512,1
+  generic #shell-footer-path @16,930,90.05,14
+   image @16,930,14,14 deco
+   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,937,1300.83,0
+  generic #shell-footer-proxy @1430.88,930,65.12,14
+   image @1430.88,930,14,14 deco
+   text @1448.88,930,47.12,14 t="Proxy off"

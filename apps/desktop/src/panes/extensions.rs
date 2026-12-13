@@ -493,7 +493,6 @@ impl ExtensionsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
-    SubTab,
     ScriptHistory,
     BenchTemplate,
     BenchHistory,
@@ -1199,32 +1198,27 @@ async fn run_active_bench_on_host(
 
 // ---- View --------------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "extensions-subtab",
+        ExtensionsTab::LABELS,
+        app.extensions.tab.index(),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.extensions.tab = ExtensionsTab::from_index(index);
+    app.extensions.open_menu = None;
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Extensions).max(320.0);
     let size = Size::of(width);
 
-    let subtab = ui::segmented(
-        "extensions-subtab",
-        "Extensions section",
-        ExtensionsTab::LABELS,
-    )
-    .selected(Some(app.extensions.tab.index()))
-    .on_select(|app, _, idx| {
-        app.extensions.tab = ExtensionsTab::from_index(idx);
-        app.extensions.open_menu = None;
-    })
-    .fold(
-        size,
-        app.extensions.open_menu == Some(OpenMenu::SubTab),
-        |app, open| {
-            app.extensions.open_menu = open.then_some(OpenMenu::SubTab);
-        },
-    )
-    .build(cx);
-
-    let subtab_w = if size == Size::Compact { 180.0 } else { 460.0 };
     let count_label = match app.extensions.tab {
         ExtensionsTab::LuauScripts => format!("{} scripts", app.extensions.scripts.len()),
         ExtensionsTab::YamlTemplates => format!("{} templates", app.extensions.templates.len()),
@@ -1241,7 +1235,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let tb = ui::toolbar("extensions-toolbar", width)
-        .start(Item::new(subtab, subtab_w))
         .end(Item::new(count_tag, count_w).fold(
             1,
             MenuOption::new(count_label).on_press(|app, _| refresh_workspace_data(app)),

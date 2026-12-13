@@ -1,56 +1,71 @@
 generic #shell @0,0,1512,949 hov
  generic #shell-topbar @0,0,1512,40
-  generic #shell-left @12,0,1003.8,40
-   generic @12,0,60,40
-   generic @80,6,104.05,28
-    button #shell-workspace @80,6,104.05,28 lb="Workspace: acme-shop" tab
-     image @88,12,16,16 deco
-     text @112,12,64.05,16 t="acme-shop" tip="acme-shop"
-   generic @192.05,12,1,16
-   generic #shell-tab-scroll @201.05,0,103.71,40 sc=0,0,0,0 end
-    tablist #shell-tabs @201.05,6,103.71,28 lb="Workspace tabs"
-     tab #shell-tab-1 @203.05,6,99.71,28 lb="HTTP History" tab
-      text @215.05,12,75.71,16 t="HTTP History" tip="HTTP History"
-   generic @312.76,6,28,28
-    button #shell-add @312.76,6,28,28 lb="Open tab or split block" tab tip="Open tab or split block"
-     image @318.76,12,16,16 deco
-   generic @348.76,0,667.04,40
-  toolbar #shell-tools @1023.8,0,476.2,40
-   generic @1023.8,6,28,28
-    button #shell-split-right @1023.8,6,28,28 lb="Split right" tab tip="Split right"
-     image @1029.8,12,16,16 deco
-   generic @1055.8,6,28,28
-    button #shell-split-down @1055.8,6,28,28 lb="Split down" tab tip="Split down"
-     image @1061.8,12,16,16 deco
-   button #shell-search @1087.8,6,28,28 lb="Open command palette" tab tip="Command palette (⌘K)"
-    image @1093.8,12,16,16 deco
-   generic @1119.8,12,1,16
-   button #shell-proxy @1124.8,6,82.77,28 lb="Proxy off. Start it" tab tip="Start the proxy"
-    image @1130.8,12,16,16 deco
-    text @1150.8,12,50.77,16 t="Proxy off"
-   button #shell-browser @1211.57,6,111.26,28 lb="Open browser" tab tip="Open a browser that goes through the proxy and trusts its certificate"
-    image @1217.57,12,16,16 deco
-    text @1237.57,12,79.26,16 t="Open browser"
-   generic @1326.83,6,109.17,28
-    button #shell-ca @1326.83,6,109.17,28 lb="CA certificate" tab tip="The proxy's CA certificate, for browsers Penta did not open"
-     image @1332.83,12,16,16 deco
-     text @1352.83,12,77.17,16 t="CA certificate"
-   generic @1440,6,28,28
-    button #shell-bell @1440,6,28,28 lb="Notifications" tab tip="Notifications"
-     image @1446,12,16,16 deco
-     generic #shell-bell-dot @1458,10,6,6
-   button #shell-theme @1472,6,28,28 lb="Switch to dark theme" tab tip="Switch to dark theme"
+  generic #shell-left @12,0,1299,40
+   generic @12,0,66,40
+   generic @80,6,28,28
+    button #shell-avatar @80,6,28,28 lb="Account: Penta User" tab tip="Penta User"
+     image @84,10,20,20 lb="Penta User"
+      generic @84,10,20,20
+       text @86.17,13.5,15.65,13 t="PU"
+   generic @110,6,104.05,28
+    button #shell-workspace @110,6,104.05,28 lb="Workspace: acme-shop" tab
+     image @118,12,16,16 deco
+     text @142,12,64.05,16 t="acme-shop" tip="acme-shop"
+   generic @216.05,20,4,0
+   generic @222.05,12,1,16
+   generic @225.05,20,4,0
+   generic #shell-strip @231.05,0,109.62,40
+    generic #shell-tab-scroll @231.05,0,79.62,40 sc=0,0,0,0 end
+     tablist #shell-tabs @231.05,6,79.62,28 lb="Workspace tabs"
+      tab #shell-tab-1 @231.05,6,79.62,28 lb="Proxy" tab
+       generic @243.05,12,16,16
+        image @243.05,12,16,16 deco
+       text @267.05,12,31.62,16 t="Proxy" tip="Proxy"
+    generic @312.67,6,28,28
+     button #shell-add @312.67,6,28,28 lb="Open tab or split" tab tip="Open tab or split"
+      image @318.67,12,16,16 deco
+   generic @342.67,0,968.33,40
+  generic #shell-tools @1319,6,181,28
+   generic @1319,6,28,28
+    button #shell-proxy @1319,6,28,28 lb="Proxy off" tab tip="Proxy off"
+     image @1325,12,16,16 deco
+   button #shell-browser @1349,6,28,28 lb="Open a browser through the proxy" tab tip="Open a browser through the proxy"
+    image @1355,12,16,16 deco
+   generic @1379,12,1,16
+   button #shell-find @1382,6,28,28 lb="Find and replace (⌘F)" tab tip="Find and replace (⌘F)"
+    image @1388,12,16,16 deco
+   button #shell-search @1412,6,28,28 lb="Command palette (/ or ⌘K)" tab tip="Command palette (/ or ⌘K)"
+    image @1418,12,16,16 deco
+   generic @1442,6,28,28
+    button #shell-bell @1442,6,28,28 lb="Notifications" tab tip="Notifications"
+     image @1448,12,16,16 deco
+     generic #shell-bell-dot @1460,10,6,6
+   button #shell-settings @1472,6,28,28 lb="Settings (⌘,)" tab tip="Settings (⌘,)"
     image @1478,12,16,16 deco
- generic #shell-stage @0,40,1512,909 hov
-  generic @8,40,1496,901 hov
-   tabpanel #shell-tab-panel @8,40,1496,901 lb="HTTP History" hov
-    group #shell-island-history @8,40,1496,901 lb="HTTP History" hov
+ generic #shell-stage @0,40,1512,885 hov
+  generic @8,40,1496,877 hov
+   tabpanel #shell-tab-panel @8,40,1496,877 lb="Proxy" hov
+    group #shell-island-history @8,40,1496,877 lb="Proxy" hov
      generic #shell-island-history-bar @9,41,1494,40
       image @25,53,16,16 deco
-      text @49,52,1444,18 t="HTTP History" tip="HTTP History"
+      text @49,52,35.76,18 t="Proxy" tip="Proxy"
+      generic @92.76,53,1,16
+      generic #shell-island-history-subtabs @101.76,41,245.01,40 sc=0,0,0,0 end
+       tablist @101.76,47,245.01,28 lb="HTTP History sections"
+        tab #shell-island-proxy-tabs:0 @101.76,47,66.99,28 lb="Intercept"
+         generic @109.76,53,50.99,16
+          text @109.76,53,50.99,16 t="Intercept"
+        tab #shell-island-proxy-tabs:1 @168.75,47,91.71,28 lb="HTTP History" tab
+         generic @176.75,53,75.71,16
+          text @176.75,53,75.71,16 t="HTTP History"
+         generic @168.75,79,91.71,2
+        tab #shell-island-proxy-tabs:2 @260.47,47,86.31,28 lb="WebSockets"
+         generic @268.47,53,70.31,16
+          text @268.47,53,70.31,16 t="WebSockets"
+      generic @354.77,61,1140.23,0
      generic @9,81,1494,1
-     generic #shell-island-history-body @9,82,1494,858 hov
-      generic #history-pane @9,82,1494,858 hov
+     generic #shell-island-history-body @9,82,1494,834 hov
+      generic #history-pane @9,82,1494,834 hov
        generic #history-toolbar @9,82,1494,144
         toolbar #history-search-row @9,82,1494,48
          generic @25,90,254,32
@@ -59,8 +74,7 @@ generic #shell @0,0,1512,949 hov
             image @34,99,14,14 deco
            generic #history-search:body @55,91,214,30
             textbox #history-search:input @55,91,214,30 lb="Search traffic text" v="" ph="Search URL, headers and bodies" tab sc=0,0,0,0 end
-         text #history-search-hint @287,99,148.03,14 t="⌘F / Ctrl+F focus · Esc clear"
-         generic @443.03,106,490.33,0
+         generic @287,106,646.36,0
          button #history-chip-2xx @941.36,90,45.25,32 lb="2xx" ck=false tab
           text @953.36,98,21.25,16 t="2xx"
          button #history-chip-3xx @994.61,90,45.56,32 lb="3xx" ck=false tab
@@ -132,8 +146,8 @@ generic #shell @0,0,1512,949 hov
          generic @914.64,202,512.43,0
          text #history-count @1435.07,194,51.93,16 t="48 / 48"
        generic @9,226,1494,1
-       generic @9,227,1494,713 hov
-        grid #history-grid @9,227,1494,313.28 lb="HTTP traffic exchanges" foc hov tab sc=0,0,0,1254.72 ls=49,0,16
+       generic @9,227,1494,689 hov
+        grid #history-grid @9,227,1494,302.72 lb="HTTP traffic exchanges" foc hov tab sc=0,0,0,1265.28 ls=49,0,15
          row #history-grid:head @9,227,1494,32 i=0
           columnheader #history-grid:h:id @9,227,72,32 lb="#"
            text @25,235,32,16 t="#"
@@ -554,120 +568,101 @@ generic #shell @0,0,1512,949 hov
           cell @1343,707,160,32
            text #history-r34-note @1351,715,144,16 t="" tip=""
           generic @9,738,1494,1
-         row #history-grid:r33 @9,739,1494,32 i=16
-          cell @9,739,72,32
-           text #history-r33-id @25,747,48,16 t="#33" tip="#33"
-          cell @81,739,90,32
-           text #history-r33-tool @89,747,74,16 t="Intruder" tip="Intruder"
-          cell @171,739,168,32
-           text #history-r33-host @179,747,152,16 t="cdn.example:443" tip="cdn.example:443"
-          cell @339,739,80,32
-           text #history-r33-method @347,747,64,16 t="GET" tip="GET"
-          cell @419,739,348,32
-           text #history-r33-url @427,747,332,16 t="https://cdn.example:443/rest/basket/26" tip="https://cdn.example:443/rest/basket/26"
-          cell @767,739,90,32
-           text #history-r33-status @775,747,74,16 t="204" tip="204"
-          cell @857,739,80,32
-           text #history-r33-length @865,747,64,16 t="88" tip="88"
-          cell @937,739,80,32
-           text #history-r33-mime @945,747,64,16 t="json" tip="json"
-          cell @1017,739,140,32
-           text #history-r33-title @1025,747,124,16 t="" tip=""
-          cell @1157,739,96,32
-           text #history-r33-version @1165,747,80,16 t="HTTP/1.1" tip="HTTP/1.1"
-          cell @1253,739,90,32
-           text #history-r33-duration @1261,747,74,16 t="340 ms" tip="340 ms"
-          cell @1343,739,160,32
-           text #history-r33-note @1351,747,144,16 t="" tip=""
-          generic @9,770,1494,1
-        generic @9,540.28,1494,1
-        generic #history-exchange @9,541.28,1494,398.72
-         generic #history-request @9,541.28,746.5,398.72
-          generic #history-request-head @9,541.28,746.5,40
-           text @25,552.28,51.85,18 t="Request"
-           text #history-request-id @84.85,553.28,22.25,16 t="#43"
-           button #history-request-menu @115.11,545.28,32,32 lb="HTTP request actions" tab
-            image @124.11,554.28,14,14 deco
-           generic @155.11,561.28,324.26,0
-           radiogroup #history-request-mode @487.37,545.28,252.13,32 lb="Request view"
-            radio #history-request-mode:0 @491.37,549.28,62.49,24 lb="Pretty" ck=false tab
-             text @504.37,553.28,36.49,16 t="Pretty"
-            radio #history-request-mode:1 @554.86,549.28,76.76,24 lb="Headers" ck=false tab
-             text @567.86,553.28,50.76,16 t="Headers"
-            radio #history-request-mode:2 @632.61,549.28,52.48,24 lb="Raw" ck tab
-             generic #history-request-mode:pill:2 @632.61,549.28,52.48,24
-             text @645.61,553.28,26.48,16 t="Raw"
-            radio #history-request-mode:3 @686.09,549.28,49.41,24 lb="Hex" ck=false tab
-             text @699.09,553.28,23.41,16 t="Hex"
-          generic @9,581.28,746.5,1
-          generic #history-request-view @9,582.28,746.5,357.72
-           generic #history-request-view-scroll @9,582.28,746.5,357.72 sc=0,0,0,0 end
-            list #history-request-view-lines @9,590.28,746.5,100 ls=5,0,4
-             generic #history-request-view-l0 @9,590.28,746.5,20 i=0
-              text #history-request-t0 @25,592.28,192.87,16 t="GET /rest/basket/36 HTTP/2"
-             generic #history-request-view-l1 @9,610.28,746.5,20 i=1
-              text #history-request-t1 @25,612.28,133.52,16 t="Host: shop.example"
-             generic #history-request-view-l2 @9,630.28,746.5,20 i=2
-              text #history-request-t2 @25,632.28,259.63,16 t="User-Agent: Mozilla/5.0 (Macintosh)"
-             generic #history-request-view-l3 @9,650.28,746.5,20 i=3
-              text #history-request-t3 @25,652.28,81.6,16 t="Accept: */*"
-             generic #history-request-view-l4 @9,670.28,746.5,20 i=4
-              text #history-request-t4 @25,672.28,0,16 t=""
-         generic @755.5,541.28,1,398.72
-         generic #history-response @756.5,541.28,746.5,398.72
-          generic #history-response-head @756.5,541.28,746.5,40
-           text @772.5,552.28,61.77,18 t="Response"
-           generic #history-response-status @842.27,551.28,71.2,20
-            text @851.27,554.78,53.2,13 t="HTTP 200"
-           text #history-response-version @921.47,553.28,44.51,16 t="HTTP/2"
-           button #history-response-menu @973.98,545.28,32,32 lb="HTTP response actions" tab
-            image @982.98,554.28,14,14 deco
-           generic @1013.98,561.28,213.16,0
-           radiogroup #history-response-mode @1235.13,545.28,251.87,32 lb="Response view"
-            radio #history-response-mode:0 @1239.13,549.28,62.49,24 lb="Pretty" ck=false tab
-             text @1252.13,553.28,36.49,16 t="Pretty"
-            radio #history-response-mode:1 @1302.62,549.28,76.76,24 lb="Headers" ck=false tab
-             text @1315.62,553.28,50.76,16 t="Headers"
-            radio #history-response-mode:2 @1380.38,549.28,51.19,24 lb="Raw" ck=false tab
-             text @1393.38,553.28,25.19,16 t="Raw"
-            radio #history-response-mode:3 @1432.57,549.28,50.43,24 lb="Hex" ck tab
-             generic #history-response-mode:pill:3 @1432.57,549.28,50.43,24
-             text @1445.57,553.28,24.43,16 t="Hex"
-          generic @756.5,581.28,746.5,1
-          generic #history-response-view @756.5,582.28,746.5,357.72
-           generic #history-response-view-scroll @756.5,582.28,746.5,357.72 sc=0,0,0,0 end
-            list #history-response-view-lines @756.5,590.28,746.5,220 ls=11,0,10
-             generic #history-response-view-l0 @756.5,590.28,746.5,20 i=0
-              text #history-response-t0 @772.5,592.28,578.6,16 t="00000000  48 54 54 50 2f 32 20 32  30 30 20 4f 4b 0a 43 6f  |HTTP/2 200 OK.Co|"
-             generic #history-response-view-l1 @756.5,610.28,746.5,20 i=1
-              text #history-response-t1 @772.5,612.28,578.6,16 t="00000010  6e 74 65 6e 74 2d 54 79  70 65 3a 20 61 70 70 6c  |ntent-Type: appl|"
-             generic #history-response-view-l2 @756.5,630.28,746.5,20 i=2
-              text #history-response-t2 @772.5,632.28,578.6,16 t="00000020  69 63 61 74 69 6f 6e 2f  6a 73 6f 6e 0a 43 6f 6e  |ication/json.Con|"
-             generic #history-response-view-l3 @756.5,650.28,746.5,20 i=3
-              text #history-response-t3 @772.5,652.28,578.6,16 t="00000030  74 65 6e 74 2d 4c 65 6e  67 74 68 3a 20 38 38 0a  |tent-Length: 88.|"
-             generic #history-response-view-l4 @756.5,670.28,746.5,20 i=4
-              text #history-response-t4 @772.5,672.28,578.6,16 t="00000040  53 65 72 76 65 72 3a 20  6e 67 69 6e 78 0a 0a 7b  |Server: nginx..{|"
-             generic #history-response-view-l5 @756.5,690.28,746.5,20 i=5
-              text #history-response-t5 @772.5,692.28,578.6,16 t="00000050  22 69 64 22 3a 33 36 2c  22 6e 61 6d 65 22 3a 22  |\"id\":36,\"name\":\"|"
-             generic #history-response-view-l6 @756.5,710.28,746.5,20 i=6
-              text #history-response-t6 @772.5,712.28,578.6,16 t="00000060  69 74 65 6d 20 33 36 22  2c 22 74 61 67 73 22 3a  |item 36\",\"tags\":|"
-             generic #history-response-view-l7 @756.5,730.28,746.5,20 i=7
-              text #history-response-t7 @772.5,732.28,578.6,16 t="00000070  5b 22 6e 65 77 22 2c 22  73 61 6c 65 22 5d 2c 22  |[\"new\",\"sale\"],\"|"
-             generic #history-response-view-l8 @756.5,750.28,746.5,20 i=8
-              text #history-response-t8 @772.5,752.28,578.6,16 t="00000080  70 72 69 63 65 22 3a 31  32 2e 35 2c 22 61 63 74  |price\":12.5,\"act|"
-             generic #history-response-view-l9 @756.5,770.28,746.5,20 i=9
-              text #history-response-t9 @772.5,772.28,578.6,16 t="00000090  69 76 65 22 3a 74 72 75  65 2c 22 6f 77 6e 65 72  |ive\":true,\"owner|"
-             generic #history-response-view-l10 @756.5,790.28,746.5,20 i=10
-              text #history-response-t10 @772.5,792.28,511.84,16 t="000000a0  22 3a 6e 75 6c 6c 7d                              |\":null}|"
- generic @0,40,1512,0
-  generic @16,56,1480,0
-   generic @1496,56,0,0
-    group #shell-toasts @1136,56,360,62 lb="Notifications"
-     status #shell-toasts:2 @1136,56,360,62 lb="Copied Python snippet (auth headers redacted)."
-      image @1153,79,16,16 deco
-      generic @1181,71,262,32
-       text @1181,71,262,32 t="Copied Python snippet (auth headers redacted)."
-      button #shell-toasts:2:close @1455,75,24,24 lb="Close" tab
-       image @1460,80,14,14 deco
+        generic @9,529.72,1494,1
+        generic #history-exchange @9,530.72,1494,385.28
+         generic #history-request @9,530.72,746.5,385.28
+          generic #history-request-head @9,530.72,746.5,40
+           text @25,541.72,51.85,18 t="Request"
+           text #history-request-id @84.85,542.72,22.25,16 t="#43"
+           button #history-request-menu @115.11,534.72,32,32 lb="HTTP request actions" tab
+            image @124.11,543.72,14,14 deco
+           generic @155.11,550.72,324.26,0
+           radiogroup #history-request-mode @487.37,534.72,252.13,32 lb="Request view"
+            radio #history-request-mode:0 @491.37,538.72,62.49,24 lb="Pretty" ck=false tab
+             text @504.37,542.72,36.49,16 t="Pretty"
+            radio #history-request-mode:1 @554.86,538.72,76.76,24 lb="Headers" ck=false tab
+             text @567.86,542.72,50.76,16 t="Headers"
+            radio #history-request-mode:2 @632.61,538.72,52.48,24 lb="Raw" ck tab
+             generic #history-request-mode:pill:2 @632.61,538.72,52.48,24
+             text @645.61,542.72,26.48,16 t="Raw"
+            radio #history-request-mode:3 @686.09,538.72,49.41,24 lb="Hex" ck=false tab
+             text @699.09,542.72,23.41,16 t="Hex"
+          generic @9,570.72,746.5,1
+          generic #history-request-view @9,571.72,746.5,344.28
+           generic #history-request-view-scroll @9,571.72,746.5,344.28 sc=0,0,0,0 end
+            list #history-request-view-lines @9,579.72,746.5,100 ls=5,0,4
+             generic #history-request-view-l0 @9,579.72,746.5,20 i=0
+              text #history-request-t0 @25,581.72,192.87,16 t="GET /rest/basket/36 HTTP/2"
+             generic #history-request-view-l1 @9,599.72,746.5,20 i=1
+              text #history-request-t1 @25,601.72,133.52,16 t="Host: shop.example"
+             generic #history-request-view-l2 @9,619.72,746.5,20 i=2
+              text #history-request-t2 @25,621.72,259.63,16 t="User-Agent: Mozilla/5.0 (Macintosh)"
+             generic #history-request-view-l3 @9,639.72,746.5,20 i=3
+              text #history-request-t3 @25,641.72,81.6,16 t="Accept: */*"
+             generic #history-request-view-l4 @9,659.72,746.5,20 i=4
+              text #history-request-t4 @25,661.72,0,16 t=""
+         generic @755.5,530.72,1,385.28
+         generic #history-response @756.5,530.72,746.5,385.28
+          generic #history-response-head @756.5,530.72,746.5,40
+           text @772.5,541.72,61.77,18 t="Response"
+           generic #history-response-status @842.27,540.72,71.2,20
+            text @851.27,544.22,53.2,13 t="HTTP 200"
+           text #history-response-version @921.47,542.72,44.51,16 t="HTTP/2"
+           button #history-response-menu @973.98,534.72,32,32 lb="HTTP response actions" tab
+            image @982.98,543.72,14,14 deco
+           generic @1013.98,550.72,213.16,0
+           radiogroup #history-response-mode @1235.13,534.72,251.87,32 lb="Response view"
+            radio #history-response-mode:0 @1239.13,538.72,62.49,24 lb="Pretty" ck=false tab
+             text @1252.13,542.72,36.49,16 t="Pretty"
+            radio #history-response-mode:1 @1302.62,538.72,76.76,24 lb="Headers" ck=false tab
+             text @1315.62,542.72,50.76,16 t="Headers"
+            radio #history-response-mode:2 @1380.38,538.72,51.19,24 lb="Raw" ck=false tab
+             text @1393.38,542.72,25.19,16 t="Raw"
+            radio #history-response-mode:3 @1432.57,538.72,50.43,24 lb="Hex" ck tab
+             generic #history-response-mode:pill:3 @1432.57,538.72,50.43,24
+             text @1445.57,542.72,24.43,16 t="Hex"
+          generic @756.5,570.72,746.5,1
+          generic #history-response-view @756.5,571.72,746.5,344.28
+           generic #history-response-view-scroll @756.5,571.72,746.5,344.28 sc=0,0,0,0 end
+            list #history-response-view-lines @756.5,579.72,746.5,220 ls=11,0,10
+             generic #history-response-view-l0 @756.5,579.72,746.5,20 i=0
+              text #history-response-t0 @772.5,581.72,578.6,16 t="00000000  48 54 54 50 2f 32 20 32  30 30 20 4f 4b 0a 43 6f  |HTTP/2 200 OK.Co|"
+             generic #history-response-view-l1 @756.5,599.72,746.5,20 i=1
+              text #history-response-t1 @772.5,601.72,578.6,16 t="00000010  6e 74 65 6e 74 2d 54 79  70 65 3a 20 61 70 70 6c  |ntent-Type: appl|"
+             generic #history-response-view-l2 @756.5,619.72,746.5,20 i=2
+              text #history-response-t2 @772.5,621.72,578.6,16 t="00000020  69 63 61 74 69 6f 6e 2f  6a 73 6f 6e 0a 43 6f 6e  |ication/json.Con|"
+             generic #history-response-view-l3 @756.5,639.72,746.5,20 i=3
+              text #history-response-t3 @772.5,641.72,578.6,16 t="00000030  74 65 6e 74 2d 4c 65 6e  67 74 68 3a 20 38 38 0a  |tent-Length: 88.|"
+             generic #history-response-view-l4 @756.5,659.72,746.5,20 i=4
+              text #history-response-t4 @772.5,661.72,578.6,16 t="00000040  53 65 72 76 65 72 3a 20  6e 67 69 6e 78 0a 0a 7b  |Server: nginx..{|"
+             generic #history-response-view-l5 @756.5,679.72,746.5,20 i=5
+              text #history-response-t5 @772.5,681.72,578.6,16 t="00000050  22 69 64 22 3a 33 36 2c  22 6e 61 6d 65 22 3a 22  |\"id\":36,\"name\":\"|"
+             generic #history-response-view-l6 @756.5,699.72,746.5,20 i=6
+              text #history-response-t6 @772.5,701.72,578.6,16 t="00000060  69 74 65 6d 20 33 36 22  2c 22 74 61 67 73 22 3a  |item 36\",\"tags\":|"
+             generic #history-response-view-l7 @756.5,719.72,746.5,20 i=7
+              text #history-response-t7 @772.5,721.72,578.6,16 t="00000070  5b 22 6e 65 77 22 2c 22  73 61 6c 65 22 5d 2c 22  |[\"new\",\"sale\"],\"|"
+             generic #history-response-view-l8 @756.5,739.72,746.5,20 i=8
+              text #history-response-t8 @772.5,741.72,578.6,16 t="00000080  70 72 69 63 65 22 3a 31  32 2e 35 2c 22 61 63 74  |price\":12.5,\"act|"
+             generic #history-response-view-l9 @756.5,759.72,746.5,20 i=9
+              text #history-response-t9 @772.5,761.72,578.6,16 t="00000090  69 76 65 22 3a 74 72 75  65 2c 22 6f 77 6e 65 72  |ive\":true,\"owner|"
+             generic #history-response-view-l10 @756.5,779.72,746.5,20 i=10
+              text #history-response-t10 @772.5,781.72,511.84,16 t="000000a0  22 3a 6e 75 6c 6c 7d                              |\":null}|"
+ status #shell-footer @0,925,1512,24 lb="Status bar"
+  generic @0,925,1512,1
+  generic #shell-footer-path @16,930,90.05,14
+   image @16,930,14,14 deco
+   text @34,930,72.05,14 t="…/acme-shop" tip="…/acme-shop"
+  generic @118.05,937,1300.83,0
+  generic #shell-footer-proxy @1430.88,930,65.12,14
+   image @1430.88,930,14,14 deco
+   text @1448.88,930,47.12,14 t="Proxy off"
+ group #shell-toasts @1136,847,360,62 lb="Notifications" ovl side="top"
+  generic @1136,847,360,62
+   status #shell-toasts:2 @1136,847,360,62 lb="Copied Python snippet (auth headers redacted)."
+    generic @1149,860,16,18
+     image @1149,861,16,16 deco
+    text @1173,860,286,36 t="Copied Python snippet (auth headers redacted)."
+    button #shell-toasts:2:close @1467,860,20,20 lb="Close notification" tab
+     image @1471,864,12,12 deco
  tooltip #weft-tooltip @465.78,449,254.45,31 lb="https://shop.example:443/rest/basket/36" ovl side="bottom"
   text @477.78,457,230.45,15 t="https://shop.example:443/rest/basket/36"

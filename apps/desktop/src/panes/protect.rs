@@ -108,7 +108,6 @@ impl ProtectTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
-    Tabs,
     HoneytokenKind,
     NewIncidentSeverity,
     NewIncidentStatus,
@@ -1224,38 +1223,22 @@ fn status_tone(status: &str) -> Tone {
 
 // ---- View ---------------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("protect-tabs", TAB_LABELS, app.protect.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.protect.tab = ProtectTab::from_index(index);
+    app.protect.open = None;
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let pane_w = app.pane_width(cx, Pane::Protect);
     let size = app.pane_size(cx, Pane::Protect);
-    let tab_fold_size = if pane_w > 0.0 && pane_w < 780.0 {
-        Size::Compact
-    } else {
-        size
-    };
-
-    let tabs = ui::segmented("protect-tabs", "Protect sections", TAB_LABELS)
-        .selected(Some(app.protect.tab.index()))
-        .on_select(|s, _, idx| {
-            s.protect.tab = ProtectTab::from_index(idx);
-            s.protect.open = None;
-        })
-        .fold(
-            tab_fold_size,
-            app.protect.open == Some(OpenMenu::Tabs),
-            |s, open| {
-                s.protect.open = open.then_some(OpenMenu::Tabs);
-            },
-        )
-        .build(cx);
-
-    let tabs_w = if tab_fold_size == Size::Compact {
-        180.0
-    } else {
-        610.0
-    };
-
-    let mut tb = ui::toolbar("protect-toolbar", pane_w).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("protect-toolbar", pane_w);
 
     match app.protect.tab {
         ProtectTab::Secrets => {

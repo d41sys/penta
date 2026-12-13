@@ -14,7 +14,7 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Size, Tokens, space, text, text_w};
+use crate::ui::{self, Item, Size, Tokens, space, text};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -46,7 +46,6 @@ impl Mode {
 #[derive(Default)]
 pub struct State {
     pub mode: Mode,
-    pub mode_menu_open: bool,
     pub settings_loaded: bool,
     pub llm_label: Option<String>,
     pub autonomous: autonomous::AutonomousState,
@@ -121,48 +120,36 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     mentor::on_event(app, ev);
 }
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "agent-mode",
+        Mode::ALL.map(Mode::label),
+        Mode::ALL
+            .iter()
+            .position(|&m| m == app.agent.mode)
+            .unwrap_or(0),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    if let Some(&mode) = Mode::ALL.get(index) {
+        app.agent.mode = mode;
+        if mode == Mode::AcpBridge {
+            load_agent_settings(app);
+        } else if mode == Mode::MentorLens && !app.agent.mentor.loaded {
+            mentor::refresh(app);
+        }
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Agent);
     let size = Size::of(width);
     let s = &app.agent;
-
-    let mode_idx = Mode::ALL.iter().position(|&m| m == s.mode).unwrap_or(0);
-    let mode_labels = Mode::ALL.map(Mode::label);
-    let full_seg_w: f32 = mode_labels
-        .iter()
-        .map(|l| text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + space::SM;
-    let mode_size = if width > 0.0 && width < full_seg_w + 180.0 {
-        Size::Compact
-    } else {
-        size
-    };
-    let mode_w = if mode_size == Size::Compact {
-        text_w(tk.text.label.size, s.mode.label()) + space::XXL + space::MD
-    } else {
-        full_seg_w
-    };
-
-    let mode_seg = ui::segmented("agent-mode", "Agent mode", mode_labels)
-        .selected(Some(mode_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.agent.mode_menu_open = false;
-            if let Some(&mode) = Mode::ALL.get(i) {
-                app.agent.mode = mode;
-                if mode == Mode::AcpBridge {
-                    load_agent_settings(app);
-                } else if mode == Mode::MentorLens && !app.agent.mentor.loaded {
-                    mentor::refresh(app);
-                }
-            }
-        })
-        .fold(mode_size, s.mode_menu_open, |app: &mut App, open| {
-            app.agent.mode_menu_open = open;
-        })
-        .build(cx);
 
     let llm_badge_text = s
         .llm_label
@@ -188,7 +175,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     .build(cx);
 
     let tb = ui::toolbar("agent-toolbar", width)
-        .start(Item::new(mode_seg, mode_w))
         .end(
             Item::new(llm_badge, badge_w).fold(
                 1,

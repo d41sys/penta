@@ -574,6 +574,8 @@ async fn spawn_pty_session_on_host(
     let mut cfg = PtyConfig::for_workspace(host.folder.clone(), proxy_url.clone());
     cfg.cols = cols.max(MIN_PTY_GRID.0);
     cfg.rows = rows.max(MIN_PTY_GRID.1);
+    // Settings › Terminal › Shell.
+    crate::panes::settings::terminal_launch(&host.store, &mut cfg)?;
 
     let (session, mut rx) = PtySession::spawn(&cfg, host.bus.clone()).map_err(|e| e.to_string())?;
     let scrollback = Arc::new(StdMutex::new(Vec::<u8>::new()));
@@ -929,7 +931,7 @@ fn send_raw_stdin(app: &mut App) {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let body_w = crate::shell::pane_body_size(app, cx, Pane::Terminal).map_or(900.0, |(w, _)| w);
+    let body_w = crate::shell::pane_body_width(app, cx, Pane::Terminal).unwrap_or(900.0);
     let size = Size::of(body_w);
 
     // Top session toolbar
@@ -1371,6 +1373,12 @@ fn copy_active_output(app: &mut App, act: &mut Act) {
         act.copy(text);
         app.toast(Tone::Neutral, "Copied terminal output.");
     }
+}
+
+/// The active session's transcript, built when called, for find.
+pub(crate) fn find_output(app: &App) -> Option<impl Fn() -> String + '_> {
+    let tab = app.terminal.active_tab()?;
+    Some(move || tab.transcript_text())
 }
 
 // ---- Unit tests --------------------------------------------------------------------------

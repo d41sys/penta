@@ -1311,6 +1311,27 @@ fn hex_dump_panel(
     out
 }
 
+/// The left and right inputs, for find and replace.
+pub(crate) fn find_side(app: &App, left: bool) -> &str {
+    if left {
+        &app.comparer.left
+    } else {
+        &app.comparer.right
+    }
+}
+
+/// Find and replace's change of the left input: what typing in it does.
+pub(crate) fn find_set_left(app: &mut App, text: &str) {
+    app.comparer.left = text.to_string();
+    app.comparer.recompute();
+}
+
+/// Find and replace's change of the right input: what typing in it does.
+pub(crate) fn find_set_right(app: &mut App, text: &str) {
+    app.comparer.right = text.to_string();
+    app.comparer.recompute();
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

@@ -7,7 +7,7 @@ use weft::kit::{CodeEditor, Dropdown, MenuOption};
 use weft::{Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
-use super::controls::{chrome_button, icon_button};
+use super::controls::icon_button;
 use super::text;
 use super::tokens::{Tokens, color, space};
 use crate::App;
@@ -108,7 +108,6 @@ pub struct Toolbar {
     width: f32,
     start: Vec<Item>,
     end: Vec<Item>,
-    chrome: bool,
 }
 
 /// A toolbar keyed `key`, laid out for `width` px (the region it spans, inset included).
@@ -119,7 +118,6 @@ pub fn toolbar(key: &str, width: f32) -> Toolbar {
         width,
         start: Vec::new(),
         end: Vec::new(),
-        chrome: false,
     }
 }
 
@@ -134,13 +132,6 @@ impl Toolbar {
         self
     }
 
-    /// A cluster of the top bar or an island's header: chrome controls a small gap apart, no
-    /// inset of its own, as high as the bar it is in.
-    pub fn chrome(mut self) -> Self {
-        self.chrome = true;
-        self
-    }
-
     pub fn build(self, app: &App, cx: &Cx) -> El<App> {
         let t = cx.theme();
         let tk = Tokens::of(t);
@@ -149,13 +140,8 @@ impl Toolbar {
             width,
             start,
             end,
-            chrome,
         } = self;
-        let (inset, gap, more_w) = if chrome {
-            (0.0, space::XS, tk.chrome_h)
-        } else {
-            (tk.inset, tk.gap, tk.control_h)
-        };
+        let (inset, gap, more_w) = (tk.inset, tk.gap, tk.control_h);
         let mut items: Vec<(bool, Item)> = start
             .into_iter()
             .map(|i| (true, i))
@@ -192,12 +178,8 @@ impl Toolbar {
             .shrink(0.0)
             .pad_xy(inset, 0.0)
             .gap(gap)
-            .align(Align::Center);
-        bar = if chrome {
-            bar.h_full()
-        } else {
-            bar.h(tk.control_h + 2.0 * space::SM)
-        };
+            .align(Align::Center)
+            .h(tk.control_h + 2.0 * space::SM);
         let mut ends = Vec::new();
         for (first, item) in items {
             let el = item.el.shrink(0.0);
@@ -207,20 +189,14 @@ impl Toolbar {
                 ends.push(el);
             }
         }
-        if !chrome {
-            bar = bar.child(el().grow(1.0));
-        }
+        bar = bar.child(el().grow(1.0));
         bar = bar.children(ends);
         if !folded.is_empty() {
             let more_key = format!("{key}-more");
             let open = app.shell.overflow.as_deref() == Some(more_key.as_str());
-            let trigger = if chrome {
-                chrome_button(&more_key, "More", Builtin::Dots)
-            } else {
-                icon_button(cx, &more_key, "More", Builtin::Dots)
-            }
-            .build(cx)
-            .shrink(0.0);
+            let trigger = icon_button(cx, &more_key, "More", Builtin::Dots)
+                .build(cx)
+                .shrink(0.0);
             let shut = more_key.clone();
             bar = bar.child(
                 Dropdown::custom(more_key.as_str(), "More", trigger)

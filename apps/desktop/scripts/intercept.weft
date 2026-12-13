@@ -32,6 +32,9 @@ expect intercept-enabled checked = false
 press shell-proxy
 tick 100
 settle
+press shell-proxy:menu:0
+tick 100
+settle
 expect intercept-empty label = Intercept is off
 expect intercept-requests checked = true
 expect intercept-responses checked = false
@@ -119,6 +122,9 @@ expect intercept-requests checked = false
 
 # Stopping the proxy turns the pane back to its start.
 press shell-proxy
+tick 100
+settle
+press shell-proxy:menu:0
 tick 100
 settle
 expect intercept-empty label = Proxy is off

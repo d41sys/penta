@@ -131,7 +131,6 @@ enum PluginFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
-    SubTab,
     Suite,
     CustomKind,
     HttpMethod,
@@ -1768,28 +1767,23 @@ fn stop_lab_action(app: &mut App) {
 
 // ---- View --------------------------------------------------------------------------------
 
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections("tools-subtab", ToolsTab::LABELS, app.tools.tab.index())
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.tools.tab = ToolsTab::from_index(index);
+    app.tools.open_menu = None;
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let width = app.pane_width(cx, Pane::Tools).max(320.0);
     let size = Size::of(width);
 
-    let subtab = ui::segmented("tools-subtab", "Tools section", ToolsTab::LABELS)
-        .selected(Some(app.tools.tab.index()))
-        .on_select(|app, _, idx| {
-            app.tools.tab = ToolsTab::from_index(idx);
-            app.tools.open_menu = None;
-        })
-        .fold(
-            size,
-            app.tools.open_menu == Some(OpenMenu::SubTab),
-            |app, open| {
-                app.tools.open_menu = open.then_some(OpenMenu::SubTab);
-            },
-        )
-        .build(cx);
-
-    let subtab_w = if size == Size::Compact { 180.0 } else { 440.0 };
     let badge_text = match app.tools.tab {
         ToolsTab::Plugins => {
             let on_path = app
@@ -1824,7 +1818,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(cx);
 
     let top_tb = ui::toolbar("tools-toolbar", width)
-        .start(Item::new(subtab, subtab_w))
         .end(Item::new(badge, badge_w).fold(
             1,
             MenuOption::new(badge_text).on_press(|app, _| refresh_all(app)),

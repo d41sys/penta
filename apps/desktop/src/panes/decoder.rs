@@ -42,7 +42,6 @@ pub enum ByteView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
-    Tab,
     StepOp,
     InputView,
     OutputView,
@@ -484,7 +483,7 @@ fn build_audit_request(origin: &str, raw: &str) -> Result<AuditRequest, String> 
 
 // ---- Actions ------------------------------------------------------------------------------
 
-fn set_input(app: &mut App, value: &str) {
+pub(crate) fn set_input(app: &mut App, value: &str) {
     app.decoder.input = value.to_string();
     app.decoder.recompute_pipeline();
 }
@@ -588,7 +587,7 @@ fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
     d.recompute_pipeline();
 }
 
-fn set_jwt_input(app: &mut App, value: &str) {
+pub(crate) fn set_jwt_input(app: &mut App, value: &str) {
     let d = &mut app.decoder;
     d.jwt_input = value.to_string();
     d.recompute_jwt();
@@ -745,10 +744,6 @@ fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>) -> f32 
     (longest + space::LG + space::XXL).min(240.0)
 }
 
-fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
-    labels.iter().map(|l| button_w(tk, l, false)).sum::<f32>()
-}
-
 fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.decoder.open = open.then_some(which)
 }
@@ -767,39 +762,35 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("decoder-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, width, size, cx))
+        .child(toolbar(app, width, cx))
         .child(ui::divider(t))
         .child(body)
 }
 
-fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
+/// The header's sub-tabs (`panes::subtabs`).
+pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+    super::sections(
+        "decoder-tab",
+        ["Pipeline", "JWT Workbench"],
+        usize::from(app.decoder.tab == DecoderTab::Jwt),
+    )
+}
+
+/// The header's sub-tab at `index` was chosen.
+pub fn select_section(app: &mut App, index: usize) {
+    app.decoder.tab = if index == 1 {
+        DecoderTab::Jwt
+    } else {
+        DecoderTab::Pipeline
+    };
+    app.decoder.open = None;
+}
+
+fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let d = &app.decoder;
-    const TABS: [&str; 2] = ["Pipeline", "JWT Workbench"];
-    let active_tab = match d.tab {
-        DecoderTab::Pipeline => 0,
-        DecoderTab::Jwt => 1,
-    };
-    let tabs = ui::segmented("decoder-tab", "Decoder mode", TABS)
-        .selected(Some(active_tab))
-        .on_select(|s: &mut App, _, i| {
-            s.decoder.tab = if i == 1 {
-                DecoderTab::Jwt
-            } else {
-                DecoderTab::Pipeline
-            };
-            s.decoder.open = None;
-        })
-        .fold(size, d.open == Some(Open::Tab), opener(Open::Tab))
-        .build(cx);
-    let tabs_w = if size == Size::Compact {
-        button_w(&tk, TABS[active_tab], true)
-    } else {
-        segments_w(&tk, &TABS)
-    };
-
-    let mut tb = ui::toolbar("decoder-toolbar", width).start(Item::new(tabs, tabs_w));
+    let mut tb = ui::toolbar("decoder-toolbar", width);
 
     match d.tab {
         DecoderTab::Pipeline => {
@@ -2026,6 +2017,16 @@ fn jwt_attack_section(app: &App, cx: &Cx) -> El<App> {
             [],
         ))
         .child(body)
+}
+
+/// The text the shown section edits, for find and replace: the Pipeline's input, or the JWT
+/// Workbench's token (`jwt` true).
+pub(crate) fn find_input(app: &App) -> (&str, bool) {
+    let d = &app.decoder;
+    match d.tab {
+        DecoderTab::Pipeline => (&d.input, false),
+        DecoderTab::Jwt => (&d.jwt_input, true),
+    }
 }
 
 #[cfg(test)]
