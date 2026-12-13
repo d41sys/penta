@@ -72,6 +72,10 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     repeater::refresh_frames(app);
 }
 
+pub fn refresh_proxy(app: &mut App) {
+    intercept::refresh(app);
+}
+
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     match ev.kind {
         EventKind::WebSocketFrameCaptured => {

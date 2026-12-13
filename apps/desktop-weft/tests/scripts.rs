@@ -43,7 +43,7 @@ macro_rules! scripts {
     };
 }
 
-scripts!(shell);
+scripts!(shell, wave1);
 
 #[test]
 fn every_script_in_the_folder_is_run_by_a_test() {

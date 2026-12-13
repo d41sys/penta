@@ -51,7 +51,7 @@ pub struct Host {
     pub(crate) session_jar: SessionJarStore,
     pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
-    pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, AttackControl>>>,
+    pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,

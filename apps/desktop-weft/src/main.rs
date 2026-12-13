@@ -152,6 +152,7 @@ impl App {
                 app.proxy_addr = None;
                 app.toast(Tone::Neutral, "Proxy stopped.");
                 intercept::refresh(app);
+                websockets::refresh_proxy(app);
             });
         } else {
             self.spawn(host.start_proxy(), |app, _, result| {
@@ -161,6 +162,7 @@ impl App {
                         app.toast(Tone::Success, format!("Proxy listening on {addr}."));
                         app.proxy_addr = Some(addr);
                         intercept::refresh(app);
+                        websockets::refresh_proxy(app);
                     }
                     Err(e) => app.toast(Tone::Danger, format!("Proxy did not start: {e}")),
                 }

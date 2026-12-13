@@ -254,11 +254,12 @@ impl Host {
                 .collect::<Result<Vec<_>, _>>()?;
             let saved = {
                 let mut guard = scope.lock().await;
-                *guard = guard.clone().with_rules(compiled);
+                let candidate = guard.clone().with_rules(compiled);
+                save_desktop_scope(&store, &candidate)?;
+                *guard = candidate;
                 if let Some(running) = proxy.lock().await.as_ref() {
                     running.update_scope(proxy_scope(&store, &guard));
                 }
-                save_desktop_scope(&store, &guard)?;
                 guard
                     .rules()
                     .iter()

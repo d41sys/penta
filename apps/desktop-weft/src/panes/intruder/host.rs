@@ -32,7 +32,7 @@ impl Host {
             let mut guard = controls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(attack_id, AttackControl::default());
+            guard.insert(attack_id, Arc::clone(&control));
         }
         async move {
             let policy = scope.lock().await.for_operator();

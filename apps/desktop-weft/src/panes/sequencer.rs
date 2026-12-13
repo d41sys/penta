@@ -271,10 +271,17 @@ pub fn fips_table_rows(tests: &[FipsTestResult]) -> Vec<FipsRowData> {
 }
 
 fn pace_host(url: &str) -> Option<String> {
-    url.split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .map(|hp| hp.split(':').next().unwrap_or(hp).to_string())
-        .filter(|h| !h.is_empty())
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))?;
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(ipv6, _)| format!("[{ipv6}]"))
+            .unwrap_or_else(|| authority.to_string())
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 // ---- Actions ------------------------------------------------------------------------------
