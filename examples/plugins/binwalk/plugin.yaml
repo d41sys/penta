@@ -1,0 +1,71 @@
+apiVersion: penta/v1
+id: binwalk
+name: binwalk
+version: 3.1.0
+summary: Binwalk offline firmware image integrity scanner and SquashFS/CramFS filesystem extraction auditor.
+suite: client-binary
+license: MIT
+
+capabilities:
+  - firmware-integrity
+  - filesystem-extract
+  - embedded-audit
+
+suggest_when:
+  tech:
+    - squashfs
+    - cramfs
+    - uboot
+    - iot-image
+  asset_types:
+    - binary_artifact
+    - embedded_image
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/binwalk@sha256:d493554dac818ab5b9ca319d779890b40f844ca2aad0bb937c63a98c86d2c002
+    entrypoint: ["binwalk"]
+
+actions:
+  - name: scan_signatures
+    description: Inspect embedded partitions, SquashFS/CramFS headers, and entropy without extracting files.
+    risk: passive
+    args_template:
+      - "--log"
+      - "/tmp/binwalk-signatures.json"
+      - "{{image_path}}"
+    params:
+      image_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: firmware_signatures
+
+  - name: extract_confined
+    description: Extract embedded filesystems into an isolated ephemeral /tmp directory for hardening checklist review.
+    risk: passive
+    args_template:
+      - "--extract"
+      - "--directory"
+      - "/tmp/binwalk-extracted"
+      - "--log"
+      - "/tmp/binwalk-extract.json"
+      - "{{image_path}}"
+    params:
+      image_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: firmware_extraction
+
+guide: GUIDE.md

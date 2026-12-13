@@ -22,13 +22,17 @@ use penta_agent::{
     ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
     run_two_phase_assessment,
 };
+use penta_core::crash_triage::{
+    MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_crash_to_finding,
+};
+use penta_core::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use penta_core::{
     AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
     FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
     enrich_findings_with_retests, export_executive_report_html, export_finding_markdown_redacted,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
     export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
-    init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive,
+    init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
 use penta_plugins::{JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request};
@@ -231,6 +235,24 @@ enum Commands {
         format: IngestFormat,
         #[arg(long)]
         input: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Dissect a protocol capture (`pcap`, `ble`, `can`, `modbus`) or triage a crash trace (`crash`), optionally promoting findings to the workspace ledger.
+    IngestCapture {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, value_enum)]
+        format: IngestCaptureFormat,
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional target or asset label associated with promoted findings.
+        #[arg(long)]
+        target: Option<String>,
+        /// Persist and deduplicate discovered findings into the workspace SQLite ledger.
+        #[arg(long, default_value_t = false)]
+        promote_findings: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -664,6 +686,37 @@ impl From<IngestFormat> for ScanFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum IngestCaptureFormat {
+    Pcap,
+    Ble,
+    Can,
+    Modbus,
+    Crash,
+}
+
+impl IngestCaptureFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pcap => "pcap",
+            Self::Ble => "ble",
+            Self::Can => "can",
+            Self::Modbus => "modbus",
+            Self::Crash => "crash",
+        }
+    }
+
+    const fn protocol_format(self) -> Option<CaptureFormat> {
+        match self {
+            Self::Pcap => Some(CaptureFormat::Pcap),
+            Self::Ble => Some(CaptureFormat::BleGatt),
+            Self::Can => Some(CaptureFormat::CanBus),
+            Self::Modbus => Some(CaptureFormat::ModbusTcp),
+            Self::Crash => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum ExportFormat {
     Md,
     Sarif,
@@ -930,7 +983,7 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String>
         .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
 }
 
-fn read_bounded_utf8_file_no_symlink(path: &Path, max_bytes: u64) -> Result<String, String> {
+fn read_bounded_bytes_no_symlink(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let link_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
     if link_meta.file_type().is_symlink() {
@@ -987,6 +1040,11 @@ fn read_bounded_utf8_file_no_symlink(path: &Path, max_bytes: u64) -> Result<Stri
             max_bytes
         ));
     }
+    Ok(bytes)
+}
+
+fn read_bounded_utf8_file_no_symlink(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let bytes = read_bounded_bytes_no_symlink(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|e| format!("file '{}' is not valid UTF-8: {e}", path.display()))
 }
@@ -2027,6 +2085,176 @@ fn execute_ingest_cmd(
     Ok(())
 }
 
+struct IngestCaptureOptions<'a> {
+    workspace: &'a Path,
+    format: IngestCaptureFormat,
+    input: &'a Path,
+    target: Option<&'a str>,
+    promote_findings: bool,
+    as_json: bool,
+}
+
+fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), String> {
+    let target_clean = opts.target.map(str::trim).filter(|t| !t.is_empty());
+
+    if let Some(proto_fmt) = opts.format.protocol_format() {
+        let bytes = read_bounded_bytes_no_symlink(opts.input, MAX_CAPTURE_BYTES as u64)?;
+        let report = dissect_capture(proto_fmt, &bytes).map_err(|e| {
+            format!(
+                "failed to dissect {} capture '{}': {e}",
+                opts.format.as_str(),
+                opts.input.display()
+            )
+        })?;
+
+        let mut promoted_findings = 0usize;
+        let mut deduplicated_findings = 0usize;
+        let mut promoted_finding_ids = Vec::new();
+
+        if opts.promote_findings {
+            let layout = WorkspaceLayout::from_root(opts.workspace);
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let format_slug = opts.format.as_str();
+            let asset_id = match target_clean {
+                Some(label) => format!("target:{label}"),
+                None => format!("capture:{format_slug}"),
+            };
+            let created_at_ms = now_epoch_ms();
+            for pf in &report.findings {
+                let fp_input = format!(
+                    "protocol|{format_slug}|{asset_id}|{}|{}|{}",
+                    pf.id, pf.cwe, pf.title
+                );
+                let fingerprint = sha256_hex(fp_input.as_bytes());
+                let fp_prefix: String = fingerprint.chars().take(16).collect();
+                let finding_id = format!("proto-{format_slug}-{fp_prefix}");
+                let finding = FindingRecord {
+                    id: finding_id,
+                    title: pf.title.clone(),
+                    severity: pf.severity.clone(),
+                    vuln_class: pf.cwe.clone(),
+                    status: "candidate".to_string(),
+                    asset_id: Some(asset_id.clone()),
+                    traffic_id: None,
+                    summary: format!("{} (capture offset: {})", pf.summary, pf.offset),
+                    poc_script: None,
+                    created_at_ms,
+                };
+                let (persisted_id, was_dedup) = store
+                    .upsert_finding_dedup_with_fingerprint(&finding, &fingerprint)
+                    .map_err(|e| e.to_string())?;
+                if was_dedup {
+                    deduplicated_findings += 1;
+                } else {
+                    promoted_findings += 1;
+                }
+                promoted_finding_ids.push(persisted_id);
+            }
+        }
+
+        if opts.as_json {
+            let payload = serde_json::json!({
+                "kind": "protocol",
+                "format": opts.format.as_str(),
+                "input": opts.input.display().to_string(),
+                "target": target_clean,
+                "report": report,
+                "promoted_findings": promoted_findings,
+                "deduplicated_findings": deduplicated_findings,
+                "promoted_finding_ids": promoted_finding_ids,
+            });
+            let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            println!("{text}");
+        } else {
+            let trunc_note = if report.truncated {
+                ", truncated=true"
+            } else {
+                ""
+            };
+            let promote_note = if opts.promote_findings {
+                format!(
+                    "; promoted {promoted_findings} finding(s) ({deduplicated_findings} deduplicated)"
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "Dissected {} capture from {}: {} packet(s), protocols=[{}], {} finding(s){trunc_note}{promote_note}",
+                opts.format.as_str(),
+                opts.input.display(),
+                report.packet_count,
+                report.protocols_seen.join(", "),
+                report.findings.len()
+            );
+            for pf in &report.findings {
+                println!(
+                    "  - [{}] {} ({}) @ offset {}",
+                    pf.severity.to_uppercase(),
+                    pf.title,
+                    pf.cwe,
+                    pf.offset
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let bytes = read_bounded_bytes_no_symlink(opts.input, MAX_CRASH_TRACE_BYTES as u64)?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "crash trace '{}' is not valid UTF-8: {e}",
+            opts.input.display()
+        )
+    })?;
+    let report = parse_crash_trace(&text).map_err(|e| {
+        format!(
+            "failed to parse crash trace '{}': {e}",
+            opts.input.display()
+        )
+    })?;
+
+    let promoted_finding = if opts.promote_findings {
+        let layout = WorkspaceLayout::from_root(opts.workspace);
+        let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+        let record = promote_crash_to_finding(&store, &report, target_clean.unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        Some(record)
+    } else {
+        None
+    };
+
+    if opts.as_json {
+        let payload = serde_json::json!({
+            "kind": "crash",
+            "format": opts.format.as_str(),
+            "input": opts.input.display().to_string(),
+            "target": target_clean,
+            "report": report,
+            "promoted": promoted_finding.is_some(),
+            "promoted_finding_id": promoted_finding.as_ref().map(|f| f.id.as_str()),
+        });
+        let rendered = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{rendered}");
+    } else {
+        let fp_short: String = report.fingerprint.chars().take(12).collect();
+        let promote_note = match promoted_finding {
+            Some(ref rec) => format!("; promoted finding {}", rec.id),
+            None => String::new(),
+        };
+        println!(
+            "Triaged {} crash from {}: {} ({}, {}), fingerprint={}..., {} frame(s){promote_note}",
+            report.sanitizer,
+            opts.input.display(),
+            report.bug_class,
+            report.cwe,
+            report.severity,
+            fp_short,
+            report.frames.len()
+        );
+    }
+    Ok(())
+}
+
 fn render_workspace_export(
     layout: &WorkspaceLayout,
     manifest_name: &str,
@@ -2594,8 +2822,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Workflow { action } => match action {
             WorkflowCommands::List => {
-                println!("Penta Canonical Workflows (12 across 6 Domain Suites):");
-                for wf in builtin_workflows() {
+                let workflows = builtin_workflows();
+                println!(
+                    "Penta Canonical Workflows ({} across 6 Domain Suites):",
+                    workflows.len()
+                );
+                for wf in workflows {
                     let lock_tag = if wf.safety.passive_only_lock {
                         " · PASSIVE-LOCK"
                     } else {
@@ -2792,6 +3024,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             input,
             json: as_json,
         } => execute_ingest_cmd(&workspace, format, &input, as_json),
+        Commands::IngestCapture {
+            workspace,
+            format,
+            input,
+            target,
+            promote_findings,
+            json: as_json,
+        } => execute_ingest_capture_cmd(&IngestCaptureOptions {
+            workspace: &workspace,
+            format,
+            input: &input,
+            target: target.as_deref(),
+            promote_findings,
+            as_json,
+        }),
         Commands::Doctor {
             workspace,
             plugins_dir,

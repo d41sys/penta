@@ -1,0 +1,80 @@
+apiVersion: penta/v1
+id: frida
+name: frida
+version: 16.6.6
+summary: Read-only runtime API telemetry and TLS certificate-pinning verification observer in an isolated OCI container.
+suite: client-binary
+license: LGPL-2.1-or-later
+
+capabilities:
+  - runtime-telemetry
+  - tls-pinning-audit
+  - crypto-api-inventory
+
+suggest_when:
+  tech:
+    - ios
+    - macho
+    - objc
+    - tls-pinning
+  asset_types:
+    - mobile_app
+    - binary_artifact
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/frida@sha256:9c11d85659b10b70064a375c62aae5e4abad4454134f7b979d830f2c81cc68fa
+    entrypoint: ["frida-trace"]
+
+actions:
+  - name: observe_api_telemetry
+    description: Trace read-only runtime API calls on an authorized binary target using a validated symbol filter.
+    risk: active
+    args_template:
+      - "-q"
+      - "-i"
+      - "{{symbol_filter}}"
+      - "-f"
+      - "{{binary_path}}"
+    params:
+      symbol_filter:
+        type: string
+        required: true
+        scope_checked: false
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: runtime_telemetry
+
+  - name: audit_tls_pinning
+    description: Observe TLS handshake and certificate-pinning verification API calls without mutating validation logic.
+    risk: active
+    args_template:
+      - "-q"
+      - "-i"
+      - "{{tls_symbol}}"
+      - "-f"
+      - "{{binary_path}}"
+    params:
+      tls_symbol:
+        type: string
+        required: true
+        scope_checked: false
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: tls_pinning_audit
+
+guide: GUIDE.md

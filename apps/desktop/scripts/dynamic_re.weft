@@ -1,0 +1,87 @@
+# Dynamic RE & Protocols (W15) smoke & interaction script.
+size 1280 800
+a11y on
+settle
+
+# Open Dynamic RE & Protocols via Command Palette
+key k cmd
+tick 100
+settle
+type Dynamic RE & Protocols
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-dynamic-re w > 300
+expect dynamic-re-root w > 300
+expect dynamic-re-proto-body w > 300
+
+# Tab 1: Protocol Dissector — exercise CAN-bus, BLE GATT, Modbus TCP & PCAP Hex samples
+press dynamic-re-proto-dissect
+tick 100
+settle
+expect dynamic-re-proto-metrics w > 200
+expect dynamic-re-proto-seen w > 120
+expect dynamic-re-proto-finding-0 w > 200
+
+press dynamic-re-sample-ble
+tick 100
+settle
+expect dynamic-re-proto-finding-0 w > 200
+
+press dynamic-re-sample-modbus
+tick 100
+settle
+expect dynamic-re-proto-finding-0 w > 200
+
+press dynamic-re-sample-pcap
+tick 100
+settle
+expect dynamic-re-proto-finding-0 w > 200
+
+# Tab 2: Crash Triage & Promote to Finding
+press dynamic-re-tabs:1
+tick 100
+settle
+expect dynamic-re-crash-body w > 300
+press dynamic-re-crash-parse
+tick 100
+settle
+expect dynamic-re-crash-badges w > 200
+expect dynamic-re-crash-fingerprint w > 200
+expect dynamic-re-crash-frames w > 200
+press dynamic-re-crash-promote
+tick 150
+settle
+expect dynamic-re-crash-promoted-banner w > 200
+
+# Tab 3: Analysis, Bounded Argv Plans, Firmware Checklist & Track 3 Plugins
+press dynamic-re-tabs:2
+tick 100
+settle
+expect dynamic-re-analysis-body w > 300
+press dynamic-re-observer-render
+tick 100
+settle
+expect dynamic-re-observer-preview w > 200
+press dynamic-re-debugger-build
+tick 100
+settle
+expect dynamic-re-debugger-preview w > 200
+press dynamic-re-fuzzer-build
+tick 100
+settle
+expect dynamic-re-fuzzer-preview w > 200
+expect dynamic-re-fw-check-fw-fs-integrity w > 200
+expect dynamic-re-plugin-frida w > 200
+expect dynamic-re-w15-node-0 w > 200
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-dynamic-re w > 300
+dark off
+size 1280 800
+settle

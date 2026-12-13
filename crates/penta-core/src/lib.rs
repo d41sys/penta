@@ -5,6 +5,7 @@ pub mod archive;
 pub mod binary_diff;
 pub mod blobs;
 pub mod code_review;
+pub mod crash_triage;
 pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
@@ -15,6 +16,7 @@ pub mod har;
 pub mod headers;
 pub mod js_deobf;
 pub mod notify;
+pub mod protocols;
 pub mod re_llm_packet;
 pub mod static_re;
 pub mod store;
@@ -49,6 +51,10 @@ pub use code_review::{
     MAX_GIT_REF_LEN, MAX_HOTSPOTS_PER_FILE, MAX_REPO_FILE_BYTES, MAX_REPO_LIST_FILES,
     MAX_REPO_WALK_DEPTH, SecurityHotspot, parse_unified_diff, rank_diff_hotspots,
     rank_file_diff_hotspots, scan_text_hotspots, validate_confined_relative_path, validate_git_ref,
+};
+pub use crash_triage::{
+    CrashFrame, CrashTriageError, CrashTriageReport, MAX_CRASH_FRAMES, MAX_CRASH_TRACE_BYTES,
+    parse_crash_trace, promote_crash_to_finding,
 };
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
@@ -85,6 +91,10 @@ pub use js_deobf::{
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
+};
+pub use protocols::{
+    CaptureFormat, MAX_CAPTURE_BYTES, MAX_PACKETS, ProtocolCaptureReport, ProtocolError,
+    ProtocolFinding, dissect_capture,
 };
 pub use re_llm_packet::{
     BoundedReLlmPacket, MAX_ANSWER_JSON_BYTES, MAX_EVIDENCE_VALUE_CHARS, MAX_PACKET_BLOB_BYTES,

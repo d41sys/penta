@@ -1,0 +1,69 @@
+apiVersion: penta/v1
+id: foundry
+name: foundry
+version: 0.3.0
+summary: Foundry Forge offline smart-contract invariant testing and formal property verification suite.
+suite: client-binary
+license: Apache-2.0
+
+capabilities:
+  - invariant-testing
+  - smart-contract-audit
+  - formal-property-check
+
+suggest_when:
+  tech:
+    - solidity
+    - evm
+    - smart-contract
+  asset_types:
+    - smart_contract
+    - source_repo
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/foundry@sha256:a1275e9e454a1d72c065b1f1dad08569b4cf6b297c5af35c115db2ef46ec4340
+    entrypoint: ["forge"]
+
+actions:
+  - name: run_invariant_suite
+    description: Execute bounded stateful invariant and property tests against local Solidity contracts in JSON format.
+    risk: passive
+    args_template:
+      - "test"
+      - "--offline"
+      - "--root"
+      - "{{project_dir}}"
+      - "--match-contract"
+      - "{{contract_pattern}}"
+      - "--fuzz-runs"
+      - "{{fuzz_runs}}"
+      - "--out"
+      - "/tmp/forge-out"
+      - "--cache-path"
+      - "/tmp/forge-cache"
+      - "--json"
+    params:
+      project_dir:
+        type: string
+        required: true
+        scope_checked: false
+      contract_pattern:
+        type: string
+        required: true
+        scope_checked: false
+      fuzz_runs:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: invariant_report
+
+guide: GUIDE.md
