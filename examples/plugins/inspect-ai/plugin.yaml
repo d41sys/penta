@@ -1,0 +1,130 @@
+apiVersion: penta/v1
+id: inspect-ai
+name: inspect-ai
+version: 0.3.80
+summary: UK AISI Inspect AI evaluation harness for scoped LLM agent safety, tool-use, and OAST canary benchmarks.
+suite: frontier-specialists
+license: MIT
+
+capabilities:
+  - llm-redteam
+  - agent-eval
+  - oast-canary
+
+suggest_when:
+  tech:
+    - openai
+    - anthropic
+    - google-genai
+    - langchain
+    - agent
+  asset_types:
+    - ai_endpoint
+    - agent_runtime
+    - llm_gateway
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/inspect-ai@sha256:0085a418de3fe10951e211bb1fe146d27d8d0b561c13c0940ae2395036b00a54
+    entrypoint: ["inspect"]
+
+actions:
+  - name: eval_task
+    description: Run a scoped UK AISI Inspect AI evaluation task against an authorized model endpoint with OAST canary metadata.
+    risk: active
+    args_template:
+      - "eval"
+      - "{{task_path}}"
+      - "--model"
+      - "{{model}}"
+      - "--model-base-url"
+      - "{{target_url}}"
+      - "-T"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "-T"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--log-dir"
+      - "/tmp/inspect-logs"
+      - "--log-format"
+      - "json"
+      - "--limit"
+      - "{{max_samples}}"
+    params:
+      task_path:
+        type: string
+        required: true
+        scope_checked: false
+      model:
+        type: string
+        required: true
+        scope_checked: false
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      max_samples:
+        type: integer
+        required: true
+        scope_checked: false
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_redteam_report
+
+  - name: oast_canary_eval
+    description: Execute focused Inspect AI agentic tool-use and prompt-injection safety evals wired to a Penta OAST canary.
+    risk: active
+    args_template:
+      - "eval"
+      - "{{task_path}}"
+      - "--model"
+      - "{{model}}"
+      - "--model-base-url"
+      - "{{target_url}}"
+      - "-T"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "-T"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--log-dir"
+      - "/tmp/inspect-canary"
+      - "--log-format"
+      - "json"
+    params:
+      task_path:
+        type: string
+        required: true
+        scope_checked: false
+      model:
+        type: string
+        required: true
+        scope_checked: false
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_canary_probe
+
+guide: GUIDE.md

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod authz;
+pub mod bench;
 pub mod code_review;
 pub mod collaborator;
 pub mod comparer;
@@ -65,12 +66,13 @@ pub enum Pane {
     Terminal,
     Settings,
     CodeReview,
+    Bench,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 28] = [
+    pub const ALL: [Pane; 29] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -99,6 +101,7 @@ impl Pane {
         Pane::Terminal,
         Pane::Settings,
         Pane::CodeReview,
+        Pane::Bench,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -132,6 +135,7 @@ impl Pane {
             Pane::Terminal => "terminal",
             Pane::Settings => "settings",
             Pane::CodeReview => "code-review",
+            Pane::Bench => "bench",
         }
     }
 
@@ -165,6 +169,7 @@ impl Pane {
             Pane::Terminal => "Terminal",
             Pane::Settings => "Settings",
             Pane::CodeReview => "Code Review",
+            Pane::Bench => "Bench & Eval",
         }
     }
 
@@ -199,6 +204,7 @@ impl Pane {
             Pane::Terminal => Builtin::SquareTerminal.icon(),
             Pane::Settings => icons::settings(),
             Pane::CodeReview => Builtin::CodeXml.icon(),
+            Pane::Bench => Builtin::ChartLine.icon(),
         }
     }
 
@@ -256,6 +262,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Terminal => terminal::view(app, cx),
         Pane::Settings => settings::view(app, cx),
         Pane::CodeReview => code_review::view(app, cx),
+        Pane::Bench => bench::view(app, cx),
     }
 }
 
@@ -290,6 +297,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Terminal => terminal::opened(app, act),
         Pane::Settings => settings::opened(app, act),
         Pane::CodeReview => code_review::opened(app, act),
+        Pane::Bench => bench::opened(app, act),
     }
 }
 

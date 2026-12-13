@@ -2790,6 +2790,7 @@ dependencies = [
  "mlua",
  "penta-core",
  "penta-policy",
+ "penta-protect",
  "reqwest",
  "serde",
  "serde_json",
