@@ -32,8 +32,9 @@ pub use sandbox::{
     render_macos_seatbelt_profile, run_sandboxed_command,
 };
 pub use scope::{
-    ActionRisk, PolicyDecision, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
-    ScopeRuleKind, ScopeRuleSpec,
+    ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
+    ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError, ScopeRuleKind, ScopeRuleSpec,
+    normalize_url_path,
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_shell_command, evaluate_shell_command_with_policy,

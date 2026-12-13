@@ -41,8 +41,10 @@ pub mod session_rules;
 pub mod socks5;
 pub mod suite;
 pub mod templates;
+pub mod tls_profile;
 mod upstream_tls;
 pub mod websocket;
+pub mod wordlists;
 pub mod ws_workbench;
 
 use std::net::SocketAddr;
@@ -97,7 +99,9 @@ pub use audit_config::{
     validate_custom_header_name,
 };
 pub use ca::{
-    CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError, WorkspaceCa,
+    CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError,
+    ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN,
+    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, UpstreamTlsConfig, WorkspaceCa,
 };
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
@@ -162,7 +166,7 @@ pub use race::{
 pub use replay::{
     HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
     diff_role_replay, replay_request, replay_request_with_vault, replay_traffic_by_id,
-    replay_with_options, replay_with_pipeline,
+    replay_with_options, replay_with_pipeline, replay_with_tls,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -177,8 +181,8 @@ pub use sequencer::{
     FipsTestResult, MAX_SEQUENCER_SAMPLES, TokenLocation, analyze_token_samples,
 };
 pub use session::{
-    AuthMacroOutcome, build_cookie_header_for_url, execute_auth_macro, extract_macro_token,
-    parse_set_cookie,
+    AuthMacroOutcome, SessionClientProfile, build_cookie_header_for_url, execute_auth_macro,
+    execute_auth_macro_with_profile, extract_macro_token, parse_set_cookie,
 };
 pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
@@ -197,12 +201,24 @@ pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
     parse_yaml_template, sample_audit_template_yaml,
 };
+pub use tls_profile::{
+    BrowserTlsProfile, MAX_CLIENT_HELLO_BYTES, ParsedClientHello, PinnedTlsConnection,
+    PinnedTlsConnector, TlsCipherSuite, TlsFingerprintReport, TlsKxGroup, TlsProfileError,
+    TlsProfileSpec, TlsProtocolVersion, capture_wire_client_hello, fingerprint_client_hello,
+    inspect_client_hello_bytes, inspect_profile_client_hello, inspect_spec_client_hello, is_grease,
+    parse_client_hello,
+};
 pub use websocket::{
     DEFAULT_MAX_HELD_WS_FRAMES, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES,
     HeldWsFrame, ParsedWsFrame, WS_NOTICE_OPCODE, WireWsFrame, WsDecodeError, WsFrameDecoder,
     WsFrameOwner, WsHoldDecision, WsInterceptController, WsMatchKind, WsRelayContext,
     WsRewriteRule, WsRuleDirection, WsRuleError, encode_ws_frame, load_ws_rewrite_rules,
     parse_wire_frame, record_ws_frame, relay_ws_connection, save_ws_rewrite_rules,
+};
+pub use wordlists::{
+    MAX_LAYER0_WORDLIST_BYTES, Wordlist, WordlistCategory, WordlistMetadata, all_wordlists,
+    deduplicated_entries, get_wordlist, list_wordlist_metadata, total_embedded_bytes,
+    wordlists_by_category,
 };
 pub use ws_workbench::{
     DEFAULT_WS_TIMEOUT_MS, MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, MAX_WS_JSON_DEPTH,
@@ -255,7 +271,8 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
 
 pub use upstream_tls::{
     TLS_UNVERIFIED_TAG, UpstreamTls, connect_upstream_tls, connect_upstream_tls_alpn,
-    note_unverified_tls, set_verify_upstream_tls, verify_upstream_tls,
+    connect_upstream_tls_with_config, connect_upstream_tls_with_config_alpn, note_unverified_tls,
+    set_verify_upstream_tls, verify_upstream_tls,
 };
 
 /// Optional runtime controls and vault broker attached when launching a local proxy server.
@@ -271,6 +288,8 @@ pub struct ProxyStartOptions {
     pub passthrough_out_of_scope: bool,
     /// TLS pass-through hosts and ordered upstream proxy rules; see [`ListenerRouting`].
     pub routing: ListenerRouting,
+    /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
+    pub upstream_tls: UpstreamTlsConfig,
 }
 
 impl ProxyStartOptions {
@@ -303,6 +322,12 @@ impl ProxyStartOptions {
         self.routing = routing;
         self
     }
+
+    #[must_use]
+    pub fn with_upstream_tls(mut self, upstream_tls: UpstreamTlsConfig) -> Self {
+        self.upstream_tls = upstream_tls;
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -321,6 +346,7 @@ struct ProxyState {
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     passthrough_out_of_scope: bool,
     routing: Arc<RwLock<Arc<ListenerRouting>>>,
+    upstream_tls: UpstreamTlsConfig,
 }
 
 impl ProxyState {
@@ -531,6 +557,7 @@ pub async fn start_proxy_with_options(
         pipeline: Arc::clone(&pipeline),
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         routing: Arc::clone(&routing),
+        upstream_tls: options.upstream_tls,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -562,8 +589,6 @@ pub async fn start_proxy_with_options(
 
 /// TLS record content type `handshake`: the first byte a TLS client sends.
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
-/// Most bytes buffered while waiting for a whole ClientHello from an invisible TLS client.
-const MAX_CLIENT_HELLO_BYTES: usize = 64 * 1024;
 const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One accepted listener connection. A client that opens with a TLS ClientHello (no CONNECT)
@@ -803,7 +828,7 @@ async fn forward_http_exchange(
             };
         return passthrough_http(req, upstream, &host_port, &path_and_query).await;
     }
-    let decision = check_proxy_target(&initial_policy, &host_port, &method_str);
+    let decision = initial_policy.evaluate_http_request(&host_port, &path_and_query, &method_str);
     match decision {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -1028,9 +1053,9 @@ async fn forward_http_exchange(
     );
     let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
 
-    // Interception may outlast a scope change, and request hooks can change the method.
+    // Interception may outlast a scope change, and rewrite/hooks/intercept can change method or path.
     let policy = state.scope_snapshot();
-    match check_proxy_target(&policy, &host_port, &method_str) {
+    match policy.evaluate_http_request(&host_port, &path_and_query, &method_str) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return denied_response(&reason);
@@ -1093,6 +1118,14 @@ async fn forward_http_exchange(
 
     if let Err(err) = egress::validate_request_target_path(&wire_path) {
         return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+
+    // Re-evaluate ScopePolicy on final wire path after any vault URL interpolation.
+    match policy.evaluate_http_request(&host_port, &wire_path, &method_str) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+            return denied_response(&reason);
+        }
     }
 
     let routed_proxy = state.routing_snapshot().upstream_for(&host, port).cloned();
@@ -1185,7 +1218,18 @@ async fn forward_http_exchange(
     // also change the body length), and the recorded request matches the wire.
     let mut upstream_cert_error = None;
     let upstream_result = if upstream_tls {
-        let tls = match connect_upstream_tls_alpn(stream, &host, &[b"h2", b"http/1.1"]).await {
+        let tls_res = if state.upstream_tls.is_empty() {
+            connect_upstream_tls_alpn(stream, &host, &[b"h2", b"http/1.1"]).await
+        } else {
+            connect_upstream_tls_with_config_alpn(
+                stream,
+                &host,
+                &[b"h2", b"http/1.1"],
+                &state.upstream_tls,
+            )
+            .await
+        };
+        let tls = match tls_res {
             Ok(tls) => {
                 upstream_cert_error = tls.cert_error;
                 tls.stream
@@ -1631,7 +1675,12 @@ async fn handle_websocket_upgrade(
     raw_handshake.push_str("\r\n");
 
     if upstream_tls {
-        let tls = match connect_upstream_tls(tcp, host).await {
+        let tls_res = if state.upstream_tls.is_empty() {
+            connect_upstream_tls(tcp, host).await
+        } else {
+            connect_upstream_tls_with_config(tcp, host, &state.upstream_tls).await
+        };
+        let tls = match tls_res {
             Ok(tls) => tls,
             Err(err) => {
                 return error_response(
