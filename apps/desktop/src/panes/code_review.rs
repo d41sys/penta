@@ -3328,7 +3328,7 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(input_col.w(420.0).shrink(0.0).h_full())
+            .child(input_col.w(420.0).shrink(0.0).h_full().scroll_y())
             .child(ui::vdivider(t))
             .child(queue_scroll.grow(1.0).w(0.0).h_full())
     } else {
@@ -3337,7 +3337,7 @@ fn view_w14_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(input_col.shrink(0.0))
+            .child(input_col.h(200.0).shrink(0.0).scroll_y())
             .child(ui::divider(t))
             .child(queue_scroll)
     }
@@ -3555,7 +3555,7 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(input_col.w(420.0).shrink(0.0).h_full())
+            .child(input_col.w(420.0).shrink(0.0).h_full().scroll_y())
             .child(ui::vdivider(t))
             .child(report_scroll.grow(1.0).w(0.0).h_full())
     } else {
@@ -3564,7 +3564,7 @@ fn view_w14_threat_model(app: &App, cx: &Cx, size: Size) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(input_col.shrink(0.0))
+            .child(input_col.h(200.0).shrink(0.0).scroll_y())
             .child(ui::divider(t))
             .child(report_scroll)
     }

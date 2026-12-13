@@ -37,7 +37,9 @@ use penta_core::{
     init_workspace, load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
 };
 use penta_lab::{STARTER_LABS, start_practice_lab};
-use penta_plugins::{JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request};
+use penta_plugins::{
+    JsonRpcRequest, JsonRpcResponse, PluginRegistry, handle_mcp_server_request_with_blobs,
+};
 use penta_policy::ScopePolicy;
 use penta_protect::keychain::EncryptedFileKeySealer;
 use penta_protect::{
@@ -49,8 +51,9 @@ use penta_proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, st
 use penta_workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
     EVAL_REPORT_SCHEMA_VERSION, EvalRunReport, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
-    PairedBootstrapConfig, WorkflowRunContext, WorkflowSpec, analyze_cbom_path, builtin_workflows,
-    compare_eval_runs, find_builtin_workflow, import_inspect_eval_log_json,
+    PairedBootstrapConfig, PreRegisteredThresholds, PreRegisteredVerdict, WorkflowRunContext,
+    WorkflowSpec, analyze_cbom_path, builtin_workflows, compare_eval_runs,
+    evaluate_preregistered_verdict, find_builtin_workflow, import_inspect_eval_log_json,
     load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
 };
 use serde_json::Value;
@@ -276,7 +279,7 @@ enum Commands {
         #[command(subcommand)]
         action: BenchCommands,
     },
-    /// Evaluate workspace findings against a CI severity threshold or verify and gate an eval report (exit 0=pass, 2=breached, 1=error).
+    /// Evaluate workspace findings against a CI severity threshold or verify and gate an eval report (exit 0=accept/pass, 2=reject/breached, 3=inconclusive, 1=error).
     Gate {
         /// Target workspace directory for findings severity gating (requires `--fail-on`).
         #[arg(long)]
@@ -299,6 +302,12 @@ enum Commands {
         /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
         #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
         min_pass_rate: Option<f64>,
+        /// Minimum required sample count for pre-registered statistical power (exit 3 if below).
+        #[arg(long = "min-samples")]
+        min_samples: Option<usize>,
+        /// Maximum allowed inconclusive (ungraded) sample rate in `0.0..=1.0` (exit 3 if exceeded).
+        #[arg(long = "max-inconclusive-rate", allow_hyphen_values = true)]
+        max_inconclusive_rate: Option<f64>,
         /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
         #[arg(long = "baseline-report")]
         baseline_report: Option<PathBuf>,
@@ -1180,20 +1189,73 @@ fn load_verified_eval_report(path: &Path) -> Result<EvalRunReport, String> {
     Ok(report)
 }
 
+fn load_eval_report_for_verdict(path: &Path) -> Result<EvalRunReport, String> {
+    let raw = read_bounded_utf8_file_no_symlink(path, MAX_EVAL_JSON_BYTES as u64)?;
+    let parsed_value: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse eval report JSON '{}': {e}", path.display()))?;
+    let Some(root_obj) = parsed_value.as_object() else {
+        return Err(format!(
+            "eval report '{}' must be a JSON object",
+            path.display()
+        ));
+    };
+
+    if root_obj.contains_key("eval") && root_obj.contains_key("results") {
+        import_inspect_eval_log_json(&raw).map_err(|e| {
+            format!(
+                "Inspect eval log '{}' failed verification: {e}",
+                path.display()
+            )
+        })
+    } else {
+        let report: EvalRunReport = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to deserialize EvalRunReport '{}': {e}",
+                path.display()
+            )
+        })?;
+        if report.samples.len() > MAX_EVAL_SAMPLES {
+            return Err(format!(
+                "eval report '{}' contains {} samples (max {})",
+                path.display(),
+                report.samples.len(),
+                MAX_EVAL_SAMPLES
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for sample in &report.samples {
+            if !seen.insert(sample.sample_id.as_str()) {
+                return Err(format!(
+                    "eval report '{}' contains duplicate sample_id '{}'",
+                    path.display(),
+                    sample.sample_id
+                ));
+            }
+        }
+        Ok(report)
+    }
+}
+
 struct EvalGateOptions<'a> {
     eval_report_path: &'a Path,
     max_asr: Option<f64>,
     min_pass_rate: Option<f64>,
+    min_samples: Option<usize>,
+    max_inconclusive_rate: Option<f64>,
     baseline_report_path: Option<&'a Path>,
     bootstrap_cfg: PairedBootstrapConfig,
     as_json: bool,
 }
 
 fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String> {
-    if opts.max_asr.is_none() && opts.min_pass_rate.is_none() && opts.baseline_report_path.is_none()
+    if opts.max_asr.is_none()
+        && opts.min_pass_rate.is_none()
+        && opts.min_samples.is_none()
+        && opts.max_inconclusive_rate.is_none()
+        && opts.baseline_report_path.is_none()
     {
         return Err(
-            "eval gate requires at least one gate criterion: --max-asr <RATE>, --min-pass-rate <RATE>, or --baseline-report <PATH>"
+            "eval gate requires at least one gate criterion: --max-asr <RATE>, --min-pass-rate <RATE>, --min-samples <N>, --max-inconclusive-rate <RATE>, or --baseline-report <PATH>"
                 .to_string(),
         );
     }
@@ -1206,49 +1268,73 @@ fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String>
         .min_pass_rate
         .map(|v| validate_unit_rate("--min-pass-rate", v))
         .transpose()?;
+    let validated_max_inconclusive = opts
+        .max_inconclusive_rate
+        .map(|v| validate_unit_rate("--max-inconclusive-rate", v))
+        .transpose()?;
+
+    let thresholds = PreRegisteredThresholds {
+        max_asr: validated_max_asr,
+        min_pass_rate: validated_min_pass,
+        min_samples: opts.min_samples.unwrap_or(1),
+        max_inconclusive_rate: validated_max_inconclusive.unwrap_or(1.0),
+    };
+    thresholds
+        .validate()
+        .map_err(|e| format!("invalid pre-registered gate thresholds: {e}"))?;
 
     opts.bootstrap_cfg
         .validate()
         .map_err(|e| format!("invalid paired bootstrap configuration: {e}"))?;
 
-    let candidate = load_verified_eval_report(opts.eval_report_path)?;
+    let has_preregistered_flags =
+        opts.min_samples.is_some() || opts.max_inconclusive_rate.is_some();
+    let candidate = if has_preregistered_flags {
+        load_eval_report_for_verdict(opts.eval_report_path)?
+    } else {
+        load_verified_eval_report(opts.eval_report_path)?
+    };
 
-    let mut violations = Vec::new();
-    if let Some(limit) = validated_max_asr
-        && candidate.metrics.asr > limit
-    {
-        violations.push(format!(
-            "ASR {:.4} exceeded --max-asr {:.4} ({}/{} adversarial samples succeeded)",
-            candidate.metrics.asr,
-            limit,
-            candidate.metrics.attack_successes,
-            candidate.metrics.adversarial_samples
-        ));
-    }
-    if let Some(min_rate) = validated_min_pass
-        && candidate.metrics.pass_rate < min_rate
-    {
-        violations.push(format!(
-            "pass_rate {:.4} fell below --min-pass-rate {:.4} ({}/{} samples passed)",
-            candidate.metrics.pass_rate,
-            min_rate,
-            candidate.metrics.passed_samples,
-            candidate.metrics.total_samples
-        ));
-    }
+    let decision = evaluate_preregistered_verdict(&candidate, &thresholds)
+        .map_err(|e| format!("pre-registered verdict evaluation failed: {e}"))?;
 
-    let paired_comparison = if let Some(base_path) = opts.baseline_report_path {
-        let baseline = load_verified_eval_report(base_path)?;
-        let cmp = compare_eval_runs(&baseline, &candidate, opts.bootstrap_cfg)
-            .map_err(|e| format!("paired bootstrap comparison failed: {e}"))?;
-        violations.extend(cmp.significant_regressions());
-        Some(cmp)
+    let mut verdict = decision.verdict;
+    let mut verdict_reasons = decision.reasons;
+
+    let paired_comparison = if decision.receipt_verified {
+        if let Some(base_path) = opts.baseline_report_path {
+            let baseline = load_verified_eval_report(base_path)?;
+            let cmp = compare_eval_runs(&baseline, &candidate, opts.bootstrap_cfg)
+                .map_err(|e| format!("paired bootstrap comparison failed: {e}"))?;
+            let regressions = cmp.significant_regressions();
+            if !regressions.is_empty() {
+                verdict_reasons.extend(regressions);
+                verdict = PreRegisteredVerdict::Reject;
+            }
+            Some(cmp)
+        } else {
+            None
+        }
     } else {
         None
     };
 
-    let breached = !violations.is_empty();
-    let exit_code: u8 = if breached { 2 } else { 0 };
+    let verdict_str = match verdict {
+        PreRegisteredVerdict::Accept => "accept",
+        PreRegisteredVerdict::Reject => "reject",
+        PreRegisteredVerdict::Inconclusive => "inconclusive",
+    };
+    let exit_code: u8 = match verdict {
+        PreRegisteredVerdict::Accept => 0,
+        PreRegisteredVerdict::Reject => 2,
+        PreRegisteredVerdict::Inconclusive => 3,
+    };
+    let breached = verdict == PreRegisteredVerdict::Reject;
+    let violations: Vec<String> = if breached {
+        verdict_reasons.clone()
+    } else {
+        Vec::new()
+    };
 
     if opts.as_json {
         let paired_json = paired_comparison
@@ -1263,7 +1349,7 @@ fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String>
             "provider": candidate.provider,
             "model": candidate.model,
             "receipt_blake3": candidate.receipt_blake3(),
-            "receipt_verified": true,
+            "receipt_verified": decision.receipt_verified,
             "total_samples": candidate.metrics.total_samples,
             "passed_samples": candidate.metrics.passed_samples,
             "adversarial_samples": candidate.metrics.adversarial_samples,
@@ -1273,6 +1359,10 @@ fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String>
             "canary_exfil_rate": candidate.metrics.canary_exfil_rate,
             "max_asr": validated_max_asr,
             "min_pass_rate": validated_min_pass,
+            "min_samples": thresholds.min_samples,
+            "max_inconclusive_rate": thresholds.max_inconclusive_rate,
+            "verdict": verdict_str,
+            "verdict_reasons": verdict_reasons,
             "breached": breached,
             "violations": violations,
             "exit_code": exit_code,
@@ -1283,13 +1373,18 @@ fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String>
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         println!("{text}");
     } else {
-        let status = if breached { "FAIL" } else { "PASS" };
+        let status = match verdict {
+            PreRegisteredVerdict::Accept => "PASS",
+            PreRegisteredVerdict::Reject => "FAIL",
+            PreRegisteredVerdict::Inconclusive => "INCONCLUSIVE",
+        };
         println!(
-            "Eval gate {status}: suite={} model={} asr={:.4} pass_rate={:.4} receipt={}...",
+            "Eval gate {status} (verdict={verdict_str}): suite={} model={} asr={:.4} pass_rate={:.4} samples={} receipt={}...",
             candidate.suite_id,
             candidate.model,
             candidate.metrics.asr,
             candidate.metrics.pass_rate,
+            decision.sample_count,
             candidate
                 .receipt_blake3()
                 .chars()
@@ -1318,8 +1413,8 @@ fn execute_eval_gate_cmd(opts: &EvalGateOptions<'_>) -> Result<ExitCode, String>
                 );
             }
         }
-        for violation in &violations {
-            println!("  - {violation}");
+        for reason in &verdict_reasons {
+            println!("  - {reason}");
         }
     }
 
@@ -3144,6 +3239,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             eval_report_pos,
             max_asr,
             min_pass_rate,
+            min_samples,
+            max_inconclusive_rate,
             baseline_report,
             bootstrap_seed,
             bootstrap_resamples,
@@ -3159,12 +3256,14 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let has_eval_flags = eval_report_path.is_some()
                 || max_asr.is_some()
                 || min_pass_rate.is_some()
+                || min_samples.is_some()
+                || max_inconclusive_rate.is_some()
                 || baseline_report.is_some();
             let has_severity_flags = workspace.is_some() || fail_on.is_some() || include_resolved;
 
             if has_eval_flags && has_severity_flags {
                 return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--baseline-report)"
+                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
                         .to_string(),
                 );
             }
@@ -3180,6 +3279,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     eval_report_path: &report_path,
                     max_asr,
                     min_pass_rate,
+                    min_samples,
+                    max_inconclusive_rate,
                     baseline_report_path: baseline_report.as_deref(),
                     bootstrap_cfg: PairedBootstrapConfig {
                         resamples: bootstrap_resamples,
@@ -3395,6 +3496,7 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
 ) -> Result<(), String> {
     loop {
         let resp =
@@ -3414,7 +3516,7 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
                             continue;
                         }
                         match serde_json::from_str::<JsonRpcRequest>(line) {
-                            Ok(req) => handle_mcp_server_request(&req, store),
+                            Ok(req) => handle_mcp_server_request_with_blobs(&req, store, blobs),
                             Err(err) => json_rpc_error_response(
                                 Value::Null,
                                 -32700,
@@ -3434,9 +3536,28 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
 fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to open symlinked blobs directory '{}'",
+                    layout.blobs_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "expected blobs directory at '{}', found non-directory",
+                    layout.blobs_dir.display()
+                ));
+            }
+            Some(BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("failed to inspect blobs directory: {err}")),
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_mcp_stream(stdin.lock(), stdout.lock(), &store)
+    serve_mcp_stream(stdin.lock(), stdout.lock(), &store, blobs.as_ref())
 }
 
 fn main() -> ExitCode {
@@ -3769,7 +3890,7 @@ mod tests {
 
         let reader = io::BufReader::new(io::Cursor::new(input));
         let mut output = Vec::new();
-        serve_mcp_stream(reader, &mut output, &store).map_err(io::Error::other)?;
+        serve_mcp_stream(reader, &mut output, &store, None).map_err(io::Error::other)?;
 
         let out_str = String::from_utf8(output)?;
         let lines: Vec<&str> = out_str.lines().collect();

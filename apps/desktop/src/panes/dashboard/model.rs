@@ -3,10 +3,17 @@
 
 use std::collections::BTreeMap;
 
+use penta_agent::lesson_gate::{
+    LessonGateError, LessonStage, PromotionVerifier, StagedLesson, promote_staged_lesson,
+    reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
+};
 use penta_core::{
     Actor, CommandAuditRecord, EventKind, FindingRecord, LlmTurnRecord, WorkspaceEvent,
     WorkspaceStore,
 };
+
+/// Workspace KV key used to persist staged agent lessons and their verification receipts.
+pub const STAGED_LESSONS_KV_KEY: &str = "agent_staged_lessons_v1";
 
 /// Top-level tabs of the Dashboard pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -397,4 +404,128 @@ pub fn format_usd(usd: f64) -> String {
     } else {
         format!("${usd:.2}")
     }
+}
+
+/// Parse a comma-separated tag list into trimmed, non-empty tag strings.
+pub fn parse_lesson_tags_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Format a [`LessonGateError`] into an operator-facing fail-closed status message.
+pub fn format_lesson_gate_error(err: &LessonGateError) -> String {
+    match err {
+        LessonGateError::SensitiveDataDetected { field, category } => format!(
+            "Blocked (fail-closed): sensitive data ({category}) detected in '{field}'. Remove raw secrets or PII before staging or adjudicating."
+        ),
+        LessonGateError::InvalidEvidenceDigest => {
+            "Blocked (fail-closed): evidence digest must be a 64-character lowercase hexadecimal BLAKE3 digest.".to_string()
+        }
+        other => format!("Blocked (fail-closed): {other}"),
+    }
+}
+
+/// Stage a candidate lesson into [`LessonStage::Pending`] via the fail-closed lesson gate.
+pub fn stage_lesson_candidate(
+    id: &str,
+    title: &str,
+    body: &str,
+    tags_csv: &str,
+) -> Result<StagedLesson, String> {
+    let tags = parse_lesson_tags_csv(tags_csv);
+    stage_candidate_lesson(id, title, body, tags).map_err(|err| format_lesson_gate_error(&err))
+}
+
+/// Promote a [`LessonStage::Pending`] lesson to [`LessonStage::Verified`] under operator sign-off,
+/// then verify the minted BLAKE3 receipt before returning.
+pub fn promote_lesson_with_operator_signoff(
+    lesson: &StagedLesson,
+    evidence_blake3: &str,
+    reviewer: &str,
+) -> Result<StagedLesson, String> {
+    let digest = evidence_blake3.trim();
+    let verifier = PromotionVerifier::OperatorSignOff {
+        reviewer: reviewer.trim().to_string(),
+    };
+    let promoted = promote_staged_lesson(lesson, digest, verifier)
+        .map_err(|err| format_lesson_gate_error(&err))?;
+    if !verify_promoted_lesson(&promoted) {
+        return Err(
+            "Blocked (fail-closed): promoted lesson failed BLAKE3 receipt integrity verification."
+                .to_string(),
+        );
+    }
+    Ok(promoted)
+}
+
+/// Reject a [`LessonStage::Pending`] lesson with a bounded, secret-free rationale.
+pub fn reject_lesson_with_reason(
+    lesson: &StagedLesson,
+    reason: &str,
+) -> Result<StagedLesson, String> {
+    reject_staged_lesson(lesson, reason).map_err(|err| format_lesson_gate_error(&err))
+}
+
+/// Return `true` iff `lesson` is promoted and its cryptographic BLAKE3 receipt verifies cleanly.
+pub fn is_lesson_receipt_verified(lesson: &StagedLesson) -> bool {
+    verify_promoted_lesson(lesson)
+}
+
+/// Count `(pending, verified, rejected)` staged lessons for header summary badges.
+pub fn staged_lesson_counts(lessons: &[StagedLesson]) -> (usize, usize, usize) {
+    let mut pending = 0;
+    let mut verified = 0;
+    let mut rejected = 0;
+    for lesson in lessons {
+        match lesson.stage {
+            LessonStage::Pending => pending += 1,
+            LessonStage::Verified => verified += 1,
+            LessonStage::Rejected => rejected += 1,
+        }
+    }
+    (pending, verified, rejected)
+}
+
+/// Compact representation of a 64-char hex BLAKE3 digest for inline display (full digest goes in tooltip).
+/// Uses Unicode-scalar slicing so corrupted/non-ASCII workspace KV values never panic during render.
+pub fn short_blake3(hex: &str) -> String {
+    let char_count = hex.chars().count();
+    if char_count <= 18 {
+        hex.to_string()
+    } else {
+        let prefix: String = hex.chars().take(10).collect();
+        let suffix: String = hex.chars().skip(char_count - 6).collect();
+        format!("{prefix}…{suffix}")
+    }
+}
+
+/// Load persisted staged lessons from the workspace KV store.
+pub fn load_staged_lessons_kv(store: &WorkspaceStore) -> Result<Vec<StagedLesson>, String> {
+    let Some(raw) = store
+        .get_kv(STAGED_LESSONS_KV_KEY)
+        .map_err(|e| format!("read staged lessons KV: {e}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<StagedLesson>>(&raw)
+        .map_err(|e| format!("decode staged lessons KV: {e}"))
+}
+
+/// Persist staged lessons to the workspace KV store.
+pub fn save_staged_lessons_kv(
+    store: &WorkspaceStore,
+    lessons: &[StagedLesson],
+    now_ms: i64,
+) -> Result<(), String> {
+    let json =
+        serde_json::to_string(lessons).map_err(|e| format!("encode staged lessons KV: {e}"))?;
+    store
+        .set_kv(STAGED_LESSONS_KV_KEY, &json, now_ms)
+        .map_err(|e| format!("write staged lessons KV: {e}"))
 }
