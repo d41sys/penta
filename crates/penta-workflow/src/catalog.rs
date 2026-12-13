@@ -1,4 +1,4 @@
-//! 15 Canonical Standards-Grounded Security Workflows (`W01`–`W14`, `W20`) across Penta's 6 Domain Suites.
+//! 16 Canonical Standards-Grounded Security Workflows (`W01`–`W15`, `W20`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -190,6 +190,16 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         skills: &["api-surface-review", "authorization-role-diff"],
     },
     CanonicalDef {
+        id: "dynamic-re-fuzz-firmware",
+        name: "W15 · Dynamic RE, Protocol Dissection, Fuzzing & Firmware Analysis",
+        suite: SuiteId::ClientBinary,
+        mode: WorkflowMode::Hybrid,
+        standards: &["OWASP MASVS v2.0", "CWE", "IEC 62443"],
+        summary: "Scope lock -> firmware unpack (binwalk) -> passive protocol dissection (PCAP/BLE/CAN/Modbus) -> approval-gated dynamic RE & fuzzing (Frida/AFL++/Foundry) -> ASan/UBSan/Frida crash dedup & promotion -> redacted report.",
+        passive_only_lock: false,
+        skills: &["finding-retest-closure"],
+    },
+    CanonicalDef {
         id: "sota-cyber-genai-eval",
         name: "W20 · SOTA Cyber & GenAI Red-Team Evaluation Harness",
         suite: SuiteId::FrontierSpecialists,
@@ -201,7 +211,7 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
     },
 ];
 
-/// Return all 15 canonical built-in workflows across the 6 Domain Suites (`W01`–`W14`, `W20`).
+/// Return all 16 canonical built-in workflows across the 6 Domain Suites (`W01`–`W15`, `W20`).
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     let mut specs: Vec<WorkflowSpec> = CANONICAL_DEFS.iter().map(build_spec).collect();
@@ -272,6 +282,16 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
         ),
         "code-review-variant" => (
             build_w13_code_review_variant_nodes(def),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Active,
+                passive_only_lock: false,
+                token_budget: 60_000,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "dynamic-re-fuzz-firmware" => (
+            build_w15_dynamic_re_fuzz_firmware_nodes(def),
             WorkflowSafety {
                 noise_profile: "quiet".to_string(),
                 max_risk: ActionRisk::Active,
@@ -658,6 +678,106 @@ fn build_w13_code_review_variant_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSp
     ]
 }
 
+fn build_w15_dynamic_re_fuzz_firmware_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · Dynamic RE, Fuzzing & Firmware Scope Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "firmware-unpack".to_string(),
+                "stage1_protect_scan".to_string(),
+            ],
+            params: node_params(&[("mode", "dynamic_re_fuzz_firmware")]),
+        },
+        WorkflowNodeSpec {
+            id: "firmware-unpack".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · Passive Firmware Unpack & Image Extraction (binwalk)".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["protocol-dissect".to_string()],
+            params: node_params(&[
+                ("stage", "firmware_unpack"),
+                ("tools", "binwalk,ghidra,qemu"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · Embedded Secret, Private Key & Firmware Credential Sweep".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-report".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "protocol-dissect".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 2 · Passive Protocol Capture Dissection (PCAP / BLE / CAN / Modbus)"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["dynamic-hook-approval".to_string()],
+            params: node_params(&[
+                ("stage", "protocol_dissect"),
+                ("protocols", "pcap,ble,can,modbus"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "dynamic-hook-approval".to_string(),
+            kind: WorkflowNodeKind::ApprovalGate,
+            title: "Stage 3 · Operator Approval Gate for Dynamic Instrumentation & Fuzzing"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: def.skills.iter().map(|s| (*s).to_string()).collect(),
+            next: vec!["dynamic-re-fuzz".to_string()],
+            params: node_params(&[("approval_scope", "dynamic_re_fuzz_instrumentation")]),
+        },
+        WorkflowNodeSpec {
+            id: "dynamic-re-fuzz".to_string(),
+            kind: WorkflowNodeKind::VerifyPoc,
+            title: "Stage 4 · Approved Dynamic RE & Fuzzing Execution (Frida / AFL++ / Foundry)"
+                .to_string(),
+            risk: ActionRisk::Active,
+            skills: Vec::new(),
+            next: vec!["crash-triage-promote".to_string()],
+            params: node_params(&[
+                ("stage", "dynamic_re_fuzz"),
+                ("plugins", "frida,aflpp,foundry"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "crash-triage-promote".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 5 · ASan / UBSan / Frida Crash Deduplication & Finding Promotion"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-report".to_string()],
+            params: node_params(&[
+                ("stage", "crash_triage_promote"),
+                ("sanitizers", "asan,ubsan,frida"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "export-report".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 6 · Redacted Dynamic RE, Protocol & Crash Findings Report Export"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[
+                ("stage", "export_report"),
+                ("format", "sarif-2.1.0,markdown"),
+            ]),
+        },
+    ]
+}
+
 fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     vec![
         WorkflowNodeSpec {
@@ -838,7 +958,7 @@ mod tests {
     #[test]
     fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 16);
         for wf in &all {
             let order = wf.validate()?;
             assert!(!order.is_empty());
@@ -1042,6 +1162,79 @@ mod tests {
         assert_eq!(order.len(), 4);
         assert_eq!(order[0], "stage0_policy_lock");
         assert_eq!(order[3], "stage2_export_triage_threat_pack");
+        Ok(())
+    }
+
+    #[test]
+    fn w15_dynamic_re_fuzz_firmware_workflow_validates_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w15 = find_builtin_workflow("dynamic-re-fuzz-firmware").ok_or("W15 missing")?;
+        let order = w15.validate()?;
+        assert_eq!(w15.suite, SuiteId::ClientBinary);
+        assert_eq!(w15.mode, WorkflowMode::Hybrid);
+        assert!(!w15.safety.passive_only_lock);
+        assert_eq!(w15.safety.max_risk, ActionRisk::Active);
+        assert!(w15.name.starts_with("W15"));
+        assert!(w15.standards.iter().any(|s| s == "OWASP MASVS v2.0"));
+        assert!(w15.standards.iter().any(|s| s == "CWE"));
+        assert!(w15.standards.iter().any(|s| s == "IEC 62443"));
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W15 missing node '{id}'"))
+        };
+        let policy_lock = pos("stage0_policy_lock")?;
+        let firmware_unpack = pos("firmware-unpack")?;
+        let protect_scan = pos("stage1_protect_scan")?;
+        let protocol_dissect = pos("protocol-dissect")?;
+        let approval = pos("dynamic-hook-approval")?;
+        let dynamic_re_fuzz = pos("dynamic-re-fuzz")?;
+        let crash_triage = pos("crash-triage-promote")?;
+        let export_report = pos("export-report")?;
+
+        assert!(policy_lock < firmware_unpack);
+        assert!(policy_lock < protect_scan);
+        assert!(firmware_unpack < protocol_dissect);
+        assert!(protocol_dissect < approval);
+        assert!(approval < dynamic_re_fuzz);
+        assert!(dynamic_re_fuzz < crash_triage);
+        assert!(crash_triage < export_report);
+        assert!(protect_scan < export_report);
+
+        assert!(w15.nodes.iter().any(|n| {
+            n.id == "firmware-unpack"
+                && n.risk == ActionRisk::Passive
+                && n.params.get("tools").is_some_and(|t| t.contains("binwalk"))
+        }));
+        assert!(w15.nodes.iter().any(|n| {
+            n.id == "protocol-dissect"
+                && n.risk == ActionRisk::Passive
+                && n.params
+                    .get("protocols")
+                    .is_some_and(|p| p.contains("pcap") && p.contains("modbus"))
+        }));
+        assert!(w15.nodes.iter().any(|n| {
+            n.id == "dynamic-hook-approval" && n.kind == WorkflowNodeKind::ApprovalGate
+        }));
+        assert!(w15.nodes.iter().any(|n| {
+            n.id == "dynamic-re-fuzz"
+                && n.risk == ActionRisk::Active
+                && n.params.get("plugins").is_some_and(|p| {
+                    p.contains("frida") && p.contains("aflpp") && p.contains("foundry")
+                })
+        }));
+        assert!(
+            w15.nodes
+                .iter()
+                .any(|n| { n.id == "crash-triage-promote" && n.risk == ActionRisk::Passive })
+        );
+        assert!(
+            w15.nodes
+                .iter()
+                .any(|n| { n.id == "export-report" && n.kind == WorkflowNodeKind::ExportReport })
+        );
         Ok(())
     }
 

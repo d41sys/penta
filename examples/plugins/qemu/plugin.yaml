@@ -1,0 +1,83 @@
+apiVersion: penta/v1
+id: qemu
+name: qemu
+version: 9.2.0
+summary: QEMU user-mode isolated cross-architecture binary emulator for ARM, MIPS, and RISC-V security QA.
+suite: client-binary
+license: GPL-2.0-only
+
+capabilities:
+  - cross-arch-emulation
+  - binary-qa
+  - embedded-audit
+
+suggest_when:
+  tech:
+    - arm
+    - arm64
+    - mips
+    - riscv
+  asset_types:
+    - binary_artifact
+    - embedded_image
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/qemu@sha256:dc7ad8f26fe03ea52f4c5434a3219035fb796925b4d6e0cb2e9de694118244fc
+    entrypoint: ["qemu-aarch64-static"]
+
+actions:
+  - name: emulate_user_mode
+    description: Execute an authorized cross-architecture ELF binary under isolated QEMU user-mode emulation with a sysroot.
+    risk: active
+    args_template:
+      - "-L"
+      - "{{sysroot_dir}}"
+      - "-strace"
+      - "{{binary_path}}"
+    params:
+      sysroot_dir:
+        type: string
+        required: true
+        scope_checked: false
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: emulation_trace
+
+  - name: emulate_with_gdbstub
+    description: Start isolated QEMU user-mode emulation with a loopback-only GDB stub for crash backtrace inspection.
+    risk: active
+    args_template:
+      - "-L"
+      - "{{sysroot_dir}}"
+      - "-g"
+      - "{{gdb_port}}"
+      - "{{binary_path}}"
+    params:
+      sysroot_dir:
+        type: string
+        required: true
+        scope_checked: false
+      gdb_port:
+        type: string
+        required: true
+        scope_checked: false
+      binary_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: emulation_trace
+
+guide: GUIDE.md

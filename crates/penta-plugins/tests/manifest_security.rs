@@ -356,8 +356,8 @@ fn all_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::er
     }
     assert_eq!(
         loaded_ids.len(),
-        18,
-        "expected all 18 shipped plugins to validate"
+        24,
+        "expected all 24 shipped plugins to validate"
     );
     for required in [
         "kraftwerk",
@@ -368,6 +368,12 @@ fn all_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::er
         "garak",
         "pyrit",
         "inspect-ai",
+        "frida",
+        "ghidra",
+        "aflpp",
+        "foundry",
+        "binwalk",
+        "qemu",
     ] {
         assert!(
             loaded_ids.contains(required),

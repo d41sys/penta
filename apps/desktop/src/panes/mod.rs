@@ -8,6 +8,7 @@ pub mod collaborator;
 pub mod comparer;
 pub mod dashboard;
 pub mod decoder;
+pub mod dynamic_re;
 pub mod extensions;
 pub mod findings;
 pub mod graph;
@@ -67,12 +68,13 @@ pub enum Pane {
     Settings,
     CodeReview,
     Bench,
+    DynamicRe,
 }
 
 impl Pane {
     /// Stable catalog order for the + menu and palette.
     /// History (0), Intercept (1), Repeater (2) stay first to keep existing shortcut/menu indices stable.
-    pub const ALL: [Pane; 29] = [
+    pub const ALL: [Pane; 30] = [
         Pane::History,
         Pane::Intercept,
         Pane::Repeater,
@@ -102,6 +104,7 @@ impl Pane {
         Pane::Settings,
         Pane::CodeReview,
         Pane::Bench,
+        Pane::DynamicRe,
     ];
 
     /// Stable id: element keys (`shell-island-<id>`) and palette command ids.
@@ -136,6 +139,7 @@ impl Pane {
             Pane::Settings => "settings",
             Pane::CodeReview => "code-review",
             Pane::Bench => "bench",
+            Pane::DynamicRe => "dynamic-re",
         }
     }
 
@@ -170,6 +174,7 @@ impl Pane {
             Pane::Settings => "Settings",
             Pane::CodeReview => "Code Review",
             Pane::Bench => "Bench & Eval",
+            Pane::DynamicRe => "Dynamic RE & Protocols",
         }
     }
 
@@ -205,6 +210,7 @@ impl Pane {
             Pane::Settings => icons::settings(),
             Pane::CodeReview => Builtin::CodeXml.icon(),
             Pane::Bench => Builtin::ChartLine.icon(),
+            Pane::DynamicRe => Builtin::Cube.icon(),
         }
     }
 
@@ -263,6 +269,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Settings => settings::view(app, cx),
         Pane::CodeReview => code_review::view(app, cx),
         Pane::Bench => bench::view(app, cx),
+        Pane::DynamicRe => dynamic_re::view(app, cx),
     }
 }
 
@@ -298,6 +305,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Settings => settings::opened(app, act),
         Pane::CodeReview => code_review::opened(app, act),
         Pane::Bench => bench::opened(app, act),
+        Pane::DynamicRe => dynamic_re::opened(app, act),
     }
 }
 

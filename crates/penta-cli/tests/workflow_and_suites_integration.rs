@@ -154,7 +154,7 @@ fn six_suite_registry_and_data_packs_load_cleanly() -> Result<(), Box<dyn std::e
     assert_eq!(reg.plugins_in_suite("app-web").len(), 6);
     assert_eq!(reg.plugins_in_suite("appsec-supply-chain").len(), 1);
     assert_eq!(reg.plugins_in_suite("infra-ad-cloud").len(), 2);
-    assert_eq!(reg.plugins_in_suite("client-binary").len(), 2);
+    assert_eq!(reg.plugins_in_suite("client-binary").len(), 8);
     assert_eq!(reg.plugins_in_suite("frontier-specialists").len(), 4);
     assert_eq!(reg.plugins_in_suite("dfir-purple").len(), 3);
     let dfir = reg

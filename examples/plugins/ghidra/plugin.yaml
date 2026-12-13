@@ -1,0 +1,91 @@
+apiVersion: penta/v1
+id: ghidra
+name: ghidra
+version: 11.2.1
+summary: NSA Ghidra headless static binary decompiler and symbol/control-flow auditor for ELF, PE, and Mach-O artifacts.
+suite: client-binary
+license: Apache-2.0
+
+capabilities:
+  - static-decompile
+  - symbol-audit
+  - binary-re
+
+suggest_when:
+  tech:
+    - elf
+    - pe
+    - macho
+    - arm64
+    - x86_64
+  asset_types:
+    - binary_artifact
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/ghidra@sha256:19e8abdb2fbf8a36ea96a9976f4d8881c72bee13a3e1fec1ee4e80aa416b0f05
+    entrypoint: ["analyzeHeadless"]
+
+actions:
+  - name: decompile_symbols
+    description: Run headless read-only static analysis and symbol extraction on an ELF, PE, or Mach-O binary.
+    risk: passive
+    args_template:
+      - "/tmp/ghidra-proj"
+      - "{{project_name}}"
+      - "-import"
+      - "{{artifact_path}}"
+      - "-readOnly"
+      - "-analysisTimeoutPerFile"
+      - "{{timeout_secs}}"
+      - "-log"
+      - "/tmp/ghidra-analysis.log"
+    params:
+      project_name:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+      timeout_secs:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: binary_symbols
+
+  - name: audit_imports
+    description: Inspect imported libraries, sections, and entrypoints without running heavy decompiler passes.
+    risk: passive
+    args_template:
+      - "/tmp/ghidra-proj"
+      - "{{project_name}}"
+      - "-import"
+      - "{{artifact_path}}"
+      - "-readOnly"
+      - "-noanalysis"
+      - "-log"
+      - "/tmp/ghidra-imports.log"
+    params:
+      project_name:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: binary_imports
+
+guide: GUIDE.md

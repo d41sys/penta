@@ -34,6 +34,7 @@ fn builtin(p: Pane) -> Builtin {
         Pane::Settings => Builtin::Settings,
         Pane::CodeReview => Builtin::CodeXml,
         Pane::Bench => Builtin::ChartLine,
+        Pane::DynamicRe => Builtin::Cube,
     }
 }
 
