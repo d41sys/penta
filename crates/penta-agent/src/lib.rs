@@ -9,6 +9,7 @@ pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
 pub mod knowledge;
+pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
 pub mod planner;
@@ -49,6 +50,13 @@ pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
 };
 pub use knowledge::{KnowledgeEntry, search_knowledge};
+pub use lesson_gate::{
+    LESSON_PROMOTION_DOMAIN, LessonGateError, LessonStage, LessonVerificationReceipt,
+    MAX_LESSON_BODY_BYTES, MAX_LESSON_ID_BYTES, MAX_LESSON_TAG_BYTES, MAX_LESSON_TAGS,
+    MAX_LESSON_TITLE_BYTES, MAX_REJECTION_REASON_BYTES, MAX_VERIFIER_LABEL_BYTES,
+    PromotionVerifier, StagedLesson, compute_lesson_receipt_blake3, promote_staged_lesson,
+    reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
+};
 pub use llm::{LlmError, LlmProviderKind, ModelProfile, ModelRouter, TaskTier};
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use planner::{AssessmentReport, run_two_phase_assessment};
