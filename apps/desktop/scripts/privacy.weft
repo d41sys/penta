@@ -1,0 +1,123 @@
+# Privacy & DSAR (W18) smoke & interaction script.
+size 1280 800
+a11y on
+settle
+
+# Open Privacy & DSAR via Command Palette
+key k cmd
+tick 100
+settle
+type Privacy & DSAR
+tick 100
+key Enter
+tick 200
+settle
+expect shell-island-privacy w > 300
+expect privacy-root w > 300
+expect privacy-lineage-body w > 300
+
+# Tab 1: Shadow-PII & LINDDUN — multi-surface lineage, 7-category matrix, AI gov alerts & Mermaid DFD
+expect privacy-lineage-metrics w > 200
+expect privacy-linddun-matrix w > 200
+expect privacy-ai-gov-alerts w > 200
+expect privacy-flow-0 w > 200
+expect privacy-mermaid-panel w > 200
+
+press privacy-lineage-sample-clean
+tick 100
+settle
+expect privacy-ai-gov-clean w > 200
+
+press privacy-lineage-sample-full
+tick 100
+settle
+expect privacy-ai-alert-0 w > 200
+
+press privacy-lineage-run
+tick 100
+settle
+expect privacy-finding-0 w > 200
+
+press privacy-copy-mermaid
+tick 100
+settle
+
+# Tab 2: Trackers & DSAR Verifier — pre-consent auditor & scoped DSAR verifier
+press privacy-tabs:1
+tick 100
+settle
+expect privacy-trackers-body w > 300
+expect privacy-preconsent-metrics w > 200
+expect privacy-preconsent-finding-0 w > 200
+expect privacy-dsar-panel w > 200
+
+press privacy-preconsent-sample-clean
+tick 100
+settle
+expect privacy-preconsent-clean w > 200
+
+press privacy-preconsent-sample-vuln
+tick 100
+settle
+expect privacy-preconsent-finding-0 w > 200
+
+press privacy-preconsent-run
+tick 100
+settle
+expect privacy-preconsent-finding-0 w > 200
+
+# Trigger live scoped DSAR verification (fail-closed ScopePolicy check over default workspace)
+press privacy-dsar-run
+tick 200
+settle
+expect privacy-dsar-error w > 200
+
+# Tab 3: ROPA / DPIA Exports — mandatory redaction gate, 4 formats, frameworks & W18 DAG
+press privacy-tabs:2
+tick 100
+settle
+expect privacy-export-body w > 300
+expect privacy-export-metrics w > 200
+expect privacy-export-frameworks w > 200
+expect privacy-export-panel w > 200
+expect privacy-export-controls w > 200
+expect privacy-w18-dag w > 200
+
+press privacy-export-fmt:1
+tick 100
+settle
+expect privacy-export-panel w > 200
+
+press privacy-export-fmt:2
+tick 100
+settle
+expect privacy-export-panel w > 200
+
+press privacy-export-fmt:3
+tick 100
+settle
+expect privacy-export-panel w > 200
+
+press privacy-export-sample-clean
+tick 100
+settle
+expect privacy-export-panel w > 200
+
+press privacy-export-sample-demo
+tick 100
+settle
+expect privacy-export-run w > 60
+press privacy-export-run
+tick 100
+settle
+expect privacy-export-panel w > 200
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+expect shell-island-privacy w > 300
+dark off
+size 1280 800
+settle

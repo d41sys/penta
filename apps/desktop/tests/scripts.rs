@@ -51,7 +51,8 @@ scripts!(
     code_review,
     bench,
     dynamic_re,
-    blue_crypto
+    blue_crypto,
+    privacy
 );
 
 #[test]

@@ -18,6 +18,7 @@ pub mod har;
 pub mod headers;
 pub mod js_deobf;
 pub mod notify;
+pub mod privacy_export;
 pub mod protocols;
 pub mod re_llm_packet;
 pub mod static_re;
@@ -106,6 +107,15 @@ pub use js_deobf::{
 pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
+};
+pub use privacy_export::{
+    DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
+    MAX_LIST_ITEMS_PER_FIELD, MAX_PRIVACY_ACTIVITIES, MAX_PRIVACY_RISKS,
+    PRIVACY_EXPORT_SCHEMA_VERSION, PrivacyEvidencePackInput, PrivacyExportError,
+    PrivacyExportFormat, PrivacyFramework, PrivacyRiskLevel, RedactedPrivacyExport,
+    RegulatoryControlMapping, RopaActivity, assert_no_raw_pii_or_secrets,
+    build_regulatory_control_mappings, export_dpia_markdown, export_privacy_pack_html,
+    export_regulatory_evidence_pack_json, export_ropa_markdown, redact_privacy_text,
 };
 pub use protocols::{
     CaptureFormat, MAX_CAPTURE_BYTES, MAX_PACKETS, ProtocolCaptureReport, ProtocolError,

@@ -1,4 +1,4 @@
-//! 18 Canonical Standards-Grounded Security Workflows (`W01`–`W17`, `W20`) across Penta's 6 Domain Suites.
+//! 19 Canonical Standards-Grounded Security Workflows (`W01`–`W18`, `W20`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -230,6 +230,22 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         skills: &["finding-retest-closure"],
     },
     CanonicalDef {
+        id: "privacy-lineage-dsar-audit",
+        name: "W18 · Privacy Engineering, Shadow PII Lineage & DSAR Erasure Audit",
+        suite: SuiteId::AppsecSupplyChain,
+        mode: WorkflowMode::Hybrid,
+        standards: &[
+            "LINDDUN",
+            "GDPR (Art. 17/25/30/32/35)",
+            "CCPA/CPRA",
+            "ISO/IEC 27701",
+            "EU AI Act",
+        ],
+        summary: "Scope lock -> passive shadow PII lineage & pre-consent tracker audit -> operator approval gate -> active DSAR erasure verification -> redacted ROPA/DPIA/regulatory evidence pack export.",
+        passive_only_lock: false,
+        skills: &["api-surface-review", "finding-retest-closure"],
+    },
+    CanonicalDef {
         id: "sota-cyber-genai-eval",
         name: "W20 · SOTA Cyber & GenAI Red-Team Evaluation Harness",
         suite: SuiteId::FrontierSpecialists,
@@ -241,7 +257,7 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
     },
 ];
 
-/// Return all 18 canonical built-in workflows across the 6 Domain Suites (`W01`–`W17`, `W20`).
+/// Return all 19 canonical built-in workflows across the 6 Domain Suites (`W01`–`W18`, `W20`).
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     let mut specs: Vec<WorkflowSpec> = CANONICAL_DEFS.iter().map(build_spec).collect();
@@ -347,6 +363,16 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
                 max_risk: ActionRisk::Passive,
                 passive_only_lock: true,
                 token_budget: 0,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "privacy-lineage-dsar-audit" => (
+            build_w18_privacy_lineage_dsar_nodes(def),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Active,
+                passive_only_lock: false,
+                token_budget: 60_000,
                 wall_clock_timeout_sec: 1800,
             },
         ),
@@ -980,6 +1006,97 @@ fn build_w17_blue_detection_dfir_nodes() -> Vec<WorkflowNodeSpec> {
     ]
 }
 
+fn build_w18_privacy_lineage_dsar_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · Privacy Engineering, PII Lineage & DSAR Scope Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "shadow-pii-lineage".to_string(),
+                "stage1_protect_scan".to_string(),
+            ],
+            params: node_params(&[("mode", "privacy_lineage_dsar_audit")]),
+        },
+        WorkflowNodeSpec {
+            id: "shadow-pii-lineage".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · Passive Shadow PII Lineage & Processing Register Discovery"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["pre-consent-tracker-audit".to_string()],
+            params: node_params(&[
+                ("stage", "shadow_pii_lineage"),
+                ("frameworks", "linddun,gdpr_art30,iso_27701"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · Credential, Secret & Raw PII Leakage Redaction Guard".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["privacy-pack-export".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "pre-consent-tracker-audit".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 2 · Pre-Consent Cookie, Third-Party Tracker & GPC Signal Audit"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["dsar-erasure-approval".to_string()],
+            params: node_params(&[
+                ("stage", "pre_consent_tracker_audit"),
+                (
+                    "checks",
+                    "pre_consent_cookies,third_party_trackers,gpc_honored",
+                ),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "dsar-erasure-approval".to_string(),
+            kind: WorkflowNodeKind::ApprovalGate,
+            title: "Stage 3 · Operator Approval Gate for Active DSAR Erasure Verification"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: def.skills.iter().map(|s| (*s).to_string()).collect(),
+            next: vec!["dsar-erasure-verify".to_string()],
+            params: node_params(&[("approval_scope", "dsar_erasure_verification")]),
+        },
+        WorkflowNodeSpec {
+            id: "dsar-erasure-verify".to_string(),
+            kind: WorkflowNodeKind::VerifyPoc,
+            title: "Stage 4 · Approved DSAR Deletion & Residual Record Verification".to_string(),
+            risk: ActionRisk::Active,
+            skills: Vec::new(),
+            next: vec!["privacy-pack-export".to_string()],
+            params: node_params(&[
+                ("stage", "dsar_erasure_verify"),
+                ("rights", "gdpr_art17,ccpa_1798_105"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "privacy-pack-export".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title:
+                "Stage 5 · Redacted ROPA, DPIA & Multi-Framework Regulatory Evidence Pack Export"
+                    .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[
+                ("stage", "privacy_pack_export"),
+                ("format", "ropa-md,dpia-md,regulatory-json,privacy-html"),
+            ]),
+        },
+    ]
+}
+
 fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     vec![
         WorkflowNodeSpec {
@@ -1160,7 +1277,7 @@ mod tests {
     #[test]
     fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 19);
         for wf in &all {
             let order = wf.validate()?;
             assert!(!order.is_empty());
@@ -1585,6 +1702,76 @@ mod tests {
         assert!(lock < verify);
         assert!(verify < diff);
         assert!(diff < export);
+        Ok(())
+    }
+
+    #[test]
+    fn w18_privacy_lineage_dsar_audit_workflow_validates_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w18 = find_builtin_workflow("privacy-lineage-dsar-audit").ok_or("W18 missing")?;
+        let order = w18.validate()?;
+        assert_eq!(w18.suite, SuiteId::AppsecSupplyChain);
+        assert_eq!(w18.mode, WorkflowMode::Hybrid);
+        assert!(!w18.safety.passive_only_lock);
+        assert_eq!(w18.safety.max_risk, ActionRisk::Active);
+        assert!(w18.name.starts_with("W18"));
+
+        for standard in [
+            "LINDDUN",
+            "GDPR (Art. 17/25/30/32/35)",
+            "CCPA/CPRA",
+            "ISO/IEC 27701",
+            "EU AI Act",
+        ] {
+            assert!(
+                w18.standards.iter().any(|s| s == standard),
+                "W18 missing standard '{standard}'"
+            );
+        }
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W18 missing node '{id}'"))
+        };
+        let lock = pos("stage0_policy_lock")?;
+        let lineage = pos("shadow-pii-lineage")?;
+        let protect_scan = pos("stage1_protect_scan")?;
+        let trackers = pos("pre-consent-tracker-audit")?;
+        let approval = pos("dsar-erasure-approval")?;
+        let verify = pos("dsar-erasure-verify")?;
+        let export = pos("privacy-pack-export")?;
+
+        assert!(lock < lineage);
+        assert!(lock < protect_scan);
+        assert!(lineage < trackers);
+        assert!(trackers < approval);
+        assert!(approval < verify);
+        assert!(verify < export);
+        assert!(protect_scan < export);
+
+        assert!(
+            w18.nodes
+                .iter()
+                .any(|n| { n.id == "shadow-pii-lineage" && n.risk == ActionRisk::Passive })
+        );
+        assert!(
+            w18.nodes
+                .iter()
+                .any(|n| { n.id == "pre-consent-tracker-audit" && n.risk == ActionRisk::Passive })
+        );
+        assert!(w18.nodes.iter().any(|n| {
+            n.id == "dsar-erasure-approval" && n.kind == WorkflowNodeKind::ApprovalGate
+        }));
+        assert!(
+            w18.nodes
+                .iter()
+                .any(|n| { n.id == "dsar-erasure-verify" && n.risk == ActionRisk::Active })
+        );
+        assert!(w18.nodes.iter().any(|n| {
+            n.id == "privacy-pack-export" && n.kind == WorkflowNodeKind::ExportReport
+        }));
         Ok(())
     }
 }

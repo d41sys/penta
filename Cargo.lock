@@ -2855,6 +2855,7 @@ name = "penta-proxy"
 version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "brotli-decompressor",
  "bytes",
  "flate2",
@@ -2866,6 +2867,7 @@ dependencies = [
  "md-5",
  "p12-keystore",
  "penta-core",
+ "penta-lab",
  "penta-policy",
  "penta-protect",
  "rcgen",

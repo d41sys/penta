@@ -8,6 +8,7 @@ description = "Built-in MITM HTTP/HTTPS recording proxy and traffic evidence sto
 
 [dependencies]
 base64.workspace = true
+blake3.workspace = true
 brotli-decompressor.workspace = true
 bytes.workspace = true
 flate2.workspace = true
@@ -38,6 +39,9 @@ tokio-rustls.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+penta-lab = { path = "../penta-lab" }
 
 [lints]
 workspace = true
