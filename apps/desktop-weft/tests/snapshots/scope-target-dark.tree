@@ -57,13 +57,25 @@ generic #shell @0,0,1280,800
         generic #settings-pane @9,82,626,709
          generic @9,82,49,709
           navigation #settings-nav @9,82,48,709 lb="Settings pages" sc=0,0,0,0 end
-           link #settings-nav-appearance @17,94,32,32 lb="Appearance" tab tip="Appearance"
+           link #settings-nav-general @17,94,32,32 lb="General" tab tip="General"
             image @25,102,16,16 deco
-           generic @17,128,32,10
-           link #settings-nav-target @17,140,32,32 lb="Target" tab tip="Target"
-            image @25,148,16,16 deco
-           link #settings-nav-proxy @17,174,32,32 lb="Proxy" tab tip="Proxy"
-            image @25,182,16,16 deco
+           link #settings-nav-appearance @17,128,32,32 lb="Appearance" tab tip="Appearance"
+            image @25,136,16,16 deco
+           link #settings-nav-terminal @17,162,32,32 lb="Terminal" tab tip="Terminal"
+            image @25,170,16,16 deco
+           link #settings-nav-keyboard @17,196,32,32 lb="Keyboard" tab tip="Keyboard"
+            image @25,204,16,16 deco
+           link #settings-nav-programs @17,230,32,32 lb="Programs" tab tip="Programs"
+            image @25,238,16,16 deco
+           generic @17,264,32,10
+           link #settings-nav-target @17,276,32,32 lb="Target" tab tip="Target"
+            image @25,284,16,16 deco
+           link #settings-nav-proxy @17,310,32,32 lb="Proxy" tab tip="Proxy"
+            image @25,318,16,16 deco
+           link #settings-nav-agent @17,344,32,32 lb="Agent & AI" tab tip="Agent & AI"
+            image @25,352,16,16 deco
+           link #settings-nav-workspace @17,378,32,32 lb="Workspace" tab tip="Workspace"
+            image @25,386,16,16 deco
           generic @57,82,1,709
          generic #settings-scroll @58,82,577,709 sc=0,0,0,119
           generic #settings-page @74,106,545,764

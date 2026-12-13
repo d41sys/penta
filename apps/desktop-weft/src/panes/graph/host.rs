@@ -1,0 +1,128 @@
+//! Async host operations for the Attack Graph (Dual Graph) pane: loading Asset & Exploration
+//! snapshots and hypotheses, scope-gated host enrichment, hypothesis persistence, OpenAPI/GraphQL
+//! schema import, and deterministic external scan ingestion.
+
+use std::sync::Arc;
+
+use penta_agent::{ScanFormat, ScanIngestionReport, ingest_scan_output};
+use penta_core::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord};
+use penta_proxy::{ApiImportResult, AssetEnrichmentResult, enrich_asset_target, import_api_schema};
+
+use crate::host::Host;
+
+/// Combined graph & hypothesis snapshot loaded from the workspace store.
+#[derive(Clone, Debug)]
+pub struct DualGraphSnapshot {
+    pub asset: GraphSnapshot<AssetNode>,
+    pub exploration: GraphSnapshot<ExplorationNode>,
+    pub hypotheses: Vec<HypothesisRecord>,
+}
+
+impl Default for DualGraphSnapshot {
+    fn default() -> Self {
+        Self {
+            asset: GraphSnapshot {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            exploration: GraphSnapshot {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            hypotheses: Vec::new(),
+        }
+    }
+}
+
+impl Host {
+    /// Load Asset Graph snapshot, Exploration Graph snapshot, and Hypotheses.
+    pub fn graph_load(
+        &self,
+    ) -> impl Future<Output = Result<DualGraphSnapshot, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let asset = store
+                    .load_asset_graph()
+                    .map_err(|e| format!("load asset graph: {e}"))?
+                    .export_snapshot();
+                let exploration = store
+                    .load_exploration_graph()
+                    .map_err(|e| format!("load exploration graph: {e}"))?
+                    .export_snapshot();
+                let hypotheses = store
+                    .list_hypotheses()
+                    .map_err(|e| format!("list hypotheses: {e}"))?;
+                Ok(DualGraphSnapshot {
+                    asset,
+                    exploration,
+                    hypotheses,
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Enrich a target host through `penta-proxy::enrich_asset_target` under operator `ScopePolicy`.
+    pub fn graph_enrich_host(
+        &self,
+        target: String,
+    ) -> impl Future<Output = Result<AssetEnrichmentResult, String>> + Send + 'static {
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        async move {
+            let policy = scope.lock().await.for_operator();
+            enrich_asset_target(&target, &policy, &store, Some(&bus)).await
+        }
+    }
+
+    /// Persist a validated [`HypothesisRecord`].
+    pub fn graph_upsert_hypothesis(
+        &self,
+        rec: HypothesisRecord,
+    ) -> impl Future<Output = Result<HypothesisRecord, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .upsert_hypothesis(&rec)
+                    .map_err(|e| format!("save hypothesis: {e}"))?;
+                Ok(rec)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Deterministically parse and import an OpenAPI/Swagger/GraphQL schema into the Asset Graph.
+    pub fn graph_import_api_schema(
+        &self,
+        raw_spec: String,
+        default_base_url: String,
+    ) -> impl Future<Output = Result<ApiImportResult, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                import_api_schema(&raw_spec, &default_base_url, Some(&store))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Deterministically ingest external scanner output into Asset Graph, Findings, and Coverage.
+    pub fn graph_ingest_scan(
+        &self,
+        format: ScanFormat,
+        raw_content: String,
+    ) -> impl Future<Output = Result<ScanIngestionReport, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || ingest_scan_output(format, &raw_content, &store))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    }
+}
