@@ -27,34 +27,27 @@ jobs:
           path: penta-cli-macos-arm64.tar.gz
 
   build-desktop:
-    name: Build Penta Desktop (macOS)
+    name: Build Penta Desktop (macOS arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version-file: .nvmrc
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri -> target
-      - name: Build frontend
-        working-directory: apps/desktop
-        run: npm ci && npm run build
-      - name: Build Tauri v2 bundle
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          workspaces: apps/desktop -> target
+      - name: Build release desktop binary
+        run: cargo build --release --manifest-path apps/desktop/Cargo.toml
+      - name: Package
+        run: tar -czf penta-desktop-macos-arm64.tar.gz -C apps/desktop/target/release penta-weft
+      - uses: actions/upload-artifact@v7
         with:
-          projectPath: apps/desktop
-          includeUpdaterJson: false
+          name: penta-desktop-macos-arm64.tar.gz
+          path: penta-desktop-macos-arm64.tar.gz
 
   publish:
-    name: Publish CLI & Checksums
-    needs: [build-cli]
+    name: Publish Binaries & Checksums
+    needs: [build-cli, build-desktop]
     runs-on: macos-latest
     steps:
       - uses: actions/download-artifact@v8

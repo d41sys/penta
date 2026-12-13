@@ -11,7 +11,7 @@ name = "penta-weft"
 path = "src/main.rs"
 
 [dependencies]
-weft = { path = "../../../../projects/weft/weft", features = ["kit", "md"] }
+weft = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13", features = ["kit", "md"] }
 penta-core = { path = "../../crates/penta-core" }
 penta-proxy = { path = "../../crates/penta-proxy" }
 penta-policy = { path = "../../crates/penta-policy" }
@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 # Toolbars measure their words with the fonts Weft draws them with.
-weft-text = { path = "../../../../projects/weft/text" }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "e8e15ba45afd9d9d29154abdb067efccf9344e13" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -34,8 +34,5 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
-
-[profile.dev]
-debug = "line-tables-only"
 
 [workspace]

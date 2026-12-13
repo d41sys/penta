@@ -15,16 +15,15 @@ Keep the Rust core strictly modular and UI-agnostic:
 - `crates/penta-agent` — Cross-track Agent Core (planner/worker, Mentor Lens, PoC Verifier, ACP client).
 - `crates/penta-lab` — Bundled loopback-only beginner practice labs.
 - `crates/penta-cli` — Native CLI binary.
-- `apps/desktop` — Tauri v2 + React 19 UI shell.
+- `apps/desktop` — Pure-Rust Weft GPU desktop UI.
 
 ## Local Checks Before Opening a PR
 
 ```bash
-(cd apps/desktop && npm ci)   # once
 make check
 ```
 
-`make check` is the gate CI runs: `fmt`, `rust`, `ui`, `tauri` and `spec`. Run one target alone while iterating.
+`make check` is the gate CI runs: `fmt`, `rust`, `desktop` and `spec`. Run one target alone while iterating.
 
 ## Design Rules
 
