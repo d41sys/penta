@@ -1,0 +1,80 @@
+apiVersion: penta/v1
+id: falco
+name: falco
+version: 0.39.2
+summary: Falco offline runtime detection rule validator and captured syscall trace replay analyzer for DFIR audits.
+suite: dfir-purple
+license: Apache-2.0
+
+capabilities:
+  - ebpf-telemetry
+  - syscall-replay
+  - detection-rules
+
+suggest_when:
+  tech:
+    - ebpf
+    - linux-syscall
+    - k8s-audit
+    - container-runtime
+  asset_types:
+    - detection_rule
+    - trace_capture
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/falco@sha256:e0726610c09333a92fc9c6e789f5e0f292555e91094890c3c2e40f1846a1c736
+    entrypoint: ["falco"]
+
+actions:
+  - name: validate_rules
+    description: Validate Falco YAML detection rules offline without loading kernel modules or live eBPF probes.
+    risk: passive
+    args_template:
+      - "--validate"
+      - "{{rules_path}}"
+      - "--option"
+      - "json_output=true"
+    params:
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: detection_validation
+
+  - name: replay_capture
+    description: Replay an offline scap syscall trace against Falco rules and emit structured JSON alerts.
+    risk: passive
+    args_template:
+      - "-r"
+      - "{{rules_path}}"
+      - "-o"
+      - "engine.kind=replay"
+      - "-o"
+      - "engine.replay.capture_file={{capture_path}}"
+      - "-o"
+      - "json_output=true"
+      - "-o"
+      - "json_include_output_property=true"
+    params:
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+      capture_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: dfir_alerts
+
+guide: GUIDE.md

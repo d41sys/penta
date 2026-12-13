@@ -6,11 +6,13 @@ pub mod binary_diff;
 pub mod blobs;
 pub mod code_review;
 pub mod crash_triage;
+pub mod cti;
 pub mod cve_patch_check;
 pub mod dsl;
 pub mod events;
 pub mod export;
 pub mod fingerprint;
+pub mod forensics;
 pub mod graph;
 pub mod har;
 pub mod headers;
@@ -56,6 +58,13 @@ pub use crash_triage::{
     CrashFrame, CrashTriageError, CrashTriageReport, MAX_CRASH_FRAMES, MAX_CRASH_TRACE_BYTES,
     parse_crash_trace, promote_crash_to_finding,
 };
+pub use cti::{
+    CtiAssetCorrelation, CtiCorrelationReport, CtiError, CtiFindingCorrelation, CtiMatchReason,
+    EpssEntry, KevEntry, MAX_CTI_ENTRIES, MAX_CTI_FIELD_CHARS, MAX_CTI_JSON_BYTES,
+    MAX_IOCS_PER_PATTERN, RansomwareCampaignUse, StixBundleSummary, StixIndicator, StixIoc,
+    StixIocKind, StixMalware, StixThreatActor, StixVulnerability, correlate_cti_with_assets,
+    parse_epss_feed, parse_kev_catalog, parse_stix_bundle, validate_epss_probability,
+};
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
     MAX_LIFTED_CODE_BYTES, MAX_VERSION_LEN, VersionComparison, VersionParseError,
@@ -75,6 +84,12 @@ pub use export::{
     redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+pub use forensics::{
+    AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
+    ForensicTimeline, ForensicsError, MAX_AUDIT_EVENTS, MAX_AUDIT_FIELD_CHARS, MAX_AUDIT_LOG_BYTES,
+    NormalizedAuditEvent, PurpleMttdReport, PurpleSimulationEvent, TechniqueDetectionStats,
+    compute_purple_mttd, ingest_audit_timeline, run_compromise_assessment,
+};
 pub use graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus, GraphEdgeView, GraphSnapshot,

@@ -14,6 +14,7 @@ pub mod ca;
 pub mod codegen;
 pub mod comparer;
 pub mod crawler;
+pub mod crypto_audit;
 pub mod decoder;
 pub mod desync;
 pub mod discovery;
@@ -118,6 +119,14 @@ pub use crawler::{
     MIN_CRAWL_REQUEST_TIMEOUT_MS, MIN_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST, RobotsRules,
     crawl_targets, extract_fragment_routes, extract_html_surface, extract_js_endpoints,
     parse_robots_txt, parse_sitemap_xml,
+};
+pub use crypto_audit::{
+    CryptoAuditCategory, CryptoAuditError, CryptoAuditFinding, CryptoAuditSeverity,
+    CryptoVectorResult, CryptoVectorSuiteReport, MAX_NONCE_SAMPLES, MAX_SAML_BYTES,
+    MAX_SOURCE_AUDIT_BYTES, MAX_TIMING_SAMPLES, MIN_HMAC_SHA256_KEY_BYTES,
+    MIN_TIMING_SAMPLES_PER_CLASS, NonceSample, OAuthFlowSample, TimingAnalysisReport,
+    WELCH_SIGNIFICANCE_THRESHOLD, analyze_timing_side_channel, audit_key_zeroization_source,
+    audit_oauth_oidc_flow, audit_saml_assertion, detect_nonce_iv_reuse, run_crypto_test_vectors,
 };
 pub use decoder::{
     DecoderBytes, DecoderPipelineResult, DecoderStep, DecoderStepOutput, JwtAuditFinding,

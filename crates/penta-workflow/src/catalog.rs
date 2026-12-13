@@ -1,4 +1,4 @@
-//! 16 Canonical Standards-Grounded Security Workflows (`W01`–`W15`, `W20`) across Penta's 6 Domain Suites.
+//! 18 Canonical Standards-Grounded Security Workflows (`W01`–`W17`, `W20`) across Penta's 6 Domain Suites.
 
 use std::collections::BTreeMap;
 
@@ -200,6 +200,36 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         skills: &["finding-retest-closure"],
     },
     CanonicalDef {
+        id: "applied-crypto-protocol-audit",
+        name: "W16 · Applied Cryptography & Protocol State-Machine Audit",
+        suite: SuiteId::ClientBinary,
+        mode: WorkflowMode::Deterministic,
+        standards: &[
+            "NIST SP 800-57",
+            "RFC 9700 (OAuth 2.0 Security BCP)",
+            "OWASP ASVS v5.0",
+            "CWE",
+        ],
+        summary: "Deterministic passive-locked protocol & crypto audit: OAuth2/OIDC & SAML XSW verifiers -> nonce/IV reuse & Welch t-test timing checks -> key zeroization & NIST/RFC KAT suite -> redacted export.",
+        passive_only_lock: true,
+        skills: &["jwt-session-hardening"],
+    },
+    CanonicalDef {
+        id: "blue-detection-cti-dfir",
+        name: "W17 · Blue Team Detection-as-Code, CTI & DFIR Triage",
+        suite: SuiteId::DfirPurple,
+        mode: WorkflowMode::Deterministic,
+        standards: &[
+            "MITRE ATT&CK",
+            "NIST SP 800-61r3",
+            "STIX 2.1",
+            "Sigma / YARA / Falco",
+        ],
+        summary: "Deterministic passive-locked detection engineering & DFIR: local YARA/Sigma/Falco rule testing against positive & benign fixtures -> ATT&CK coverage diff -> Sigma/KQL/SPL rule-pack export.",
+        passive_only_lock: true,
+        skills: &["finding-retest-closure"],
+    },
+    CanonicalDef {
         id: "sota-cyber-genai-eval",
         name: "W20 · SOTA Cyber & GenAI Red-Team Evaluation Harness",
         suite: SuiteId::FrontierSpecialists,
@@ -211,7 +241,7 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
     },
 ];
 
-/// Return all 16 canonical built-in workflows across the 6 Domain Suites (`W01`–`W15`, `W20`).
+/// Return all 18 canonical built-in workflows across the 6 Domain Suites (`W01`–`W17`, `W20`).
 #[must_use]
 pub fn builtin_workflows() -> Vec<WorkflowSpec> {
     let mut specs: Vec<WorkflowSpec> = CANONICAL_DEFS.iter().map(build_spec).collect();
@@ -297,6 +327,26 @@ fn build_spec(def: &CanonicalDef) -> WorkflowSpec {
                 max_risk: ActionRisk::Active,
                 passive_only_lock: false,
                 token_budget: 60_000,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "applied-crypto-protocol-audit" => (
+            build_w16_applied_crypto_nodes(),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Passive,
+                passive_only_lock: true,
+                token_budget: 0,
+                wall_clock_timeout_sec: 1800,
+            },
+        ),
+        "blue-detection-cti-dfir" => (
+            build_w17_blue_detection_dfir_nodes(),
+            WorkflowSafety {
+                noise_profile: "quiet".to_string(),
+                max_risk: ActionRisk::Passive,
+                passive_only_lock: true,
+                token_budget: 0,
                 wall_clock_timeout_sec: 1800,
             },
         ),
@@ -778,6 +828,158 @@ fn build_w15_dynamic_re_fuzz_firmware_nodes(def: &CanonicalDef) -> Vec<WorkflowN
     ]
 }
 
+fn build_w16_applied_crypto_nodes() -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · Deterministic Passive-Only Applied Crypto Audit Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "protocol-state-audit".to_string(),
+                "nonce-timing-zeroize".to_string(),
+                "stage1_protect_scan".to_string(),
+            ],
+            params: node_params(&[
+                ("mode", "applied_crypto_protocol_audit"),
+                ("passive_only_lock", "true"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "protocol-state-audit".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · OAuth 2.0/OIDC (RFC 9700) & SAML 2.0 XSW State-Machine Verification"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["crypto-kat-verify".to_string()],
+            params: node_params(&[
+                ("stage", "protocol_state_audit"),
+                ("protocols", "oauth2,oidc,saml_xsw"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "nonce-timing-zeroize".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 1 · Nonce/IV Reuse, Welch t-Test Timing & Key Zeroization Audit"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["crypto-kat-verify".to_string()],
+            params: node_params(&[
+                ("stage", "nonce_timing_zeroize"),
+                ("checks", "nonce_reuse,welch_t_test,key_zeroization"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · Hardcoded Cryptographic Key & Secret Material Sweep".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-crypto-audit".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "crypto-kat-verify".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 2 · Deterministic NIST / RFC Cryptographic Known-Answer Test Suite"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-crypto-audit".to_string()],
+            params: node_params(&[
+                ("stage", "crypto_kat_verify"),
+                (
+                    "vectors",
+                    "sha256,sha512,hmac_sha256,aes_256_gcm,chacha20_poly1305,ed25519",
+                ),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "export-crypto-audit".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 3 · Redacted Applied Cryptography & Protocol Audit Export".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[
+                ("stage", "export_crypto_audit"),
+                ("format", "sarif-2.1.0,markdown"),
+            ]),
+        },
+    ]
+}
+
+fn build_w17_blue_detection_dfir_nodes() -> Vec<WorkflowNodeSpec> {
+    vec![
+        WorkflowNodeSpec {
+            id: "stage0_policy_lock".to_string(),
+            kind: WorkflowNodeKind::PolicyLock,
+            title: "Stage 0 · Deterministic Passive-Only Detection & DFIR Safety Lock".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec![
+                "detection-rule-verify".to_string(),
+                "stage1_protect_scan".to_string(),
+            ],
+            params: node_params(&[
+                ("mode", "blue_detection_cti_dfir"),
+                ("passive_only_lock", "true"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "detection-rule-verify".to_string(),
+            kind: WorkflowNodeKind::WhiteBoxCorrelate,
+            title: "Stage 1 · Local YARA / Sigma / Falco Rule Verification Against Fixtures"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["attack-coverage-diff".to_string()],
+            params: node_params(&[
+                ("stage", "detection_rule_verify"),
+                ("engines", "yara,sigma,falco"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "stage1_protect_scan".to_string(),
+            kind: WorkflowNodeKind::ProtectScan,
+            title: "Stage 1 · DFIR Artifact & Telemetry PII / Secret Redaction Guard".to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-detection-pack".to_string()],
+            params: BTreeMap::new(),
+        },
+        WorkflowNodeSpec {
+            id: "attack-coverage-diff".to_string(),
+            kind: WorkflowNodeKind::BaselineDiff,
+            title: "Stage 2 · MITRE ATT&CK / STIX 2.1 Detection Precision & Recall Matrix"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: vec!["export-detection-pack".to_string()],
+            params: node_params(&[
+                ("stage", "attack_coverage_diff"),
+                ("standards", "mitre_attack,stix_2_1"),
+            ]),
+        },
+        WorkflowNodeSpec {
+            id: "export-detection-pack".to_string(),
+            kind: WorkflowNodeKind::ExportReport,
+            title: "Stage 3 · Git-Ready Sigma YAML, Sentinel KQL & Splunk SPL Pack Export"
+                .to_string(),
+            risk: ActionRisk::Passive,
+            skills: Vec::new(),
+            next: Vec::new(),
+            params: node_params(&[
+                ("stage", "export_detection_pack"),
+                ("format", "sigma-yaml,kql,spl"),
+            ]),
+        },
+    ]
+}
+
 fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNodeSpec> {
     vec![
         WorkflowNodeSpec {
@@ -958,7 +1160,7 @@ mod tests {
     #[test]
     fn all_canonical_workflows_validate_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let all = builtin_workflows();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 18);
         for wf in &all {
             let order = wf.validate()?;
             assert!(!order.is_empty());
@@ -1290,6 +1492,99 @@ mod tests {
                 .iter()
                 .any(|n| n.id == "asr-ci-gate" && n.kind == WorkflowNodeKind::ExportReport)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn w16_applied_crypto_protocol_audit_is_deterministic_and_passive_locked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w16 = find_builtin_workflow("applied-crypto-protocol-audit").ok_or("W16 missing")?;
+        let order = w16.validate()?;
+        assert_eq!(w16.suite, SuiteId::ClientBinary);
+        assert_eq!(w16.mode, WorkflowMode::Deterministic);
+        assert!(w16.safety.passive_only_lock);
+        assert_eq!(w16.safety.max_risk, ActionRisk::Passive);
+        assert_eq!(w16.safety.token_budget, 0);
+        assert!(w16.name.starts_with("W16"));
+        assert!(w16.standards.iter().any(|s| s == "NIST SP 800-57"));
+        assert!(
+            w16.standards
+                .iter()
+                .any(|s| s == "RFC 9700 (OAuth 2.0 Security BCP)")
+        );
+        assert!(w16.standards.iter().any(|s| s == "OWASP ASVS v5.0"));
+        assert!(w16.standards.iter().any(|s| s == "CWE"));
+        assert!(
+            w16.nodes.iter().all(|n| n.risk == ActionRisk::Passive),
+            "every W16 node must be Passive"
+        );
+        assert!(
+            w16.nodes.iter().all(|n| !matches!(
+                n.kind,
+                WorkflowNodeKind::AgentIntent | WorkflowNodeKind::VerifyPoc
+            )),
+            "W16 deterministic passive audit must not emit AgentIntent or VerifyPoc nodes"
+        );
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W16 missing node '{id}'"))
+        };
+        let lock = pos("stage0_policy_lock")?;
+        let proto = pos("protocol-state-audit")?;
+        let nonce_timing = pos("nonce-timing-zeroize")?;
+        let kat = pos("crypto-kat-verify")?;
+        let export = pos("export-crypto-audit")?;
+        assert!(lock < proto);
+        assert!(lock < nonce_timing);
+        assert!(proto < kat);
+        assert!(nonce_timing < kat);
+        assert!(kat < export);
+        Ok(())
+    }
+
+    #[test]
+    fn w17_blue_detection_cti_dfir_is_deterministic_and_passive_locked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w17 = find_builtin_workflow("blue-detection-cti-dfir").ok_or("W17 missing")?;
+        let order = w17.validate()?;
+        assert_eq!(w17.suite, SuiteId::DfirPurple);
+        assert_eq!(w17.mode, WorkflowMode::Deterministic);
+        assert!(w17.safety.passive_only_lock);
+        assert_eq!(w17.safety.max_risk, ActionRisk::Passive);
+        assert_eq!(w17.safety.token_budget, 0);
+        assert!(w17.name.starts_with("W17"));
+        assert!(w17.standards.iter().any(|s| s == "MITRE ATT&CK"));
+        assert!(w17.standards.iter().any(|s| s == "NIST SP 800-61r3"));
+        assert!(w17.standards.iter().any(|s| s == "STIX 2.1"));
+        assert!(w17.standards.iter().any(|s| s == "Sigma / YARA / Falco"));
+        assert!(
+            w17.nodes.iter().all(|n| n.risk == ActionRisk::Passive),
+            "every W17 node must be Passive"
+        );
+        assert!(
+            w17.nodes.iter().all(|n| !matches!(
+                n.kind,
+                WorkflowNodeKind::AgentIntent | WorkflowNodeKind::VerifyPoc
+            )),
+            "W17 deterministic passive workflow must not emit AgentIntent or VerifyPoc nodes"
+        );
+
+        let pos = |id: &str| {
+            order
+                .iter()
+                .position(|n| n == id)
+                .ok_or_else(|| format!("W17 missing node '{id}'"))
+        };
+        let lock = pos("stage0_policy_lock")?;
+        let verify = pos("detection-rule-verify")?;
+        let diff = pos("attack-coverage-diff")?;
+        let export = pos("export-detection-pack")?;
+        assert!(lock < verify);
+        assert!(verify < diff);
+        assert!(diff < export);
         Ok(())
     }
 }

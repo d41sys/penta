@@ -15,6 +15,7 @@ pub mod planner;
 pub mod pool;
 pub mod side_question;
 pub mod skills;
+pub mod tabletop;
 pub mod vault;
 pub mod verifier;
 
@@ -60,6 +61,12 @@ pub use side_question::{
     answer_side_question_with_pool, build_side_question_snapshot,
 };
 pub use skills::{PlaybookSkill, list_playbook_skills, save_playbook_skill};
+pub use tabletop::{
+    IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
+    TabletopAfterActionReport, TabletopChoice, TabletopDifficulty, TabletopError, TabletopGrade,
+    TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
+    builtin_tabletop_scenarios,
+};
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};
 

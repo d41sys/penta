@@ -1,0 +1,85 @@
+apiVersion: penta/v1
+id: volatility
+name: volatility
+version: 2.11.0
+summary: Volatility 3 offline memory forensics analyzer for RAM image process, network, and injection triage.
+suite: dfir-purple
+license: SL-1.1
+
+capabilities:
+  - memory-forensics
+  - dfir-triage
+  - incident-timeline
+
+suggest_when:
+  tech:
+    - memory-dump
+    - ram-image
+    - windows-mem
+    - linux-mem
+  asset_types:
+    - memory_image
+    - forensic_artifact
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/volatility@sha256:96a1ad61fa3395146d2c2296da262e8acd00a9b0f274fdf2142e947dbcb901a1
+    entrypoint: ["vol"]
+
+actions:
+  - name: run_plugin
+    description: Run a read-only Volatility 3 analysis plugin against a RAM dump using offline symbol tables.
+    risk: passive
+    args_template:
+      - "--offline"
+      - "-r"
+      - "json"
+      - "-c"
+      - "/tmp/vol-cache"
+      - "-f"
+      - "{{memory_image}}"
+      - "--"
+      - "{{plugin_name}}"
+    params:
+      memory_image:
+        type: string
+        required: true
+        scope_checked: false
+      plugin_name:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: memory_artifacts
+
+  - name: build_timeline
+    description: Generate an offline forensic activity timeline from a memory image in structured JSON format.
+    risk: passive
+    args_template:
+      - "--offline"
+      - "-r"
+      - "json"
+      - "-c"
+      - "/tmp/vol-cache"
+      - "-o"
+      - "/tmp/vol-out"
+      - "-f"
+      - "{{memory_image}}"
+      - "timeliner.Timeliner"
+    params:
+      memory_image:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: forensic_timeline
+
+guide: GUIDE.md

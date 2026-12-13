@@ -62,7 +62,7 @@ fn make_traffic(id: i64, method: &str, host: &str, path: &str, status_code: u16)
 #[test]
 fn w13_canonical_workflow_is_registered_and_valid() -> Result<(), Box<dyn std::error::Error>> {
     let all = builtin_workflows();
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 18);
     for wf in &all {
         let order = wf.validate()?;
         assert!(!order.is_empty());

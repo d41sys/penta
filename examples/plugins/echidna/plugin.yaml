@@ -1,0 +1,94 @@
+apiVersion: penta/v1
+id: echidna
+name: echidna
+version: 2.2.5
+summary: Echidna offline property-based EVM smart-contract fuzzer for invariant and assertion verification.
+suite: client-binary
+license: AGPL-3.0-only
+
+capabilities:
+  - invariant-testing
+  - smart-contract-audit
+  - property-fuzzing
+
+suggest_when:
+  tech:
+    - solidity
+    - evm
+    - smart-contract
+    - echidna
+  asset_types:
+    - smart_contract
+    - source_repo
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: ghcr.io/penta-plugins/echidna@sha256:1981ff6a158a1f4e0a31fb10a73290fd5bb22167c39d8c250688e5fded8c982a
+    entrypoint: ["echidna"]
+
+actions:
+  - name: fuzz_properties
+    description: Run bounded offline property and assertion fuzzing on a Solidity contract with JSON output.
+    risk: passive
+    args_template:
+      - "--test-mode"
+      - "assertion"
+      - "--test-limit"
+      - "{{test_limit}}"
+      - "--timeout"
+      - "{{timeout_secs}}"
+      - "--corpus-dir"
+      - "/tmp/echidna-corpus"
+      - "--format"
+      - "json"
+      - "--"
+      - "{{contract_path}}"
+    params:
+      test_limit:
+        type: string
+        required: true
+        scope_checked: false
+      timeout_secs:
+        type: string
+        required: true
+        scope_checked: false
+      contract_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: invariant_report
+
+  - name: fuzz_with_config
+    description: Run offline Echidna property fuzzing using a workspace YAML configuration file with JSON output.
+    risk: passive
+    args_template:
+      - "--config"
+      - "{{config_path}}"
+      - "--corpus-dir"
+      - "/tmp/echidna-corpus"
+      - "--format"
+      - "json"
+      - "--"
+      - "{{contract_path}}"
+    params:
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+      contract_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: invariant_report
+
+guide: GUIDE.md
